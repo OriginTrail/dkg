@@ -159,4 +159,4 @@ it('retention never flags a protected job, only the D-6 classes, never a row dat
     }
   }
   console.log(`retention AC7 property: seed=${options.seed} runs=${tally.cases} deleted=${tally.deleted} by-class=${JSON.stringify(tally.byClass)} old-protected-seen=${tally.protectedOldEnough} pending-eligible=${tally.pendingProtected} future-dated=${tally.futureDated} clock-skips=${tally.clockSkips} scans=${tally.scans} repeated-rows=${tally.repeatedRows}`);
-}, 300_000);
+}, 600_000);

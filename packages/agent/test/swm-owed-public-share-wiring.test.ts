@@ -16,13 +16,14 @@ import {
   computeGossipSigningPayload,
   createOperationContext,
   decodeGossipEnvelope,
+  encodeSwmShareAck,
   type ProtocolRouter,
 } from '@origintrail-official/dkg-core';
 import { localGossipSigner } from '../src/external-author-signing.js';
 import { Messenger } from '../src/p2p/messenger.js';
 import { shareHolderRefusalsOf } from '../src/swm/relay-only-share-routes.js';
 import { OWED_PUBLIC_SHARE_RESIGN_AFTER_MS, peekOwedPublicShares } from '../src/swm/owed-public-shares.js';
-import { OWNER_WALLET, PEER_A, REFUSED, SHARE_PROTOCOL, agentWith, type ShareAnswer } from './_helpers/swm-share-fanout-agent.js';
+import { DELIVERED, OWNER_WALLET, PEER_A, REFUSED, RETRY_LATER, SHARE_PROTOCOL, agentWith, type ShareAnswer } from './_helpers/swm-share-fanout-agent.js';
 
 // What the agent wires into the store of owed shares (`swm/owed-public-shares.ts`).
 describe('a share into a public graph kept because it reached nobody or not the owner', () => {
@@ -131,6 +132,55 @@ describe('a share into a public graph kept because it reached nobody or not the 
       await owed.tick();
       expect(received).toHaveLength(1);
       expect(owed.closed).toBe(true);
+    } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  // A Core that takes a kept share applied it, so it hosts the graph's shares
+  // of that scope, as one that takes a share when it is made.
+  it('is taken by a Core that connects later, which then stays a holder of the next share after it refuses one', async () => {
+    let answer: ShareAnswer = DELIVERED;
+    let connections: unknown[] = [];
+    const { agent, wired, received, share } = await running({ answer: () => answer, connections: () => connections });
+    try {
+      expect(await share('reports')).toEqual([]);
+      const owed = peekOwedPublicShares(agent)!;
+      connections = [{ remotePeer: { toString: () => CORE } }];
+      await owed.tick();
+      expect(received.map((sent) => sent.peerId)).toEqual([CORE]);
+      expect(owed.snapshot()).toMatchObject([{ shareOperationId: 'share-1', holder: false, owner: true }]);
+
+      // An outdated version of the asset.
+      answer = REFUSED;
+      expect(await share('reports')).toEqual([CORE]);
+      answer = DELIVERED;
+      expect(await share('drafts'), 'a fresh share still goes to the only Core').toEqual([CORE]);
+    } finally {
+      agent.stopOwedPublicSharesV1();
+      wired.started = false;
+    }
+  });
+
+  it('counts as one accept of a Core when both the pass and the delivery tracking hear of it, and as none of the owner', async () => {
+    let answer: ShareAnswer = RETRY_LATER;
+    const { agent, wired, share } = await running({
+      answer: () => answer,
+      connections: () => [{ remotePeer: { toString: () => CORE } }],
+    });
+    try {
+      expect(await share('reports')).toEqual([CORE]);
+      const owed = peekOwedPublicShares(agent)!;
+      const noteAccepted = vi.spyOn(shareHolderRefusalsOf(agent), 'noteAccepted');
+      wired.routeShareToPublicGraphOwnerV1 = async () => [OWNER];
+      await owed.tick();
+      expect(noteAccepted).not.toHaveBeenCalled();
+      answer = DELIVERED;
+      await owed.tick();
+      expect(owed.size, 'the Core and the owner have it').toBe(0);
+      await agent.handleSwmShareAck(encodeSwmShareAck({ shareOperationId: 'share-1', ackPeerId: CORE }), CORE);
+      expect(noteAccepted.mock.calls).toEqual([[OWNED_ELSEWHERE, 'reports', CORE]]);
     } finally {
       agent.stopOwedPublicSharesV1();
       wired.started = false;

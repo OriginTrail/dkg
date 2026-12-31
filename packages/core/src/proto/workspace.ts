@@ -54,6 +54,9 @@ export const WorkspacePublishRequestSchema = new Type('WorkspacePublishRequest')
   // author (a curator) can publish it as the author's KA.
   .add(new Field('assertionName', 20, 'string'))
   .add(new Field('authorSeal', 21, 'bytes'))
+  // The author's signature over what this share states about itself. Versions
+  // that do not know it skip it.
+  .add(new Field('authorStatement', 22, 'bytes'))
   .add(WorkspaceManifestEntrySchema)
   .add(WorkspaceCASConditionSchema);
 
@@ -114,6 +117,13 @@ export interface WorkspacePublishRequestMsg {
    * content binding, before it keeps it.
    */
   authorSeal?: Uint8Array;
+  /**
+   * The author's signature (64 bytes, EIP-2098) over the terms of this share,
+   * whoever signs the envelope. A receiver keeps it with the share's record, so
+   * that the record can be checked wherever a sync takes it. Absent when the
+   * node could not sign as the author.
+   */
+  authorStatement?: Uint8Array;
 }
 
 export function encodeWorkspacePublishRequest(msg: WorkspacePublishRequestMsg): Uint8Array {

@@ -317,6 +317,16 @@ describe('collectStateSummary (§4.7.0)', () => {
     expect(fromJson.daemon.nodeRole).toBe('edge');
     expect(fromJson.autoUpdate.source).toBeNull();
   });
+
+  it('reads "autoUpdate": false as disabled, like { "enabled": false }', async () => {
+    const summaryFor = (autoUpdate: unknown) => collectStateSummary(makeDeps({
+      fs: { '/test/.dkg/config.json': JSON.stringify({ nodeRole: 'edge', autoUpdate }) },
+    }));
+    expect((await summaryFor(false)).autoUpdate.enabled).toBe(false);
+    expect((await summaryFor({ enabled: false })).autoUpdate.enabled).toBe(false);
+    expect((await summaryFor(true)).autoUpdate.enabled).toBe(true);
+    expect((await summaryFor(undefined)).autoUpdate.enabled).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------

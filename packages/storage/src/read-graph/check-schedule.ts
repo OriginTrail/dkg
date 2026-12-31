@@ -3,7 +3,7 @@ import { CoalescingRecurringTask, compareCodePoint, getMetrics } from '@origintr
 import type { TripleStore } from '../triple-store.js';
 import { checkReadGraph, type ReadGraphCheckMode, type ReadGraphCheckOptions } from './check.js';
 import { readGraphLayerOf } from './read-graph-store.js';
-import { withReadGraphBackgroundSlot } from './rebuild.js';
+import { withReadGraphBackgroundSlot } from './background-slot.js';
 import { READ_GRAPH_STATES } from './state.js';
 
 export interface ReadGraphCheckScheduleOptions extends Omit<ReadGraphCheckOptions, 'signal'> {
@@ -105,7 +105,7 @@ export class ReadGraphCheckSchedule {
   }
 
   private async pass(mode: ReadGraphCheckMode, signal: AbortSignal): Promise<'rearm'> {
-    // A sampled check holds a read graph's lock, and a full check reruns a chunk
+    // A sampled check holds a read graph's lock, and a full check reruns a probe or count
     // that any lock request overlapped. So sampled passes wait while a full pass
     // runs, and a full pass starts once a running sampled pass has ended.
     if (mode === 'sampled' && this.full.running) return 'rearm';

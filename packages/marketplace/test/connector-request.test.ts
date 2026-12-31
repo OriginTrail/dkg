@@ -189,3 +189,166 @@ describe("a backend's refusal", () => {
     }
   });
 });
+
+describe('a seller using Responses', () => {
+  const backend = {
+    kind: 'openai', baseUrl: 'https://api.openai.com/v1/', model: 'reasoner',
+    api: 'responses', reasoningEffortWithTools: 'medium',
+  } as const;
+  const service = { model: 'urn:test:model:a', pricePerUnit: '1000', backend };
+  const tool = { type: 'function', function: { name: 'lookup', parameters: { type: 'object' } } } as const;
+  const fn = { name: 'lookup', arguments: '{}' };
+  const output = { type: 'function_call', id: 'fc_1', call_id: 'call_1', ...fn };
+  const usage = { input_tokens: 12, output_tokens: 80, output_tokens_details: { reasoning_tokens: 63 } };
+
+  it('preserves a completed refusal and its reported usage, rejecting malformed refusals', async () => {
+    const model = connectorOf(backend);
+    const answer = (refusal: unknown) => {
+      stubFetch(200, { status: 'completed', usage, output: [
+        { type: 'message', role: 'assistant', content: [{ type: 'refusal', refusal }] },
+      ] });
+      return model.complete({ ...CALL, maxTokens: 128 });
+    };
+    await expect(answer('I cannot help with that.')).resolves.toEqual({
+      content: 'I cannot help with that.', promptTokens: 12, completionTokens: 80,
+    });
+    for (const bad of [false, undefined, '  ']) await expect(answer(bad)).rejects.toBeInstanceOf(UpstreamError);
+  });
+
+  it('rejects a sub-minimum allowance locally and preserves the boundary', async () => {
+    const seen = stubFetch(200, { status: 'completed', output: [output], usage: { input_tokens: 3, output_tokens: 16 } });
+    const model = connectorOf(backend);
+    await expect(model.complete({ ...CALL, maxTokens: 15 })).rejects.toThrow('at least 16');
+    expect(seen).toHaveLength(0);
+    await model.complete({ ...CALL, maxTokens: 16 });
+    expect(seen.map(request => request.body.max_output_tokens)).toEqual([16]);
+  });
+
+  it('answers a tool round trip and charges reported output once including reasoning', async () => {
+    const reasoning = { type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'opaque' };
+    const seen = stubFetch(200, { status: 'completed', output: [reasoning, output], usage });
+    const setup = (await import('../src/service-setup.js')).parseServiceSetup({ kind: 'model', config: service });
+    expect(setup.config.backend).toEqual(backend);
+    const resolved = resolveSellerConfig({ seller: { enabled: true, services: [service] } });
+    const connector = connectorOf(resolved!.services[0]!.backend);
+    const result = await connector.complete({
+      ...CALL, maxTokens: 128, tools: [tool], tool_choice: { type: 'function', function: { name: 'lookup' } },
+      parallel_tool_calls: false,
+    }, 'buyer-a');
+    expect(seen).toEqual([{ url: 'https://api.openai.com/v1/responses', body: {
+      model: backend.model, input: CALL.messages, include: ['reasoning.encrypted_content'], store: false, stream: false, max_output_tokens: 128,
+      tools: [{ type: 'function', ...tool.function, strict: false }], reasoning: { effort: 'medium' },
+      tool_choice: { type: 'function', name: 'lookup' }, parallel_tool_calls: false,
+    } }]);
+    expect(result).toEqual({ content: null, tool_calls: [{ id: 'call_1', type: 'function', function: fn }],
+      promptTokens: 12, completionTokens: 80 });
+    const next = stubFetch(200, { status: 'completed', usage, output: [
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'the ' }, { type: 'output_text', text: 'answer' }] },
+    ] });
+    const answer = await connector.complete({ maxTokens: 1024, messages: [
+      ...CALL.messages, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
+    ] }, 'buyer-a');
+    expect(next[0]!.body.input).toEqual([
+      ...CALL.messages, reasoning, output,
+      { type: 'function_call_output', call_id: 'call_1', output: '42' },
+    ]);
+    expect(next[0]!.body).not.toHaveProperty('reasoning');
+    expect(answer).toEqual({ content: 'the answer', promptTokens: 12, completionTokens: 80 });
+    for (const [scope, content] of [['buyer-b', 'q'], ['buyer-a', 'different']]) {
+      await connector.complete({ maxTokens: 1024, messages: [
+        { role: 'user', content }, { role: 'assistant', ...result }, { role: 'tool', tool_call_id: 'call_1', content: '42' },
+      ] }, scope);
+      expect(JSON.stringify(next.at(-1)!.body)).not.toContain('opaque');
+      expect(next.at(-1)!.body.input).toContainEqual({ type: 'function_call', call_id: 'call_1', ...fn });
+    }
+  });
+
+  it.each([
+    ['max_output_tokens', '', 'length'],
+    ['max_output_tokens', 'partial', 'length'],
+    ['content_filter', 'filtered', 'content_filter'],
+  ])('meters incomplete Responses (%s, %s)', async (reason, content, finishReason) => {
+    const message = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: content }] };
+    stubFetch(200, { status: 'incomplete', incomplete_details: { reason }, usage,
+      output: [{ type: 'reasoning' }, ...(content ? [message] : [])] });
+    expect(await connectorOf(backend).complete({ ...CALL, maxTokens: 128 })).toEqual({ content, finishReason, promptTokens: 12, completionTokens: 80 });
+  });
+
+  it('omits incomplete function arguments while preserving usage and the stop reason', async () => {
+    stubFetch(200, { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' },
+      output: [{ ...output, status: 'incomplete', arguments: '{' }], usage });
+    expect(await connectorOf(backend).complete({ ...CALL, tools: [tool], maxTokens: 128 })).toEqual({
+      content: '', finishReason: 'length', promptTokens: 12, completionTokens: 80,
+    });
+  });
+
+  it('keeps the sanitized reason for a failed Responses answer with HTTP 200', async () => {
+    stubFetch(200, { status: 'failed', error: { message: `unavailable\nkey ${TEST_KEY}` } });
+    await expect(connectorOf(backend, { apiKey: TEST_KEY }).complete({ ...CALL, maxTokens: 128 }))
+      .rejects.toMatchObject({ name: 'UpstreamError', message: 'the backend failed: unavailable key [redacted]' });
+  });
+
+  it('requests encrypted reasoning only for tool calls with a configured reasoning effort', async () => {
+    const reason = { type: 'reasoning', encrypted_content: 'unexpected' };
+    const requests = stubFetch(200, { status: 'completed', output: [reason, output], usage });
+    await connectorOf(backend).complete({ ...CALL, maxTokens: 256 });
+    for (const effort of [undefined, 'none']) {
+      const connector = connectorOf({ ...backend, reasoningEffortWithTools: effort });
+      const answer = await connector.complete({ ...CALL, maxTokens: 256, tools: [tool] });
+      await connector.complete({ messages: [...CALL.messages, { role: 'assistant', ...answer },
+        { role: 'tool', tool_call_id: 'call_1', content: '42' }], maxTokens: 1024 });
+    }
+    expect(requests).toHaveLength(5);
+    for (const { body } of requests) {
+      expect(body).not.toHaveProperty('include');
+      expect(body.input).not.toContainEqual(reason);
+    }
+  });
+
+  it('never replays encrypted reasoning from an answer rejected by the shared meter', async () => {
+    const connector = connectorOf(backend);
+    const reasoning = { type: 'reasoning', encrypted_content: 'unmetered' };
+    stubFetch(200, { status: 'completed', output: [reasoning, output], usage: { input_tokens: 4 } });
+    await expect(connector.complete({ ...CALL, tools: [tool], maxTokens: 256 }, 's')).rejects.toThrow('without token counts');
+    const seen = stubFetch(200, { status: 'completed', output: [output], usage });
+    await connector.complete({ maxTokens: 1024, messages: [...CALL.messages,
+      { role: 'assistant', content: null, tool_calls: [{ type: 'function', id: 'call_1', function: fn }] },
+      { role: 'tool', tool_call_id: 'call_1', content: '42' },
+    ] }, 's');
+    expect(seen[0]!.body.input).toContainEqual({ type: 'function_call', call_id: 'call_1', ...fn });
+    expect(seen[0]!.body.input).not.toContainEqual(reasoning);
+  });
+
+  it('rejects a broken meter, failed response and incomplete call in a supposedly complete answer', async () => {
+    for (const bad of [
+      { status: 'completed', output: [output], usage: { input_tokens: 1 } },
+      { status: 'failed', output: [output], usage },
+      { status: 'completed', output: [{ ...output, status: 'incomplete' }], usage },
+      { status: 'completed', output: [{ ...output, call_id: undefined }], usage },
+    ]) {
+      stubFetch(200, bad);
+      await expect(connectorOf(backend).complete({ ...CALL, maxTokens: 128 })).rejects.toBeInstanceOf(UpstreamError);
+    }
+  });
+
+  it('rejects invalid backend options in both setup and startup', async () => {
+    const { parseServiceSetup } = await import('../src/service-setup.js');
+    const { PlanError } = await import('../src/plan.js');
+    for (const invalid of [{ api: 'other' }, { reasoningEffortWithTools: 'invalid effort' }]) {
+      const config = { ...service, backend: { ...backend, ...invalid } as never };
+      const field = 'backend.' + Object.keys(invalid)[0];
+      const parse = () => parseServiceSetup({ kind: 'model', config });
+      expect(parse).toThrow(PlanError);
+      expect(parse).toThrow('setup.config.' + field);
+      expect(() => resolveSellerConfig({ seller: { enabled: true, services: [config] } })).toThrow(field);
+    }
+  });
+
+  it('refuses unknown protocols and Responses for llama.cpp', () => {
+    for (const invalid of [{ api: 'magic' }, { kind: 'llamacpp' }]) {
+      expect(() => resolveSellerConfig({ seller: { enabled: true, services: [
+        { ...service, backend: { ...backend, ...invalid } as never },
+      ] } })).toThrow('backend.api');
+    }
+  });
+});

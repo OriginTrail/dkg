@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import type { DurableResumeRejection } from './durable-recovery-round.js';
 import type {
   DurableManifestDigest,
   DurableManifestPrefixDigest,
@@ -118,7 +119,9 @@ export class DurableGraphResumePolicy {
         this.remember(store, candidates);
       },
       seed: (peerId: string, checkpointKey: string): { kind: 'candidate'; boundary: VerifiedDurableBoundary } | { kind: 'own-checkpoint' } => {
-        const boundary = seedingRefused ? undefined : this.boundary;
+        // A rebound refusal belongs to the current generation, but its immediate retry
+        // must still use the cleared own checkpoint instead of re-offering the old seed.
+        const boundary = seedingRefused || rejectedPeer === peerId ? undefined : this.boundary;
         if (boundary && this.refusedByPeer.get(peerId) !== durableBoundaryIdentity(boundary.manifestDigest, boundary.offset)
           && eligibleDurableBoundarySource(store, checkpointKey, boundary)) {
           return { kind: 'candidate', boundary };
@@ -126,14 +129,15 @@ export class DurableGraphResumePolicy {
         return { kind: 'own-checkpoint' };
       },
       recordSlice: (input: {
-        peerId: string; checkpointKey: string; before: SyncCheckpointEntry | undefined;
-        after: SyncCheckpointEntry | undefined; rejectedOffset: number | undefined; candidate?: VerifiedDurableBoundary;
+        peerId: string; checkpointKey: string;
+        after: SyncCheckpointEntry | undefined; rejection: DurableResumeRejection | undefined; candidate?: VerifiedDurableBoundary;
       }) => {
-        rejectedPeer = input.rejectedOffset === undefined ? undefined : input.peerId;
-        if (input.rejectedOffset !== undefined) {
-          const seeded = input.candidate?.offset === input.rejectedOffset;
+        rejectedPeer = input.rejection?.offset === undefined ? undefined : input.peerId;
+        if (input.rejection?.offset !== undefined) {
+          const seeded = input.candidate?.offset === input.rejection.offset
+            && input.candidate.manifestDigest === input.rejection.manifestDigest;
           this.refusedByPeer.set(input.peerId, durableBoundaryIdentity(
-            seeded ? input.candidate!.manifestDigest : input.before?.manifestDigest, input.rejectedOffset,
+            input.rejection.manifestDigest, input.rejection.offset,
           ));
           if (seeded) seedingRefused = true;
         }

@@ -1,3 +1,4 @@
+import { fullHistoryCursorPolicy } from '../src/chain-event-cursor-policy.js';
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from 'vitest';
 import type { ChainAdapter, ChainEvent, EventFilter } from '@origintrail-official/dkg-chain';
@@ -45,7 +46,7 @@ describe('independent event-lane persistence', () => {
         ['collectionUpdates', 'KnowledgeAssetUpdated'],
       ].map(([name, type]) => ({
         name: name as ChainEventPollerLane, enabled: () => true, eventTypes: () => [type!],
-        cursorStrategy: () => ({ kind: 'full-history', legacyAggregateCursor: true }), cadenceMs: 20,
+        cursorPolicy: () => fullHistoryCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
         dispatch: async event => { seen.push(event.type); },
       }));
       const makeRunner = () => new ChainEventLaneRunner({

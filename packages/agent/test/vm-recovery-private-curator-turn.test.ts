@@ -6,7 +6,7 @@ import type {
   ExactKnowledgeAssetSyncResult,
 } from '../src/durable-recovery-types.js';
 import { getSyncCheckpointKey } from '../src/sync/checkpoint/state.js';
-import { toSyncFailedAfterAnswerError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
+import { toSyncFailedAfterAnswerError, toSyncPeerRespondedError, toSyncTransportFailureError } from '../src/sync/error-tags.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
 import { createVmRecoveryHostHarness, type VmRecoveryFetchAnswer } from './_helpers/vm-recovery-host.js';
 
@@ -63,7 +63,7 @@ async function harness(options: {
 type Harness = Awaited<ReturnType<typeof harness>>;
 const askedPeers = (h: Harness) => h.fetched.map(({ peerId }) => peerId);
 const rotationRecord = (h: Harness) =>
-  h.internals.vmReconcileRotationState.get(h.internals.vmReconcileRotationSlotKey(h.targets[0]!));
+  h.internals.vmReconcileRotationPolicy.inspection.get(h.internals.vmReconcileRotationPolicy.slotKey(h.targets[0]!));
 /** The next pass as the chain scan starts it: the missing assets from the continuation on. */
 const nextPassFrom = (h: Harness, ordinal: number) => h.internals.recoverVmReconcileBatch(
   cg, 1n, h.targets.filter((target) => target.ordinal >= ordinal && !h.recovered.has(target.ordinal)),
@@ -149,6 +149,101 @@ describe('private VM recovery after an interrupted curator transfer', () => {
   });
 });
 
+describe('the order in which a private graph asks for its missing assets', () => {
+  it('gets every missing asset of a pass from the curator while it delivers', async () => {
+    const h = await harness({ targetCount: 10 });
+    await h.run();
+    expect(h.recovered.size).toBe(10);
+    expect(askedPeers(h)).toEqual(Array(10).fill(curator));
+  });
+
+  it('comes back to the curator with assets that another peer was asked for meanwhile', async () => {
+    // The curator does not have the second asset yet, so this pass goes on with two Cores.
+    const h = await harness({ targetCount: 6, curatorAnswers: ['found', 'clean-absent'] });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator, cores[0], cores[1]]);
+    h.fetched.length = 0;
+    await nextPassFrom(h, 2);
+    expect(askedPeers(h)).toEqual(Array(4).fill(curator));
+    expect([...h.recovered].sort()).toEqual([0, 2, 3, 4, 5]);
+  });
+
+  it('asks the member that delivered the last asset before the curator', async () => {
+    const member = '12D3KooWZZMemberNode';
+    const h = await harness({ targetCount: 6, peers: [curator, ...cores, member],
+      curatorAnswers: Array<VmRecoveryFetchAnswer>(6).fill('clean-absent') });
+    const answered = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+    h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, graph, selection, options) => {
+      const uals = selection as readonly string[];
+      if (peerId === member) for (const target of h.targets) if (uals.includes(target.ual)) h.recovered.add(target.ordinal);
+      const result = await answered(peerId, graph, selection, options);
+      return peerId === member ? { ...result, disposition: 'found' } : result;
+    };
+    for (let pass = 0; pass < 12 && h.recovered.size < 6; pass += 1) await nextPassFrom(h, 0);
+    expect(h.recovered.size).toBe(6);
+    const fromFirstDelivery = askedPeers(h).slice(askedPeers(h).indexOf(member));
+    expect(fromFirstDelivery).toEqual(Array(6).fill(member));
+  });
+
+  it('gives the curator the first place back after one busy moment', async () => {
+    const member = '12D3KooWMMMemberNode';
+    // The curator misses once; the member, next in line, delivers from then on.
+    const h = await harness({ targetCount: 20, peers: [curator, member], curatorAnswers: ['clean-absent'] });
+    let ahead = 0;
+    h.internals.vmReconcileRotationNow = () => performance.now() + ahead;
+    const answered = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+    h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, graph, selection, options) => {
+      const uals = selection as readonly string[];
+      const result = await answered(peerId, graph, selection, options);
+      if (peerId !== member) return result;
+      for (const target of h.targets) if (uals.includes(target.ual)) h.recovered.add(target.ordinal);
+      return { ...result, disposition: 'found' };
+    };
+    // The chain scan hands a pass at most ten assets.
+    const passOf = (from: number, to: number) => h.internals.recoverVmReconcileBatch(
+      cg, 1n, h.targets.slice(from, to), 100, () => true);
+    await passOf(0, 10);
+    expect(askedPeers(h)).toEqual([curator, ...Array(9).fill(member)]);
+    h.fetched.length = 0;
+    await passOf(10, 15);
+    expect(askedPeers(h)).toEqual(Array(5).fill(member));
+    h.fetched.length = 0;
+    ahead = 120_000;
+    await passOf(15, 20);
+    expect(askedPeers(h)).toEqual(Array(5).fill(curator));
+  });
+
+  it('comes back to the curator although a slow member delivers to the end of every pass', async () => {
+    const member = '12D3KooWMMMemberNode';
+    const h = await harness({ targetCount: 50, peers: [curator, member], curatorAnswers: ['clean-absent'] });
+    let ahead = 0;
+    h.internals.vmReconcileRotationNow = () => performance.now() + ahead;
+    const answered = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+    h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (peerId, graph, selection, options) => {
+      const uals = selection as readonly string[];
+      const result = await answered(peerId, graph, selection, options);
+      if (peerId !== member) return result;
+      ahead += 50_000; // The member takes 50 seconds for an asset.
+      for (const target of h.targets) if (uals.includes(target.ual)) h.recovered.add(target.ordinal);
+      return { ...result, disposition: 'found' };
+    };
+    const askedFirst: string[] = [];
+    for (let from = 0; from < 50; from += 10) {
+      h.fetched.length = 0;
+      await h.internals.recoverVmReconcileBatch(cg, 1n, h.targets.slice(from, from + 10), 100, () => true);
+      askedFirst.push(askedPeers(h)[from === 0 ? 1 : 0]!);
+      ahead += 5_000;
+    }
+    expect(askedFirst).toEqual([member, curator, curator, curator, curator]);
+  });
+
+  it('reuses the holder of a public graph once in a pass, as before', async () => {
+    const h = await harness({ targetCount: 4, privateGraph: false });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator, cores[0], cores[1]]);
+  });
+});
+
 /** One phase as the page loop returns it to the requester. */
 type PageAnswer = (phase: string, page: { peerId: string; graphUri: string }) => SyncPageResult;
 
@@ -230,6 +325,35 @@ describe('private VM recovery after the requester saw a curator exchange interru
     });
     await h.run();
     expect(curatorExchange.phases()).toEqual(['meta', 'data']);
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  const changed = 'Sync exact-graph plan changed while reading urn:g: expected 1 rows, found 2';
+
+  it('keeps the turn when DATA breaks off because the rows of the curator changed', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, (phase, { peerId, graphUri }) => phase === 'meta'
+      ? completedEmptyMeta(peerId)
+      : { quads: [{ subject: 'urn:a', predicate: 'urn:b', object: '"c"', graph: graphUri }], bytesReceived: 9,
+        resumedFromOffset: 0, rawResumedFromOffset: 0, responderSessionStartedFresh: true, nextOffset: 1, rawNextOffset: 1,
+        checkpointKey: getSyncCheckpointKey(peerId, cg, false, 'data'), completed: false, timedOut: false, planChanged: true });
+    await h.run();
+    expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'phase-timed-out' });
+    await h.run();
+    expect(askedPeers(h)).toEqual([curator, curator]);
+    expect(h.recovered.has(0)).toBe(true);
+  });
+
+  it('keeps the turn when the curator refuses DATA because its rows changed', async () => {
+    const h = await harness();
+    const curatorExchange = realCuratorExchange(h, (phase, { peerId }) => {
+      if (phase === 'data') throw toSyncPeerRespondedError(toSyncTransportFailureError(new Error(changed)));
+      return completedEmptyMeta(peerId);
+    });
+    await h.run();
     expect(curatorExchange.exchanges[0]).toMatchObject({ disposition: 'incomplete', interruption: 'transport-failed' });
     await h.run();
     expect(askedPeers(h)).toEqual([curator, curator]);

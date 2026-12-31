@@ -33,6 +33,7 @@ import { ApiClient } from '../api-client.js';
 import { promptStoreBackend, applyStoreFlagsToConfig } from '../store-wizard.js';
 import { runConfiguredSourceWorker } from '../source-worker-runner.js';
 import { batchEntityQuads } from '../batching.js';
+import { peerTextLine } from '../peer-text.js';
 import {
   runDaemon,
   checkForNpmVersionUpdate,
@@ -193,9 +194,10 @@ program
         process.exit(1);
       }
 
-      const { result } = await client.query(sparql, contextGraph, {
+      const { result, denied } = await client.query(sparql, contextGraph, {
         includeSharedMemory: Boolean(opts.includeSharedMemory),
       });
+      if (denied) console.error(denied.message);
 
       if (result?.type === 'bindings' && result.bindings) {
         const { bindings } = result;
@@ -281,8 +283,8 @@ program
       const response = await client.queryRemote(peer, { lookupType, ...request });
 
       if (response.status !== 'OK') {
-        console.error(`Query failed: ${response.status}`);
-        if (response.error) console.error(`  ${response.error}`);
+        console.error(`Query failed: ${peerTextLine(response.status)}`);
+        if (response.error) console.error(`  ${peerTextLine(response.error)}`);
         process.exit(1);
       }
 

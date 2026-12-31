@@ -1,3 +1,4 @@
+import type { PreparedSubjectProjection } from './subject-projection.js';
 import type { MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { configureStoreGraphCatalogMaxBytes } from './graph-catalog-internal-limit.js';
 /**
@@ -95,6 +96,8 @@ export interface StorePressureSnapshot {
 }
 
 export interface QueryOptions {
+  /** Internal durable membership fence: a catalog must have scanned after observing this revision. */
+  graphInventoryRevision?: Readonly<{ key: string; revision: string }>;
   /** Wait for a due graph-catalog revalidation even when warm reads normally refresh in the background. */
   currentCatalog?: boolean;
   /** Human-readable caller tag used by adapters for diagnostics/telemetry. */
@@ -182,6 +185,11 @@ export interface UpdateOptions extends QueryOptions {
    * only the graphs whose existence changes, this names every graph written.
    */
   writtenGraphs?: readonly string[];
+  /**
+   * All that this UPDATE may remove (by graph and subject) and insert, if the caller can say. A store that keeps
+   * something by content then forgets only that. Without it, it has to forget everything.
+   */
+  change?: { readonly removals: readonly { readonly graph: string; readonly subject: string }[]; readonly quads: readonly Quad[] };
 }
 
 export interface TripleStore {
@@ -275,6 +283,9 @@ export interface TripleStore {
     metadataQuads: Quad[],
     options?: QueryOptions,
   ): Promise<void>;
+  /** Decorators can preserve the typed target of a prepared, single-graph MODIFY. */
+  replaceSubjectProjection?(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void>;
+
   /**
    * Atomically replace every row for one subject inside a shared named graph,
    * leaving all other subjects in that graph untouched. Implementations MUST
@@ -464,7 +475,7 @@ export async function tryUpdateWithTouchedGraphs(
   store: TripleStore,
   sparql: string,
   touchedGraphs: readonly string[],
-  options: QueryOptions & { readonly writtenGraphs: readonly string[] },
+  options: QueryOptions & Pick<UpdateOptions, 'change'> & { readonly writtenGraphs: readonly string[] },
 ): Promise<boolean> {
   const update = store.update;
   if (typeof update !== 'function') return false;

@@ -694,6 +694,54 @@ describe('recipient stability loop under sustained authority churn (GH#3067)', (
     expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(3);
   });
 
+  describe('after an update that named its graphs and timed out', () => {
+    const DATA = contextGraphDataUri(CONTEXT_GRAPH_ID);
+    const LATE_GRAPH = `${DATA}/late`;
+    const lateRoute = `INSERT DATA { GRAPH <${LATE_GRAPH}> { <did:dkg:agent:${ethers.Wallet.createRandom().address}> <${DKG_ONTOLOGY.DKG_PEER_ID}> "late" } }`;
+    /** The update is lost on its way to the store, which can still run it later. */
+    async function timedOut() {
+      const withStack = createChurnStack();
+      await withStack.projection.recipientKeyRouteFence.ensureReady();
+      const update = vi.spyOn(withStack.innerStore, 'update').mockRejectedValueOnce(new Error('timed out'));
+      await expect(withStack.store.update!(lateRoute, { writtenGraphs: [LATE_GRAPH] })).rejects.toThrow('timed out');
+      update.mockRestore();
+      return withStack;
+    }
+
+    it.each([false, true])('accepts a share while graphs without keys are dropped in every window (it was committed meanwhile: %s)', async (isCommitted) => {
+      const withStack = await timedOut();
+      const { host, ready } = churningHost({ seed: profileKeys, withStack, during: async (read) => {
+        if (read === 2 && isCommitted) await withStack.innerStore.update!(lateRoute);
+        if (read > 1) await withStack.store.dropGraph(`${DATA}/_working_memory/${read}`);
+      } });
+      await ready;
+
+      expectRecipients(await resolve(host), 2);
+      expect(host.resolveSwmTransportAuthority).toHaveBeenCalledTimes(2);
+    });
+
+    it('refuses it while the graph it named is dropped in every window', async () => {
+      const withStack = await timedOut();
+      const { host, ready } = churningHost({ seed: profileKeys, withStack, during: async (read) => {
+        if (read > 1) { await withStack.innerStore.update!(lateRoute); await withStack.store.dropGraph(LATE_GRAPH); }
+      } });
+      await ready;
+
+      await expect(resolve(host)).rejects.toMatchObject(REVISION_MOVED);
+    });
+
+    it('does not keep the key of a member that is revoked meanwhile', async () => {
+      const withStack = await timedOut();
+      const { host, ready } = churningHost({ seed: profileKeys, withStack, during: async (read, context) => {
+        if (read > 1) await withStack.store.dropGraph(`${DATA}/_working_memory/${read}`);
+        if (read === 2) await revokeMemberKey(context);
+      } });
+      await ready;
+
+      await expect(resolve(host)).rejects.toThrow('have been revoked');
+    });
+  });
+
   it('lets the VM publish key context resolve its recipients while unrelated writes move the node-wide revision', async () => {
     // `_resolveCuratedChainKeyContext` runs the same resolver twice per publish
     // attempt, each read with the share's bounded repeat (#3044), which a

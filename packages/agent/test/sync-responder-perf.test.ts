@@ -203,7 +203,12 @@ describePerf('sync responder perf guard', () => {
         syncSessionId: DURABLE_META_SESSION_ID,
       }),
     );
-    expect(linesFromNquads(deepest)).toHaveLength(PAGE_SIZE);
+    // The final lifecycle spans the row limit. Metadata paging keeps
+    // the whole subject together, including its third and last predicate.
+    const last = linesFromNquads(deepest);
+    expect(last).toHaveLength(1 + META_LIFECYCLES * 5 - 4_500);
+    expect(new Set(last).size).toBe(last.length);
+    expect(last.slice(-3).every(row => row.startsWith('<urn:perf:lifecycle:0999> '))).toBe(true);
   }, 60_000);
 
   it('builds SWM TTL snapshots once and serves warm data/meta pages under budget', async () => {

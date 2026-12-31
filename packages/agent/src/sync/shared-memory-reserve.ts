@@ -45,12 +45,12 @@ export function sharedMemoryReserve(): SyncReserve {
  * partition (changelog and control-plane work keep their own bounded wait).
  */
 export function sharedMemoryReserveFor(
-  policy: object,
+  reserves: readonly SyncReserve[],
   lane: SyncSchedulerLane,
   fastPartition: boolean,
 ): SyncReserve | undefined {
   if (fastPartition) return undefined;
   return lane === 'shared_memory' || lane === 'swm_recovery'
-    ? syncReserveOf(policy, SHARED_MEMORY_QUEUE_POOL)
+    ? syncReserveOf(reserves, SHARED_MEMORY_QUEUE_POOL)
     : undefined;
 }

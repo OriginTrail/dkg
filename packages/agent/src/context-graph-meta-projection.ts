@@ -14,7 +14,8 @@ import {
 import { resolveWorkspaceAgentRecipientKeys, WORKSPACE_RECIPIENT_AUTHORITY_PREDICATES as RECIPIENT_AUTHORITY_PREDICATES } from '@origintrail-official/dkg-publisher';
 import { storeLaneInflightLimit, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { LEGACY_SCHEMA_NS, agentsGraphMayState, ontologyGraphMayState } from './context-graph-meta-sources.js';
-import { strip, stripLiteral } from './dkg-agent-utils.js';
+import { strip, stripTerm } from './dkg-agent-utils.js';
+import { loadApprovedRequestSignatures, SIGNED_DELEGATION_PREDICATE } from './private-graph-member-proof.js';
 import { mapWithConcurrency } from './map-with-concurrency.js';
 import { cloneMetaRecord } from './internal/context-graph-meta-record-copy.js';
 import { ContextGraphMetaCacheEntry, throwIfMetaReadAborted } from './internal/context-graph-meta-cache-entry.js';
@@ -91,6 +92,7 @@ const DELEGATION_META_PREDICATES = new Set<string>([
   DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
   DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY,
   DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT,
+  SIGNED_DELEGATION_PREDICATE,
 ]);
 
 // OT-RFC-49 §5.9: the public `_catalog` graph is a CG's discoverable face and may
@@ -133,6 +135,7 @@ function emptyContextGraphMetaRecord(
     participantAgents: [],
     participantIdentityIds: [],
     revokedAgents: [],
+    ownRegistration: { curators: [] },
     delegations: [],
     subGraphs: [],
     hasAgentGate: false,
@@ -149,6 +152,9 @@ export class ContextGraphMetaProjection {
   readonly recipientKeyRouteFence: RecipientKeyRouteFence;
   readonly recipientKeyCollect: RecipientKeyCollect;
   readonly peerGateRevision = new PeerGateRevision(PROJECTION_RECORD_PREDICATES);
+
+  /** Called for each write that may change a graph's own facts, also for one that stores the same facts again. */
+  onFactsWritten?: (contextGraphId: string) => void;
 
   /** Historical callbacks remain bound and also notify the recipient fence. */
   readonly markDirtyForGraph = (graph: string, subject?: string, predicate?: string): void => {
@@ -291,13 +297,10 @@ export class ContextGraphMetaProjection {
     if (changesPeerGate) this.peerGateRevision.noteFacts(contextGraphId);
     this.authorityFactsRevision += 1;
     const existing = this.entries.get(contextGraphId);
-    if (existing) {
-      existing.invalidate();
-      return;
-    }
-    const entry = new ContextGraphMetaCacheEntry();
+    const entry = existing ?? new ContextGraphMetaCacheEntry();
     entry.invalidate();
-    this.entries.set(contextGraphId, entry);
+    if (!existing) this.entries.set(contextGraphId, entry);
+    this.onFactsWritten?.(contextGraphId);
   }
 
   /**
@@ -516,8 +519,15 @@ export class ContextGraphMetaProjection {
     assertSafeIri(metaGraph);
 
     const record = emptyContextGraphMetaRecord(contextGraphId, uri);
-    await this.loadContextGraphFacts(metaGraph, uri, record, options);
+    await this.loadOwnFacts(metaGraph, uri, record, options);
     return record;
+  }
+
+  /** Load the graph's own `_meta` into a record that has no facts yet. */
+  private async loadOwnFacts(metaGraph: string, uri: string, record: ContextGraphMetaRecord, options: QueryOptions): Promise<void> {
+    await this.loadContextGraphFacts(metaGraph, uri, record, options);
+    const { declared, accessPolicy, onChainId, curators } = record;
+    record.ownRegistration = { declared, accessPolicy, onChainId, curators: [...curators] };
   }
 
   private async rebuild(contextGraphId: string, options: QueryOptions): Promise<ContextGraphMetaRecord> {
@@ -545,7 +555,7 @@ export class ContextGraphMetaProjection {
     // AGENTS and `_catalog` sources can only contribute existence, description and
     // a private access class. The shared ONTOLOGY seed keeps a public graph's
     // definition.
-    await this.loadContextGraphFacts(metaGraph, uri, record, options);
+    await this.loadOwnFacts(metaGraph, uri, record, options);
     await this.loadContextGraphFacts(agentsGraph, uri, record, options, agentsGraphMayState);
     await this.loadContextGraphFacts(catalogGraph, uri, record, options, isCatalogFact);
     await this.loadContextGraphFacts(ontologyGraph, uri, record, options, ontologyGraphMayState);
@@ -563,6 +573,7 @@ export class ContextGraphMetaProjection {
     options: QueryOptions,
   ): Promise<ContextGraphDelegationMeta[]> {
     const metaGraph = contextGraphMetaGraphUri(contextGraphId);
+    // sparql-scan-allow: R4 -- one exact meta graph, only its delegation records (one per member agent and peer key)
     const result = await this.store.query(
       `SELECT ?delegation ?predicate ?object WHERE {
         GRAPH <${metaGraph}> {
@@ -573,6 +584,7 @@ export class ContextGraphMetaProjection {
             <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER}>
             <${DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_KEY}>
             <${DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT}>
+            <${SIGNED_DELEGATION_PREDICATE}>
           }
         }
       }`,
@@ -592,6 +604,7 @@ export class ContextGraphMetaProjection {
         allowedPeers: [],
         allowedKeys: [],
         expiresAtValues: [],
+        signed: [],
       };
       switch (predicate) {
         case DKG_ONTOLOGY.DKG_DELEGATION_AGENT:
@@ -606,12 +619,17 @@ export class ContextGraphMetaProjection {
         case DKG_ONTOLOGY.DKG_DELEGATION_EXPIRES_AT:
           pushUnique(current.expiresAtValues, object);
           break;
+        case SIGNED_DELEGATION_PREDICATE:
+          pushUnique(current.signed, object);
+          break;
         default:
           break;
       }
       byUri.set(delegation, current);
     }
-    return [...byUri.values()];
+    const delegations = [...byUri.values()];
+    await loadApprovedRequestSignatures(this.store, contextGraphId, delegations, options);
+    return delegations;
   }
 
   private async loadContextGraphFacts(
@@ -699,6 +717,10 @@ export class ContextGraphMetaProjection {
         break;
       case `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`:
         record.onChainId ??= object;
+        break;
+      case DKG_ONTOLOGY.DKG_REGISTRATION_STATUS:
+        // A synced copy can keep the earlier value beside it.
+        if (record.registrationStatus !== 'registered') record.registrationStatus = object;
         break;
       default:
         break;
@@ -807,10 +829,6 @@ function pushUniqueCaseInsensitive(target: string[], value: string): void {
   const key = value.toLowerCase();
   if (target.some((existing) => existing.toLowerCase() === key)) return;
   target.push(value);
-}
-
-function stripTerm(value: string): string {
-  return stripLiteral(strip(value));
 }
 
 function applyAccessPolicy(record: ContextGraphMetaRecord, value: string): void {

@@ -32,6 +32,14 @@ function mockReqRes(method: string, urlPath: string, body?: unknown) {
   return { req: reqStream, res, captured };
 }
 describe('createKafkaPlugin factory wiring', () => {
+  it.each([[undefined, '/api/kafka/streams'], ['/my/streams/', '/my/streams']])('declares its routes for agents under the base path %s', (basePath, base) => {
+    expect(createKafkaPlugin({ contextGraphId: 'urn:cg:demo', basePath }).routes).toEqual([
+      { methods: 'POST', path: `${base}/register`, access: 'owner' },
+      { methods: 'GET', path: `${base}/register/:captureId`, access: 'token' },
+      { methods: 'GET', path: base, access: 'graphRead' },
+      { methods: 'GET', path: `${base}/*`, access: 'graphRead' },
+    ]);
+  });
   it('default base path dispatches POST /register through to the handler', async () => {
     const plugin = createKafkaPlugin({ contextGraphId: 'urn:cg:demo' });
     const { req, res, captured } = mockReqRes('POST', '/api/kafka/streams/register', {

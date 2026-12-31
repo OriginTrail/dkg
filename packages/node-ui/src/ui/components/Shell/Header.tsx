@@ -124,7 +124,6 @@ export function Header() {
         </Badge>
         {nodeState.showPeers && (
           <>
-            <span className="v10-header-meta-sep">·</span>
             <span>{connectedPeers}<span className="v10-header-compact-text"> peer{connectedPeers !== 1 ? 's' : ''}</span></span>
           </>
         )}

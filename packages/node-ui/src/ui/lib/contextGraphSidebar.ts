@@ -85,13 +85,14 @@ export function belongsInPublicSidebar(cg: ContextGraph, identity: AgentSidebarI
 
 export type PublicEntryKind = 'catalogue' | 'project';
 
-/** Passive discoveries need explicit Browse/Subscribe actions, not project-row semantics. */
+/** Catch-up history survives unsubscribe. Only an active subscription lets a
+ * non-member use project actions. Public discoveries stay browsable. */
 export function classifyPublicEntry(cg: ContextGraph): PublicEntryKind {
-  return cg.subscribed === true || cg.synced === true ? 'project' : 'catalogue';
+  return cg.subscribed === true ? 'project' : 'catalogue';
 }
 
 /** A graph the agent is only browsing from the catalogue: not involved, not
- *  subscribed, not synced. Viewing it must not make it the chat and
+ *  subscribed. Viewing it must not make it the chat and
  *  attachment target (sidebar Browse clears the target). Daemons that don't
  *  report `callerInvolved` aren't classified, so their graphs stay working. */
 export function isPassiveCatalogueGraph(cg: ContextGraph): boolean {

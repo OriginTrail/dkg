@@ -87,14 +87,16 @@ describe('the setups', () => {
     for (const provenance of ['weights-pinned', 'upstream-claimed']) expect(resolveSellerConfig(block(provenance))!.services[0]!.provenance).toBe(provenance);
   });
 
-  it("take a test call's question, and an epoch after the running one to list from", () => {
+  it("take a test call's question, and default new listings to the running epoch", () => {
     expect(parseTestCall({ setup: setup() })).toEqual({ setup: setup(), prompt: TEST_CALL_PROMPT });
     expect(parseTestCall({ setup: setup(), inputs: 'What is a knowledge graph?' }).prompt).toBe('What is a knowledge graph?');
     for (const body of [null, { setup: setup(), inputs: '' }, { setup: setup(), inputs: 'x'.repeat(2_001) }, { setup: setup(), inputs: 7 }]) {
       expect(() => parseTestCall(body)).toThrow(PlanError);
     }
     expect(parseAddService({ setup: setup(), fromEpoch: 8 }, 7)).toEqual({ setup: setup(), fromEpoch: 8 });
-    for (const body of [null, { setup: setup(), fromEpoch: 7 }, { setup: setup(), fromEpoch: 6 }, { setup: setup(), fromEpoch: '8' }]) {
+    expect(parseAddService({ setup: setup() }, 7).fromEpoch).toBe(7);
+    expect(parseAddService({ setup: setup(), fromEpoch: 7 }, 7).fromEpoch).toBe(7);
+    for (const body of [null, { setup: setup(), fromEpoch: null }, { setup: setup(), fromEpoch: 7.5 }, { setup: setup(), fromEpoch: 6 }, { setup: setup(), fromEpoch: '8' }]) {
       expect(() => parseAddService(body, 7)).toThrow(PlanError);
     }
   });
@@ -121,7 +123,7 @@ describe('a test call', () => {
 
   it("answers a backend that fails in its own words, never the key, and a setup the node could not serve", async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { message: `bad key ${KEY}` } }), { status: 401 })));
-    expect(await testServiceCall(setup({}, KEY), TEST_CALL_PROMPT)).toMatchObject({ ok: false, sample: '', size: {}, problem: 'the backend answered 401: bad key [redacted]' });
+    expect(await testServiceCall(setup({}, KEY), TEST_CALL_PROMPT)).toEqual(expect.objectContaining({ ok: false, sample: '', size: {}, problem: 'the backend answered 401: bad key [redacted]' }));
     // llama.cpp is served on loopback alone: nothing is called.
     expect(await testServiceCall(setup({ backend: { kind: 'llamacpp', baseUrl: 'http://gpu-2.example/v1', model: 'm' } }), TEST_CALL_PROMPT))
       .toMatchObject({ ok: false, latencyMs: 0, problem: expect.stringMatching(/loopback/) });
@@ -135,7 +137,7 @@ describe('a test call', () => {
     // fetch refuses an address with a user and password before it sends anything, in words that quote the address as written.
     for (const baseUrl of ['https://usr-x1:pwd-x2@gpu-1.example/v1', 'https://usr x1:pwd x2@gpu-1.example/v1', 'https://usr-x1:pwd-x2@gpu-1.example/path-x3?key=query-x4']) {
       const result = await testServiceCall(setup({ backend: { kind: 'openai', baseUrl, model: 'm' } }), TEST_CALL_PROMPT);
-      expect(result).toMatchObject({ ok: false, sample: '', size: {}, problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) });
+      expect(result).toEqual(expect.objectContaining({ ok: false, sample: '', size: {}, problem: expect.stringMatching(/credentials: https:\/\/\[redacted\]@gpu-1\.example$/) }));
       expect(JSON.stringify(result)).not.toMatch(/usr|pwd|x3|x4/);
     }
   });

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DKG_ONTOLOGY } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { OxigraphStore, BlazegraphStore, BlazegraphNamespaceManager, GraphSetIndexStore, ChangelogStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, BlazegraphStore, BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint, GraphSetIndexStore, ChangelogStore, type Quad } from '@origintrail-official/dkg-storage';
 import { storageAckOperationId, clearDischargedStorageAckCopies } from '@origintrail-official/dkg-publisher';
 import { createStorageAckCopyCleanupWriter } from '../src/internal/storage-ack-copy-cleanup-writer.js';
 import { NoChainAdapter } from '@origintrail-official/dkg-chain';
@@ -28,9 +28,10 @@ function operation(subject: string, shareId: string, version: number): Quad[] {
 }
 async function stack(decorated = false) {
   let raw: OxigraphStore | BlazegraphStore;
-  const url = process.env.DKG_CLEANUP_BLAZEGRAPH_URL;
+  const url = process.env.BLAZEGRAPH_TEST_URL;
+  if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !url) throw new Error('Blazegraph endpoint required');
   if (url) {
-    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: `${url}/namespace` });
+    const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(url) });
     const handles = await manager.acquireMany([`cleanup-${randomUUID()}`]);
     namespaces.push(() => manager.disposeAll(handles));
     raw = new BlazegraphStore(handles[0]!.sparqlUrl);
@@ -177,7 +178,9 @@ describe('StorageACK cleanup observation', () => {
     const agent = await DKGAgent.create({ name: 'ack-copy-cleanup', store: raw,
       chainAdapter: new NoChainAdapter(), chainConfig: { type: 'none' } });
     try {
-      const before = await agent.listContextGraphs();
+      // The query behind it asks for no order, and a store can answer in another one the next time.
+      const list = async () => (await agent.listContextGraphs()).sort((a, b) => a.id.localeCompare(b.id));
+      const before = await list();
       const unrelated = await agent.getCgMeta('production-unrelated');
       const query = vi.spyOn(raw, 'query');
       const update = vi.spyOn(raw, 'update');
@@ -186,7 +189,7 @@ describe('StorageACK cleanup observation', () => {
       expect(update.mock.calls[0]![1]).toEqual({ source: 'publisher.storageAckCopyCleanup', touchedGraphs: [GRAPH], writtenGraphs: [GRAPH] });
       expect(await agent.getCgMeta('production-unrelated')).toEqual(unrelated);
       expect(query.mock.calls.filter(([sparql]) => sparql.includes('production-unrelated'))).toHaveLength(0);
-      expect(await agent.listContextGraphs()).toEqual(before);
+      expect(await list()).toEqual(before);
       const result = await raw.query(`SELECT ?s ?p ?o WHERE { GRAPH <${GRAPH}> { ?s ?p ?o } }`);
       expect(result.type).toBe('bindings');
       if (result.type === 'bindings') {

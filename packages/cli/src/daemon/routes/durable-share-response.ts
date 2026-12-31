@@ -2,6 +2,7 @@ import { isShareInventorySizeFailure, SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '..
 import { PromoteStaleAdmissionError, PromoteJobConflictError, PromoteAdmissionUncertainError } from '@origintrail-official/dkg-publisher';
 import { classifyAssertionError } from './knowledge-assets-error-mapping.js';
 import { sanitizeRpcMessage } from '../http-utils.js';
+import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import type { PromoteRecoveryContext } from './promote-recovery-response.js';
 import { DurableShareFailure, shareJobStatusUrl } from './durable-share-failure.js';
@@ -67,7 +68,7 @@ export function synchronousShareFailureDecision(error: unknown, context: Promote
   }
   const recovery = durableRecoveryDetails(error);
   return { response: { ...failure, body: { ...failure.body, ...recovery } }, recovery, partialDisposition,
-    message: sanitizeRpcMessage(error instanceof Error ? error.message : String(error)) };
+    message: formatPromoteMessage(cause, sanitizeRpcMessage(error instanceof Error ? error.message : String(error))) };
 }
 
 export function partialDurableShareFailure(result: Record<string, unknown>, recovery: Record<string, unknown>, name: string) {

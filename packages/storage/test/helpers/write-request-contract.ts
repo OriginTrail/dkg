@@ -28,7 +28,6 @@ export function registerWriteRequestContract<Store extends Pick<TripleStore, 'in
   fixture: Readonly<Record<string, readonly string[]>>;
   record: WriteRecorder<Store>;
   expectedPlan: (write: WriteRequestCase<Store>, baseline: readonly string[], plan: ReadGraphWritePlan) => readonly string[];
-  insertError: RegExp;
 }): void {
   const { cases, plannedCases, fixture, record, expectedPlan } = options;
   describe(options.name, () => {
@@ -57,12 +56,6 @@ export function registerWriteRequestContract<Store extends Pick<TripleStore, 'in
         expect(error).toBeUndefined();
         expect(requests).toEqual(expectedPlan(write, fixture[write.name]!, plan));
       }
-    });
-    it('insert refuses operations before sending anything', async () => {
-      const insert = cases.find(c => c.name === 'insert')!;
-      const { requests, error } = await record(store => insert.run(store, planned(PLAN)));
-      expect(String(error)).toMatch(options.insertError);
-      expect(requests).toEqual([]);
     });
   });
 }

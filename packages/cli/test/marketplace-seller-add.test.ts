@@ -2,7 +2,7 @@
 /**
  * Adding a service under /api/marketplace against MockChainAdapter: a test
  * call and a service to add take the node-admin token and answer while
- * selling is off; a model alone, an epoch after the running one, a Core node;
+ * selling is off; a model alone, the running epoch or later, a Core node;
  * a pasted key goes to a new file for each addition, which only the node's
  * user reads, never into an answer or the config; the first service starts
  * selling once the node restarts, which the answer says, and the services
@@ -110,6 +110,15 @@ describe('a test call', () => {
 });
 
 describe('adding a service', () => {
+  it.each(['implicit', 'explicit'])('saves a new service from the current epoch (%s)', async mode => {
+    const request = mode === 'implicit' ? { setup: SETUP } : { setup: SETUP, fromEpoch: epoch };
+    expect(await api('POST', '/api/marketplace/seller/offerings', request))
+      .toMatchObject({ status: 200, body: { waitsForRestart: true, restartNeeded: true } });
+    const saved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8'));
+    expect(saved.marketplace.seller.services[0].listFromEpoch).toBe(epoch);
+    expect(await api('POST', '/api/marketplace/seller/offerings', request)).toMatchObject({ status: 400 });
+  });
+
   it('saves it with its key in a file only the node reads, starts selling once the node restarts, and lists it as waiting till then', async () => {
     const answer = await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, backendKey: KEY }, fromEpoch: epoch + 1 });
     expect(answer.status).toBe(200);
@@ -151,9 +160,9 @@ describe('adding a service', () => {
     await expect(stat(join(home, 'marketplace'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  it('refuses a caller without the node-admin token, an Edge node, an epoch not after the running one, a node without a chain, and other kinds', async () => {
+  it('refuses a caller without the node-admin token, an Edge node, a past epoch, a node without a chain, and other kinds', async () => {
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch + 1 }, agentToken)).toMatchObject({ status: 403 });
-    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/after the running one/) } });
+    expect(await api('POST', '/api/marketplace/seller/offerings', { setup: SETUP, fromEpoch: epoch - 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/running epoch/) } });
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { kind: 'graph-operation', config: {} }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400 });
     expect(await api('POST', '/api/marketplace/seller/offerings', { setup: { ...SETUP, config: { ...SETUP.config, pricePerUnit: '0' } }, fromEpoch: epoch + 1 })).toMatchObject({ status: 400, body: { error: expect.stringMatching(/pricePerUnit/) } });
     // A provenance an offer cannot carry, with a key pasted: refused before anything is kept.
@@ -192,17 +201,16 @@ describe('adding a service', () => {
     expect(unread.status).toBe(500);
     expect(JSON.stringify(unread.body)).not.toContain(KEY);
     expect(await keyFiles()).toEqual([]);
-    // It reads, but no file can be made beside it: the key, kept first in a folder of its own, goes again.
+    // It reads, but may not be written: the key, kept first in a folder of its own, goes again.
     await rm(join(home, 'config.json'), { recursive: true });
     await writeFile(join(home, 'config.json'), `${JSON.stringify(config)}\n`);
-    await mkdir(join(home, 'marketplace', 'backend-keys'), { recursive: true });
-    await chmod(home, 0o500);
+    await chmod(join(home, 'config.json'), 0o400);
     try {
       const unwritten = await add();
       expect(unwritten.status).toBe(500);
       expect(JSON.stringify(unwritten.body)).not.toContain(KEY);
     } finally {
-      await chmod(home, 0o700);
+      await chmod(join(home, 'config.json'), 0o600);
     }
     expect(await keyFiles()).toEqual([]);
     expect(config.marketplace).toEqual({ enabled: false });
@@ -215,12 +223,12 @@ describe('adding a service', () => {
     const running = await savedKeyFile();
     // The node serves the service, reading its key from that file at each call; its entry then leaves config.json by hand, with no restart.
     await writeFile(join(home, 'config.json'), `${JSON.stringify({ nodeRole: 'core', marketplace: { enabled: false } })}\n`);
-    // The same model added again with another key, and the config cannot be written: no file of this addition is kept.
-    await chmod(home, 0o500);
+    // The same model added again with another key, and the config may not be written: no file of this addition is kept.
+    await chmod(join(home, 'config.json'), 0o400);
     try {
       expect((await add(otherKey)).status).toBe(500);
     } finally {
-      await chmod(home, 0o700);
+      await chmod(join(home, 'config.json'), 0o600);
     }
     expect(await readFile(running, 'utf8')).toBe(`${KEY}\n`);
     expect(await keyFiles()).toEqual([basename(running)]);

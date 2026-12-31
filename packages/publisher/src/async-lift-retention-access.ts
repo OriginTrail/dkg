@@ -17,7 +17,7 @@ import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg
 import type { LiftJob, PersistedLiftJob } from './lift-job.js';
 import type { AsyncLiftClaimCoordinator } from './async-lift-claim-session.js';
 import type { AsyncLiftJournalCompletion } from './async-lift-journal-completion.js';
-import type { LiftJobListingSelectors } from './lift-job-listing-selectors.js';
+import type { LiftJobStoreSelectors } from './lift-job-store-selectors.js';
 
 export const LIFT_RETENTION_SIBLINGS_SOURCE = 'publisher.asyncLift.retention.siblings';
 
@@ -49,7 +49,7 @@ export interface LiftRetentionAccessDeps {
   readonly ensureGraph: () => Promise<void>;
   readonly journal: AsyncLiftJournalCompletion;
   readonly claims: AsyncLiftClaimCoordinator;
-  readonly selectors: LiftJobListingSelectors;
+  readonly selectors: LiftJobStoreSelectors;
 }
 
 /** The retention capability, segregated off the base publisher contract like its siblings: the daemon's admission instance hands it to the sweep. */

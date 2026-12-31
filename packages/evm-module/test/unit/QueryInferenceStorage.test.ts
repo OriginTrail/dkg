@@ -3,13 +3,16 @@
 //
 // Covers:
 //   - the gates: every mutator is onlyContracts (a Hub-registered contract or
-//     the Hub owner), every parameter setter is onlyHub (the Hub, through
+//     the Hub owner), the two switch setters are onlyHub (the Hub, through
 //     forwardCall, or the Hub owner), and neither admits the other's callers;
-//   - the parameters: defaults, bounds, the pause, and an activation epoch set
-//     once, never to an ended epoch, and only once the Hub's settlement and
-//     StakingV10 read this storage;
-//   - λ: one value, which a change replaces at once, and which an epoch copies
-//     while it has no value and keeps once a value has counted in it;
+//   - the switches: the pause, and an activation epoch set once, never to an
+//     ended epoch, and only once the Hub's settlement and StakingV10 read this
+//     storage;
+//   - the settings it applies, which are ParametersStorage's since 1.1.0, read
+//     from the Hub at each use: batchState reports the batch bounds as
+//     ParametersStorage holds them, and an epoch copies ParametersStorage's λ
+//     while it has no value and keeps it once a value has counted in it; no
+//     setting field, setter, event or initialize() of its own is left;
 //   - the money, wallet and Conviction Account: bookings accumulate per epoch,
 //     each in its own ledger;
 //   - countReceipts: the budget's fill and the node's and the epoch's totals,
@@ -28,7 +31,7 @@ import { expect } from 'chai';
 import { ethers } from 'ethers';
 import hre from 'hardhat';
 
-import { Chronos, Hub, QueryInferenceStorage } from '../../typechain';
+import { Chronos, Hub, ParametersStorage, QueryInferenceStorage } from '../../typechain';
 
 const MAX_UINT96 = (1n << 96n) - 1n;
 const MAX_UINT120 = (1n << 120n) - 1n;
@@ -37,14 +40,15 @@ const MAX_UINT128 = (1n << 128n) - 1n;
 const NARROW_SETTERS = ['setBudgetUsed', 'setEpochTotals', 'setNodeEpoch'];
 /** The other functions that write that state. */
 const MUTATORS = ['addAccountFunding', 'addWalletFunding', 'countReceipts', 'useNonces'];
-/** The parameters' setters, onlyHub. */
-const PARAMETER_SETTERS = ['setActivationEpoch', 'setLambdaBps', 'setMaxGroupsPerBatch', 'setMaxItemsPerBatch', 'setPaused'];
+/** The switches' setters, onlyHub. */
+const SWITCH_SETTERS = ['setActivationEpoch', 'setPaused'];
 
 const ID = ethers.id('subscription');
 
 type Fixture = {
   Hub: Hub;
   Chronos: Chronos;
+  PS: ParametersStorage;
   QIS: QueryInferenceStorage;
   owner: SignerWithAddress;
   logic: SignerWithAddress;
@@ -52,10 +56,12 @@ type Fixture = {
 };
 
 async function deployFixture(): Promise<Fixture> {
-  await hre.deployments.fixture(['Hub', 'Chronos']);
+  // The storage reads λ and the batch bounds from the Hub's ParametersStorage.
+  await hre.deployments.fixture(['Hub', 'Chronos', 'ParametersStorage']);
   const accounts = await hre.ethers.getSigners();
   const Hub = await hre.ethers.getContract<Hub>('Hub');
   const Chronos = await hre.ethers.getContract<Chronos>('Chronos');
+  const PS = await hre.ethers.getContract<ParametersStorage>('ParametersStorage');
 
   const Factory = await hre.ethers.getContractFactory('QueryInferenceStorage');
   const QIS = (await Factory.deploy(await Hub.getAddress())) as unknown as QueryInferenceStorage;
@@ -63,7 +69,6 @@ async function deployFixture(): Promise<Fixture> {
   await Hub.setContractAddress('QueryInferenceStorage', await QIS.getAddress());
   // A Hub-registered contract stands in for the logic contracts.
   await Hub.setContractAddress('QueryInferenceLogicStandIn', accounts[1].address);
-  await Hub.forwardCall(await QIS.getAddress(), QIS.interface.encodeFunctionData('initialize'));
   // The settlement and StakingV10 the activation needs reading this storage.
   const Reader = await hre.ethers.getContractFactory('MockQueryInferenceReader');
   for (const name of ['QueryInferenceSettlement', 'StakingV10']) {
@@ -72,12 +77,13 @@ async function deployFixture(): Promise<Fixture> {
     await Hub.setContractAddress(name, await reader.getAddress());
   }
 
-  return { Hub, Chronos, QIS, owner: accounts[0], logic: accounts[1], stranger: accounts[2] };
+  return { Hub, Chronos, PS, QIS, owner: accounts[0], logic: accounts[1], stranger: accounts[2] };
 }
 
 describe('@unit QueryInferenceStorage', () => {
   let HubContract: Hub;
   let ChronosContract: Chronos;
+  let PS: ParametersStorage;
   let QIS: QueryInferenceStorage;
   let owner: SignerWithAddress;
   let logic: SignerWithAddress;
@@ -86,7 +92,7 @@ describe('@unit QueryInferenceStorage', () => {
 
   beforeEach(async () => {
     hre.helpers.resetDeploymentsJson();
-    ({ Hub: HubContract, Chronos: ChronosContract, QIS, owner, logic, stranger } = await loadFixture(deployFixture));
+    ({ Hub: HubContract, Chronos: ChronosContract, PS, QIS, owner, logic, stranger } = await loadFixture(deployFixture));
     epLen = await ChronosContract.epochLength();
   });
 
@@ -95,16 +101,19 @@ describe('@unit QueryInferenceStorage', () => {
   const forward = async (fn: string, args: unknown[] = []) =>
     HubContract.forwardCall(await QIS.getAddress(), QIS.interface.encodeFunctionData(fn, args));
   const activateAt = async (epoch: bigint) => forward('setActivationEpoch', [epoch]);
+  /** A ParametersStorage setter, reached through Hub.forwardCall. */
+  const forwardToParameters = async (fn: string, args: unknown[]) =>
+    HubContract.forwardCall(await PS.getAddress(), PS.interface.encodeFunctionData(fn, args));
   type Call = (...a: unknown[]) => Promise<ethers.ContractTransactionResponse>;
   const callerOf = (signer: SignerWithAddress) => QIS.connect(signer) as unknown as Record<string, Call>;
   /** A count from the logic contracts: by default node 5 on budget 3 of the subscription. */
   const count = (epoch: bigint, counted: bigint, r: bigint, score: bigint, seller = 5n, budgetIndex = 3n, subscriptionId = ID) =>
     QIS.connect(logic).countReceipts(subscriptionId, budgetIndex, seller, epoch, counted, r, score);
 
-  describe('metadata and initialization', () => {
-    it('is named QueryInferenceStorage, version 1.0.0, with a 10,000 bps denominator', async () => {
+  describe('metadata, and the settings it keeps none of', () => {
+    it('is named QueryInferenceStorage, version 1.1.0, with a 10,000 bps denominator', async () => {
       expect(await QIS.name()).to.equal('QueryInferenceStorage');
-      expect(await QIS.version()).to.equal('1.0.0');
+      expect(await QIS.version()).to.equal('1.1.0');
       expect(await QIS.BPS_DENOMINATOR()).to.equal(10_000n);
       expect(await QIS.hub()).to.equal(await HubContract.getAddress());
     });
@@ -114,69 +123,70 @@ describe('@unit QueryInferenceStorage', () => {
       await expect(Factory.deploy(ethers.ZeroAddress)).to.be.revertedWithCustomError(QIS, 'ZeroAddressHub');
     });
 
-    it('initialize seeds the bounds and leaves activation, λ, the pause and the money at zero', async () => {
-      expect(await QIS.maxItemsPerBatch()).to.equal(256n);
-      expect(await QIS.maxGroupsPerBatch()).to.equal(32n);
+    it("starts with the activation unset, the pause off and no money, and batchState reports ParametersStorage's bounds", async () => {
       expect(await QIS.activationEpoch()).to.equal(0n);
-      expect(await QIS.lambdaBps()).to.equal(0n);
       expect(await QIS.paused()).to.equal(false);
       expect(await QIS.fundingState()).to.deep.equal([0n, false]);
       expect(await QIS.batchState()).to.deep.equal([0n, false, 32n, 256n]);
       expect(await QIS.fundingIn(await currentEpoch())).to.deep.equal([0n, 0n]);
     });
 
-    it('initialize seeds each bound only while it is unset', async () => {
-      const fresh = (await (
-        await hre.ethers.getContractFactory('QueryInferenceStorage')
-      ).deploy(await HubContract.getAddress())) as unknown as QueryInferenceStorage;
-      await fresh.waitForDeployment();
-      expect(await fresh.batchState()).to.deep.equal([0n, false, 0n, 0n]);
-
-      // The Hub owner sets one bound ahead of the first initialize.
-      await fresh.setMaxItemsPerBatch(64n);
-      await fresh.initialize();
-      expect(await fresh.batchState()).to.deep.equal([0n, false, 32n, 64n]);
-    });
-
-    it('initialize is idempotent: tuned bounds, λ, the pause and the activation epoch survive a re-initialization', async () => {
-      const now = await currentEpoch();
-      await QIS.setMaxItemsPerBatch(64n);
-      await QIS.setMaxGroupsPerBatch(8n);
-      await QIS.setLambdaBps(5_000n);
-      await QIS.setPaused(true);
-      await activateAt(now);
-      await forward('initialize');
-      expect(await QIS.batchState()).to.deep.equal([now, true, 8n, 64n]);
-      expect(await QIS.lambdaBps()).to.equal(5_000n);
-    });
-
-    it('initialize is idempotent over the money and the counts too', async () => {
-      const e = await currentEpoch();
-      await QIS.connect(logic).addWalletFunding(e, 3n);
-      await count(e, 100n, 70n, 40n);
-      await forward('initialize');
-      expect(await QIS.walletFunding(e)).to.equal(3n);
-      expect(await QIS.budgetUsed(ID, 3n)).to.equal(100n);
-      expect(await QIS.getNodeEpoch(5n, e)).to.deep.equal([70n, 40n]);
-    });
-
-    it('initialize is onlyHub: a Hub contract and a stranger are refused, and the Hub owner is admitted', async () => {
-      for (const caller of [logic, stranger]) {
-        await expect(QIS.connect(caller).initialize())
-          .to.be.revertedWithCustomError(QIS, 'UnauthorizedAccess')
-          .withArgs('Only Hub');
+    it('keeps no setting of its own: no λ or batch-bound field, setter or event, and no initialize() (1.1.0)', () => {
+      for (const gone of [
+        'lambdaBps',
+        'maxItemsPerBatch',
+        'maxGroupsPerBatch',
+        'setLambdaBps',
+        'setMaxItemsPerBatch',
+        'setMaxGroupsPerBatch',
+        'initialize',
+      ]) {
+        expect(QIS.interface.getFunction(gone), gone).to.equal(null);
       }
-      await QIS.connect(owner).initialize();
+      for (const gone of ['LambdaBpsSet', 'MaxItemsPerBatchSet', 'MaxGroupsPerBatchSet']) {
+        expect(QIS.interface.getEvent(gone), gone).to.equal(null);
+      }
     });
   });
 
-  describe('parameter setters (onlyHub)', () => {
+  describe("the settings, ParametersStorage's", () => {
+    it('batchState follows a change of the bounds in ParametersStorage, from the Hub owner and through Hub.forwardCall', async () => {
+      await PS.setMaxGroupsPerBatch(9n);
+      await PS.setMaxItemsPerBatch(99n);
+      expect(await QIS.batchState()).to.deep.equal([0n, false, 9n, 99n]);
+      await forwardToParameters('setMaxItemsPerBatch', [1_024n]);
+      await forwardToParameters('setMaxGroupsPerBatch', [1n]);
+      expect(await QIS.batchState()).to.deep.equal([0n, false, 1n, 1_024n]);
+      // fundingState reads no setting.
+      expect(await QIS.fundingState()).to.deep.equal([0n, false]);
+    });
+
+    it("reads the Hub's ParametersStorage at each call: another one the Hub names applies at once, with no re-initialization", async () => {
+      const Factory = await hre.ethers.getContractFactory('ParametersStorage');
+      const next = (await Factory.deploy(await HubContract.getAddress(), 1n)) as unknown as ParametersStorage;
+      await next.waitForDeployment();
+      await next.setMaxGroupsPerBatch(3n);
+      await next.setMaxItemsPerBatch(30n);
+      await next.setLambdaBps(1_500n);
+      await HubContract.setContractAddress('ParametersStorage', await next.getAddress());
+
+      expect(await QIS.batchState()).to.deep.equal([0n, false, 3n, 30n]);
+      const e = await currentEpoch();
+      await count(e, 100n, 70n, 40n);
+      expect(await QIS.getEpochTotals(e)).to.deep.equal([70n, 40n, 1_500n]);
+    });
+
+    it('with no ParametersStorage in the Hub, batchState reverts rather than report bounds of 0, and fundingState still answers', async () => {
+      await HubContract.removeContractByName('ParametersStorage');
+      await expect(QIS.batchState()).to.be.reverted;
+      expect(await QIS.fundingState()).to.deep.equal([0n, false]);
+    });
+  });
+
+  describe('switch setters (onlyHub)', () => {
     const setters: Array<[string, unknown[]]> = [
       ['setActivationEpoch', [1_000_000n]],
-      ['setMaxItemsPerBatch', [128n]],
-      ['setMaxGroupsPerBatch', [16n]],
       ['setPaused', [true]],
-      ['setLambdaBps', [5_000n]],
     ];
 
     it('the list below covers every setter but the narrow ones, which are onlyContracts', () => {
@@ -187,6 +197,7 @@ describe('@unit QueryInferenceStorage', () => {
         }
       });
       expect(found.sort()).to.deep.equal(setters.map(([n]) => n).sort());
+      expect(found.sort()).to.deep.equal([...SWITCH_SETTERS].sort());
     });
 
     for (const [setter, args] of setters) {
@@ -200,26 +211,6 @@ describe('@unit QueryInferenceStorage', () => {
         if (setter !== 'setActivationEpoch') await forward(setter, args);
       });
     }
-
-    it('setMaxItemsPerBatch accepts 1 to 1,024, and the event carries the old value and the new', async () => {
-      for (const bad of [0n, 1_025n]) {
-        await expect(QIS.setMaxItemsPerBatch(bad))
-          .to.be.revertedWithCustomError(QIS, 'InvalidParameter')
-          .withArgs('maxItemsPerBatch');
-      }
-      await expect(QIS.setMaxItemsPerBatch(1n)).to.emit(QIS, 'MaxItemsPerBatchSet').withArgs(256n, 1n);
-      await expect(QIS.setMaxItemsPerBatch(1_024n)).to.emit(QIS, 'MaxItemsPerBatchSet').withArgs(1n, 1_024n);
-      expect(await QIS.maxItemsPerBatch()).to.equal(1_024n);
-    });
-
-    it('setMaxGroupsPerBatch accepts 1 to 255, and the event carries the old value and the new', async () => {
-      await expect(QIS.setMaxGroupsPerBatch(0n))
-        .to.be.revertedWithCustomError(QIS, 'InvalidParameter')
-        .withArgs('maxGroupsPerBatch');
-      await expect(QIS.setMaxGroupsPerBatch(255n)).to.emit(QIS, 'MaxGroupsPerBatchSet').withArgs(32n, 255n);
-      await expect(QIS.setMaxGroupsPerBatch(1n)).to.emit(QIS, 'MaxGroupsPerBatchSet').withArgs(255n, 1n);
-      expect(await QIS.maxGroupsPerBatch()).to.equal(1n);
-    });
 
     it('setPaused switches the pause either way and emits it, and fundingState and batchState read it', async () => {
       await expect(QIS.setPaused(true)).to.emit(QIS, 'PausedSet').withArgs(true);
@@ -322,52 +313,44 @@ describe('@unit QueryInferenceStorage', () => {
     });
   });
 
-  describe('λ', () => {
-    it('refuses more than 10,000 basis points and accepts 0 to 10,000', async () => {
-      await QIS.setLambdaBps(3_000n);
-      await expect(QIS.setLambdaBps(10_001n))
-        .to.be.revertedWithCustomError(QIS, 'InvalidParameter')
-        .withArgs('lambdaBps');
-      expect(await QIS.lambdaBps()).to.equal(3_000n);
-      await QIS.setLambdaBps(10_000n);
-      expect(await QIS.lambdaBps()).to.equal(10_000n);
-      await QIS.setLambdaBps(0n);
-      expect(await QIS.lambdaBps()).to.equal(0n);
+  describe('λ (ParametersStorage)', () => {
+    it('is ParametersStorage\'s, and a change there, from the Hub owner or through Hub.forwardCall, reaches the next epoch to take one', async () => {
+      expect(await PS.lambdaBps()).to.equal(5_000n);
+      const e = await currentEpoch();
+      await forwardToParameters('setLambdaBps', [2_000n]);
+      await count(e, 100n, 70n, 40n);
+      expect((await QIS.getEpochTotals(e)).lambdaBps).to.equal(2_000n);
+
+      await PS.setLambdaBps(3_000n);
+      await count(e + 1n, 1n, 1n, 1n);
+      expect((await QIS.getEpochTotals(e + 1n)).lambdaBps).to.equal(3_000n);
+      expect((await QIS.getEpochTotals(e)).lambdaBps).to.equal(2_000n);
     });
 
-    it('a change applies at once, and the event carries the old value and the new', async () => {
-      await expect(QIS.setLambdaBps(5_000n)).to.emit(QIS, 'LambdaBpsSet').withArgs(0n, 5_000n);
-      expect(await QIS.lambdaBps()).to.equal(5_000n);
-      await expect(forward('setLambdaBps', [2_000n])).to.emit(QIS, 'LambdaBpsSet').withArgs(5_000n, 2_000n);
-      expect(await QIS.lambdaBps()).to.equal(2_000n);
-      await expect(QIS.setLambdaBps(2_000n)).to.emit(QIS, 'LambdaBpsSet').withArgs(2_000n, 2_000n);
-    });
-
-    it('applies at once whether the activation epoch is unset, ahead or reached, and an epoch boundary changes nothing', async () => {
+    it('applies whether the activation epoch is unset, ahead or reached: the copy reads no activation', async () => {
       const now = await currentEpoch();
-      await QIS.setLambdaBps(1_000n);
-      expect(await QIS.lambdaBps()).to.equal(1_000n);
+      await PS.setLambdaBps(1_000n);
+      await count(now, 1n, 1n, 1n);
 
       await activateAt(now + 2n);
-      await QIS.setLambdaBps(2_000n);
-      expect(await QIS.lambdaBps()).to.equal(2_000n);
+      await PS.setLambdaBps(2_000n);
+      await count(now + 1n, 1n, 1n, 1n);
 
       await time.increaseTo(await startOf(now + 2n));
-      expect(await QIS.lambdaBps()).to.equal(2_000n);
-      await QIS.setLambdaBps(3_000n);
-      expect(await QIS.lambdaBps()).to.equal(3_000n);
+      await PS.setLambdaBps(3_000n);
+      await count(now + 2n, 1n, 1n, 1n);
 
-      await time.increaseTo(await startOf(now + 3n));
-      expect(await QIS.lambdaBps()).to.equal(3_000n);
-      await expect(QIS.setLambdaBps(4_000n)).to.emit(QIS, 'LambdaBpsSet').withArgs(3_000n, 4_000n);
+      expect((await QIS.getEpochTotals(now)).lambdaBps).to.equal(1_000n);
+      expect((await QIS.getEpochTotals(now + 1n)).lambdaBps).to.equal(2_000n);
+      expect((await QIS.getEpochTotals(now + 2n)).lambdaBps).to.equal(3_000n);
     });
   });
 
   describe('the money (onlyContracts)', () => {
-    it('the list below covers every state-changing function except initialize and the setters', () => {
+    it('the list below covers every state-changing function except the setters', () => {
       const stateChanging: string[] = [];
       QIS.interface.forEachFunction((f) => {
-        if (f.stateMutability === 'nonpayable' && f.name !== 'initialize' && !f.name.startsWith('set')) {
+        if (f.stateMutability === 'nonpayable' && !f.name.startsWith('set')) {
           stateChanging.push(f.name);
         }
       });
@@ -451,7 +434,7 @@ describe('@unit QueryInferenceStorage', () => {
 
     it('fills the budget at face value, and adds the value and the score to the node and the epoch', async () => {
       const e = await currentEpoch();
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
       await count(e, 100n, 70n, 40n);
       expect(await QIS.budgetUsed(ID, 3n)).to.equal(100n);
       expect(await QIS.getNodeEpoch(5n, e)).to.deep.equal([70n, 40n]);
@@ -470,7 +453,8 @@ describe('@unit QueryInferenceStorage', () => {
       expect(await QIS.budgetUsed(other, 3n)).to.equal(8n);
       expect(await QIS.getNodeEpoch(5n, e)).to.deep.equal([82n, 43n]);
       expect(await QIS.getNodeEpoch(6n, e)).to.deep.equal([30n, 10n]);
-      expect(await QIS.getEpochTotals(e)).to.deep.equal([112n, 53n, 0n]);
+      // λ is ParametersStorage's 5,000, as the deployment leaves it.
+      expect(await QIS.getEpochTotals(e)).to.deep.equal([112n, 53n, 5_000n]);
     });
 
     it('writes only what it names: another budget, subscription, node or epoch reads as it was', async () => {
@@ -496,20 +480,20 @@ describe('@unit QueryInferenceStorage', () => {
       expect((await QIS.getEpochTotals(e + 1n)).totalServed).to.equal(7n);
     });
 
-    it('takes λ with the first value to count in an epoch, and the epoch keeps it whatever λ becomes', async () => {
+    it("takes ParametersStorage's λ with the first value to count in an epoch, and the epoch keeps it whatever λ becomes there", async () => {
       const e = await currentEpoch();
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
       // Changed before the epoch's first value, which takes the latest.
-      await QIS.setLambdaBps(2_000n);
+      await PS.setLambdaBps(2_000n);
       await count(e, 100n, 70n, 40n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([70n, 40n, 2_000n]);
 
       // Changed after it: the epoch keeps its own, through a second count too.
-      await QIS.setLambdaBps(7_000n);
+      await PS.setLambdaBps(7_000n);
       expect((await QIS.getEpochTotals(e)).lambdaBps).to.equal(2_000n);
       await count(e, 30n, 30n, 10n, 6n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([100n, 50n, 2_000n]);
-      expect(await QIS.lambdaBps()).to.equal(7_000n);
+      expect(await PS.lambdaBps()).to.equal(7_000n);
 
       // The next epoch takes λ as it stands at its own first value.
       await time.increaseTo(await startOf(e + 1n));
@@ -520,19 +504,19 @@ describe('@unit QueryInferenceStorage', () => {
 
     it('takes λ again while the epoch has no value: a first count of no receipt value fixes nothing', async () => {
       const e = await currentEpoch();
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
       await count(e, 1n, 0n, 0n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([0n, 0n, 5_000n]);
 
-      await QIS.setLambdaBps(2_000n);
+      await PS.setLambdaBps(2_000n);
       await count(e, 1n, 0n, 0n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([0n, 0n, 2_000n]);
 
       // The first value fixes it, and a later count of no value does not move it.
-      await QIS.setLambdaBps(7_000n);
+      await PS.setLambdaBps(7_000n);
       await count(e, 100n, 70n, 40n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([70n, 40n, 7_000n]);
-      await QIS.setLambdaBps(9_000n);
+      await PS.setLambdaBps(9_000n);
       await count(e, 1n, 0n, 0n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([70n, 40n, 7_000n]);
       // The counts of no value still filled the budget.
@@ -541,16 +525,16 @@ describe('@unit QueryInferenceStorage', () => {
 
     it('a λ of 0 is a value like any other: an epoch takes it and keeps it', async () => {
       const e = await currentEpoch();
-      expect(await QIS.lambdaBps()).to.equal(0n);
+      await PS.setLambdaBps(0n);
       await count(e, 100n, 70n, 40n);
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
       await count(e, 30n, 30n, 10n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([100n, 50n, 0n]);
     });
 
     it('takes value with no score: ΣR grows and fixes λ while ΣQIS stays 0', async () => {
       const e = await currentEpoch();
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
       await count(e, 100n, 70n, 0n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([70n, 0n, 5_000n]);
       expect(await QIS.getNodeEpoch(5n, e)).to.deep.equal([70n, 0n]);
@@ -701,13 +685,13 @@ describe('@unit QueryInferenceStorage', () => {
       ['setEpochTotals', [1_000n, { totalServed: 10n, totalWeighted: 7n, lambdaBps: 5_000n }]],
     ];
 
-    it('with the parameter setters and the mutators, they are every state-changing function', () => {
+    it('with the switch setters and the mutators, they are every state-changing function', () => {
       const found: string[] = [];
       QIS.interface.forEachFunction((f) => {
         if (f.stateMutability === 'nonpayable') found.push(f.name);
       });
       expect(calls().map(([n]) => n).sort()).to.deep.equal([...NARROW_SETTERS].sort());
-      expect(found.sort()).to.deep.equal(['initialize', ...PARAMETER_SETTERS, ...MUTATORS, ...NARROW_SETTERS].sort());
+      expect(found.sort()).to.deep.equal([...SWITCH_SETTERS, ...MUTATORS, ...NARROW_SETTERS].sort());
     });
 
     it('each refuses a caller outside the Hub, and admits a Hub contract and the Hub owner', async () => {
@@ -757,7 +741,8 @@ describe('@unit QueryInferenceStorage', () => {
       expect(await QIS.getEpochTotals(e)).to.deep.equal([150n, 75n, 2_500n]);
       expect(await QIS.getEpochTotals(e + 1n)).to.deep.equal([0n, 0n, 0n]);
       expect(await QIS.getNodeEpoch(5n, e)).to.deep.equal([0n, 0n]);
-      expect(await QIS.lambdaBps()).to.equal(0n);
+      // ParametersStorage's λ is left as it was.
+      expect(await PS.lambdaBps()).to.equal(5_000n);
 
       await count(e, 10n, 10n, 4n);
       expect(await QIS.getEpochTotals(e)).to.deep.equal([160n, 79n, 2_500n]);
@@ -776,7 +761,7 @@ describe('@unit QueryInferenceStorage', () => {
 
     it('a count reads totalServed for λ, whatever wrote it: it keeps the λ of totals with value, and takes λ over totals with none', async () => {
       const e = await currentEpoch();
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
 
       await QIS.connect(logic).setEpochTotals(e, { totalServed: 1n, totalWeighted: 1n, lambdaBps: 2_500n });
       await count(e, 1n, 1n, 1n);
@@ -813,7 +798,7 @@ describe('@unit QueryInferenceStorage', () => {
       }
     });
 
-    it('none emits an event: this contract emits events only for its parameters', async () => {
+    it('none emits an event: this contract emits events only for its switches', async () => {
       for (const [fn, args] of calls()) {
         const receipt = await (await callerOf(logic)[fn](...args)).wait();
         expect(receipt!.logs, fn).to.have.length(0);
@@ -846,9 +831,6 @@ describe('@unit QueryInferenceStorage', () => {
           'getEpochTotals',
           'getNodeEpoch',
           'hub',
-          'lambdaBps',
-          'maxGroupsPerBatch',
-          'maxItemsPerBatch',
           'name',
           'nonceWord',
           'paused',
@@ -868,9 +850,9 @@ describe('@unit QueryInferenceStorage', () => {
       expect(await QIS.nonceWord(ID, 1n, 0n)).to.equal(0n);
     });
 
-    it('fundingState and batchState read the parameters in one call', async () => {
-      await QIS.setMaxGroupsPerBatch(9n);
-      await QIS.setMaxItemsPerBatch(99n);
+    it("fundingState and batchState read the switches in one call, and batchState ParametersStorage's bounds with them", async () => {
+      await PS.setMaxGroupsPerBatch(9n);
+      await PS.setMaxItemsPerBatch(99n);
       await QIS.setPaused(true);
       expect(await QIS.fundingState()).to.deep.equal([0n, true]);
       expect(await QIS.batchState()).to.deep.equal([0n, true, 9n, 99n]);
@@ -880,22 +862,19 @@ describe('@unit QueryInferenceStorage', () => {
       expect(await QIS.batchState()).to.deep.equal([now, true, 9n, 99n]);
     });
 
-    it('slot 0 packs the hub with the activation epoch, the pause, the batch bounds and λ, in 31 of 32 bytes', async () => {
+    it('slot 0 packs the hub with the activation epoch and the pause, in 26 of 32 bytes, whatever ParametersStorage holds', async () => {
       const now = await currentEpoch();
       await QIS.setPaused(true);
-      await QIS.setMaxGroupsPerBatch(9n);
-      await QIS.setMaxItemsPerBatch(1_000n);
-      await QIS.setLambdaBps(5_000n);
+      await PS.setMaxGroupsPerBatch(9n);
+      await PS.setMaxItemsPerBatch(1_000n);
+      await PS.setLambdaBps(7_000n);
       await activateAt(now);
       const word = BigInt(await hre.ethers.provider.getStorage(await QIS.getAddress(), 0n));
       const field = (offset: bigint, bytes: bigint) => (word >> (offset * 8n)) & ((1n << (bytes * 8n)) - 1n);
       expect(field(0n, 20n)).to.equal(BigInt(await HubContract.getAddress()));
       expect(field(20n, 5n)).to.equal(now);
       expect(field(25n, 1n)).to.equal(1n);
-      expect(field(26n, 1n)).to.equal(9n);
-      expect(field(27n, 2n)).to.equal(1_000n);
-      expect(field(29n, 2n)).to.equal(5_000n);
-      expect(field(31n, 1n)).to.equal(0n);
+      expect(word >> (26n * 8n)).to.equal(0n);
     });
 
     it('each view reads its documented slot, 1 to 6, each record packed in one word', async () => {
@@ -923,7 +902,7 @@ describe('@unit QueryInferenceStorage', () => {
 
     it('countReceipts writes the records as the views read them', async () => {
       const e = await currentEpoch();
-      await QIS.setLambdaBps(5_000n);
+      await PS.setLambdaBps(5_000n);
       await count(e, 100n, 70n, 40n);
       const read = async (slot: string) => BigInt(await hre.ethers.provider.getStorage(await QIS.getAddress(), slot));
       expect(await read(at('uint256', e, 3n))).to.equal((5_000n << 240n) | (40n << 120n) | 70n);
@@ -937,7 +916,7 @@ describe('@unit QueryInferenceStorage', () => {
     type LayoutType = { label: string; numberOfBytes: string; members?: LayoutEntry[] };
     type StorageLayout = { storage: LayoutEntry[]; types: Record<string, LayoutType> };
 
-    it('matches the documented layout: one packed parameter slot, then the mappings', async () => {
+    it('matches the documented layout: one packed switch slot, then the mappings', async () => {
       const sourceName = 'contracts/storage/QueryInferenceStorage.sol';
       const buildInfo = await hre.artifacts.getBuildInfo(`${sourceName}:QueryInferenceStorage`);
       const layout = (
@@ -950,9 +929,6 @@ describe('@unit QueryInferenceStorage', () => {
         ['0', 0, 'hub', 'contract Hub'],
         ['0', 20, 'activationEpoch', 'uint40'],
         ['0', 25, 'paused', 'bool'],
-        ['0', 26, 'maxGroupsPerBatch', 'uint8'],
-        ['0', 27, 'maxItemsPerBatch', 'uint16'],
-        ['0', 29, 'lambdaBps', 'uint16'],
         ['1', 0, 'walletFunding', 'mapping(uint256 => uint96)'],
         ['2', 0, 'accountFunding', 'mapping(uint256 => uint96)'],
         ['3', 0, '_epochTotals', 'mapping(uint256 => struct QueryInferenceStorage.EpochTotals)'],
@@ -966,9 +942,9 @@ describe('@unit QueryInferenceStorage', () => {
         ['6', 0, '_nonceBitmap', 'mapping(bytes32 => mapping(uint72 => mapping(uint64 => uint256)))'],
       ]);
 
-      // Slot 0 holds 31 of its 32 bytes.
-      const last = layout!.storage.find((s) => s.label === 'lambdaBps')!;
-      expect(last.offset + Number(layout!.types[last.type].numberOfBytes)).to.equal(31);
+      // Slot 0 holds 26 of its 32 bytes.
+      const last = layout!.storage.find((s) => s.label === 'paused')!;
+      expect(last.offset + Number(layout!.types[last.type].numberOfBytes)).to.equal(26);
 
       // Each record fits one slot.
       const record = (name: string) =>

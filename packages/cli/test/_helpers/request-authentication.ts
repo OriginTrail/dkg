@@ -11,6 +11,11 @@ type FixtureAuthentication =
       readonly token?: string;
     }
   | {
+      /** A signed request from an address in `auth.operatorAgentAddresses`. */
+      readonly kind: 'operatorAgent';
+      readonly agentAddress: string;
+    }
+  | {
       readonly kind: 'nodeOperator';
       readonly mode?: AllowedHttpAuthentication['mode'];
       readonly token?: string;
@@ -28,6 +33,16 @@ export function requestAuthentication(input: FixtureAuthentication): AllowedHttp
       mode: input.mode ?? 'public',
       presentedToken: input.presentedToken,
     });
+  }
+  if (input.kind === 'operatorAgent') {
+    return {
+      allowed: true,
+      mode: 'authenticated',
+      credential: 'agent-key',
+      presentedToken: undefined,
+      acceptedToken: undefined,
+      principal: { kind: 'agent', agentAddress: input.agentAddress, nodeOperator: true },
+    };
   }
   const token = input.token ?? (
     input.kind === 'agent' ? 'fixture-agent-token' : 'fixture-node-operator-token'

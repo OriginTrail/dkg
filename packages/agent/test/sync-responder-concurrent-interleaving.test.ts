@@ -3,6 +3,7 @@ import {
   ChangelogStore,
   GraphSetIndexStore,
   OxigraphStore,
+  sparqlEngineOf,
   type Quad,
 } from '@origintrail-official/dkg-storage';
 import {
@@ -95,6 +96,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Assert a durable-meta page read exact subjects and no sorted or skipped scan of the graph. */
+function watchSubjectLookupPage(store: OxigraphStore, graph: string, expectedRows: number) {
+  const originalQuery = store.query.bind(store);
+  let lookups = 0;
+  store.query = (async (sparql: string, options?: unknown) => {
+    const normalized = sparql.replace(/\s+/g, ' ').trim();
+    const result = await originalQuery(sparql, options as never);
+    if (normalized.includes(`<${graph}>`)) {
+      expect(normalized).not.toMatch(/\bORDER BY\b|\bOFFSET\b/);
+      if (normalized.includes('VALUES ?s {')) {
+        lookups += 1;
+        expect(result.type === 'bindings' ? result.bindings.length : -1).toBe(expectedRows);
+      }
+    }
+    return result;
+  }) as OxigraphStore['query'];
+  return { assertObserved: () => expect(lookups).toBe(1) };
+}
+
 function watchBoundedPageQuery(
   store: OxigraphStore,
   graph: string,
@@ -104,6 +124,7 @@ function watchBoundedPageQuery(
   const originalQuery = store.query.bind(store);
   let observedPageQueries = 0;
   store.query = (async (sparql: string) => {
+    let limit = expectedLimit;
     const normalized = sparql.replace(/\s+/g, ' ').trim();
     const isTargetPageQuery = /^SELECT (?:DISTINCT )?\?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY');
@@ -111,23 +132,29 @@ function watchBoundedPageQuery(
       normalized.includes(`VALUES ?g { <${graph}>`) && normalized.includes('ORDER BY');
     if (isTargetPageQuery || isTargetMultiGraphPageQuery) {
       observedPageQueries++;
-      expect(normalized).toMatch(/ORDER BY \?g \?s \?p \?o|ORDER BY \?s \?p \?o/);
+      expect(normalized).toMatch(/ORDER BY (\?g )?\?s \?p /);
       const expectedOffsets: readonly number[] = typeof expectedOffset === 'number'
         ? [expectedOffset]
         : expectedOffset;
-      const usesExpectedOffset = expectedOffsets.some((offset) => normalized.includes(`OFFSET ${offset}`));
+      const offset = Number(/\bOFFSET (\d+)/.exec(normalized)?.[1] ?? 0);
+      const usesExpectedOffset = expectedOffsets.includes(offset);
       // Oversized exact-graph sessions may seek from the previous page's
       // cursor instead of repeating a large OFFSET.  Keep requiring the
       // established offset for ordinary bounded reads while recognizing the
       // explicit RDF-term cursor predicate used by the new path.
       const usesExactGraphCursor = normalized.includes('STR(?s)') &&
         normalized.includes('?s =') && normalized.includes('FILTER');
-      expect(usesExpectedOffset || usesExactGraphCursor).toBe(true);
-      expect(normalized).toContain(`LIMIT ${expectedLimit}`);
+      // Before a release these tests also run with Blazegraph in the store's place.
+      // It skips by number, up to the row of the cursor.
+      const skipsToCursor = sparqlEngineOf(store) === 'blazegraph' && expectedOffsets.includes(offset + 1);
+      expect(usesExpectedOffset || usesExactGraphCursor || skipsToCursor).toBe(true);
+      // A page after a cursor begins with the row of the cursor.
+      if (usesExactGraphCursor || !usesExpectedOffset) limit += 1;
+      expect(normalized).toContain(`LIMIT ${limit}`);
     }
     const result = await originalQuery(sparql);
     if ((isTargetPageQuery || isTargetMultiGraphPageQuery) && result.type === 'bindings') {
-      expect(result.bindings.length).toBeLessThanOrEqual(expectedLimit);
+      expect(result.bindings.length).toBeLessThanOrEqual(limit);
     }
     return result;
   }) as OxigraphStore['query'];
@@ -916,12 +943,11 @@ describe('sync responder pagination interleaving', () => {
     });
     await store.insert(rows);
 
-    // The durable-meta read is store-bounded (subject-membership filter pushed
-    // into the store via EXISTS), so a deep page is a paged store query. Durable
-    // meta reads `limit + 1` rows to detect a subject straddling the page
-    // boundary (#1788) and serves at most `limit` when the boundary is clean, so
-    // the store query's LIMIT is 6 here while the served page stays 5.
-    const probe = watchBoundedPageQuery(store, metaGraph, 90, 6);
+    // The durable-meta read is store-bounded: a deep page looks up exactly the
+    // subjects it covers (whole subjects, #1788) from the plan of admitted
+    // subjects, so the store returns the five served rows and is never asked to
+    // sort or skip the metadata graph.
+    const probe = watchSubjectLookupPage(store, metaGraph, 5);
     const cap = registerTestSyncHandler(store, { syncPageSize: 5 });
     const out = await cap.invoke({
       contextGraphId: cgId,

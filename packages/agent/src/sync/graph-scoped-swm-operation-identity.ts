@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { isShareAuthorPredicate } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { formatCanonicalRdfLiteralTerm, parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import { stripMetadataLiteral as stripLiteral } from './metadata-literal.js';
@@ -96,6 +97,15 @@ export function normalizeIdentityObject(object: string): string {
 }
 
 /**
+ * The names a share's record gives its author, known or claimed. Both count
+ * alike here: they only tell whether two records describe one share, and the
+ * record of one share holds the name in either form, by how it came to a node.
+ */
+export function shareAuthorNames(rows: readonly Quad[]): string[] {
+  return [...new Set(rows.filter((row) => isShareAuthorPredicate(row.predicate)).map((row) => row.object))];
+}
+
+/**
  * Subject- and graph-independent identity key for one share operation's rows,
  * or null when any required identity row is absent. Two operations with equal
  * keys are the SAME share (same content commitment, same access envelope, same
@@ -125,7 +135,7 @@ export function operationIdentityKey(rows: readonly Quad[]): string | null {
   ) return null;
   const privateMerkleRoot = single(PRIVATE_MERKLE_ROOT, false);
   const subGraphName = single(SUB_GRAPH_NAME, false);
-  const attributedTo = values(PROV_WAS_ATTRIBUTED_TO).map(normalizeIdentityObject);
+  const attributedTo = shareAuthorNames(rows).map(normalizeIdentityObject);
   if (privateMerkleRoot === null || subGraphName === null) return null;
   // EFFECTIVE access policy: an absent row and an explicit default row are
   // the SAME policy under the publisher's own rule

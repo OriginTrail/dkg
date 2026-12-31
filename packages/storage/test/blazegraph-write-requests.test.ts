@@ -1,3 +1,4 @@
+import { G, P, S } from './helpers/write-request-recording.js';
 import { PLAN, planned, carrying, registerWriteRequestContract, registerHttpUpdateTextContract } from './helpers/write-request-contract.js';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
@@ -21,12 +22,11 @@ const TODAY: Readonly<Record<string, readonly string[]>> = JSON.parse(
 );
 
 describe('BlazegraphStore write requests with read-graph operations', () => {
-  // An N-Quads insert cannot carry operations; it refuses them (below).
-  const plannedCases = BLAZEGRAPH_WRITE_CASES.filter((c) => c.name !== 'insert');
+  const plannedCases = BLAZEGRAPH_WRITE_CASES;
 
-  it('an empty insert also refuses operations before sending anything', async () => {
+  it('an empty insert sends nothing even with a plan', async () => {
     const { requests, error } = await recordBlazegraphWrite(store => store.insert([], planned(PLAN)));
-    expect(String(error)).toMatch(/BlazegraphStore\.insert cannot send read-graph operations in its request/);
+    expect(error).toBeUndefined();
     expect(requests).toEqual([]);
   });
 
@@ -49,15 +49,21 @@ describe('BlazegraphStore write requests with read-graph operations', () => {
     expect([...store.readGraphCapabilities.methods].sort()).toEqual(plannedCases
       .map((c) => c.name.split(' ')[0]!).filter((name, i, all) => all.indexOf(name) === i).sort());
     expect(store.readGraphCapabilities.serialUpdates).toBe(true);
+    // A build copies a large member graph from one streamed read: Blazegraph keeps no position in a graph that holds.
+    expect(store.readGraphCapabilities.memberPages).toBe('stream');
+    // Read-graph batches aim at one second: a batch of one member graph takes Blazegraph over a quarter of 200 ms.
+    expect(store.readGraphCapabilities.batchTargetMs).toBe(1_000);
   });
 });
 
+/** A planned insert goes through the maintained update path: one INSERT DATA instead of its N-Quads request. */
+const PLANNED_INSERT = `application/sparql-update\nINSERT DATA {\n  GRAPH <${G}> {\n    <${S}> <${P}> "one" .\n    <${S}> <${P}> "two" .\n  }\n}`;
+
 registerWriteRequestContract({
   name: 'BlazegraphStore common write contract', cases: BLAZEGRAPH_WRITE_CASES,
-  plannedCases: BLAZEGRAPH_WRITE_CASES.filter(c => c.name !== 'insert'),
+  plannedCases: BLAZEGRAPH_WRITE_CASES,
   fixture: TODAY, record: recordBlazegraphWrite,
-  expectedPlan: (write, baseline, plan) => baseline.map((request, index) =>
+  expectedPlan: (write, baseline, plan) => (write.name === 'insert' ? [PLANNED_INSERT] : baseline).map((request, index) =>
     index === write.dataRequest ? carrying(request, plan) : request),
-  insertError: /BlazegraphStore\.insert cannot send read-graph operations in its request/,
 });
 registerHttpUpdateTextContract('BlazegraphStore caller update text', recordBlazegraphWrite);

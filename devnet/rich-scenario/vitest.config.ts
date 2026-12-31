@@ -2,8 +2,8 @@ import { defineConfig } from 'vitest/config';
 import { resolve } from 'node:path';
 
 /**
- * ~10 minute devnet gate: edge CG policy matrix, 20 KAs (WM/SWM/VM),
- * greenfield updates, conviction staking, random sampling.
+ * ~10 minute devnet gate: edge CGs, 20 KAs (WM/SWM/VM), greenfield updates,
+ * conviction staking, random sampling, and who gets the data of a private CG.
  *
  * Preconditions:
  *   pnpm run build
@@ -13,17 +13,12 @@ import { resolve } from 'node:path';
  */
 export default defineConfig({
   test: {
-    include: [resolve(import.meta.dirname, 'automated.test.ts')],
+    include: ['automated', 'private-graph'].map((file) => resolve(import.meta.dirname, `${file}.test.ts`)),
     testTimeout: 600_000,
     hookTimeout: 240_000,
     pool: 'forks',
+    fileParallelism: false,
     sequence: { concurrent: false },
     globals: false,
-  },
-  resolve: {
-    modules: [
-      resolve(import.meta.dirname, '../../node_modules'),
-      'node_modules',
-    ],
   },
 });

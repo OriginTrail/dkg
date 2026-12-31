@@ -106,6 +106,9 @@ function emptySyncPage(phase: string): SyncPageResult {
 }
 
 function stubDurableSyncExternalIo(agent: DKGAgent): void {
+  // These pressure tests need a legacy-eligible graph before peer discovery.
+  // Neither synthetic graph has an accepted catalog or private member proof.
+  (agent as any).resolveRfc64CatalogReceiverAuthorityV1 = () => ({ legacySyncAllowed: true });
   (agent as any).processDurableBatchInWorker = async () => ({
     verifiedData: [],
     verifiedMeta: [],
@@ -1894,9 +1897,6 @@ describe('DKGAgent sync retry — periodic reconciler', () => {
       await agent.start();
       allowAllNetworkAdmission(agent);
       stubDurableSyncExternalIo(agent);
-      (agent as any).resolveRfc64CatalogReceiverAuthorityV1 = () => ({
-        legacySyncAllowed: true,
-      });
       (agent as any).fetchSyncPages = async (...args: unknown[]) => {
         fetchCalls++;
         if (fetchCalls === 1) return occupiedFetch.promise;
@@ -2012,6 +2012,7 @@ describe('DKGAgent sync retry — periodic reconciler', () => {
       });
       expect(outcome).toBe('deferred-backpressure');
       expect(connectPeer).toHaveBeenCalledWith(peerA, {});
+      expect(occupied).toBe(true);
       expect(recoverContextGraphSwmFromPeer.calls).toEqual([]);
       expect(syncState(agent).snapshot(peerA).backoff !== undefined).toBe(false);
     } finally {

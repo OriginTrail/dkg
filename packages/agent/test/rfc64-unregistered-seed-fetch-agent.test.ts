@@ -707,7 +707,8 @@ describe('Rfc64SeedFetchMethods replica fetch outcomes', () => {
       signal,
     });
     expect(hit.persist).toHaveBeenCalledOnce();
-    expect(hit.persist.mock.calls[0]![0]).toMatchObject({ networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID, signal });
+    expect(hit.persist.mock.calls[0]![0].signal).toBe(signal);
+    expect(hit.persist.mock.calls[0]![0]).toMatchObject({ networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID });
     expect(bytesEqual(hit.persist.mock.calls[0]![0].canonicalEnvelopeBytes, seed.canonicalEnvelopeBytes)).toBe(true);
     expect(hit.log.info).toHaveBeenCalledOnce();
     expect(String(hit.log.info.mock.calls[0]?.[1])).toContain('peer-a');

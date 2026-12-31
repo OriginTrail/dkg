@@ -42,6 +42,12 @@ const BACKGROUND_AUTHORITY_MAX_PASSES = 4;
 type RpcRequestTurn = 'authority' | 'ordinary' | 'background';
 const TURN_ORDER: readonly RpcRequestTurn[] = Object.freeze(['authority', 'ordinary', 'background']);
 
+/** Background work that somebody waits for may use capacity nobody else needs now. */
+const isAwaited = (request: {
+  readonly requestClass: RpcRequestClass;
+  readonly admissionPriority?: RpcRequestAdmissionPriority;
+}): boolean => request.requestClass === 'background' && request.admissionPriority === 'awaited';
+
 export interface RpcRequestGovernorPolicyInput {
   /** Total node-process RPC request rate. Defaults to 10 requests/second. */
   maxRequestsPerSecond?: number;
@@ -278,6 +284,15 @@ function zeroGovernorCounters(): MutableGovernorCounters {
  * background bucket, yields to foreground work as any background request
  * does, and leaves bulk work that has waited a bounded share of the
  * background permits.
+ *
+ * Awaited background work ('awaited') is background work somebody is waiting
+ * for, such as the assets of a graph a user has just joined. On top of the
+ * background share it may take permits that would go unused: those that arrive
+ * while the bucket is full. A publish that starts beside it therefore finds the
+ * whole burst but for one permit, and from its first request on the awaited
+ * work is back to its place in the background queue until the bucket is full
+ * again. The total rate is the same with it. The start-up delay spreads bulk
+ * work over nodes that start together; it does not hold such a permit.
  */
 export class RpcRequestGovernor {
   /**
@@ -395,6 +410,11 @@ export class RpcRequestGovernor {
     if (signal?.aborted) throwRpcRequestAbortReason(signal);
     this.#refill();
     const authorityPriority = admissionPriority === 'authority';
+    const awaited = isAwaited({ requestClass, admissionPriority });
+    if (awaited && this.#hasSparePermit() && !this.#backgroundQueue.some(isAwaited)) {
+      this.#admitSpare();
+      return;
+    }
     if (
       requestClass === 'background' && authorityPriority
         ? this.#canAdmitBackgroundAuthorityImmediately()
@@ -427,7 +447,7 @@ export class RpcRequestGovernor {
     await new Promise<void>((resolve, reject) => {
       const waiter: RpcRequestWaiter = {
         requestClass,
-        ...(authorityPriority ? { admissionPriority } : {}),
+        ...(authorityPriority || awaited ? { admissionPriority } : {}),
         enqueuedAtMs: this.#clock.now(),
         authorityReserveSlot,
         resolve,
@@ -459,7 +479,7 @@ export class RpcRequestGovernor {
       }
       // A wake-up set for ordinary background work can be as far away as the
       // start-up delay; an authority waiter is not bound by that.
-      if (requestClass === 'foreground' || authorityPriority) this.#cancelScheduledWakeup();
+      if (requestClass === 'foreground' || authorityPriority || awaited) this.#cancelScheduledWakeup();
       this.#schedule();
     });
   }
@@ -617,6 +637,17 @@ export class RpcRequestGovernor {
     return authorityHasWaited || this.#passedBackgroundWaiter() >= 0;
   }
 
+  /** The bucket is full: the next permit to arrive would be lost, and no foreground request can be waiting. */
+  #hasSparePermit(): boolean {
+    return this.#availableTokens >= this.#policy.burstRequests;
+  }
+
+  /** A spare permit is not taken from the background share: periodic work keeps its own. */
+  #admitSpare(): void {
+    this.#availableTokens -= 1;
+    this.#window.backgroundAdmitted += 1;
+  }
+
   #admit(requestClass: RpcRequestClass, authorityPriority = false): void {
     this.#availableTokens -= 1;
     if (requestClass === 'background') {
@@ -662,6 +693,13 @@ export class RpcRequestGovernor {
         next.index,
       );
     }
+    while (this.#hasSparePermit()) {
+      const awaited = this.#backgroundQueue.findIndex(isAwaited);
+      if (awaited < 0) break;
+      const waiter = this.#dequeue(this.#backgroundQueue, awaited);
+      this.#admitSpare();
+      waiter.resolve();
+    }
     this.#schedule();
   };
 
@@ -685,6 +723,11 @@ export class RpcRequestGovernor {
         ? 0
         : this.#backgroundNotBeforeMs - this.#clock.now();
       delayMs = Math.max(1, totalDelay, backgroundDelay, startupDelay);
+      if (this.#backgroundQueue.some(isAwaited)) {
+        const spareDelay = ((this.#policy.burstRequests - this.#availableTokens)
+          / this.#policy.maxRequestsPerSecond) * 1000;
+        delayMs = Math.min(delayMs, Math.max(1, spareDelay));
+      }
     }
     this.#timer = this.#clock.setTimeout(this.#processQueues, Math.ceil(delayMs));
   }

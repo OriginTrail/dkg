@@ -47,6 +47,7 @@ import {
   USER_TEXT,
   createPersistTurnFixture,
   turn,
+  type GraphDeltaResponse,
   type HistoryMessage,
   type PersistResponse,
 } from './_helpers/persist-turn-fixture.js';
@@ -85,6 +86,87 @@ describe('OpenClaw persist-turn over real HTTP into a real store', () => {
       ['agent', ASSISTANT_TEXT],
     ]);
     expect(await memoryManager.getChatTurnPersistenceState(sessionId, turnId)).toBe('stored');
+  });
+
+  it('discovers and restores root chat turns without a registered subgraph', async () => {
+    const sessionId = newSessionId();
+    const reply = await persistTurn(turn(sessionId, newTurnId()));
+    expect(reply.status).toBe(200);
+    const inventory = await fixture.getJson<{ rootMemory: { sessions: string } }>(
+      `/api/sub-graph/list?contextGraphId=${encodeURIComponent(memoryManager.contextGraphId)}`,
+    );
+    expect(inventory).toEqual({
+      contextGraphId: AGENT_CONTEXT_GRAPH,
+      subGraphs: [],
+      rootMemory: { view: 'working-memory', sessions: '/api/memory/sessions' },
+    });
+    const base = inventory.rootMemory.sessions;
+    const { sessions } = await fixture.getJson<{ sessions: { session: string }[] }>(base);
+    expect(sessions.some(s => s.session === sessionId)).toBe(true);
+    const { messages } = await fixture.getJson<{ messages: HistoryMessage[] }>(`${base}/${encodeURIComponent(sessionId)}`);
+    expect(messages.map(message => message.text)).toEqual([USER_TEXT, ASSISTANT_TEXT]);
+  });
+
+  it('isolates two agents on the same session in storage, history and graph deltas', async () => {
+    const session = newSessionId();
+    const owners = ['0x0000000000000000000000000000000000000002', '0x0000000000000000000000000000000000000003'];
+    const id = newTurnId();
+    for (const [i, address] of owners.entries()) {
+      const body = turn(session, id, { agentAddress: address, userMessage: `agent-${i}` });
+      expect(await persistTurn(body)).toEqual({ status: 200, body: { ok: true, turnId: id } });
+      expect((await persistTurn(body)).body.duplicate).toBe(true);
+    }
+    expect(await listed(session)).toBeUndefined();
+    for (const [i, address] of owners.entries()) {
+      // Query the assertion independently of the manager's namespace selection.
+      const rows = await agent.query(
+        `SELECT ?t WHERE { ?t <${RDF_TYPE_IRI}> <${DKG}ChatTurn> . ?t <${SCHEMA_ORG}isPartOf> <${CHAT}session:${session}> }`,
+        { contextGraphId: AGENT_CONTEXT_GRAPH, view: 'working-memory', agentAddress: address, assertionName: CHAT_TURNS_ASSERTION },
+      );
+      expect(rows.bindings?.map(row => row.t)).toEqual([scopedSubject(session, id)]);
+      const read = fixture.historyAs(address);
+      const base = '/api/memory/sessions';
+      const path = `${base}/${encodeURIComponent(session)}`;
+      const { sessions } = await read<{ sessions: { session: string; messages: HistoryMessage[] }[] }>(base);
+      expect(sessions.find(row => row.session === session)?.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
+      const detail = await read<{ messages: HistoryMessage[] }>(`${path}?agentAddress=${owners[1 - i]}`);
+      expect(detail.messages.map(m => m.text)).toEqual([`agent-${i}`, ASSISTANT_TEXT]);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+      const texts = delta.triples.filter(t => t.predicate === `${SCHEMA_ORG}text`).map(t => t.object);
+      expect(texts).toContain(`agent-${i}`);
+      expect(texts).not.toContain(`agent-${1 - i}`);
+      expect(delta.watermark.turnCount).toBe(1);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(session, id)]);
+    }
+  });
+
+  it.each(CHANNELS)('keeps authenticated $name writes, history and deltas in one namespace', async channel => {
+    const address = '0x0000000000000000000000000000000000000011';
+    const other = '0x0000000000000000000000000000000000000012';
+    const session = channel.newSession();
+    const stored = channel.storeSessionId(session);
+    const id = newTurnId();
+    const owners = [address, other];
+    for (const [i, owner] of owners.entries()) {
+      const body = turn(session, id, { userMessage: `sender-${i}` });
+      const saved = await fixture.persistTurn(body, channel.path, owner);
+      expect(saved.status, JSON.stringify(saved.body)).toBe(200);
+      expect(saved.body.duplicate).toBeUndefined();
+      expect((await fixture.persistTurn(body, channel.path, owner)).body.duplicate).toBe(true);
+    }
+    for (const [i, owner] of owners.entries()) {
+      const read = fixture.historyAs(owner);
+      const path = `/api/memory/sessions/${encodeURIComponent(stored)}`;
+      const detail = await read<{ messages: HistoryMessage[] }>(path);
+      expect(detail.messages.map(m => m.text)).toEqual([`sender-${i}`, ASSISTANT_TEXT]);
+      const delta = await read<GraphDeltaResponse>(`${path}/graph-delta?turnId=${id}`);
+      const texts = delta.triples.filter(t => t.predicate === `${SCHEMA_ORG}text`).map(t => t.object);
+      expect(texts).toContain(`sender-${i}`);
+      expect(texts).not.toContain(`sender-${1 - i}`);
+      expect(delta.watermark.turnCount).toBe(1);
+      expect(summarizeGraphDelta(delta).turns).toEqual([scopedSubject(stored, id)]);
+    }
+    expect(await listed(stored)).toBeUndefined();
   });
 
   it('suppresses sequential resends of the same (sessionId, turnId)', async () => {
@@ -842,11 +924,11 @@ describe('chat history routes over a turn that completes by transition, against 
  * A by-name read of the working-memory view also spans the assertion's scoped
  * child graphs (`<assertion>/_named_graph/...`), and a node whose agent address
  * has more than one candidate layer graph reads several graphs as well. The
- * query engine refuses a query that combines a UNION with a solution-set modifier
- * (DISTINCT, ORDER BY, LIMIT, ...) across graphs. The session list and the graph
- * delta's related-subjects read were such queries: the list came back empty (the
+ * query engine used to refuse a query that combined a UNION with a solution-set
+ * modifier (DISTINCT, ORDER BY, LIMIT, ...) across graphs. The session list and the
+ * graph delta's related-subjects read were such queries: the list came back empty (the
  * failure was caught) and the delta answered 500, while a single graph, which
- * every test above runs on, reads fine. This describe gives the chat-turns
+ * every test above runs on, read fine. This describe gives the chat-turns
  * assertion a scoped child graph, so every by-name read spans two, and repeats
  * the history reads and the graph delta there.
  */
@@ -865,13 +947,16 @@ describe('the chat-history reads when the working-memory view spans more than on
     }]);
   });
 
-  it('reads more than one graph now: a UNION with a modifier is refused', async () => {
-    await expect(agent.query('SELECT ?s WHERE { { ?s ?p ?o } UNION { ?o ?p ?s } } LIMIT 1', {
+  it('reads more than one graph now, and a UNION with modifiers covers them all', async () => {
+    const found = await agent.query(`SELECT DISTINCT ?kind WHERE {
+      { ?s <urn:e2e:note> ?o BIND("child" AS ?kind) } UNION { ?s <http://dkg.io/ontology/turnId> ?o BIND("root" AS ?kind) }
+    } ORDER BY ?kind`, {
       contextGraphId: AGENT_CONTEXT_GRAPH,
       view: 'working-memory',
       agentAddress,
       assertionName: CHAT_TURNS_ASSERTION,
-    })).rejects.toThrow(/Multi-graph query combines an inner UNION/);
+    });
+    expect(found.bindings).toEqual([{ kind: '"child"' }, { kind: '"root"' }]);
   });
 
   it('lists and returns the final reply after pending -> stored, and reads the turn state', async () => {

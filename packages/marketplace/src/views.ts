@@ -23,7 +23,7 @@ import {
   type TxResult,
 } from '@origintrail-official/dkg-chain';
 import { DEFAULT_TOP_UP_LIMIT, topUpLimitBps, topUpOutlook } from './auto-top-up.js';
-import { SOFT_CEILING_PERCENT } from './gateway-book.js';
+import { SOFT_CEILING_PERCENT, type BudgetExposure } from './gateway-book.js';
 import { MarketplaceRefusal, accountStanding, renewsEpoch, type AccountStanding, type Buyer, type FundingCheck } from './buyer.js';
 import { serviceToWire, topUpLimitAt, type FundingSource, type StandingPlan } from './plan.js';
 
@@ -52,7 +52,7 @@ export async function sourceView(chain: MarketplaceChainAdapter, source: Funding
 }
 
 /** A budget's receipts this node holds and has not seen landed, as the gateway counts them. */
-export type HeldValue = (subscriptionId: string, budgetIndex: number) => bigint;
+export type HeldValue = (subscriptionId: string, budgetIndex: number) => bigint | BudgetExposure;
 
 /** A subscription and its budgets: what each used and has left on chain, what the node holds, and its soft ceiling. */
 export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscription, held?: HeldValue) {
@@ -72,6 +72,7 @@ export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscr
         chain.budgetUsed(s.subscriptionId, budgetIndex),
         chain.budgetLeft(s.subscriptionId, budgetIndex),
       ]);
+      const exposure = held?.(s.subscriptionId, budgetIndex) ?? 0n;
       return {
         budgetIndex,
         serviceId: b.serviceId,
@@ -80,7 +81,8 @@ export async function subscriptionView(chain: MarketplaceChainAdapter, s: Subscr
         ...amount('value', b.value),
         ...amount('maxPricePerUnit', b.maxPricePerUnit),
         ...amount('used', used),
-        ...amount('held', held?.(s.subscriptionId, budgetIndex) ?? 0n),
+        ...amount('held', typeof exposure === 'bigint' ? exposure : exposure.held),
+        ...amount('heldReserved', typeof exposure === 'bigint' ? 0n : exposure.reserved),
         ...amount('left', left),
         ...amount('softCeiling', (b.value * SOFT_CEILING_PERCENT) / 100n),
       };
@@ -250,7 +252,8 @@ export async function accountView(buyer: Buyer, accountId: bigint) {
 /**
  * How long the accounts and funding views wait for the account list. Listing the accounts that granted
  * the buyer wallet reads the chain's event logs, and on a public RPC the first read after a start can
- * take minutes; past this wait a view answers with the list it last read and `accountsPending: true`.
+ * take minutes; past this wait, or once the read has failed, a view answers with the list it last read and
+ * `accountsPending: true`.
  */
 export const ACCOUNT_LIST_WAIT_MS = 5_000;
 
@@ -261,7 +264,7 @@ export const ACCOUNT_LIST_WAIT_MS = 5_000;
 interface AccountListRefresh {
   last?: bigint[];
   failure?: unknown;
-  running?: Promise<bigint[]>;
+  running?: Promise<bigint[] | null>;
 }
 
 /** How a failed account-list read reads in a view's `accountsError`. */
@@ -274,9 +277,10 @@ const accountListRefreshes = new WeakMap<Buyer, AccountListRefresh>();
 
 /**
  * The buyer's refresh, with a read of the account ids in flight: the one already running, or a new one. A read that
- * settles, whether it read the list or failed, lets the next view start another.
+ * fails answers `null`, with the reason in `failure`; one that succeeds clears it. The next view starts another once both
+ * lists have been answered: when one fails at once, the other may still be reading, and asking for it again would only add to that.
  */
-function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[]> } {
+function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running: Promise<bigint[] | null> } {
   let refresh = accountListRefreshes.get(buyer);
   if (!refresh) {
     refresh = {};
@@ -284,28 +288,29 @@ function refreshAccountIds(buyer: Buyer): { refresh: AccountListRefresh; running
   }
   if (refresh.running) return { refresh, running: refresh.running };
   const owner = refresh;
-  const running = Promise.all([
+  const reads = [
     buyer.chain.listPublishingConvictionAccountsForWallets([...buyer.nodeWallets]),
     buyer.chain.listBuyerAccounts(buyer.buyerWallet),
-  ]).then(([related, granted]) => {
+  ] as const;
+  const running = Promise.all(reads).then(([related, granted]) => {
     // The accounts one of the node's wallets owns, not those it only publishes for.
     const owned = related.filter((a) => a.relation !== 'agent').map((a) => a.accountId);
     const ids = [...new Set([...owned, ...granted])].sort((a, b) => (a < b ? -1 : 1));
     owner.last = ids;
+    owner.failure = undefined;
     return ids;
+  }).catch((err: unknown) => {
+    owner.failure = err;
+    return null;
   });
   owner.running = running;
-  const settle = (): void => {
-    if (owner.running === running) owner.running = undefined;
-  };
-  // A read that fails after its views stopped waiting is kept, so the next view can say so; a read that succeeds clears it.
-  running.then(() => { owner.failure = undefined; settle(); }, (err: unknown) => { owner.failure = err; settle(); });
+  void Promise.allSettled([running, ...reads]).then(() => { owner.running = undefined; });
   return { refresh: owner, running };
 }
 
 /**
  * The ids of the accounts the node owns and of those that granted the buyer wallet, or the last ones read if the read
- * takes longer than `waitMs`, with why the last read that finished failed, if it did.
+ * fails or takes longer than `waitMs`, with why the last read that finished failed, if it did.
  */
 async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint[]; pending: boolean; failure?: unknown }> {
   const { refresh, running } = refreshAccountIds(buyer);
@@ -317,7 +322,7 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
   try {
     const ids = await Promise.race([running, waited]);
     if (ids !== null) return { ids, pending: false };
-    // The read goes on and keeps what it reads, so a later view answers from it.
+    // A read still running keeps what it reads, so a later view answers from it.
     return { ids: refresh.last ?? [], pending: true, ...(refresh.failure !== undefined ? { failure: refresh.failure } : {}) };
   } finally {
     clearTimeout(timer);
@@ -326,13 +331,23 @@ async function accountIdsOf(buyer: Buyer, waitMs: number): Promise<{ ids: bigint
 
 /**
  * The accounts any of the node's wallets owns, and those that granted the buyer wallet.
- * `accountsPending` is true when the list was still being read after `waitMs`: `accounts` is then the list read last,
- * and `accountsError` says why the last read that finished failed, when it did and no read has succeeded since.
+ * `accountsPending` is true when the list was still being read after `waitMs`, or its read failed: `accounts` is then the
+ * list read last, which may be empty, and `accountsError` says why the last read that finished failed, when it did and no
+ * read has succeeded since.
  */
 export async function accountsView(buyer: Buyer, waitMs = ACCOUNT_LIST_WAIT_MS) {
   const { ids, pending, failure } = await accountIdsOf(buyer, waitMs);
+  const accounts = await Promise.all(ids.map(async (id) => {
+    try {
+      return await accountView(buyer, id);
+    } catch (err) {
+      // The list read last can name an account that a chain reorganisation has removed since.
+      if (pending && err instanceof MarketplaceRefusal && err.code === 'ERC721NonexistentToken') return null;
+      throw err;
+    }
+  }));
   return {
-    accounts: await Promise.all(ids.map((id) => accountView(buyer, id))),
+    accounts: accounts.filter((account) => account !== null),
     accountsPending: pending,
     ...(failure !== undefined ? { accountsError: accountListFailureOf(failure) } : {}),
   };

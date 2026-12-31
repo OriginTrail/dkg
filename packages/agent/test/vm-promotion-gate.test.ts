@@ -69,6 +69,7 @@ import {
   type UpdateOptions,
 } from '@origintrail-official/dkg-storage';
 import { DKGAgent } from '../src/index.js';
+import type { VmReconcileSchedulingRuntime } from '../src/vm-reconcile-dispatcher.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
 import type { ContextGraphSubscriptionRecord } from '../src/dkg-agent-types.js';
 import type { RollingSubscriptionChecks } from '../src/context-graph-subscription-rolling-checks.js';
@@ -141,6 +142,7 @@ interface Internals {
     onChainId?: string;
   }>;
   vmReconcileScheduling: unknown;
+  ensureVmReconcileScheduling(): VmReconcileSchedulingRuntime<unknown>;
   recordCoreHostedPublicCg(cgId: string, swmGraphId?: string, options?: { durable?: boolean }): Promise<string>;
   ensureStorageAckVmPromotion(request: {
     contextGraphId: string;
@@ -585,11 +587,12 @@ describe('core VM-promotion guarantees', () => {
       expect(await count(internals.store, update.metaGraph, update.op)).toBe(0);
     });
 
-    it('applies the ceiling only to copies never seen registered on chain', async () => {
+    it('applies the ceiling only to copies without a known target that were never seen registered on chain', async () => {
       const internals = await boot({ sharedMemoryTtlMs: 60_000 });
       await internals.ensureStorageAckLedgerReady();
       const cg = 'ttl-ceiling-cg';
       const unproven = await seedCopy(internals.store, { namespace: cg, n: 25, ageMs: 100 * DAY });
+      await internals.store.deleteByPattern({ graph: STORAGE_ACK_LEDGER_GRAPH, subject: unproven.op, predicate: LEDGER.contextGraphId });
       const registered = await seedCopy(internals.store, {
         namespace: cg, n: 26, ageMs: 100 * DAY, registered: true,
       });
@@ -681,6 +684,195 @@ describe('core VM-promotion guarantees', () => {
   });
 
   describe('ACK promotion audit', () => {
+    it('normalizes positional IDs and skips namespace RPC when disabled or closed', async () => {
+      const agent = await boot() as Internals & Record<string, any>;
+      const name = vi.fn(async () => null);
+      agent.chain.getContextGraphNameHash = name;
+      const record = (id: string, local?: string) => (agent as any).recordCoreHostedPublicCg(id, local, {
+        namespaceVerified: true, durable: true, nudge: false,
+      });
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      await expect(record('007')).resolves.toBe('recorded');
+      expect(agent.subscribedContextGraphs.has('007')).toBe(false);
+      expect(saved.length).toBeGreaterThan(0);
+      for (const row of saved) expect(row).toMatchObject({ id: '7', onChainId: '7' });
+      expect(agent.subscribedContextGraphs.get('7')?.onChainId).toBe('7');
+      vi.spyOn(agent, 'vmReconcileEnabled').mockReturnValue(false);
+      await expect(record('008', 'named')).resolves.toBe('vm-reconcile-disabled');
+      agent.coreHostRecordingsClosed = true;
+      await expect(record('008', 'named')).resolves.toBe('closed');
+      expect(name).not.toHaveBeenCalled();
+    });
+
+    it('leaves a stale ledger binding untouched when the replacement names a different graph', async () => {
+      const agent = await boot() as Internals & Record<string, any>;
+      const namespace = nameHash('literal named graph');
+      const stale = nameHash('retired graph');
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getKAContextGraphId = async () => 0n;
+      agent.chain.isContextGraphActiveOnChain = async id => id === 7n;
+      const name = vi.fn(async () => nameHash('another graph'));
+      agent.chain.getContextGraphNameHash = name;
+      await agent.ensureStorageAckLedgerReady();
+      await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
+      const before = agent.setContextGraphSubscription(namespace, {
+        syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
+        onChainId: '5', onChainHash: stale, lastReconciledOrdinal: 17,
+      }, { persist: false });
+      const generation = agent.contextGraphBindingState.capture(namespace);
+      const cursor = { watermark: 17, ahead: new Map(), scanOrdinal: 18 };
+      agent.reconcileCursors.set(namespace, cursor);
+      expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 0, unresolvedGraphs: 1 });
+      expect(name).toHaveBeenCalledWith(7n);
+      expect(agent.contextGraphBindingState.capture(namespace)).toBe(generation);
+      expect(agent.subscribedContextGraphs.get(namespace)).toBe(before);
+      expect(agent.reconcileCursors.get(namespace)).toBe(cursor);
+      expect(agent.wireIdToLocalCgId.get(stale)).toBe(namespace);
+      expect(saved.some(record => record.id === namespace)).toBe(false);
+    });
+
+    it('cancels a stalled local namespace lookup without losing the caller-verified fallback', async () => {
+      const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getContextGraphNameHash = async () => null;
+      const aborted = vi.fn();
+      agent.getContextGraphOnChainId = (_name: string, { signal }: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => signal.addEventListener('abort', () => {
+          aborted();
+          reject(signal.reason);
+        }, { once: true }));
+      await expect((agent as any).recordCoreHostedPublicCg('7', 'demo', {
+        namespaceVerified: true, nudge: false,
+      })).resolves.toBe('recorded');
+      expect(aborted).toHaveBeenCalledOnce();
+    });
+
+    it.each(['retired', 'live', 'contradiction', 'timeout'])('checks a verified positional rebind against a %s predecessor', async scenario => {
+      const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.isContextGraphActiveOnChain = async id => id === 7n || scenario === 'live';
+      const stall = vi.fn(() => new Promise<string>(() => {}));
+      agent.chain.getContextGraphNameHash = scenario === 'timeout' ? stall
+        : scenario === 'contradiction' ? async () => nameHash('other') : undefined;
+      agent.setContextGraphSubscription('demo', {
+        subscribed: false, coreHosted: true, synced: false, syncMode: 'always-on', onChainId: '5',
+        onChainHash: nameHash('demo'), lastReconciledOrdinal: 8,
+      }, { persist: false });
+      const before = agent.subscribedContextGraphs.get('demo');
+      const outcome = await agent.recordCoreHostedPublicCg('7', 'demo', {
+        namespaceVerified: true, durable: true, nudge: false,
+      });
+      expect(before).toMatchObject({ onChainId: '5', lastReconciledOrdinal: 8 });
+      if (scenario === 'timeout') expect(stall).toHaveBeenCalledWith(7n);
+      if (scenario === 'retired' || scenario === 'timeout') {
+        expect(outcome).toBe('recorded');
+        expect(saved.at(-1)).toMatchObject({ id: 'demo', onChainId: '7', lastReconciledOrdinal: 0 });
+      } else {
+        expect(outcome).toBe(scenario === 'live' ? 'namespace-conflict' : 'binding-pending');
+        expect(agent.subscribedContextGraphs.get('demo')).toBe(before);
+        expect(saved).toEqual([]);
+      }
+    });
+
+    it.each(['replacement', 'candidate'])('commits the named ACK after a %s without stale progress', async scenario => {
+      const a = await boot() as Internals & Record<string, any>;
+      const namespace = 'ack-retry';
+      const commitment = nameHash(namespace);
+      const member = scenario === 'candidate';
+      a.chain.getContextGraphNameHash = vi.fn(async () => commitment);
+      a.chain.getContextGraphAccessPolicy = async () => 0;
+      a.chain.isContextGraphActiveOnChain = async id => id === 7n;
+      a.setContextGraphSubscription(namespace, {
+        subscribed: member, coreHosted: !member, synced: false, syncMode: 'always-on', onChainHash: commitment,
+        ...(!member && { onChainId: '5', lastReconciledOrdinal: 17 }),
+      }, { persist: false });
+      const row = a.subscribedContextGraphs.get(namespace);
+      const state = a.contextGraphBindingState;
+      if (member) {
+        state.bindReverseCandidate(namespace, row, '7', commitment);
+        expect(state.currentBindingFor(namespace, row)).toMatchObject({ bindingKind: 'reverse-name-hash', onChainId: '7' });
+      }
+      a.reconcileCursors.set(namespace, { watermark: 17, ahead: new Map(), scanOrdinal: 18 });
+      const request = { contextGraphId: '7', swmGraphId: namespace, operation: 'publish' as const };
+      if (!member) {
+        failSaves = true;
+        await expect(a.ensureStorageAckVmPromotion(request)).resolves.toMatchObject({
+          ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE,
+        });
+        expect(saved).toEqual([]);
+        failSaves = false;
+      }
+      await expect(a.ensureStorageAckVmPromotion(request)).resolves.toEqual({ ok: true });
+      expect(a.chain.getContextGraphNameHash).toHaveBeenCalledWith(7n);
+      const current = a.subscribedContextGraphs.get(namespace);
+      expect(state.currentBindingFor(namespace, current)).toMatchObject({ bindingKind: 'authoritative', onChainId: '7' });
+      expect(current).toMatchObject({ subscribed: member, coreHosted: true, onChainId: '7' });
+      if (member) expect(state.currentBindingFor(namespace, row)).toBeUndefined();
+      expect(a.reconcileCursors.has(namespace)).toBe(false);
+      expect(saved.at(-1)).toMatchObject({ id: namespace, onChainId: '7', coreHosted: true,
+        ...(!member && { lastReconciledOrdinal: 0 }) });
+    });
+
+    it('backs off a stalled namespace lookup while backfilling the next graph', async () => {
+      const agent = await boot({ authorityReadTimeoutMs: 50 }) as Internals & Record<string, any>;
+      const namespace = 'a-stalled';
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getKAContextGraphId = async () => 0n;
+      agent.chain.isContextGraphActiveOnChain = async id => id !== 5n;
+      let finish!: (value: string) => void;
+      const delayed = new Promise<string>(resolve => { finish = resolve; });
+      const name = vi.fn(async (id: bigint) => id === 7n ? delayed : nameHash('z-next'));
+      agent.chain.getContextGraphNameHash = name;
+      await agent.ensureStorageAckLedgerReady();
+      await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
+      await seedCopy(agent.store, { namespace: 'z-next', n: 86, ageMs: 0, target: '8' });
+      agent.setContextGraphSubscription(namespace, {
+        syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
+        onChainId: '5', onChainHash: nameHash('earlier'), lastReconciledOrdinal: 17,
+      }, { persist: false });
+      expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 1, unresolvedGraphs: 1 });
+      expect(name).toHaveBeenCalledWith(7n);
+      expect(agent.vmPromotionBackfillBackoff.has(namespace)).toBe(true);
+      finish(nameHash(namespace));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await agent.resolveHostingNamespace('7', namespace);
+      expect(name.mock.calls.filter(([id]) => id === 7n)).toHaveLength(2);
+      expect(agent.subscribedContextGraphs.get(namespace)?.onChainId).toBe('5');
+      expect(saved.at(-1)).toMatchObject({ id: 'z-next', onChainId: '8', coreHosted: true });
+    });
+
+    it.each(['5', '005'])('repairs a stale wire hash from retired ledger graph %s without a new ACK', async retired => {
+      const agent = await boot() as Internals & Record<string, any>;
+      const namespace = nameHash('literal named graph');
+      const stale = nameHash('retired graph');
+      const current = nameHash(namespace);
+      agent.chain.getContextGraphAccessPolicy = async () => 0;
+      agent.chain.getKAContextGraphId = async () => 0n;
+      agent.chain.isContextGraphActiveOnChain = async id => id === 7n;
+      const name = vi.fn(async (id: bigint) => id === 7n ? current : null);
+      agent.chain.getContextGraphNameHash = name;
+      await agent.ensureStorageAckLedgerReady();
+      await seedCopy(agent.store, { namespace, n: 85, ageMs: 0, target: '7' });
+      agent.setContextGraphSubscription(namespace, {
+        syncMode: 'always-on', subscribed: false, synced: false, coreHosted: false,
+        onChainId: retired, onChainHash: stale, lastReconciledOrdinal: 17,
+      }, { persist: false });
+      agent.reconcileCursors.set(namespace, { watermark: 17, ahead: new Map(), scanOrdinal: 18 });
+      expect(await agent.runVmPromotionAudit()).toMatchObject({ backfilledGraphs: 1, unresolvedGraphs: 0 });
+      expect(agent.reconcileCursors.has(namespace)).toBe(false);
+      const rebound = saved.filter(record => record.id === namespace && record.onChainId === '7');
+      expect(rebound.length).toBeGreaterThan(0);
+      for (const record of rebound) expect(record).toMatchObject({
+        onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
+      });
+      expect(name).toHaveBeenCalledWith(7n);
+      expect(agent.subscribedContextGraphs.get(namespace)).toMatchObject({
+        onChainId: '7', onChainHash: current, coreHosted: true, lastReconciledOrdinal: 0,
+      });
+      expect(agent.wireIdToLocalCgId.get(current)).toBe(namespace);
+      expect(agent.wireIdToLocalCgId.has(stale)).toBe(false);
+    });
+
     it('backfills public namespaces holding ACK copies, skips curated ones, and is idempotent', async () => {
       const internals = await boot() as Internals & Record<string, any>;
       const policy = recorder(async (id: bigint) => (id === 56n ? 1 : 0));
@@ -801,6 +993,27 @@ describe('core VM-promotion guarantees', () => {
       expect(await ledgerHas(internals.store, stalled.op, LEDGER.registeredAt)).toBe(true);
     });
 
+    it('has the sweep count the graph\'s assets on the chain, since the index may have missed one', async () => {
+      const internals = await boot({ sharedMemoryTtlMs: DAY });
+      await internals.ensureStorageAckLedgerReady();
+      await internals.recordCoreHostedPublicCg('55', 'watched-cg');
+      internals.chain.getKAContextGraphId = async () => 55n;
+      internals.chain.getMerkleRootCount = async () => 1n;
+      (internals as any).reconcileStorageAckCopy = async () => false;
+      await seedCopy(internals.store, { namespace: 'watched-cg', n: 10, ageMs: 2 * HOUR });
+      const scheduling = internals.ensureVmReconcileScheduling();
+      const listed = { count: 1n, lastKaId: 10n, blockNumber: 100 };
+      const agreed = () => scheduling.liveCounts.agreedOn('watched-cg', 55n, listed);
+      scheduling.liveCounts.compare('watched-cg', 55n)(listed);
+      expect(agreed()).toBe(true);
+      const swept: unknown[] = [];
+      vi.spyOn(scheduling, 'triggerPeriodic').mockImplementation((key) => { swept.push([key, agreed()]); });
+
+      await internals.runVmPromotionAudit();
+
+      expect(swept).toEqual([['watched-cg', false]]);
+    });
+
     it('stamps a copy chain-absent only on a second observation, past the TTL', async () => {
       setStatic('VM_PROMOTION_AUDIT_INTERVAL_MS', 1);
       const internals = await boot({ sharedMemoryTtlMs: DAY });
@@ -886,12 +1099,12 @@ describe('core VM-promotion guarantees', () => {
         `<${quad.subject}> <${quad.predicate}> ${quad.object} <${quad.graph}> .`).join('\n'));
     }
 
-    function content(value: string, layer: MemoryLayer, version: number): Quad[] {
+    function content(value: string, layer: MemoryLayer, version: number, subGraphName?: string): Quad[] {
       return [{
         subject: 'urn:entity:e2e',
         predicate: 'http://schema.org/name',
         object: `"${value}"`,
-        graph: knowledgeAssetLayerGraphUri(NAMESPACE, layer, createGraphKnowledgeAssetScope(ual(N), version)),
+        graph: knowledgeAssetLayerGraphUri(NAMESPACE, layer, createGraphKnowledgeAssetScope(ual(N), version), subGraphName),
       }];
     }
 
@@ -911,13 +1124,14 @@ describe('core VM-promotion guarantees', () => {
       }, new TypedEventBus());
     }
 
-    async function ack(handler: StorageACKHandler, value: string, version: number) {
+    async function ack(handler: StorageACKHandler, value: string, version: number, subGraphName?: string) {
       if (version === 1) {
-        const quads = content(value, MemoryLayer.SharedWorkingMemory, 1);
+        const quads = content(value, MemoryLayer.SharedWorkingMemory, 1, subGraphName);
         return decodeStorageACK(await handler.handler(encodePublishIntent({
           merkleRoot: computeFlatKCRootV10(quads, []),
           contextGraphId: TARGET,
           swmGraphId: NAMESPACE,
+          ...(subGraphName ? { subGraphName } : {}),
           publisherPeerId: 'publisher-peer',
           publicByteSize: wire(quads).length,
           isPrivate: false,
@@ -935,11 +1149,12 @@ describe('core VM-promotion guarantees', () => {
         }), PEER));
       }
       // The default public update ships its payload inline from the publisher's VM graph.
-      const quads = content(value, MemoryLayer.VerifiableMemory, version);
+      const quads = content(value, MemoryLayer.VerifiableMemory, version, subGraphName);
       return decodeStorageACK(await handler.updateHandler(encodeUpdateIntent({
         kaId: kaId(N).toString(),
         contextGraphId: TARGET,
         swmGraphId: NAMESPACE,
+        ...(subGraphName ? { subGraphName } : {}),
         preUpdateMerkleRootCount: version - 1,
         newMerkleRoot: computeFlatKCRootV10(quads, []),
         newByteSize: wire(quads).length,
@@ -1025,6 +1240,127 @@ describe('core VM-promotion guarantees', () => {
       expect(vm.values).not.toContain('"first"');
     });
 
+    it.each([['a publish', 1], ['an update', 2]] as const)('signs %s for a sub-graph, unless its name is another context graph here', async (_label, version) => {
+      const internals = await boot({ sharedMemoryTtlMs: 60_000 });
+      await internals.ensureStorageAckLedgerReady();
+      const handler = realHandler(internals);
+      const child = `${NAMESPACE}/drafts`;
+      agent!.setContextGraphSubscription(child, { subscribed: true, synced: true, metaSynced: true });
+
+      const refused = await ack(handler, 'text', version, 'drafts');
+      expect(refused).toMatchObject({
+        declineCode: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED,
+        declineMessage: expect.stringContaining('bound to another context graph on this core'),
+      });
+      expect(await internals.store.listGraphsByPrefix!(contextGraphDataGraphUri(child))).toEqual([]);
+
+      expect(isStorageACKDecline(await ack(handler, 'text', version, 'notes'))).toBe(false);
+      expect((await internals.store.listGraphsByPrefix!(`${contextGraphDataGraphUri(NAMESPACE)}/notes`)).length).toBeGreaterThan(0);
+    });
+
+    it('signs for a graph inside the id of another one, unless its name is or may be a sub-graph there', async () => {
+      const internals = await boot();
+      const node = agent!;
+      const outer = 'gate-outer';
+      const ask = (id: string, contextGraphId: string) => internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: id, operation: 'publish' });
+      internals.chain.getContextGraphNameHash = async (id) => nameHash({ 60: outer, 70: `${outer}/late`, 71: `${outer}/used`, 72: `${outer}/late` }[Number(id)] ?? 'gate-early/inner');
+      node.setContextGraphSubscription(outer, { subscribed: true, synced: true, metaSynced: true, onChainId: '60' });
+      // Registered after the outer graph, whose records are not here: asked again later, nothing kept.
+      await expect(ask(`${outer}/late`, '70')).resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
+      expect(node.getSubscribedContextGraphs().get(`${outer}/late`)?.coreHosted).not.toBe(true);
+      const uri = contextGraphDataGraphUri(outer);
+      await internals.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"registered"', graph: `${uri}/_meta` }]);
+      await node.createSubGraph(outer, 'used');
+      await expect(ask(`${outer}/used`, '71')).resolves.toMatchObject({
+        ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED, message: expect.stringContaining('bound to another context graph on this core'),
+      });
+      await expect(ask(`${outer}/late`, '70')).resolves.toEqual({ ok: true });
+      // The outer graph is not registered: the registration of the inner one decides at once.
+      node.setContextGraphSubscription('gate-early', { subscribed: true, synced: false });
+      await expect(ask('gate-early/inner', '73')).resolves.toEqual({ ok: true });
+    });
+
+    it('signs for a graph inside the id of another one without its records when that one is private to others', async () => {
+      const internals = await boot();
+      const names: Record<string, string> = {
+        60: 'gate-private', 61: 'gate-public', 62: 'gate-unread', 70: 'gate-private/reports', 71: 'gate-public/reports', 72: 'gate-unread/reports', 90: 'gate-plain',
+      };
+      internals.chain.getContextGraphNameHash = async (id) => nameHash(names[id.toString()]);
+      let answers = false;
+      // One wallet owns them all: a registration can be handed on, so that decides nothing.
+      const authorities = vi.fn(async (id: bigint) => {
+        if (id === 62n && !answers) throw new Error('no answer');
+        return { owner: '0xowner', active: true, accessPolicy: id === 61n ? 0 : 1, participantAgents: [] };
+      });
+      (internals.chain as unknown as { getContextGraphLiveAuthority: unknown }).getContextGraphLiveAuthority = authorities;
+      for (const outer of ['60', '61', '62']) agent!.setContextGraphSubscription(names[outer], { subscribed: true, synced: false, onChainId: outer });
+      const ask = (contextGraphId: string) =>
+        internals.ensureStorageAckVmPromotion({ contextGraphId, swmGraphId: names[contextGraphId], operation: 'publish' });
+      const reads = (id: bigint) => authorities.mock.calls.filter(([asked]) => asked === id).length;
+      const later = { ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE };
+
+      await expect(ask('90')).resolves.toEqual({ ok: true });
+      expect(authorities).not.toHaveBeenCalled();
+      await expect(ask('70')).resolves.toEqual({ ok: true });
+      for (const answer of await Promise.all([ask('71'), ask('71')])) expect(answer).toMatchObject(later);
+      await expect(ask('71')).resolves.toMatchObject(later);
+      expect([reads(60n), reads(61n)]).toEqual([1, 1]);
+      // Without an answer it stays open, and the chain is asked again after a pause.
+      for (let i = 0; i < 2; i += 1) await expect(ask('72')).resolves.toMatchObject(later);
+      expect(reads(62n)).toBe(1);
+      answers = true;
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
+      await expect(ask('72')).resolves.toEqual({ ok: true });
+      clock.mockRestore();
+    });
+
+    it.each([
+      ['the outer one first', ['gate-org', 'gate-org/data']], ['the inner one first', ['gate-org/data', 'gate-org']],
+    ])('signs for the sub-graph of a registered graph when an id of that name is only announced, with %s', async (_label, order) => {
+      const internals = await boot();
+      agent!.gossip = {
+        subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
+      } as unknown as DKGAgent['gossip'];
+      internals.chain.getContextGraphNameHash = async () => nameHash('gate-org');
+      const settle = () => new Promise<void>((resolve) => { setTimeout(resolve, 50); });
+      for (const id of order) {
+        agent!.recordDiscoveredContextGraph(id, { name: id });
+        await settle();
+        const uri = contextGraphDataGraphUri(id);
+        await internals.store.insert([{ subject: uri, predicate: DKG_ONTOLOGY.DKG_REGISTRATION_STATUS, object: '"unregistered"', graph: `${uri}/_meta` }]);
+      }
+      expect(agent!.getSubscribedContextGraphs().get('gate-org/data')?.subscribed).toBe(true);
+      agent!.recordDiscoveredContextGraph('gate-org', { name: 'gate-org', onChainId: '60' });
+      for (const subGraphName of ['data', 'other']) {
+        await expect(internals.ensureStorageAckVmPromotion({
+          contextGraphId: '60', swmGraphId: 'gate-org', operation: 'publish', subGraphName,
+        } as never), subGraphName).resolves.toEqual({ ok: true });
+      }
+    });
+
+    it('signs for an id that is only a wallet address, and for its sub-graphs only when it is known to be that wallet\'s', async () => {
+      const internals = await boot();
+      agent!.gossip = {
+        subscribe: vi.fn(), unsubscribe: vi.fn(), onMessage: vi.fn(), offMessage: vi.fn(), publish: vi.fn(async () => undefined),
+      } as unknown as DKGAgent['gossip'];
+      const [handed, followed] = ['a1', 'a2'].map((end) => `0x${'0'.repeat(38)}${end}`);
+      const names: Record<string, string> = { 80: handed, 81: followed, 82: `${handed}/reports` };
+      internals.chain.getContextGraphNameHash = async (id) => nameHash(names[id.toString()]);
+      // Registered by somebody else and handed to the wallet: the owner says nothing here.
+      (internals.chain as unknown as { getContextGraphLiveAuthority: unknown }).getContextGraphLiveAuthority =
+        async () => ({ owner: handed, active: true, accessPolicy: 0, participantAgents: [] });
+      const ask = (contextGraphId: string, subGraphName?: string) => internals.ensureStorageAckVmPromotion(
+        { contextGraphId, swmGraphId: names[contextGraphId], operation: 'publish', ...(subGraphName ? { subGraphName } : {}) } as never);
+      const refused = { ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED };
+      for (const id of ['80', '81']) await expect(ask(id), id).resolves.toEqual({ ok: true });
+      await expect(ask('80', 'reports')).resolves.toMatchObject(refused);
+      await expect(ask('81', 'notes')).resolves.toMatchObject(refused);
+      agent!.subscribeToContextGraph(followed);
+      await expect(ask('81', 'notes')).resolves.toEqual({ ok: true });
+      // The wallet's own graph of that name is signed for.
+      await expect(ask('82')).resolves.toEqual({ ok: true });
+    });
+
     it('reads the latest root and its publisher together for a per-asset promotion', async () => {
       // Views issued in one turn share one batched request, so the pair costs one.
       const internals = await boot();
@@ -1054,6 +1390,27 @@ describe('core VM-promotion guarantees', () => {
 
       expect(asked.slice(0, 3)).toEqual(['root', 'publisher', 'root answered']);
       expect((await vmState(internals.store)).values).toEqual(['"first"']);
+    });
+
+    it('tells the reconcile how far a per-asset promotion has seen the chain, or nothing when it cannot', async () => {
+      const internals = await boot();
+      landOnChain(internals, 'first', 1);
+      const reconcile = vi.fn(async (_input: Record<string, unknown>) => 'no-swm');
+      Object.assign(internals, { getOrCreateFinalizationHandler: () => ({ handleChainReconciledKC: reconcile }) });
+      const promote = () => internals.reconcileStorageAckCopy({ namespace: NAMESPACE, kaUal: ual(N) }, TARGET);
+
+      await promote();
+      expect(reconcile.mock.calls[0]![0]).not.toHaveProperty('minFinalizedBlock');
+
+      // A head without a confirmation depth does not tell which block is final.
+      Object.assign(internals.chain, { getBlockNumber: async () => 77 });
+      await promote();
+      expect(reconcile.mock.calls[1]![0]).toMatchObject({ versionBlock: 77 });
+      expect(reconcile.mock.calls[1]![0]).not.toHaveProperty('minFinalizedBlock');
+
+      Object.assign(internals.chain, { getFinalityConfirmations: () => 3 });
+      await promote();
+      expect(reconcile.mock.calls[2]![0]).toMatchObject({ versionBlock: 77, minFinalizedBlock: 75 });
     });
 
     it('releases an update copy the chain moved past, and then accepts the next update', async () => {
@@ -1694,7 +2051,7 @@ describe('core VM-promotion guarantees', () => {
         .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED });
       await expect(internals.ensureStorageAckVmPromotion({ contextGraphId: 'not-a-graph', operation: 'publish' }))
         .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_DISABLED });
-      internals.recordCoreHostedPublicCg =async () => { throw new Error('store down'); };
+      internals.recordResolvedCoreHosting = async () => { throw new Error('store down'); };
       await expect(internals.ensureStorageAckVmPromotion({ contextGraphId: '42', swmGraphId: 'public-cg', operation: 'publish' }))
         .resolves.toMatchObject({ ok: false, code: STORAGE_ACK_DECLINE_CODES.CORE_VM_PROMOTION_UNAVAILABLE });
     });

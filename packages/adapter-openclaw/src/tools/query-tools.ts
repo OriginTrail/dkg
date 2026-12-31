@@ -36,6 +36,9 @@ export function buildQueryTools(ctx: DkgToolHost): OpenClawTool[] {
               'did:dkg:context-graph:<id> URI. Optional when `view` is omitted (unscoped cross-graph query); required ' +
               'when `view` is set (view-based routing always targets a single CG).',
           },
+          sub_graph_name: { type: 'string', description: 'Optional exact subgraph scope within this context graph, including view queries.' },
+          assertion_name: { type: 'string', description: 'Exact assertion name; requires working-memory view.' },
+          verified_graph: { type: 'string', description: 'Exact graph selector for verifiable-memory view.' },
           view: {
             type: 'string',
             description:

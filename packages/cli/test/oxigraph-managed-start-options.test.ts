@@ -14,6 +14,7 @@
  * calls out to, so the options object handed to the supervisor can be asserted
  * directly.
  */
+import { createTripleStore, readGraphLayerOf } from '@origintrail-official/dkg-storage';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const { startOxigraphServer, resolveOxigraphBinary } = vi.hoisted(() => ({
@@ -93,6 +94,20 @@ describe('startManagedOxigraph launch-option forwarding', () => {
       '[oxigraph] WAL maintenance reopen is on: the store is reopened once 2.00 GiB of write-ahead log '
       + 'is retained (store.options.walRestartThresholdBytes)',
     ]);
+  });
+
+  it('tells the store that every update an earlier process sent has ended, so a read-graph build can go on', async () => {
+    const result = await startManagedOxigraph({
+      config: { store: { backend: MANAGED_OXIGRAPH_BACKEND } },
+      dataDir: '/data',
+      platform: 'linux',
+    });
+    const store = await createTripleStore(result!.storeConfig);
+    try {
+      expect(readGraphLayerOf(store)?.adapterCapabilities?.settlesEarlierProcessUpdates).toBe(true);
+    } finally {
+      await store.close();
+    }
   });
 
   it('leaves the WAL maintenance reopen off, without a word, when nothing is configured', async () => {

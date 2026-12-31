@@ -1,8 +1,10 @@
+import { missingRecipient } from './_helpers/missing-share-recipient.js';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { join } from 'node:path';
 import {
   openSmokeEnvironment,
-  runCli,
+  runCli as runPackagedCli,
+  runCliInProcess as runCli,
   testInvocation,
   type SmokeCall,
   type SmokeEnvironment,
@@ -25,6 +27,22 @@ describe.sequential('knowledge-asset CLI smoke', () => {
 
   afterAll(async () => {
     await smoke?.close();
+  });
+
+  it('registers the Knowledge Asset lifecycle commands in the packaged CLI', async () => {
+    calls = [];
+    const answer = await runPackagedCli(['ka', 'history', 'paper', '-c', 'research', '--json'], testInvocation(dkgHome, smokeApiPort));
+    expect(JSON.parse(answer.stdout)).toMatchObject({ name: 'paper', state: 'swm-shared' });
+    expect(calls).toContainEqual({ method: 'GET', url: '/api/knowledge-assets/paper?contextGraphId=research' });
+  });
+
+  it('prints the recipient and recovery instructions once on synchronous share failure', async () => {
+    calls = [];
+    const result = await runCli(['ka', 'share', 'paper', '-c', 'missing-recipient'], testInvocation(dkgHome, smokeApiPort))
+      .catch((failure: { code: number; stderr: string }) => failure);
+    expect(result).toMatchObject({ code: 1 });
+    expect(result.stderr.trim()).toBe(missingRecipient);
+    expect(calls.some(c => c.method === 'POST' && c.url === '/api/knowledge-assets/paper/swm/share')).toBe(true);
   });
 
   it('creates, writes, finalizes, shares, and publishes through lifecycle-native KA commands', async () => {

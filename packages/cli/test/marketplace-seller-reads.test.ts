@@ -111,8 +111,12 @@ describe('what selling needs', () => {
     expect(answer.body).toMatchObject({
       role: 'core', selling: false, services: 1, shardingTable: true, proved: true, stakingUrl: null,
       graph: { id: 'network-marketplace', admitted: false },
-      operational: { wallets: [{ address: SIGNER.address, ethEther: '100.0' }] },
+      operational: { wallets: [{ address: null, ethEther: '100.0' }] },
+      addressesRedacted: true,
     });
+    const forOperator = await api('GET', '/api/marketplace/seller/readiness');
+    expect(forOperator.body.operational.wallets).toMatchObject([{ address: SIGNER.address, ethEther: '100.0' }]);
+    expect(forOperator.body).not.toHaveProperty('addressesRedacted');
     // A subscription is no admission: the node subscribes to the graphs its config names whatever they admit.
     subscribed.set('network-marketplace', { subscribed: true });
     admission = 'denied';
@@ -200,6 +204,18 @@ describe("the seller's services and landing", () => {
     });
     parts = { marketplaceSeller: seller, marketplace: buyer, marketplaceGateway: gateway };
     expect((await api('GET', '/api/marketplace/seller/offerings')).body.services[0].others).toEqual([]);
+  });
+
+  it('shows seller activity only to the node admin and only while selling runs', async () => {
+    const path = '/api/marketplace/seller/activity';
+    expect(await api('GET', path, agentToken)).toMatchObject({ status: 403, body: { code: 'NodeAdminRequired' } });
+    expect(await api('GET', path)).toMatchObject({ status: 503, body: { code: 'MarketplaceOff' } });
+    parts = { marketplaceSeller: await startedSeller() };
+    const { epoch } = await chain!.getEpochTimes();
+    expect(await api('GET', path)).toEqual({ status: 200, body: { epoch, pruned: false, calls: [] } });
+    expect(await api('GET', `${path}?epoch=${epoch + 1}`)).toEqual({
+      status: 200, body: { epoch: epoch + 1, pruned: false, calls: [] },
+    });
   });
 
   it("show landing to the node admin alone, with the chain's explorer", async () => {

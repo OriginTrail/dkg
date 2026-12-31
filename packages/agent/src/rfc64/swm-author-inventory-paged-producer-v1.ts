@@ -56,6 +56,9 @@ export async function removePagedSwmAuthorInventoryV1(
   input: RemoveRfc64SwmAuthorInventoryInputV1,
 ): Promise<PagedSwmInventoryRemovalResultV1> {
   const prepared = prepareSwmInventoryRemovalInputV1(input);
+  if (prepared.moreRows.length > 0) {
+    throw new Rfc64SwmAuthorInventoryProducerErrorV1('swm-inventory-producer-input', 'a paged inventory removes one row at a time');
+  }
   const { status, attempts, headObjectDigest } = await mutatePaged(paged, prepared,
     { kind: 'remove', expectedRow: prepared.expectedRow }, 'removal');
   // A removal plans only 'applied' or 'absent'.

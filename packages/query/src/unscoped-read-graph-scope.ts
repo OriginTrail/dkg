@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { READ_GRAPH_SEGMENT } from '@origintrail-official/dkg-core';
+import { READ_GRAPH_SEGMENT, UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE } from '@origintrail-official/dkg-core';
 import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { hasDefaultGraphRead } from './sparql-default-graph-pattern.js';
@@ -14,7 +14,7 @@ const QUERY_HINT_NAMESPACE = 'http://www.bigdata.com/queryHints#';
 const BUILT_IN_QUERY_HINT_PREFIX = 'hint';
 const LOCAL_NAME_ESCAPE = /\\([_~.\-!$&'()*+,;=/?#@%])/g;
 
-export const UNSCOPED_READ_GRAPH_QUERY_CODE = 'UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH';
+export const UNSCOPED_READ_GRAPH_QUERY_CODE = UNSCOPED_QUERY_NEEDS_CONTEXT_GRAPH_CODE;
 
 /** An unscoped query that this store cannot answer while it may hold read-graph partitions. */
 export class UnscopedReadGraphQueryError extends ScopedQueryViolationError {

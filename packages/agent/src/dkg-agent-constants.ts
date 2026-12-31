@@ -216,7 +216,7 @@ export const SYNC_STALENESS_THRESHOLD_MS = 10 * 60_000;
  * well: `queueSyncFromPeerOnConnect` skips a peer in backoff, as it skips
  * one synced within `SYNC_STALENESS_THRESHOLD_MS` and one queued within
  * `CATCHUP_ON_CONNECT_COOLDOWN_MS`; only an accepted authority change
- * (`authorityScopeChanged`) passes the backoff. Shared memory such a peer
+ * (`authorityCatchup`) passes the backoff. Shared memory such a peer
  * holds is pulled by the change notice and the safety-net pull instead.
  */
 export const SYNC_BACKOFF_BASE_MS = 5 * 60_000;

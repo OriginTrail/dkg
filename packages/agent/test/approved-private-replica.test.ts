@@ -47,10 +47,15 @@ import { TEST_SNAPSHOT_CONFIG } from '../../../scripts/testing/snapshot-storage.
 import { retainedAuthorityReaderFixture } from '../../chain/test/helpers/retained-authority-reader.js';
 import { RpcEndpointsExhaustedError } from '@origintrail-official/dkg-chain';
 import { isApprovedPrivateReplicaDelegationActive } from '../src/approved-private-replica.js';
+import { RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1 } from '../src/private-roster-version.js';
 import { localGossipSigner } from '../src/external-author-signing.js';
 import { resolveRfc64WalletNamespaceOwnerV1 } from '../src/rfc64/unregistered-authority-seed-store-v1.js';
+import { createSwmRecoveryMutationRuntimeV1 } from '../src/sync/requester/swm-recovery-apply.js';
+import { SwmTargetExecutorV1 } from '../src/sync/requester/swm-target-executor.js';
+import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
 import { createRfc64RolloutAgentHarness, RFC64_ROLLOUT_DEPLOYMENT } from './_helpers/rfc64-rollout-agent-harness.js';
 import { readinessApplied, readinessHead, readinessTarget } from './_helpers/private-catalog-readiness-fixture.js';
+import { swmFixtures } from './swm-descriptor-fixtures.js';
 import type { Rfc64PublicCatalogServiceOptionsV1 } from '../src/rfc64/public-catalog-service-v1.js';
 import type { Rfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 
@@ -787,10 +792,12 @@ describe('approved private bare-name replica authorization', () => {
       Reflect.get(curator, 'messenger'),
       'sendReliable',
     );
-    const decryptWorkspacePayloadWithSenderKey = vi.spyOn(
-      member,
-      'decryptWorkspacePayloadWithSenderKey',
-    );
+    const decryptedPayloads: Uint8Array[] = [];
+    const receive = member.receiveWorkspacePayloadWithSenderKey.bind(member);
+    const receiveWorkspacePayloadWithSenderKey = vi.spyOn(member, 'receiveWorkspacePayloadWithSenderKey')
+      .mockImplementation((message, graph, ctx, apply) => receive(message, graph, ctx, async plaintext => {
+        decryptedPayloads.push(plaintext); return apply(plaintext);
+      }));
     const secret = 'legacy adapter private payload';
     const subject = 'urn:test:legacy-private-join';
     const shareOperationId = 'legacy-private-encrypted-swm';
@@ -870,15 +877,13 @@ describe('approved private bare-name replica authorization', () => {
     });
     expect(Buffer.from(envelope.payload).toString('utf8')).not.toContain(secret);
 
-    expect(decryptWorkspacePayloadWithSenderKey).toHaveBeenCalledOnce();
-    const decrypted = await decryptWorkspacePayloadWithSenderKey.mock.results[0]!.value;
-    const request = decodeWorkspacePublishRequest(decrypted);
+    expect(receiveWorkspacePayloadWithSenderKey).toHaveBeenCalledOnce();
+    expect(decryptedPayloads).toHaveLength(1);
+    const request = decodeWorkspacePublishRequest(decryptedPayloads[0]);
     expect(new TextDecoder().decode(request.nquads)).toContain(secret);
     const updateResult = await sendReliable.mock.results[updateCallIndex]!.value;
-    expect(updateResult).toMatchObject({
-      delivered: true,
-      response: new Uint8Array(),
-    });
+    expect(updateResult.delivered).toBe(true);
+    expect(updateResult.response).toEqual(new Uint8Array());
   }, 90_000);
 
   it('admits eu-open-calls after approval without the wallet-namespaced seed path', async () => {
@@ -2113,6 +2118,9 @@ describe('approved private bare-name replica authorization', () => {
     vi.spyOn(service, 'requestCatalogHeadReplay').mockResolvedValue({ heads: [target] });
     vi.spyOn(Reflect.get(receiver, 'node').libp2p, 'getPeers').mockReturnValue([CURATOR_PEER]);
     await receiver.requestRfc64CatalogHeadReplaysFromConnectedPeersV1(CONTEXT_GRAPH_ID);
+    // Accepting the authority started a catalog recovery of its own. It found no
+    // peer and asks again after a delay; that replay must not land inside run().
+    await receiver.whenRfc64CatalogResponsibilitiesIdleV1();
     const commit = vi.fn();
     return { ...f, service, persistence, target, commit,
       run: () => receiver.withVerifiedPrivateCatalogSubscriptionReadinessV1(CONTEXT_GRAPH_ID, commit),
@@ -2700,6 +2708,81 @@ describe('approved private bare-name replica authorization', () => {
   });
 });
 
+describe('a change of the member list on an approved private replica', () => {
+  const ADDED = '0x3333333333333333333333333333333333333333';
+
+  /** A member's node that holds the curator's list at version 1000; the curator's node does not answer. */
+  async function replicaWithList() {
+    const fixture = await approvedBareNameReplicaFixture({ additionalAllowedAgents: [OUTSIDER] });
+    const { receiver, graph, subject, memberAddress } = fixture;
+    const row = (predicate: string, object: string): Quad => ({ graph, subject, predicate, object });
+    const version = (value: number) => row(
+      RFC64_PRIVATE_ROSTER_VERSION_PREDICATE_V1,
+      `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`,
+    );
+    const members = (...added: string[]) => [OWNER, memberAddress, OUTSIDER, ...added]
+      .map((address) => row(D.DKG_ALLOWED_AGENT, JSON.stringify(address)));
+    await receiver.store.insert([version(1000)]);
+    const askCurator = vi.spyOn(receiver, 'refreshMetaFromCurator').mockResolvedValue(false);
+    const page = (quads: Quad[], fromPeerId: string): Promise<void> => (receiver as unknown as {
+      insertSyncedQuadsAndInvalidateListCache(quads: Quad[], options: { fromPeerId: string }): Promise<void>;
+    }).insertSyncedQuadsAndInvalidateListCache(quads, { fromPeerId });
+    const warn = vi.spyOn(Reflect.get(receiver, 'log') as { warn(ctx: unknown, message: string): void }, 'warn');
+    // The node looks at a changed list itself, too. When two looks overlap, the earlier one gives nothing: ask again,
+    // unless the node has given up a look of its own.
+    const listInUse = () => vi.waitFor(async () => {
+      const authority = await receiver.reconcileRfc64CatalogAccessAuthorityV1(
+        CONTEXT_GRAPH_ID, undefined, { kind: 'finalized-absence' },
+      );
+      expect(warn.mock.calls.filter(([, message]) => message.includes('was discarded'))).toEqual([]);
+      if (!authority) throw new Error('No list in use yet');
+      return {
+        version: authority.roster?.version,
+        members: authority.roster?.members.map(({ agentAddress }) => agentAddress),
+      };
+    }, { timeout: 10_000 });
+    expect(await listInUse()).toEqual({ version: '1000', members: [OUTSIDER, OWNER, memberAddress].sort() });
+    return { ...fixture, askCurator, listInUse, members, page, row, version };
+  }
+
+  it('keeps the list in use while only another member\'s node reports the change, and then takes the curator\'s', async () => {
+    const { askCurator, listInUse, memberAddress, members, page, version } = await replicaWithList();
+    const changed = [...members(ADDED), version(2000)];
+
+    await page(changed, THIRD_ALLOWED_PEER);
+    expect(await listInUse()).toEqual({ version: '1000', members: [OUTSIDER, OWNER, memberAddress].sort() });
+    expect(askCurator).toHaveBeenCalledWith(CONTEXT_GRAPH_ID);
+
+    await page(changed, CURATOR_PEER);
+    expect(await listInUse()).toEqual({ version: '2000', members: [ADDED, OUTSIDER, OWNER, memberAddress].sort() });
+  });
+
+  it('drops a removed member at once, whichever node reports the removal', async () => {
+    const { listInUse, memberAddress, page, receiver, row, version } = await replicaWithList();
+    const stopReceiving = vi.spyOn(
+      Reflect.get(receiver, 'rfc64PublicCatalogServiceV1') as { deactivateReceiverContextGraph(id: string): void },
+      'deactivateReceiverContextGraph',
+    );
+    const removal = [row(D.DKG_REVOKED_AGENT, JSON.stringify(OUTSIDER)), version(2000)];
+
+    await page(removal, THIRD_ALLOWED_PEER);
+    expect(await listInUse()).toEqual({ version: '1000', members: [OWNER, memberAddress].sort() });
+    // The catalog starts over with the new list, as it does for a new version.
+    expect(stopReceiving).toHaveBeenCalledExactlyOnceWith(CONTEXT_GRAPH_ID);
+
+    await page(removal, CURATOR_PEER);
+    expect(await listInUse()).toEqual({ version: '2000', members: [OWNER, memberAddress].sort() });
+  });
+
+  it('takes the curator\'s list at the version it holds', async () => {
+    const { listInUse, memberAddress, members, page, version } = await replicaWithList();
+
+    await page([...members(ADDED), version(1000)], CURATOR_PEER);
+
+    expect(await listInUse()).toEqual({ version: '1000', members: [ADDED, OUTSIDER, OWNER, memberAddress].sort() });
+  });
+});
+
 describe('approved member read while its own proof is disturbed', () => {
   type Fixture = Awaited<ReturnType<typeof approvedBareNameReplicaFixture>>;
   const PROOF_SOURCE = 'agent.contextGraph.approvedPrivateReplica';
@@ -2743,6 +2826,59 @@ describe('approved member read while its own proof is disturbed', () => {
   const furtherRuns = (fixture: Fixture) => {
     const info = vi.spyOn(Reflect.get(fixture.receiver, 'log') as { info(ctx: unknown, message: string): void }, 'info');
     return () => info.mock.calls.map(([, message]) => message).filter((message) => message.includes('runs again'));
+  };
+  /**
+   * Shared-memory recovery of the graph from its curator, over the receiver's own store. The
+   * curator serves one share that the store already holds, so each round replaces the held copy
+   * with an equivalent one, as a member's recovery does while it catches up after joining.
+   */
+  const heldShareRecovery = async (fixture: Fixture) => {
+    const fx = swmFixtures(CONTEXT_GRAPH_ID);
+    const share = fx.share({ version: 1, operationId: 'held-share', marker: 'held', ual: `did:dkg:hardhat:31337/${OWNER}/1` });
+    const publishedAt = 'http://dkg.io/ontology/publishedAt';
+    const meta = [
+      ...share.meta.filter((quad) => !(quad.subject === share.operationSubject && quad.predicate === publishedAt)),
+      { subject: share.operationSubject, predicate: publishedAt, graph: fx.metaGraph,
+        object: '"2026-12-11T12:40:28.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>' },
+    ];
+    const store = fixture.receiver.store;
+    await store.insert([...share.payload.map((quad) => ({ ...quad, graph: share.assertionGraph })), ...meta]);
+    const publicSnapshotStore = new MemoryWorkspaceSnapshotStore();
+    await publicSnapshotStore.putSnapshot({ digest: share.digest, quads: share.payload });
+    const executor = new SwmTargetExecutorV1({
+      store,
+      writeLocks: new Map(),
+      listSubGraphs: async () => [],
+      createContextGraphSyncDeadline: () => Number.MAX_SAFE_INTEGER,
+      fetchSyncPages: async (_ctx, _peer, _contextGraphId, _includeSharedMemory, phase) => {
+        const quads = phase === 'meta' ? meta.map((quad) => ({ ...quad })) : [];
+        return { quads, bytesReceived: 0, timedOut: false, resumedFromOffset: 0, nextOffset: quads.length,
+          checkpointKey: `served:${phase}`, completed: true };
+      },
+      processSharedMemoryBatch: async (dataQuads, metaQuads) => ({
+        verifiedData: dataQuads, verifiedMeta: metaQuads, totalFetchedDataQuads: dataQuads.length,
+        totalFetchedMetaQuads: metaQuads.length, droppedDataTriples: 0, emptyResponses: 0, entityCreators: [],
+      }),
+      publicSnapshotStore,
+      recordDrops: () => undefined,
+      invalidateListContextGraphsCache: () => undefined,
+      recoveryMutation: createSwmRecoveryMutationRuntimeV1({
+        store, recordDrops: () => undefined, invalidateListContextGraphsCache: () => undefined,
+      }),
+      setCheckpoint: () => undefined,
+      deleteCheckpoint: () => undefined,
+      deletePublicCheckpoint: () => undefined,
+      ensureOwnedMap: () => new Map(),
+      retireFinalizedSwmTwin: async () => undefined,
+      logInfo: () => undefined,
+      logWarn: () => undefined,
+      logDebug: () => undefined,
+    });
+    return () => executor.recoverPrivateTarget({
+      remotePeerId: CURATOR_PEER,
+      contextGraphId: CONTEXT_GRAPH_ID,
+      recoveryGuard: { signal: new AbortController().signal, assertCurrent: () => undefined },
+    });
   };
 
   it('answers the member when an unrelated write to the graph metadata lands while the proof reads', async () => {
@@ -2828,6 +2964,50 @@ describe('approved member read while its own proof is disturbed', () => {
       dependency: 'chain',
       detailCode: 'replica-metadata-moved',
     });
+  });
+
+  it('answers the member while shared-memory recovery replaces the held copy under every run', async () => {
+    const fixture = await approvedBareNameReplicaFixture();
+    const recover = await heldShareRecovery(fixture);
+    const logged = furtherRuns(fixture);
+    const rounds: unknown[] = [];
+    // A recovery round lands while each run of the proof reads.
+    const runs = onProofQuery(fixture, { after: async () => { rounds.push(await recover()); } });
+
+    await expect(memberRead(fixture)).resolves.toMatchObject(ALLOWED);
+    expect(runs.count).toBe(1);
+    expect(logged()).toEqual([]);
+    // The round found the copy held and still replaced its operation metadata.
+    expect(rounds).toMatchObject([{ completed: true, alreadyHeldGraphs: 1, replacedGraphs: 1 }]);
+  });
+
+  it.each([
+    {
+      write: 'a membership row of the graph',
+      disturb: (fixture: Fixture, run: number) => fixture.receiver.store.insert([{
+        graph: fixture.graph,
+        subject: fixture.subject,
+        predicate: D.DKG_ALLOWED_AGENT,
+        object: JSON.stringify(`0x${String(run).repeat(40)}`),
+      }]),
+    },
+    {
+      write: 'an update that may change anything',
+      disturb: (fixture: Fixture, run: number) => fixture.receiver.store.update!(
+        `INSERT DATA { GRAPH <urn:test:unrelated> { <urn:test:row-${run}> <urn:test:state> "written" } }`,
+        { writtenGraphs: ['urn:test:unrelated'] },
+      ),
+    },
+  ])('keeps the refusal when $write lands under every permitted run', async ({ disturb }) => {
+    const fixture = await approvedBareNameReplicaFixture();
+    const runs = onProofQuery(fixture, { after: (run) => disturb(fixture, run) });
+
+    await expect(memberRead(fixture)).resolves.toMatchObject({
+      ...REFUSED,
+      dependency: 'chain',
+      detailCode: 'replica-metadata-moved',
+    });
+    expect(runs.count).toBe(3);
   });
 
   it.each([

@@ -70,7 +70,7 @@ test.describe('Dashboard (rc.12)', () => {
     expect(stat?.value.trim()).toBe(String(rowCount));
   });
 
-  test('CG rows list the seeded graphs, each with an entities·triples size and a role', async ({ dashboard }) => {
+  test('CG rows list the seeded graphs, each with an entities-and-triples size and a role', async ({ dashboard }) => {
     await dashboard.waitForCgRowsLoaded();
     const names = await dashboard.getCgNames();
     expect(names).toContain(PRIMARY_CG);
@@ -79,9 +79,9 @@ test.describe('Dashboard (rc.12)', () => {
     for (let i = 0; i < count; i++) {
       const row = dashboard.cgRows.nth(i);
       const text = (await row.textContent())?.replace(/\s+/g, ' ') ?? '';
-      expect(text, `row ${i} should show an entities·triples size`).toMatch(/\d+ entities · \d+ triples/);
+      expect(text, `row ${i} should show an entities-and-triples size`).toMatch(/\d+ entities, \d+ triples/);
       // Each row carries a role badge — Curator (this node created it) or Joined
-      // (member), in sentence case (DESIGN.md · Type). Which one depends on
+      // (member), in sentence case (DESIGN.md, Type). Which one depends on
       // identity resolution, so assert the badge exists and reads one of the two.
       const badge = (await row.locator('.v10-cg-role .v10-cg-badge, .v10-cg-badge').first().textContent())?.trim();
       expect(badge, `row ${i} should show a role badge`).toMatch(/^(Curator|Joined)$/);

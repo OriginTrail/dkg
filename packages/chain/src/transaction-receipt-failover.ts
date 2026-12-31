@@ -7,7 +7,8 @@ import {
   RPC_RECEIPT_POLL_INTERVAL_MS,
   resolveReceiptTimeoutMs,
 } from './evm-adapter-constants.js';
-import { RpcFailoverClient, type RpcEndpoint } from './rpc-failover-client.js';
+import { RpcFailoverClient } from './rpc-failover-client.js';
+import { ValidatedRpcEndpoint } from './validated-rpc-endpoint.js';
 import { waitForReceiptWithDeadline } from './receipt-wait.js';
 
 export interface TransactionReceiptWaitOptions {
@@ -35,12 +36,12 @@ export async function waitForTransactionReceiptWithFailover(
 ): Promise<TransactionReceipt> {
   const receiptTimeoutMs = resolveReceiptTimeoutMs(options.receiptTimeoutMs);
   const logLabel = options.logLabel ?? 'direct transaction';
-  const rpcEndpoints: RpcEndpoint[] = endpoints.map((endpoint, index) => ({
-    provider: endpoint.provider,
+  const rpcEndpoints = endpoints.map((endpoint, index) => new ValidatedRpcEndpoint(
+    endpoint.provider,
     // URL is telemetry/stickiness metadata only. Keep URL-less endpoints in the
     // pass with a non-secret stable label rather than filtering them out.
-    rpcUrl: endpoint.rpcUrl ?? `dkg-direct-rpc://endpoint-${index + 1}`,
-  }));
+    endpoint.rpcUrl ?? `dkg-direct-rpc://endpoint-${index + 1}`,
+  ));
   const receiptTransport = new RpcFailoverClient(
     () => rpcEndpoints,
     () => 'direct',

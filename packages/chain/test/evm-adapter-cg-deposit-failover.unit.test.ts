@@ -40,7 +40,7 @@ function recorder<A extends unknown[], R>(impl: (...args: A) => R) {
 }
 
 const tooLowAllowanceRevert = () =>
-  new Error('execution reverted: TooLowAllowance(0xTRAC, 0, 1)');
+  Object.assign(new Error('execution reverted: TooLowAllowance(0xTRAC, 0, 1)'), { code: 'CALL_EXCEPTION' });
 const retryable429 = () => { const e = new Error('429 too many requests'); (e as any).status = 429; return e; };
 
 describe('createOnChainContextGraph — TooLowAllowance recovery uses the failover deposit read (#1340)', () => {
@@ -61,7 +61,6 @@ describe('createOnChainContextGraph — TooLowAllowance recovery uses the failov
     a.initialized = true;
     a.init = async () => { a.initialized = true; };
     // Isolate the failover read from the chainId preflight (not under test).
-    a.ensureConfiguredStaticChainIdValidated = async () => {};
 
     const p0 = {}; const p1 = {};
     a.providers = [p0, p1]; // two endpoints so readContract can fail over

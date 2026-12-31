@@ -35,8 +35,22 @@ export interface DurableHoldingsOptions {
   readonly ownerFetchesMissingAssets?: boolean;
   /** A prior round committed this recovery owner to fetching full DATA rounds. */
   readonly skipHoldingsPreflight?: boolean;
-
+  /** Assets the last check of this recovery left unread. A further check is worth a round only while there are fewer. */
+  readonly uncheckedBefore?: number;
+  /**
+   * The generation a full download just found to be stored already, while the owner
+   * waits before the next one: a check that ends undecided leaves the graph as it is.
+   */
+  readonly confirmedByDownload?: string;
+  /** Someone waits for the end of this recovery: a brief check, and a full download when it does not end. */
+  readonly callerWaits?: boolean;
 }
+
+/**
+ * How a recovery goes on after a full DATA round: with full rounds, by checking its
+ * holdings again, or with full rounds that a check without a result made necessary.
+ */
+export type FullRoundContinuation = 'full-graph' | 'reconsider-holdings' | 'holdings-undecided';
 
 export type DurableDataStrategy<HeldEvidence = unknown, FullEvidence = unknown> =
   | ({ readonly kind: 'held'; readonly assets: number } & HeldEvidence)
@@ -45,6 +59,8 @@ export type DurableDataStrategy<HeldEvidence = unknown, FullEvidence = unknown> 
       readonly held: number;
       readonly batches: readonly (readonly MissingDurableAsset[])[];
       readonly rows: number;
+      /** Assets the check did not get to. Without batches, the owner checks on, or waits when it made no headway. */
+      readonly unchecked?: { readonly assets: number; readonly wait: boolean };
     } & HeldEvidence)
   | ({ readonly kind: 'full'; readonly held: number } & FullEvidence);
 
@@ -53,7 +69,13 @@ export class HeldGenerationNotCurrentError extends Error {
   readonly code = 'SYNC_HELD_GENERATION_NOT_CURRENT';
 }
 
-/** Held assets checked against the chain at once; the first mismatch stops the rest. */
+/**
+ * Held assets checked against the chain at once; the first mismatch stops the rest.
+ * Where the chain package can group their views (three for each asset at most),
+ * they leave in one request. Where it cannot, without Multicall3 or after a
+ * failed request, each view is a request of its own in the budget a publish uses
+ * too, so this stays at the number that was safe without grouping.
+ */
 const HELD_CHAIN_CHECK_CONCURRENCY = 8;
 
 /**
@@ -152,17 +174,23 @@ function bindHeldAssetsConfirmer(input: HeldAssetsConfirmationInput, confirmed: 
  * authenticate every held asset again, so exact requests are used while they
  * number fewer than those rounds plus the held assets. Otherwise, as for a
  * first recovery, full-graph rounds.
+ *
+ * Assets the check did not get to (`unchecked`) are not missing: they are not
+ * fetched, and they count as held where the two ways are compared.
  */
 export function planDurableDataFromHoldings(
   manifest: GraphScopedDurableManifestPlan,
   held: HeldAssetMembership,
   ownerFetchesMissingAssets: boolean,
   budget: DurableDataRoundBudget = DEFAULT_DURABLE_DATA_ROUND_BUDGET,
+  unchecked?: ReadonlySet<string>,
 ): DurableDataStrategy {
-  const missing = manifest.descriptors.filter((descriptor) => !held.has(descriptor.ual));
-  if (missing.length === 0) return { kind: 'held', assets: manifest.descriptors.length };
+  const missing = manifest.descriptors.filter((descriptor) => !held.has(descriptor.ual) && !unchecked?.has(descriptor.ual));
+  const elsewhere = held.elsewhere ?? 0;
+  if (missing.length === 0) return { kind: 'held', assets: manifest.descriptors.length - elsewhere };
+  // Full rounds would download every one of these again, also what another context graph syncs.
   const heldAssets = manifest.descriptors.length - missing.length;
-  if (!ownerFetchesMissingAssets || heldAssets === 0) return { kind: 'full', held: heldAssets };
+  if (!ownerFetchesMissingAssets || heldAssets === 0) return { kind: 'full', held: heldAssets - elsewhere };
 
   const batches: MissingDurableAsset[][] = [];
   let batchRows = 0;
@@ -182,12 +210,13 @@ export function planDurableDataFromHoldings(
     }
   }
   const fullGraphRounds = Math.max(1, Math.ceil(manifest.manifestRowCount / budget.softRows));
-  if (batches.length >= fullGraphRounds + heldAssets) return { kind: 'full', held: heldAssets };
+  if (batches.length >= fullGraphRounds + heldAssets) return { kind: 'full', held: heldAssets - elsewhere };
   return {
     kind: 'fetch-missing',
-    held: heldAssets,
+    held: heldAssets - elsewhere,
     batches,
     rows: missing.reduce((rows, descriptor) => rows + descriptor.publicTripleCount, 0),
+    ...(unchecked?.size ? { unchecked: { assets: unchecked.size, wait: false } } : {}),
   };
 }
 
@@ -200,6 +229,8 @@ export function settleHeldDurableData(input: {
   readonly remotePeerId: string;
   readonly contextGraphId: string;
   readonly manifest: GraphScopedDurableManifestPlan;
+  /** The manifest's assets that are stored here. */
+  readonly assets?: number;
   readonly accumulator: DurableSyncAccumulator;
   readonly deleteCheckpoint: DurableSyncContext['deleteCheckpoint'];
   readonly setCheckpoint: DurableSyncContext['setCheckpoint'];
@@ -213,8 +244,8 @@ export function settleHeldDurableData(input: {
   recordDurableSyncDiagnostics(input.accumulator, {
     resumedPhases: 1,
     completedPhases: 1,
-    // Readiness evidence for a completion that inserted nothing: every asset is stored and current.
-    verifiedHeldAssets: manifest.descriptors.length,
+    // Readiness evidence for a completion that inserted nothing: these assets are stored and current.
+    verifiedHeldAssets: input.assets ?? manifest.descriptors.length,
   });
 }
 
@@ -224,11 +255,11 @@ export function settleHeldDurableData(input: {
  * which makes the round complete. A fetch-missing round stays incomplete; the
  * owner fetches what it left. Returns the round's log line.
  */
-export function settleDurableDataFromHoldings(input: Parameters<typeof settleHeldDurableData>[0] & {
+export function settleDurableDataFromHoldings(input: Omit<Parameters<typeof settleHeldDurableData>[0], 'assets'> & {
   readonly plan: Exclude<DurableDataStrategy, { kind: 'full' }>;
 }): string {
   const { plan, accumulator } = input;
-  if (plan.kind === 'held') settleHeldDurableData(input);
+  if (plan.kind === 'held') settleHeldDurableData({ ...input, assets: plan.assets });
   markDurableTerminalBoundary(accumulator, plan.kind === 'held');
   return describeDurableHoldingsPlan(input.contextGraphId, input.manifest, plan);
 }
@@ -238,10 +269,15 @@ export function describeDurableHoldingsPlan(
   manifest: GraphScopedDurableManifestPlan,
   plan: Exclude<DurableDataStrategy, { kind: 'full' }>,
 ): string {
+  if (plan.kind === 'fetch-missing' && plan.unchecked && plan.batches.length === 0) {
+    return `Durable data for "${contextGraphId}": no asset known to be missing, ${plan.unchecked.assets} of `
+      + `${manifest.descriptors.length} still to be checked: skipping the DATA phase`;
+  }
   return plan.kind === 'held'
     ? `Durable data for "${contextGraphId}" is already held at this META generation `
       + `(${plan.assets} assets, ${manifest.manifestRowCount} rows): skipping the DATA phase`
-    : `Durable data for "${contextGraphId}": ${plan.held} of ${manifest.descriptors.length} assets already held; `
-      + `leaving ${manifest.descriptors.length - plan.held} asset(s) (${plan.rows} rows) `
+    : `Durable data for "${contextGraphId}": ${plan.held - (plan.unchecked?.assets ?? 0)} of ${manifest.descriptors.length} assets already held`
+      + `${plan.unchecked ? `, ${plan.unchecked.assets} still to be checked` : ''}; `
+      + `leaving ${plan.batches.flat().length} asset(s) (${plan.rows} rows) `
       + `to ${plan.batches.length} exact request(s)`;
 }

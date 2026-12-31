@@ -88,14 +88,18 @@ describe('Program client', () => {
   });
   it('loads source through an agent-signed request and verifies the returned graph scope', async () => {
     const source = 'export function run() { return 42; }';
+    let lists: { requiredTools: unknown[]; permittedPrograms: unknown[] } = { requiredTools: ['urn:tool:read'], permittedPrograms: ['urn:program:2'] };
     const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
       verifyHttp(new URL(String(url)), init!);
       return json({ contextGraphId: program.graphId, programIri: program.programIri, layer: 'wm',
-        source, version: '1', language: 'typescript-v1', authorAgentAddress: wallet.address,
-        requiredTools: [], permittedPrograms: [] });
+        source, version: '1', language: 'typescript-v1', authorAgentAddress: wallet.address, ...lists });
     });
-    expect(await client(fetch).programs.getSource(program)).toMatchObject({ source, sourceHash: sha256(source) });
+    expect(await client(fetch).programs.getSource(program)).toMatchObject({ source, sourceHash: sha256(source), ...lists });
     await expect(client(fetch).programs.getSource({ ...program, graphId: 'other-graph' })).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    for (const bad of [{ requiredTools: [7], permittedPrograms: [] }, { requiredTools: [], permittedPrograms: [null] }]) {
+      lists = bad;
+      await expect(client(fetch).programs.getSource(program)).rejects.toMatchObject({ code: 'INVALID_RESPONSE' });
+    }
   });
   it('snapshots and signs canonical TypeScript inputs with the daemon v4 scope', async () => {
     const inputs = [{ z: 2, a: [1, 'é'] }];
@@ -159,6 +163,30 @@ describe('Program client', () => {
     });
     await expect(client(fetch).programs.approve(approvalInput)).rejects.toMatchObject({ status: 409, code: 'PROGRAM_CONFIGURATION_CONFLICT' });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('signs page filters and follows the returned cursor to distinct terminal results', async () => {
+    const first = { ...entry, binding: {}, bindingDigest: 'a'.repeat(64) };
+    const second = { ...first, operationIri: 'urn:example:second-operation' };
+    let requests = 0;
+    const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
+      const u = new URL(String(url)); verifyHttp(u, init!);
+      expect(u.searchParams.get('contextGraphId')).toBe(operation.graphId);
+      expect(u.searchParams.get('page')).toBe('true');
+      expect(u.searchParams.get('limit')).toBe('50');
+      expect(u.searchParams.get('search')).toBe('urn:example:');
+      expect(u.searchParams.getAll('excludeProgramPrefix')).toEqual(['urn:internal:']);
+      expect(u.searchParams.get('cursor')).toBe(requests++ === 0 ? null : 'next');
+      return json(requests === 1 ? { items: [first], nextCursor: 'next' } : { items: [second], nextCursor: null });
+    });
+    const c = client(fetch);
+    const filters = { graphId: operation.graphId, limit: 50, search: 'urn:example:', excludeProgramPrefixes: ['urn:internal:'] };
+    const page = await c.programs.listApprovalsPage(filters);
+    expect(page.items).toEqual([first]); expect(page.nextCursor).toBe('next');
+    const last = await c.programs.listApprovalsPage({ ...filters, cursor: page.nextCursor! });
+    expect(last.items).toEqual([second]); expect(last.nextCursor).toBeNull();
+    await expect(c.programs.listApprovalsPage({ graphId: operation.graphId, limit: 257 })).rejects.toThrow('Page size');
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 
   it('signs exact encoded GET paths and sends explicit revisions for updates/revocations', async () => {
@@ -323,7 +351,7 @@ describe('Program client', () => {
         if (requests === 1) { req.socket.destroy(); return; }
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify(executions.get(input.invocationId)));
-      } catch (error) { handlerErrors.push(error); res.writeHead(500); res.end(JSON.stringify({ error: String(error) })); }
+      } catch (error) { handlerErrors.push(error); res.writeHead(500); res.end('{"error":"the handler failed"}'); }
     });
     servers.push(server);
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));

@@ -204,6 +204,7 @@ export async function countRootInVmScope(
       !CONTAINS(STR(?g), "/assertion/") &&
       !CONTAINS(STR(?g), "/_working_memory") &&
       !CONTAINS(STR(?g), "/_shared_memory") &&
+      !CONTAINS(STR(?g), "/_verifiable_memory_meta") &&
       !CONTAINS(STR(?g), "/_meta") &&
       !CONTAINS(STR(?g), "/meta")
     )

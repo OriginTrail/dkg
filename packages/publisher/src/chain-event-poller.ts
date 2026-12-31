@@ -1,4 +1,7 @@
-import { prepareCollectionUpdateEvent, type NormalizedCollectionUpdateEvent } from './chain-event-boundary.js';
+import { fullHistoryCursorPolicy, liveTailCursorPolicy } from './chain-event-cursor-policy.js';
+import { STORE_BUSY_SCANS_BEFORE_ERROR } from './chain-event-lane-scan-failures.js';
+import { CollectionUpdateDispatchQueue } from './collection-update-dispatch-queue.js';
+import { prepareCollectionUpdateEvent, type OwnedCollectionUpdatePayload } from './chain-event-boundary.js';
 import {
   withRpcRequestContext,
   type KnowledgeAssetUpdateIdentity,
@@ -42,9 +45,9 @@ export type OnContextGraphCreated = (info: {
 }) => Promise<void>;
 
 /**
- * Callback for KnowledgeAssetUpdated events (spec §5.1). A rejection holds the
- * collectionUpdates lane at the event's page, which is dispatched again after
- * the lane's failure backoff, so the callback must be idempotent.
+ * Callback for KnowledgeAssetUpdated events (spec §5.1), delivered after scans
+ * release their leases. Rejection retains the nudge and its cursor ceiling for
+ * a later retry; callbacks must be idempotent.
  */
 export type OnCollectionUpdated = (info: {
   merkleRoot: Uint8Array;
@@ -162,6 +165,7 @@ export class ChainEventPoller {
   private readonly onKARegisteredToContextGraph?: OnKARegisteredToContextGraph;
   private readonly onKnowledgeAssetCreated?: OnKnowledgeAssetCreated;
   private readonly laneRunner: ChainEventLaneRunner;
+  private readonly collectionUpdateQueue = new CollectionUpdateDispatchQueue();
   private readonly log = new Logger('ChainEventPoller');
   private timer: ReturnType<typeof setInterval> | null = null;
   private running = false;
@@ -182,7 +186,7 @@ export class ChainEventPoller {
   /**
    * Max blocks one lane scans per poll: the page the lane cursor advances by
    * (only once the whole page succeeded) and the live publish lane's seed
-   * window.
+   * window. While a lane is behind, the next poll follows at once.
    *
    * It is NOT the eth_getLogs span. The EVM adapter fits each page to every
    * provider's own span cap (learned once per provider; mainnet.base.org's is
@@ -199,6 +203,9 @@ export class ChainEventPoller {
   constructor(config: ChainEventPollerConfig) {
     this.chain = config.chain;
     this.publishHandler = config.publishHandler;
+    this.publishHandler.bindPendingConfirmationRecovery(
+      this.chain.chainId !== 'none' && typeof this.chain.getBlockNumber === 'function',
+    );
     this.intervalMs = config.intervalMs ?? 12_000;
     this.clock = config.clock ?? (() => Date.now());
     this.onContextGraphCreated = config.onContextGraphCreated;
@@ -224,39 +231,60 @@ export class ChainEventPoller {
       this.pollLifecycle = new AbortController();
     }
     const lifecycle = this.pollLifecycle;
+    this.publishHandler.resumePendingExpiry();
     this.running = true;
 
     const ctx = createOperationContext('system');
 
     // Restore cursor from persistent storage (spec §5.1: scan from last processed block)
-    await this.laneRunner.restoreCurrentlyActive(ctx);
+    try {
+      await this.publishHandler.initializePendingConfirmationRecovery();
+      await this.laneRunner.restoreCurrentlyActive(ctx);
+    } catch (error) {
+      if (this.pollLifecycle === lifecycle) {
+        this.running = false;
+        lifecycle.abort(error);
+        await this.publishHandler.pausePendingExpiry();
+      }
+      throw error;
+    }
     if (!this.running || this.pollLifecycle !== lifecycle) return;
 
     this.log.info(ctx, `Starting chain event poller (interval=${this.intervalMs}ms)`);
 
-    this.timer = setInterval(() => {
-      // Serialize: if the previous poll is still in flight, skip this tick.
-      // Without this guard, overlapping polls would stack up — each tick
-      // would overwrite `inFlightPoll` and orphan the previous one along
-      // with its in-flight `eth_getLogs` HTTP request. On test teardown
-      // (or any RPC connection close) those orphaned sockets surface as
-      // `TCP.onStreamRead ECONNRESET` unhandled rejections — observed as
-      // 40k+ errors per file in `chain-event-poller-extra.test.ts`. The
-      // chain is monotonic and the poll catches up via `MAX_RANGE`, so a
-      // skipped tick is functionally identical to slightly longer cadence.
-      if (this.inFlightPoll) return;
-      this.inFlightPoll = this.poll()
-        .catch((err) => {
-          const pollCtx = createOperationContext('system');
-          this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
-        })
-        .finally(() => { this.inFlightPoll = null; });
-    }, this.intervalMs);
+    this.timer = setInterval(() => { this.runPoll(); }, this.intervalMs);
 
     // Run first poll immediately, and track it so `stop()` can await it.
+    this.runPoll();
+  }
+
+  private runPoll(): void {
+    // Serialize: if the previous poll is still in flight, skip this one.
+    // Without this guard, overlapping polls would stack up — each tick
+    // would overwrite `inFlightPoll` and orphan the previous one along
+    // with its in-flight `eth_getLogs` HTTP request. On test teardown
+    // (or any RPC connection close) those orphaned sockets surface as
+    // `TCP.onStreamRead ECONNRESET` unhandled rejections — observed as
+    // 40k+ errors per file in `chain-event-poller-extra.test.ts`. A
+    // skipped tick is functionally identical to slightly longer cadence.
+    if (this.inFlightPoll) return;
+    const { signal } = this.pollLifecycle;
     this.inFlightPoll = this.poll()
-      .catch(() => {})
-      .finally(() => { this.inFlightPoll = null; });
+      .catch((err) => {
+        if (!signal.aborted) {
+          const pollCtx = createOperationContext('system');
+          this.log.error(pollCtx, `Poll failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        return false;
+      })
+      .then((behind) => {
+        this.inFlightPoll = null;
+        // A lane that is behind the chain gets its next page at once instead of
+        // at the next tick, so a node that was off catches up as fast as its
+        // RPC budget allows. The new turn of the event loop lets the rest of
+        // the node run between two pages.
+        if (behind) setImmediate(() => { if (!signal.aborted) this.runPoll(); });
+      });
   }
 
   /**
@@ -264,13 +292,16 @@ export class ChainEventPoller {
    * kept its cursor and scanned each such range again.
    */
   storeBusyScans(lane: ChainEventPollerLane): number {
-    return this.laneRunner.storeBusyScans(lane);
+    // Preserve the public total across the move of callbacks out of scans.
+    return this.laneRunner.storeBusyScans(lane)
+      + (lane === 'collectionUpdates' ? this.collectionUpdateQueue.storeBusyDispatches() : 0);
   }
 
   /** Wait for the startup/current poll without exposing poller internals. */
   async waitForCurrentPoll(): Promise<void> {
     const pending = this.inFlightPoll;
     if (pending) await pending;
+    await this.collectionUpdateQueue.waitForIdle();
   }
 
   /**
@@ -301,14 +332,14 @@ export class ChainEventPoller {
     }
     const pending = this.inFlightPoll;
     if (pending) {
-      // The `.catch(() => {})` chain at the call sites already swallows
-      // rejections, but defensively guard against an externally-rejected
-      // promise here too. We just want to wait for completion. The
-      // `.finally(() => { this.inFlightPoll = null })` in start() will
-      // null out `inFlightPoll` once the await unblocks.
+      // `runPoll()` already swallows rejections, but defensively guard
+      // against an externally-rejected promise here too. We just want to
+      // wait for completion; `runPoll()` nulls out `inFlightPoll`.
       try { await pending; } catch { /* already logged or swallowed */ }
     }
 
+    try { await this.collectionUpdateQueue.waitForIdle(); } catch { /* shutdown retains the nudge */ }
+    await this.publishHandler.pausePendingExpiry();
     const ctx = createOperationContext('system');
     this.log.info(ctx, 'Chain event poller stopped');
   }
@@ -319,18 +350,7 @@ export class ChainEventPoller {
         name: 'publish',
         enabled: () => this.publishHandler.hasPendingPublishes,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => this.publishHandler.hasRestoredPendingPublishes
-          ? { kind: 'full-history', legacyAggregateCursor: true }
-          : {
-            kind: 'live-tail',
-            // A live publish has no pre-restart history to recover, so it must
-            // stay out of the shared legacy cursor.
-            legacyAggregateCursor: false,
-            // A live publish can be activated after its KCCreated event is
-            // beyond the generic live-tail window on fast chains. Scan one
-            // full RPC page on activation without a genesis backfill.
-            liveSeedLookbackBlocks: ChainEventPoller.MAX_RANGE,
-          },
+        cursorPolicy: () => this.publishHandler.pendingConfirmationPolicy(this.chain),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleBatchCreated(event, ctx, signal),
       },
@@ -338,8 +358,7 @@ export class ChainEventPoller {
         name: 'allocatorReconcile',
         enabled: () => !!this.onKnowledgeAssetCreated,
         eventTypes: () => ['KCCreated'],
-        cursorStrategy: () => ({
-          kind: 'full-history',
+        cursorPolicy: () => fullHistoryCursorPolicy({
           // A shared cursor that other live-tail lanes advanced near head would
           // skip the genesis backfill this lane exists to perform.
           legacyAggregateCursor: false,
@@ -358,7 +377,7 @@ export class ChainEventPoller {
         // This poller is the low-latency live tail for new context graphs.
         // Historical recovery is handled by the daemon's
         // discoverContextGraphsFromChain scan and incremental watermark.
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleContextGraphCreated(event, ctx, signal),
       },
@@ -366,7 +385,7 @@ export class ChainEventPoller {
         name: 'vmReconcile',
         enabled: () => !!this.onKARegisteredToContextGraph,
         eventTypes: () => ['KnowledgeAssetRegisteredToContextGraph'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleKARegistered(event, ctx, signal),
       },
@@ -374,23 +393,30 @@ export class ChainEventPoller {
         name: 'collectionUpdates',
         enabled: () => !!this.onCollectionUpdated,
         eventTypes: () => ['KnowledgeAssetUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
-        // VM refresh is background recovery; avoid a head/log read every 12 seconds.
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
+        // VM refresh is background recovery; avoid a head/log read every 12 seconds. The local log holds the same
+        // events, and a look into it sends no request.
         cadenceMs: Math.max(this.intervalMs, 60_000),
-        prepare: (incoming) => {
-          const prepared = prepareCollectionUpdateEvent(incoming);
-          return { ...prepared, dispatch: (ctx, signal) => this.handleCollectionUpdated(prepared.event, ctx, signal) };
+        logCadenceMs: this.intervalMs,
+        replay: {
+          // Includes the index's 50-block reorg repair overlap.
+          lookbackBlocks: 64,
+          retention: this.collectionUpdateQueue,
+          prepare: incoming => {
+            const payload = prepareCollectionUpdateEvent(incoming);
+            return {
+              blockNumber: payload.blockNumber, replayKey: payload.replayKey,
+              dispatch: async ctx => this.collectionUpdateQueue.record(payload, ctx) ? undefined : false,
+            };
+          },
         },
         persistCeiling: () => this.collectionUpdatesPersistCeiling?.(),
-        // The chain index holds back 50 blocks for reorg repair. Revisiting
-        // 64 blocks also catches replacements already passed in the live cursor.
-        replayLookbackBlocks: 64,
       },
       {
         name: 'allowListUpdates',
         enabled: () => !!this.onAllowListUpdated,
         eventTypes: () => ['AllowListUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleAllowListUpdated(event, ctx, signal),
       },
@@ -398,17 +424,37 @@ export class ChainEventPoller {
         name: 'profileEvents',
         enabled: () => !!this.onProfileEvent,
         eventTypes: () => ['ProfileCreated', 'ProfileUpdated'],
-        cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }),
+        cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
         cadenceMs: this.intervalMs,
         dispatch: (event, ctx, signal) => this.handleProfileEvent(event, ctx, signal),
       },
     ];
   }
 
-  private async poll(): Promise<void> {
-    await withRpcRequestContext(
+  private async poll(): Promise<boolean> {
+    await this.publishHandler.initializePendingConfirmationRecovery();
+    return withRpcRequestContext(
       { requestClass: 'background', signal: this.pollLifecycle.signal },
-      () => this.laneRunner.poll(this.pollLifecycle.signal),
+      async () => {
+        try {
+          return await this.laneRunner.poll(this.pollLifecycle.signal);
+        } finally {
+          if (!this.pollLifecycle.signal.aborted) {
+            void this.collectionUpdateQueue.drain(this.clock(),
+              (event, ctx) => this.handleCollectionUpdated(event, ctx, this.pollLifecycle.signal),
+              (error, ctx, consecutive, storeBusy) => {
+                const message = `Collection update retained for retry: ${error instanceof Error ? error.message : String(error)}`;
+                if (storeBusy && consecutive < STORE_BUSY_SCANS_BEFORE_ERROR) this.log.warn(ctx, message);
+                else this.log.error(ctx, message);
+              },
+              this.pollLifecycle.signal).catch((error: unknown) => {
+                if (!this.pollLifecycle.signal.aborted) {
+                  this.log.error(createOperationContext('system'), `Collection update delivery failed: ${String(error)}`);
+                }
+              });
+          }
+        }
+      },
     );
   }
 
@@ -493,28 +539,21 @@ export class ChainEventPoller {
   }
 
   private async handleCollectionUpdated(
-    event: NormalizedCollectionUpdateEvent,
+    event: OwnedCollectionUpdatePayload,
     ctx: OperationContext,
     signal?: AbortSignal,
   ): Promise<void> {
     if (!this.onCollectionUpdated) return;
-    const { data } = event;
-    const merkleRoot = typeof data['merkleRoot'] === 'string'
-      ? ethers.getBytes(data['merkleRoot'] as string)
-      : data['merkleRoot'] as Uint8Array;
-    const batchId = BigInt(data['batchId'] as string ?? '0');
-
-    const eventIdentity = event.updateIdentity;
+    const { batchId, eventIdentity } = event;
 
     this.log.info(ctx,
       `Chain event: KnowledgeAssetUpdated block=${event.blockNumber} batchId=${batchId}`,
     );
 
-    // A failure propagates: the lane holds this page and dispatches it again
-    // after its failure backoff, so an update the callback could not record
-    // is never skipped by the persisted cursor.
+    // The queue retains this nudge and holds the durable cursor on failure.
+    // No store/admission wait here can expire a scan's horizon lease.
     await this.onCollectionUpdated({
-      merkleRoot,
+      merkleRoot: new Uint8Array(event.merkleRoot),
       batchId,
       eventIdentity,
       blockNumber: eventIdentity.blockNumber ?? event.blockNumber,

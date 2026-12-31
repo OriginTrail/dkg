@@ -3,6 +3,7 @@ import { acquireGraphInventory, measureGraphInventory, filterGraphInventory, bou
 import { composeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
+import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { ChangelogReservedGraphs } from './changelog-reserved-graphs.js';
 import { assertSubjectAndInsertPayload } from './atomic-subject-insert.js';
 import { randomUUID } from 'node:crypto';
@@ -457,6 +458,18 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
         metadataQuads,
         options,
       ),
+    });
+  }
+
+  async replaceSubjectProjection(projection: PreparedSubjectProjection, options?: QueryOptions): Promise<void> {
+    const { graph } = PreparedSubjectProjection.read(projection);
+    if (!this.enabled) return dispatchSubjectProjection(this.inner, projection, options);
+    this.reservedGuard.assertNotReserved(graph, 'replaceSubjectProjection');
+    await this.runAtomicMutation({
+      operation: 'update',
+      touchedGraphs: [graph],
+      options,
+      execute: scoped => dispatchSubjectProjection(this.inner, projection, scoped),
     });
   }
 
@@ -1086,7 +1099,7 @@ function collectChangeRecords(
 }
 
 /**
- * Drop the update-only `touchedGraphs` hint, yielding the read-path
+ * Drop the update-only `touchedGraphs` and `change`, yielding the read-path
  * `QueryOptions` (source/priority/signal) to forward to the post-mutation
  * `hasGraph` probes. Intentionally duplicates GraphSetIndexStore's boundary
  * helper of the same name — a trivial destructure kept local to avoid a
@@ -1094,7 +1107,7 @@ function collectChangeRecords(
  */
 function queryOptionsFromUpdateOptions(options?: UpdateOptions): QueryOptions | undefined {
   if (!options) return undefined;
-  const { touchedGraphs: _touchedGraphs, ...readOptions } = options;
+  const { touchedGraphs: _touchedGraphs, change: _change, ...readOptions } = options;
   return readOptions;
 }
 

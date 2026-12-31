@@ -13,6 +13,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ChainIndexRunner } from '../src/chain-index/chain-index-runner.js';
+import { activeRpcRequestContext } from '../src/rpc-request-transport.js';
 import type { ChainIndexTick, ChainIndexTickResult } from '../src/chain-index/chain-index-tick.js';
 
 const ADVANCED: ChainIndexTickResult = Object.freeze({
@@ -59,12 +60,16 @@ interface RigOptions {
   readonly backfillDurationMs?: number;
   /** Overrides the 1,000 ms default period. */
   readonly intervalMs?: number;
+  /** Lets the runner tell a pass that was cut short from one at the head. */
+  readonly reorgHoldbackBlocks?: number;
 }
 
 interface Rig {
   readonly runner: ChainIndexRunner;
   /** `tick` / `backfill`, in the order the runner asked for them. */
   readonly calls: string[];
+  /** The RPC class each of those calls ran in. */
+  readonly requestClasses: string[];
   /** Every delay the runner scheduled, in order. */
   readonly delays: number[];
   /** Run the timer the runner is waiting on and let the pass settle. */
@@ -73,6 +78,7 @@ interface Rig {
 
 function rig(options: RigOptions = {}): Rig {
   const calls: string[] = [];
+  const requestClasses: string[] = [];
   const delays: number[] = [];
   let pending: (() => void) | undefined;
   let pendingDelayMs = 0;
@@ -82,6 +88,7 @@ function rig(options: RigOptions = {}): Rig {
   const tick = {
     runOnce: async () => {
       calls.push('tick');
+      requestClasses.push(activeRpcRequestContext().requestClass);
       const pass = passes;
       passes += 1;
       nowMs += options.runOnceDurationsMs?.[pass] ?? 0;
@@ -93,6 +100,7 @@ function rig(options: RigOptions = {}): Rig {
     },
     backfillOnce: async () => {
       calls.push('backfill');
+      requestClasses.push(activeRpcRequestContext().requestClass);
       nowMs += options.backfillDurationMs ?? 0;
       return options.backfillResult ?? ADVANCED;
     },
@@ -106,6 +114,9 @@ function rig(options: RigOptions = {}): Rig {
     ...(options.idleHeadAgeBudgetMs === undefined
       ? {}
       : { idleHeadAgeBudgetMs: options.idleHeadAgeBudgetMs }),
+    ...(options.reorgHoldbackBlocks === undefined
+      ? {}
+      : { reorgHoldbackBlocks: options.reorgHoldbackBlocks }),
     ...(options.onError === undefined ? {} : { onError: options.onError }),
     now: () => nowMs,
     setTimer: (fn, ms) => {
@@ -120,6 +131,7 @@ function rig(options: RigOptions = {}): Rig {
   return {
     runner,
     calls,
+    requestClasses,
     delays,
     fire: async () => {
       const fn = pending;
@@ -467,6 +479,127 @@ describe('ChainIndexRunner', () => {
       for (let pass = 0; pass < 3; pass += 1) await harness.fire();
 
       expect(harness.delays).toEqual([0, 6_000, 0, 6_000, 6_000, 10_000]);
+      await harness.runner.stop();
+    });
+  });
+
+  describe('a node that is behind the chain', () => {
+    const HOLDBACK = 50;
+    /** A pass that settled the chain up to `settled` below a head at `head`. */
+    const pass = (settled: number, head = 50_000, outcome: ChainIndexTickResult['outcome'] = 'advanced') => ({
+      ...PENDING,
+      outcome,
+      settledBlockNumber: settled,
+      head: { number: head, hash: '0x', timestampSeconds: 0 },
+    }) as ChainIndexTickResult;
+    const AT_HEAD = pass(50_000 - HOLDBACK);
+
+    async function run(passes: number, options: RigOptions): Promise<Rig> {
+      const harness = rig({ reorgHoldbackBlocks: HOLDBACK, ...options });
+      harness.runner.start();
+      for (let fired = 0; fired < passes; fired += 1) await harness.fire();
+      await harness.runner.stop();
+      return harness;
+    }
+
+    it('reads on at once while every pass comes closer, then keeps its period again', async () => {
+      const { delays, requestClasses } = await run(6, {
+        results: [pass(9_000), pass(18_000), pass(27_000), pass(36_000), AT_HEAD, AT_HEAD],
+      });
+
+      // The second pass is the first that can tell it came closer.
+      expect(delays).toEqual([0, 1_000, 0, 0, 0, 1_000, 1_000]);
+      // What comes on top of the regular passes never holds up a publish.
+      expect(requestClasses).toEqual([
+        'foreground', 'foreground', 'background', 'background', 'background', 'foreground',
+      ]);
+    });
+
+    it('keeps one pass per period at the head, however fast the chain grows', async () => {
+      const results = Array.from({ length: 20 }, (_, i) => pass(1_000 * i, 1_000 * i + HOLDBACK));
+      const { delays, requestClasses } = await run(20, { results });
+
+      expect(delays).toEqual([0, ...Array.from({ length: 20 }, () => 1_000)]);
+      expect(new Set(requestClasses)).toEqual(new Set(['foreground']));
+    });
+
+    it('waits out the period after a pass that came no closer', async () => {
+      const { delays } = await run(5, {
+        results: [
+          pass(9_000), pass(18_000),
+          pass(18_000), // could not name the block to settle at
+          pass(18_000, 50_000, 'endpoint-lagging'),
+          pass(27_000),
+        ],
+      });
+
+      expect(delays).toEqual([0, 1_000, 0, 1_000, 1_000, 0]);
+    });
+
+    it('backs off after failed passes as ever, instead of reading on', async () => {
+      const { delays } = await run(6, {
+        results: [pass(9_000), pass(18_000), pass(0), pass(0), pass(27_000), pass(36_000)],
+        failAtPasses: [2, 3],
+      });
+
+      expect(delays).toEqual([0, 1_000, 0, 1_000, 2_000, 0, 0]);
+    });
+
+    it('follows a pass that took a whole period with a regular one', async () => {
+      const { delays, requestClasses } = await run(5, {
+        results: [pass(9_000), pass(18_000), pass(27_000), pass(36_000), AT_HEAD],
+        runOnceDurationsMs: [0, 0, 1_000, 0, 0],
+      });
+
+      expect(delays).toEqual([0, 1_000, 0, 0, 0, 1_000]);
+      expect(requestClasses).toEqual([
+        'foreground', 'foreground', 'background', 'foreground', 'background',
+      ]);
+    });
+
+    it('keeps one regular pass per period while it catches up, and the history with it', async () => {
+      const { calls, requestClasses } = await run(9, {
+        results: Array.from({ length: 9 }, (_, done) => pass(4_000 * done)),
+        // Two and a half passes fit into a period.
+        runOnceDurationsMs: Array.from({ length: 9 }, () => 400),
+        backfillEveryTicks: 3,
+      });
+
+      expect(calls.map((call, i) => `${call} ${requestClasses[i]}`)).toEqual([
+        'tick foreground',
+        'tick foreground', 'tick background', 'tick background',
+        'tick foreground', 'backfill foreground', 'tick background', 'tick background',
+        'tick foreground', 'tick background',
+      ]);
+    });
+
+    it('does not bring the history backfill forward', async () => {
+      const { calls, requestClasses } = await run(6, {
+        results: [pass(9_000), pass(18_000), pass(27_000), pass(36_000), AT_HEAD, AT_HEAD],
+        backfillEveryTicks: 3,
+      });
+
+      // The third regular pass is the sixth one here.
+      expect(calls).toEqual(['tick', 'tick', 'tick', 'tick', 'tick', 'tick', 'backfill']);
+      expect(requestClasses.at(-1)).toBe('foreground');
+    });
+
+    it('starts afresh after a stop in the middle', async () => {
+      const harness = rig({
+        reorgHoldbackBlocks: HOLDBACK,
+        results: [pass(9_000), pass(18_000), pass(27_000), pass(36_000)],
+      });
+      harness.runner.start();
+      for (let fired = 0; fired < 3; fired += 1) await harness.fire();
+      await harness.runner.stop();
+      expect(harness.delays).toEqual([0, 1_000, 0, 0]);
+      await harness.fire();
+      expect(harness.calls).toHaveLength(3);
+
+      harness.runner.start();
+      await harness.fire();
+      expect(harness.requestClasses.at(-1)).toBe('foreground');
+      expect(harness.delays.slice(4)).toEqual([0, 1_000]);
       await harness.runner.stop();
     });
   });

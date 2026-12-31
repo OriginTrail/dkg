@@ -11,7 +11,7 @@ import { fixtureApi } from '../src/ui/marketplace/api/fixture-server.js';
 // data in this process (src/ui/marketplace/api/fixture-server.ts). There is no
 // proxy, no node's token and no read of ~/.dkg, so nothing reaches a node, a
 // chain or the network, and the marketplace pages only simulate what they
-// would send. Open /ui/?marketplace once to turn the section on.
+// would send.
 //
 //   pnpm --filter @origintrail-official/dkg-node-ui dev:ui:fixtures
 //   FIXTURE_SCENARIO=starting pnpm --filter @origintrail-official/dkg-node-ui dev:ui:fixtures

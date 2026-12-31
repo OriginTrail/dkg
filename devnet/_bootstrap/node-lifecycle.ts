@@ -5,22 +5,11 @@ import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
 import * as http from 'node:http';
 import { join } from 'node:path';
-import { waitFor } from './harness';
-import { DEFAULT_DEVNET_RPC, type DevnetPaths } from '../../scripts/lib/devnet-node-process-control.js';
+import { waitFor } from './harness.js';
+export { rpcUrlFromNode1Config } from './devnet-rpc.js';
+import { type DevnetPaths } from '../../scripts/lib/devnet-node-process-control.js';
 export { NODE_PID_FILES, parsePid, readNodePidEntries, readNodePids, readProcessState, processStateIsGone, pidAlive, clearDeadNodePidFiles, sigkillProcesses, verifiedNodeProcesses, inspectPsProcessSync, isDaemonOfCheckout, verifiedNodePids, sigkillNodeProcesses, waitForPidsGone, stopNodeProcesses, DEFAULT_DEVNET_RPC } from '../../scripts/lib/devnet-node-process-control.js';
 export type { DevnetPaths, NodePidEntry, SyncProcessInspector } from '../../scripts/lib/devnet-node-process-control.js';
-
-/**
- * The Hardhat RPC URL node1's config records (`chain.rpcUrl`), or the devnet
- * default when the file or the field is missing.
- */
-export function rpcUrlFromNode1Config(devnetDir: string): string {
-  try {
-    const cfg = JSON.parse(readFileSync(join(devnetDir, 'node1', 'config.json'), 'utf8'));
-    if (cfg?.chain?.rpcUrl) return cfg.chain.rpcUrl;
-  } catch { /* fall through */ }
-  return DEFAULT_DEVNET_RPC;
-}
 
 /**
  * Port environment for `devnet.sh restart-node`, so a restart matches whatever

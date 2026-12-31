@@ -253,6 +253,7 @@ describe('assertion CRUD quintet — round-trip with @en literal preservation', 
         created: true,
         status: 'wm-sealed',
         sealed: true,
+        publishReady: false,
         errors: [{ phase: 'swm-share', error: 'shared memory write rejected' }],
       }),
     });
@@ -375,15 +376,18 @@ describe('assertion CRUD quintet — round-trip with @en literal preservation', 
     expect(captured).toEqual({});
   });
 
-  it('discard marks the assertion discarded; subsequent writes fail', async () => {
+  it('discard drops the draft, and a write to the same name opens a new one', async () => {
     await server.call('dkg_knowledge_asset_create', { name: 'rollback' });
     await server.call('dkg_knowledge_asset_discard', { name: 'rollback' });
     expect(client.assertions.get('test-cg::rollback')!.discarded).toBe(true);
+    // As the daemon's wm/write does: a discarded name is created again first.
     const writeAfterDiscard = await server.call('dkg_knowledge_asset_write', {
       name: 'rollback',
       quads: [{ subject: 'urn:r', predicate: 'urn:p', object: '"v"' }],
     });
-    expect(writeAfterDiscard.isError).toBe(true);
+    expect(writeAfterDiscard.isError).toBeFalsy();
+    expect(client.assertions.get('test-cg::rollback')!.discarded).toBe(false);
+    expect(client.assertions.get('test-cg::rollback')!.quads).toHaveLength(1);
   });
 
   it('query without a project returns the canonical "no project specified" hint', async () => {
@@ -445,6 +449,17 @@ describe('rc.17 lifecycle verbs — finalize / publish / pull_from (parity with 
     expect(sealed.isError).toBeFalsy();
     expect(sealed.content[0].text).toMatch(/Finalized \(sealed\) knowledge asset 'doc'/);
     expect(client.assertions.get('test-cg::doc')!.finalized).toBe(true);
+  });
+
+  it('a write to a sealed knowledge asset is an error that says how to go on', async () => {
+    const quads = [{ subject: 'urn:a', predicate: 'urn:p', object: '"v"' }];
+    await server.call('dkg_knowledge_asset_create', { name: 'sealed-doc' });
+    await server.call('dkg_knowledge_asset_write', { name: 'sealed-doc', quads });
+    await server.call('dkg_knowledge_asset_finalize', { name: 'sealed-doc' });
+    const late = await server.call('dkg_knowledge_asset_write', { name: 'sealed-doc', quads });
+    expect(late.isError).toBe(true);
+    expect(late.content[0].text).toContain('already finalized');
+    expect(late.content[0].text).toContain('wm/pull-from');
   });
 
   // publish must NOT expose author/selection overrides — the seal selects them

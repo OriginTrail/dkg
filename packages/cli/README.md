@@ -8,10 +8,15 @@ Command-line interface and daemon for DKG V10. This is the main entry point for 
 npm install -g @origintrail-official/dkg
 ```
 
-On supported platforms, the package performs a best-effort postinstall fetch of
-the standalone MarkItDown converter into the package `bin/` directory so PDF,
-DOCX, PPTX, XLSX, CSV, HTML, EPUB, and XML imports work without a separate
-system-level install.
+Every node can import Markdown files. PDF, DOCX, PPTX, XLSX, CSV, HTML, EPUB and
+XML files need the MarkItDown converter, which current releases don't include:
+without it, the node stores such a file but takes no text from it. To add it,
+install `markitdown` on the node's PATH, for example with this command (it needs
+Python 3.10 or newer), and restart the node:
+
+```bash
+pip install 'markitdown[pdf,docx,pptx,xlsx]'
+```
 
 **From source** (monorepo development):
 
@@ -135,12 +140,45 @@ sharing, share retries and finished-job cleanup. Each is read once at daemon
 start. Their defaults, how to change them and the log line that confirms each
 are in [Async Queue Operations](../../docs/use-dkg/async-queue-operations.md).
 
+## PCA-funded publishing attribution
+
+A wallet registered as a Publishing Conviction Account (PCA) agent may
+sign for another node’s account. For example, a wallet on node 11 can
+publish with a claim of 11 and use PCA 77 designated to node 22. The wallet
+pays gas. The claim identifies the publisher in the transaction. Committed
+publishing allocation follows the account’s schedule for node 22. Adding an
+agent changes who may spend the PCA’s budget and leaves that schedule intact.
+
+For an ordinary confirmed PCA-funded publish, `dkg ka publish --json` and the
+synchronous VM publish response expose `publishAttribution` next to the
+confirmed `convictionCostCovered`. The signer wallet, signer identity and
+publisher claim can differ. Check `publisherDiffersFromPrimary` for a
+mismatch. This is advisory and does not reject sponsored publishing.
+
+IDs are decimal strings. A primary node of zero means no designation.
+`allocationNode` is null when no node is designated, historical reads are
+unavailable, or a re-designation in this epoch makes the previous recipient
+unknown. Check `allocationStatus` to distinguish these cases. Creation seeds
+the current epoch. A later primary-node change takes effect next epoch.
+Receipt recovery and older nodes can omit the diagnostic fields.
+
 ## Running a Core Node (relay operator)
 
-A Core Node is a publicly-reachable host that runs a libp2p circuit-relay v2
-server, providing NAT traversal for the (much larger) population of edge
-agents. Edge nodes don't need any of the configuration in this section — only
-operators of relay-serving Core Nodes do.
+Set `enableRelayServer` in `config.json` and restart the daemon to choose
+whether this node accepts circuit relay v2 reservations. Set it to `false`
+to run a Core without serving relay traffic, or `true` to serve explicitly
+on a publicly reachable host. Use JSON booleans. When omitted or `null`, Core
+serves and Edge does not. Any other value logs a warning at startup and keeps
+that role default. This preserves the existing relay fleet for peers behind NAT.
+Serving consumes connection slots and bandwidth. Capacity limits bound
+reservations but do not provide a peer allowlist.
+
+The `relay` setting chooses upstream relays. Setting it to `"none"` does
+not disable the local server. A profile's `relayAddress` describes an upstream
+route. The separate `relayCapable` setting controls the on-chain hint. Set
+it to `false` when retiring an advertised relay to withdraw that hint.
+Omitting it leaves the chain untouched. An explicit server opt-out together
+with `relayCapable: true` is rejected at startup.
 
 ### Capacity tuning
 
@@ -153,7 +191,8 @@ for resource-constrained hosts (a Raspberry Pi runs comfortably at 256-512).
 
 ```jsonc
 {
-  "nodeRole": "core",            // enables the relay server
+  "nodeRole": "core",
+  "enableRelayServer": true,
   "relayServerCapacity": 1024,   // default; bump or shrink as needed
   // ...
 }
@@ -354,6 +393,7 @@ modes auto-renewal can't recover from:
 | `dkg ka discard <name> -c <cg>` | Discard a WM draft |
 | `dkg ka query <name> -c <cg>` | Read KA WM quads |
 | `dkg ka history <name> -c <cg>` | Show KA lifecycle state/history |
+| `dkg ka list-open-private [--json]` | List the KAs on this node whose private part every node may read |
 | `dkg assertion ...` | Compatibility aliases for older assertion-oriented workflows |
 | `dkg verify <batchId>` | Propose M-of-N verification for a published batch |
 | `dkg endorse <ual>` | Endorse a published Knowledge Asset |
@@ -524,11 +564,15 @@ When the daemon is running, it exposes a local HTTP API (default: `http://localh
 - `POST /api/query`, `POST /api/query-remote` — SPARQL querying
 - `POST /api/endorse`, `POST /api/verify`, `POST /api/update` — Verifiable Memory trust operations
 - `GET /api/peers`, `GET /api/connections`, `GET /api/agents` — network introspection
-- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health
+- `GET /api/wallets/balances`, `GET /api/chain/rpc-health` — wallet and chain health (with the node-admin token also the wallet addresses, and the scheme and host of the RPC endpoint)
+- `GET /api/operations`, `GET /api/failed-operations`, `GET /api/error-hotspots`, `GET /api/query-history`, `/api/saved-queries` — operation and query records (node-admin token)
+- `GET /api/slo`, `GET /api/replication/{per-cg,timeline,cursors,events}` — delivery counters and replication records (node-admin token)
 - `GET /api/diagnostics/backpressure` — node-admin scheduler pressure snapshot
 - `POST /api/diagnostics/cpu-profile` — node-admin CPU profile of the daemon's main thread, written to `<DKG home>/diagnostics` ([Troubleshooting](../../docs/use-dkg/troubleshooting.md#slow-or-stalled-node-record-a-cpu-profile))
 - `POST /api/knowledge-assets/{name}/swm/share-async`, `GET /api/knowledge-assets/swm/share-jobs`, `GET /api/publisher/jobs`, `GET /api/publisher/stats` — async share and publish queues (client contract: [Async Share and Publish Jobs](../../docs/build/async-jobs.md); paging: [Listing async jobs](../../docs/references/api.md#listing-async-jobs))
 - `GET /api/events` — Server-Sent Events stream for real-time notifications
+
+Who may call a route is in one table, `src/daemon/route-access.ts`. A new route needs a row there: without one it answers only the node operator. A [route plugin](#route-plugins) declares its own rows.
 
 `GET /api/info` retains its legacy `chain.rpcUrl`, `chain.rpcUrls`, and
 `chain.hubAddress` keys for response-shape compatibility. RPC endpoint values
@@ -673,6 +717,19 @@ throughput, write latency percentiles, per-node `store.nq`/snapshot/log/process
 samples, and appended daemon-log counters. A Markdown summary is written to
 `<output>.analysis.md` by default, or to `--analysis-output <path>`.
 
+## MCP integration registry entries
+
+For an MCP entry, `install.supportedClients` lists clients for manual setup.
+Use `cursor`, `claude-desktop` or `claude-code` when the server supports them.
+The CLI renders an `mcpServers` block and suggests config locations for the
+declared desktop clients. It leaves existing client files unchanged.
+
+The schema value `dkg-node` is intent only. The daemon does not register
+or run a server from this field. For an entry listing only `dkg-node`,
+confirm client compatibility with its author, then merge the server entry
+into Cursor or Claude Desktop manually. In this case the CLI keeps the
+local token out of the example. Only supply a token to a server you trust.
+
 ## MCP client config updates
 
 `dkg mcp setup` and `dkg mcp uninstall` preserve existing config permissions,
@@ -712,6 +769,7 @@ import type { RoutePlugin } from '@origintrail-official/dkg/daemon/plugin-api';
 
 export const plugin: RoutePlugin = {
   name: 'my-fork-routes',
+  routes: [{ methods: 'GET', path: '/my-fork/hello', access: 'token' }],
   async handle(ctx) {
     if (ctx.url.pathname === '/my-fork/hello') {
       ctx.res.statusCode = 200;
@@ -720,6 +778,23 @@ export const plugin: RoutePlugin = {
   },
 };
 ```
+
+`routes` lists what callers other than the node operator may use. For an
+agent-scoped token `handle` is called on these routes alone, and any other path
+is answered with `404`. **A plugin without `routes` answers the node operator
+only**, and the daemon's log says so at startup
+(`route-plugin-operator-only`). Each row has `methods` (one, or several with a
+space between them), a `path` (`:name` for one segment, a `*` at the end for one
+or more) and `access`:
+
+- `token`: any accepted token;
+- `graphRead`: the handler answers for the graphs its caller may read, for
+  example by passing the caller's address to `ctx.agent.query`;
+- `owner`: the handler acts for the owner of what the request is about.
+
+The row lets the request in; the handler makes the finer decision, from
+`ctx.requestIdentity.principal`. A plugin written for an earlier release needs
+its `routes` before agents can use it again.
 
 Plugins are wired into the daemon via `~/.dkg/config.json`:
 

@@ -53,6 +53,21 @@ interface ISubscriptionFunding {
         ServiceSubscriptionsStorage.ServiceBudget[] additions
     );
 
+    /// @notice The protocol treasury fee of a funding or a top-up of
+    ///         `subscriptionId`: `fee` paid to `treasury` out of the vault
+    ///         (`ServiceSubscriptions` 1.5.0, `ServiceSubscriptionsWallet`
+    ///         1.1.0). It is `protocolTreasuryFee` of the funding's or the
+    ///         top-up's `cost`, floored (of the part its top-up buffer paid,
+    ///         for an account scheduled in full), and the query/inference pool
+    ///         books the cost less it. Emitted only for a fee above 0, so
+    ///         never while no treasury is set. The `cost` of
+    ///         `SubscriptionFunded`, `SubscriptionToppedUp` and the record
+    ///         includes the fee.
+    /// @param subscriptionId The subscription funded or topped up.
+    /// @param treasury `ParametersStorage.protocolTreasury` when it was paid.
+    /// @param fee The TRAC paid to the treasury, in wei.
+    event SubscriptionFeePaid(bytes32 indexed subscriptionId, address indexed treasury, uint96 fee);
+
     /// @notice A request outside the funding rules; `reason` names the rule.
     error InvalidFundingRequest(string reason);
     /// @notice The buyer has already funded a subscription for this epoch.

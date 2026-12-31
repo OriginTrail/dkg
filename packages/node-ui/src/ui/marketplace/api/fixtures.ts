@@ -2,8 +2,8 @@
 // tests, its fixture node (fixture-node.ts) and its screenshots: a node with a
 // subscription this epoch and the next, a node that never subscribed, one
 // whose plan ended, one with the marketplace off, a caller without the
-// node-admin token, an epoch that is ending, a Core node that has not started
-// selling, and an Edge node, which buys but cannot sell. Addresses, hashes,
+// node-admin token, an epoch that is ending, a Core Node that has not started
+// selling, and an Edge Node, which buys but can't sell. Addresses, hashes,
 // keys and service ids are synthetic.
 import type {
   Account, ActivityAnswer, Budget, Call, CatalogAnswer, ChatCompletion, Consent, Contracts, FundedAnswer, Funding,
@@ -18,7 +18,7 @@ export const FIXTURE_SCENARIOS = ['active', 'none', 'ended', 'off', 'viewer', 'e
 export const fundedScenario = (s: FixtureScenario): boolean => s === 'active' || s === 'viewer' || s === 'ending' || s === 'edge';
 /** The scenarios of a node that never bought: no plan, no subscription. */
 export const neverBought = (s: FixtureScenario): boolean => s === 'none' || s === 'starting';
-/** The scenarios of a node that does not sell: an Edge node, or a Core node whose selling is not set up. */
+/** The scenarios of a node that does not sell: an Edge Node, or a Core Node whose selling is not set up. */
 export const notSelling = (s: FixtureScenario): boolean => s === 'starting' || s === 'edge';
 export type FixtureScenario = (typeof FIXTURE_SCENARIOS)[number];
 

@@ -8,9 +8,10 @@ import type { PublicSnapshotRecoveryOptions, PublicSnapshotRecoveryResult } from
 import { type BulkGraphRequest } from './sync/bulk-graph-contract.js';
 import { exchangeBulkGraphVerified, type BulkGraphMetrics } from './sync/requester/bulk-graph-stream.js';
 import { materializeVerifiedGraphScopedGroup } from './sync/requester/graph-scoped-group.js';
+import { ownsStoredGraph } from './sync/owned-graphs.js';
 import { publicSnapshotSuppliers, type PublicSnapshotSupplierHost } from './public-snapshot-suppliers.js';
 
-export type PublicSnapshotBulkHost = PublicSnapshotSupplierHost & Pick<DurableRecoveryHost, 'verification' | 'reconcile'> & {
+export type PublicSnapshotBulkHost = PublicSnapshotSupplierHost & Pick<DurableRecoveryHost, 'verification' | 'reconcile' | 'keepsContextGraphId'> & {
   readonly store: Parameters<typeof materializeVerifiedGraphScopedGroup>[0]['store'];
   readonly router: Pick<ProtocolRouter, 'probeProtocol' | 'withDuplexStream'>;
 };
@@ -49,6 +50,9 @@ export async function recoverPublicSnapshotBulk(agent: PublicSnapshotBulkHost, o
             commit: async (assets, commitSignal) => {
               assertCurrent();
               const authenticated = assets.map(asset => options.evidence.authenticate(asset).asset);
+              // A committed group is stored whole, so one with a graph that another kept context graph owns is not started.
+              if (!authenticated.every(asset => ownsStoredGraph(contextGraphId, asset.assertionGraph, agent.keepsContextGraphId)))
+                throw new Error('Bulk group is not stored: a graph in it belongs to another context graph of this node');
               const outcome = await materializeVerifiedGraphScopedGroup({ store: agent.store, assets: authenticated,
                 options: { priority: 'background', source: 'agent.publicSnapshot.bulkGroup', signal: commitSignal },
                 assertCurrent: () => { commitSignal.throwIfAborted(); assertCurrent(); },

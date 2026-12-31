@@ -128,14 +128,15 @@ async function startRoutes(agent: DKGAgent, callerAgentAddress: string) {
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('route server did not bind');
   /** Status, headers but `Date` and `Content-Length`, and the body with timings and the requested id masked. */
-  return async (path: string, contextGraphId: string, body: Record<string, unknown>) => {
+  return async (path: string, contextGraphId: string | undefined, body: Record<string, unknown>) => {
     const base = `http://127.0.0.1:${address.port}${path}`;
     const response = GET_PATHS.has(path)
-      ? await fetch(`${base}?contextGraphId=${encodeURIComponent(contextGraphId)}`)
+      ? await fetch(`${base}?contextGraphId=${encodeURIComponent(contextGraphId ?? '')}`)
       : await fetch(base, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, contextGraphId }),
       });
-    const text = (await response.text()).split(contextGraphId).join('<id>');
+    const answer = await response.text();
+    const text = contextGraphId === undefined ? answer : answer.split(contextGraphId).join('<id>');
     return {
       status: response.status,
       headers: [...response.headers].filter(([name]) => name !== 'date' && name !== 'content-length'),
@@ -154,12 +155,77 @@ describe.each(['local-fallback', 'finalized-absence'] as const)('query routes wh
   });
 });
 
+const DENIED = {
+  code: 'UNSCOPED_QUERY_DENIED',
+  message: 'The query names no context graph, and you may not read every context graph this node knows of, '
+    + 'so it was not run. Name one context graph (contextGraphId) to query it.',
+};
+
+it.each([
+  ['SELECT', SELECT, { type: 'bindings', bindings: [] }],
+  ['ASK', `ASK { ?s a <${MARKER_CLASS}> }`, { type: 'boolean', value: false, bindings: [{ result: 'false' }] }],
+  ['CONSTRUCT', `CONSTRUCT { ?s a <${MARKER_CLASS}> } WHERE { ?s a <${MARKER_CLASS}> }`, { type: 'quads', quads: [], bindings: [] }],
+])('says why an unscoped %s was not run, and never on a query that names a graph', async (_form, sparql, empty) => {
+  const post = await startRoutes(await fixture('local-fallback'), OUTSIDER);
+  const unscoped = await post('/api/query', undefined, { sparql });
+  expect(unscoped.status, unscoped.body).toBe(200);
+  // The whole body: no graph, no count, nothing else about what the caller may not read.
+  expect(JSON.parse(unscoped.body)).toEqual({ result: empty, denied: DENIED, phases: '<timings>' });
+
+  for (const id of [CHAIN_PRIVATE_CG, LOCAL_PRIVATE_CG, MISSING_CG]) {
+    const scoped = await post('/api/query', id, { sparql });
+    expect(scoped.status, scoped.body).toBe(200);
+    expect(JSON.parse(scoped.body)).toEqual({ result: empty, semantics: 'per-asset', phases: '<timings>' });
+  }
+});
+
+it('answers an unscoped query with a 503 that names the way out while a graph cannot be checked, unless another one refuses the caller', async () => {
+  const agent = await fixture('local-fallback');
+  // The chain cannot say who may read the registered graph. The local one still refuses the outsider.
+  vi.spyOn(agent.chain, 'getContextGraphAccessPolicy').mockRejectedValue(new Error('policy read unavailable'));
+  const asOwner = await startRoutes(agent, OWNER);
+  const unscoped = await asOwner('/api/query', undefined, { sparql: SELECT });
+  expect(unscoped.status, unscoped.body).toBe(503);
+  // The sentence alone: the source and reason of the agent's error stay in the log.
+  expect(JSON.parse(unscoped.body)).toEqual({
+    error: 'The query names no context graph, and this node could not check yet whether you may read every '
+      + 'context graph it knows of, so it was not run. Name one context graph (contextGraphId) to query it, '
+      + 'or try again in a moment.',
+    code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true,
+  });
+  expect(Object.fromEntries(unscoped.headers)).toMatchObject({ 'retry-after': '3', 'x-dkg-operation-id': expect.any(String) });
+  // The graph itself gets the same answer but for the sentence.
+  const scoped = await asOwner('/api/query', CHAIN_PRIVATE_CG, { sparql: SELECT });
+  expect(scoped.status).toBe(503);
+  expect(JSON.parse(scoped.body)).toEqual({
+    ...JSON.parse(unscoped.body),
+    error: 'Context Graph read authority is temporarily unavailable; retry once chain and metadata access recover.',
+  });
+  const headersWithoutId = (headers: string[][]) => headers.filter(([name]) => name !== 'x-dkg-operation-id');
+  expect(headersWithoutId(scoped.headers)).toEqual(headersWithoutId(unscoped.headers));
+
+  const refused = await (await startRoutes(agent, OUTSIDER))('/api/query', undefined, { sparql: SELECT });
+  expect(refused.status, refused.body).toBe(200);
+  expect(JSON.parse(refused.body)).toEqual({ result: { type: 'bindings', bindings: [] }, denied: DENIED, phases: '<timings>' });
+});
+
 it('keeps the routes answering a caller who may read the context graph', async () => {
   const agent = await fixture('local-fallback');
   const post = await startRoutes(agent, OWNER);
   const read = await post('/api/query', LOCAL_PRIVATE_CG, { sparql: SELECT });
   expect(read.status, read.body).toBe(200);
   expect(JSON.parse(read.body).result.bindings).toEqual([{ s: MARKER }]);
+  const everywhere = await post('/api/query', undefined, { sparql: `SELECT ?s WHERE { GRAPH ?g { ?s a <${MARKER_CLASS}> } }` });
+  expect(everywhere.status, everywhere.body).toBe(200);
+  expect(JSON.parse(everywhere.body)).toEqual({
+    result: { type: 'bindings', bindings: [{ s: MARKER }, { s: MARKER }] }, phases: '<timings>',
+  });
+  // A query that ran and found nothing is not a refused one.
+  const nowhere = await post('/api/query', undefined, { sparql: 'ASK { ?s a <urn:test:absent> }' });
+  expect(nowhere.status, nowhere.body).toBe(200);
+  expect(JSON.parse(nowhere.body)).toEqual({
+    result: { type: 'boolean', value: false, bindings: [{ result: 'false' }] }, phases: '<timings>',
+  });
   const refused = await post('/api/query', LOCAL_PRIVATE_CG, { sparql: REQUESTS[1][2].sparql });
   expect(refused.status).toBe(400);
   expect(JSON.parse(refused.body).error).toBe('SPARQL rejected: SERVICE clauses are not allowed');

@@ -254,6 +254,15 @@ function formatTsvTerm(
   column: number,
   normalizer: TsvResultNormalizer,
 ): string {
+  // IRIs dominate graph reads and cannot match the literal or numeric forms below.
+  if (cell.startsWith('<') && cell.endsWith('>')) {
+    const encoded = cell.slice(1, -1);
+    const value = encoded.includes('\\')
+      ? decodeNTriplesIriEscapesStrict(encoded)
+      : encoded;
+    if (value === null) malformed('is not a valid RDF term');
+    return normalizer.formatIri(value, column);
+  }
   // Canonical plain literals need no normalization or additional allocation.
   if (CANONICAL_PLAIN_LITERAL.test(cell)) return cell;
   if (cell === 'true' || cell === 'false') {
@@ -274,14 +283,6 @@ function formatTsvTerm(
       { kind: 'typed', value: cell, datatype: `${XSD_NAMESPACE}${numericDatatype}` },
       column,
     );
-  }
-  if (cell.startsWith('<') && cell.endsWith('>')) {
-    const encoded = cell.slice(1, -1);
-    const value = encoded.includes('\\')
-      ? decodeNTriplesIriEscapesStrict(encoded)
-      : encoded;
-    if (value === null) malformed('is not a valid RDF term');
-    return normalizer.formatIri(value, column);
   }
   if (cell.startsWith('_:')) {
     const labelValue = cell.slice(2);

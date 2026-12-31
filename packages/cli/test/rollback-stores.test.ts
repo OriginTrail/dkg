@@ -1,3 +1,4 @@
+import { readSlotRelease } from '../src/update/rollback-target.js';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,8 @@ import { OxigraphStore } from '@origintrail-official/dkg-storage';
 const wiring = vi.hoisted(() => ({
   root: '',
   role: 'core' as 'core' | 'edge',
+  active: 'a' as 'a' | 'b' | null,
+  built: true,
   store: undefined as Record<string, unknown> | undefined,
   install: 'updated' as string,
   stops: true,
@@ -38,10 +41,10 @@ vi.mock('../src/config.js', async (importOriginal) => {
   return {
     ...actual,
     loadConfig: async () => ({ nodeRole: wiring.role, ...(wiring.store ? { store: wiring.store } : {}) }),
-    activeSlot: async () => 'a',
+    activeSlot: async () => wiring.active,
     releasesDir: () => `${wiring.root}/releases`,
     dkgDir: () => wiring.root,
-    slotEntryPoint: (slotDir: string) => `${slotDir}/dist/cli.js`,
+    slotEntryPoint: (slotDir: string) => wiring.built ? actual.slotEntryPoint(slotDir) : null,
     swapSlot: async (target: 'a' | 'b') => { wiring.calls.push(`swap:${target}`, leaseState()); },
   };
 });
@@ -88,7 +91,6 @@ import {
   checkRollbackStores,
   inventoryUserVersionForRelease,
   MARKETPLACE_BUYER_LEDGER_FIRST_RELEASE,
-  readSlotVersion,
   readsLegacyBuyerJournals,
   readsOnlyLegacyPlacementRepairs,
 } from '../src/update/rollback-stores.js';
@@ -143,8 +145,10 @@ function confirmedPlacementCount(): number {
 }
 
 async function writeTargetSlot(version: string): Promise<void> {
-  await mkdir(join(wiring.root, 'releases', 'b', 'packages', 'cli'), { recursive: true });
-  await writeFile(join(wiring.root, 'releases', 'b', 'packages', 'cli', 'package.json'), JSON.stringify({ version }));
+  const cli = join(wiring.root, 'releases', 'b', 'packages', 'cli');
+  await mkdir(join(cli, 'dist'), { recursive: true });
+  await writeFile(join(cli, 'dist', 'cli.js'), '');
+  await writeFile(join(cli, 'package.json'), JSON.stringify({ version }));
 }
 
 async function rollback(...args: string[]): Promise<number | undefined> {
@@ -162,6 +166,8 @@ async function rollback(...args: string[]): Promise<number | undefined> {
 beforeEach(async () => {
   wiring.root = await mkdtemp(join(tmpdir(), 'dkg-rollback-stores-'));
   wiring.role = 'core';
+  wiring.active = 'a';
+  wiring.built = true;
   wiring.store = undefined;
   wiring.install = 'updated';
   wiring.stops = true;
@@ -183,6 +189,26 @@ afterEach(async () => {
 });
 
 describe('dkg rollback readies the local stores for the target version', () => {
+  it.each([
+    ['edge-missing', 'No rollback target recorded'],
+    ['edge-empty', 'previous-version is empty'],
+    ['slots-uninitialized', 'Blue-green slots not initialized'],
+    ['slot-missing', 'Slot b does not exist'],
+    ['slot-unbuilt', 'Slot b has no build output'],
+  ])('refuses %s before stopping the node or changing stores', async (reason, message) => {
+    if (reason.startsWith('edge-')) wiring.role = 'edge';
+    if (reason === 'edge-empty') await writeFile(join(wiring.root, 'previous-version'), '  \n');
+    if (reason === 'slots-uninitialized') wiring.active = null;
+    if (reason === 'slot-unbuilt') {
+      await mkdir(join(wiring.root, 'releases', 'b'), { recursive: true });
+      wiring.built = false;
+    }
+    expect(await rollback()).toBe(1);
+    expect(output.error.join(' ')).toContain(message);
+    expect(wiring.calls).toEqual([]);
+    expect(existsSync(inventoryPath())).toBe(false);
+  });
+
   it('refuses a persisted V2 signed inventory before stopping or preparing stores for an old binary', async () => {
     await writeInventoryV6();
     const database = new DatabaseSync(inventoryPath());
@@ -792,9 +818,9 @@ describe('rollback store helpers', () => {
       JSON.stringify({ version: '10.0.24' }),
     );
 
-    expect(readSlotVersion(gitSlot)).toBe('10.0.25');
-    expect(readSlotVersion(npmSlot)).toBe('10.0.24');
-    expect(readSlotVersion(join(wiring.root, 'empty-slot'))).toBeNull();
+    expect(readSlotRelease(join(gitSlot, 'packages', 'cli', 'dist', 'cli.js')).version).toBe('10.0.25');
+    expect(readSlotRelease(join(npmSlot, 'node_modules', '@origintrail-official', 'dkg', 'dist', 'cli.js')).version).toBe('10.0.24');
+    expect(readSlotRelease(join(wiring.root, 'empty-slot', 'dist', 'cli.js')).version).toBeNull();
   });
 
   it('maps release versions to the newest inventory schema they open, as update selection orders them', () => {

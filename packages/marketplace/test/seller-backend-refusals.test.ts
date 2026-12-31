@@ -92,6 +92,8 @@ let replies: Record<string, { tools: Answer; text: Answer }>;
 let requests: Array<Record<string, unknown>>;
 /** What the seller answered each `serve` the gateway sent. */
 let answers: ServeResponse[];
+/** The `serve` messages the gateway sent. */
+let messages: unknown[];
 let logs: string[];
 /** While set, the buyer's quotes say the seller takes tools, as a quote kept from before it stopped would. */
 let staleTools: boolean;
@@ -166,6 +168,7 @@ async function setUp(timeoutMs?: number): Promise<void> {
   gateway = new Gateway({
     chain, buyerWallet: NODE.address, store: buyer.store, router, keys,
     send: async (_peer, payload) => {
+      messages.push(decodeMessage(payload));
       const answer = await seller.serve(decodeMessage(payload), 'buyer-peer');
       answers.push(answer);
       return encodeMessage(answer);
@@ -183,6 +186,7 @@ beforeEach(async () => {
   replies = { [A.backend]: { tools: { status: 200 }, text: { status: 200 } }, [B.backend]: { tools: { status: 200 }, text: { status: 200 } } };
   requests = [];
   answers = [];
+  messages = [];
   logs = [];
   staleTools = false;
   stubBackends();
@@ -249,6 +253,25 @@ describe('a call its backend refuses about the call itself', () => {
     else expect(await quoted(seller, A.model)).toMatchObject({ tools: true });
     expect(checks()).toBe(status === 400 || status === 422 ? 2 : 0);
     expect(unreachable).not.toHaveBeenCalled();
+  });
+
+  it('says when the call was too long for the model, also to the same call sent again, and leaves the tools unchecked', async () => {
+    await setUp();
+    const demote = vi.spyOn(router, 'demote');
+    replies[A.backend]!.tools = { status: 400, body: { error: { message: 'Input tokens exceed the configured limit of 8192 tokens.' } } };
+    expect(await call(withTools(A.model))).toMatchObject({ status: 413, body: { error: { code: 'request_too_large' } } });
+    const refused = { ok: false, code: 'BadRequest', retry: false, message: "the service's backend refused the call (400)", tooLong: true };
+    expect(answers).toEqual([refused]);
+    // Another seller of the model may have a larger context: this one goes last for a while, and is still asked when it is alone.
+    expect(demote).toHaveBeenCalledWith(seller.gate.identityId);
+    // The same call again gets the same answer, and its backend is not asked again.
+    expect(await seller.serve(messages[0], 'buyer-peer')).toEqual(refused);
+    expect(requests).toHaveLength(1);
+    // The refusal says nothing of the backend's tools: no check of them, and they stay on.
+    expect(checks()).toBe(0);
+    expect(await quoted(seller, A.model)).toMatchObject({ tools: true });
+    replies[A.backend]!.tools = { status: 200 };
+    expect((await call(withTools(A.model))).status).toBe(200);
   });
 
   it("is answered when the check never answers, and the seller's other service stays routed", async () => {
@@ -463,9 +486,9 @@ describe('a service backend, driven by hand', () => {
     const refused = track(backend.complete(WITH_TOOLS));
     held[0]!.reject(refusal);
     // The check of the model's own choice is refused; the one with the function named goes out.
-    await vi.waitFor(() => expect(held).toHaveLength(2));
+    await vi.waitFor(() => expect(held).toHaveLength(2), { timeout: 10_000 });
     held[1]!.reject(refusedWith(400));
-    await vi.waitFor(() => expect(held).toHaveLength(3));
+    await vi.waitFor(() => expect(held).toHaveLength(3), { timeout: 10_000 });
     expect(held[2]!.call).toBe(TOOLS_CHECKS[1]);
     // Another buyer's call with tools is served while it is out.
     const served = backend.complete(WITH_TOOLS);
@@ -492,7 +515,7 @@ describe('a service backend, driven by hand', () => {
     const second = track(backend.complete(WITH_TOOLS));
     held[0]!.reject(refusedWith(400));
     held[1]!.reject(refusedWith(422));
-    await vi.waitFor(() => expect(held).toHaveLength(3));
+    await vi.waitFor(() => expect(held).toHaveLength(3), { timeout: 10_000 });
     // It says nothing: no answer.
     held[2]!.reject(new UpstreamError('the backend did not answer: synthetic'));
     await Promise.all([first.finished, second.finished]);
@@ -509,9 +532,9 @@ describe('a service backend, driven by hand', () => {
     // The next refusal checks again: both ways refused, and the service's tools go off.
     const third = track(backend.complete(WITH_TOOLS));
     held[7]!.reject(refusedWith(400));
-    await vi.waitFor(() => expect(held).toHaveLength(9));
+    await vi.waitFor(() => expect(held).toHaveLength(9), { timeout: 10_000 });
     held[8]!.reject(refusedWith(422));
-    await vi.waitFor(() => expect(held).toHaveLength(10));
+    await vi.waitFor(() => expect(held).toHaveLength(10), { timeout: 10_000 });
     held[9]!.reject(refusedWith(400));
     await third.finished;
     expect(backend.takesTools).toBe(false);

@@ -733,7 +733,9 @@ decision to keep private-store RDF plaintext after message decryption.
   `storePrivateTriplesForOperation()` remains the async-lift staging path: it
   stores a JSON literal payload in a private staging graph keyed by
   `shareOperationId`, then the async publisher later moves those quads into
-  `_private`.
+  `_private`. Which other nodes may read the private part of an asset version is
+  recorded in the node's own settings when it shares, publishes or updates that
+  version (`PrivateContentAccessRecords`), not in the asset's metadata.
 - **Curated publish ACKs** leave no private data on the acknowledging core
   nodes (OT-RFC-49, "hosting follows access"). Curated/private publishes still ask core nodes
   that are not context-graph members to ACK storage without seeing plaintext,
@@ -1062,7 +1064,7 @@ trust models and different runtime endpoints. Calling the wrong one a
 | Surface | Mechanism | Lives in | Trust model | Adds HTTP routes? |
 |---|---|---|---|---|
 | **`dkg integration`** | Curated registry installer (`InstallCli` / `InstallMcp` / `InstallService` / `InstallAgentPlugin` / `InstallManual`) | `packages/cli/src/integrations/` (`commands.ts`, `schema.ts`, `install-cli.ts`, `install-mcp.ts`, `registry-client.ts`, `verify-npm-provenance.ts`) | Registry-mediated `community` / `verified` / `featured` trust tiers; npm provenance check available | **No** — installs CLI binaries, MCP servers, Docker services, and ElizaOS agent plugins; never mounts daemon endpoints |
-| **Route plugin** | npm package exporting `{ name, handle(ctx) }`, named in `config.routePlugins` and loaded once at daemon boot | `packages/cli/src/daemon/plugin-api.ts`, `plugin-loader.ts`, `routes/plugins.ts` (ADR 0001) | Operator-trust (slice 1); npm provenance verification reuses the integrations verifier in v2 | **Yes** — dispatched as the trailing step in the `handleRequest` chain |
+| **Route plugin** | npm package exporting `{ name, routes, handle(ctx) }`, named in `config.routePlugins` and loaded once at daemon boot | `packages/cli/src/daemon/plugin-api.ts`, `plugin-loader.ts`, `routes/plugins.ts` (ADR 0001) | Operator-trust (slice 1); npm provenance verification reuses the integrations verifier in v2 | **Yes** — dispatched as the trailing step in the `handleRequest` chain |
 
 The two surfaces may converge later (a new `InstallSpec` kind could
 carry a route plugin spec), but slice 1 keeps them separate so fork
@@ -1075,7 +1077,9 @@ Approved 2026-05-20 (`docs/archive/internal/adr/0001-daemon-route-plugins.md`):
 - **Public contract.** `plugin-api.ts` re-exports `RequestContext` and
   the small set of `http-utils` helpers (`jsonResponse`, `readBody`,
   `readBodyBuffer`, `MAX_BODY_BYTES`, `SMALL_BODY_BYTES`) and defines
-  `interface RoutePlugin { name: string; handle(ctx): Promise<void> | void; }`.
+  `interface RoutePlugin { name: string; routes?: PluginRouteAccess[]; handle(ctx): Promise<void> | void; }`.
+  `routes` lists what callers other than the node operator may use; without it
+  a plugin answers the node operator only.
   Exposed via a new `./daemon/plugin-api` subpath export on
   `@origintrail-official/dkg`'s `package.json`. Breaking changes are
   semver-major.

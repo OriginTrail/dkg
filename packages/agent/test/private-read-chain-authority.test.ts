@@ -1215,7 +1215,10 @@ describe('private read authorization uses the on-chain participant roster', () =
     vi.spyOn(chain, 'getContextGraphParticipantAgents').mockResolvedValue([MEMBER]);
     const rfc64Roster = vi.spyOn(agent, 'resolveRfc64PrivateReadRosterV1')
       .mockReturnValue([NON_MEMBER]);
-    const localMeta = vi.spyOn(agent, 'getCgMeta');
+    // Local metadata, here without a policy of its own, cannot add anyone.
+    vi.spyOn(agent, 'getCgMeta').mockResolvedValue({
+      allowedAgents: [NON_MEMBER], participantAgents: [], revokedAgents: [], ownRegistration: { curators: [] },
+    } as unknown as Awaited<ReturnType<DKGAgent['getCgMeta']>>);
 
     await expect(agent.getContextGraphAgentGateAddresses('cold-private-gate'))
       .resolves.toEqual([MEMBER]);
@@ -1223,7 +1226,6 @@ describe('private read authorization uses the on-chain participant roster', () =
       .resolves.toEqual([MEMBER]);
     expect(resolveByNameHash).toHaveBeenCalledTimes(2);
     expect(rfc64Roster).not.toHaveBeenCalled();
-    expect(localMeta).not.toHaveBeenCalled();
   });
 
   it('does not reinterpret a registered public graph participant roster as its local publisher gate', async () => {
@@ -1239,10 +1241,12 @@ describe('private read authorization uses the on-chain participant roster', () =
       .mockResolvedValue([NON_MEMBER]);
     vi.spyOn(agent, 'resolveRfc64PrivateReadRosterV1').mockReturnValue(undefined);
     vi.spyOn(agent, 'getCgMeta').mockResolvedValue({
+      accessPolicy: 'public',
       allowedAgents: [MEMBER],
       participantAgents: [],
       revokedAgents: [],
-    } as Awaited<ReturnType<DKGAgent['getCgMeta']>>);
+      ownRegistration: { accessPolicy: 'public', curators: [] },
+    } as unknown as Awaited<ReturnType<DKGAgent['getCgMeta']>>);
 
     await expect(agent.getContextGraphAgentGateAddresses('registered-public'))
       .resolves.toEqual([MEMBER]);
@@ -2075,6 +2079,7 @@ describe('private read authorization uses the on-chain participant roster', () =
     expect(subscribe).toHaveBeenCalledWith(contextGraphId, {
       persist: false,
       syncMode: 'always-on',
+      activity: false,
     });
     expect(persistMembership).toHaveBeenCalledWith(
       contextGraphId,

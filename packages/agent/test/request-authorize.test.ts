@@ -694,23 +694,16 @@ describe('authorizePrivateSyncRequest — agent-delegation path', () => {
       expect(peerOffRoster).toBe(false);
     });
 
-    it('leaves a legacy identity-id participant admitted once the chain verified the identity', async () => {
+    it('does not take an identity id among the participants for a member', async () => {
       const { allowed: listed } = await callAuth({
         ...await signedBy(nodeOpKey, { identityId: '5', requesterAgentAddress: agentAddress }),
         participants: ['5'], agentGateAddresses: [agentAddress], agentGateConclusive: true,
       });
-      const { allowed: otherIdentity } = await callAuth({
-        ...await signedBy(nodeOpKey, { identityId: '6', requesterAgentAddress: agentAddress }),
-        participants: ['5'], agentGateAddresses: [agentAddress], agentGateConclusive: true,
+      const { allowed: withoutRoster } = await callAuth({
+        ...await signedBy(nodeOpKey, { identityId: '5', requesterAgentAddress: agentAddress }), participants: ['5'],
       });
-      const { allowed: unverified } = await callAuth({
-        ...await signedBy(nodeOpKey, { identityId: '5', requesterAgentAddress: agentAddress }),
-        participants: ['5'], agentGateAddresses: [agentAddress], agentGateConclusive: true,
-        verifyIdentity: async () => false,
-      });
-      expect(listed).toBe(true);
-      expect(otherIdentity).toBe(false);
-      expect(unverified).toBe(false);
+      expect(listed).toBe(false);
+      expect(withoutRoster).toBe(false);
     });
 
     it('is read again after a metadata refresh', async () => {

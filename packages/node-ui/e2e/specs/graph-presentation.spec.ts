@@ -1,11 +1,8 @@
 import { test, expect } from '../fixtures/rich.js';
 import { sel } from '../helpers/selectors.js';
-import { PRIMARY_CG } from '../helpers/real-node.js';
-
-async function openLayerGraphTab(projectLayer: { switchLayer: (l: 'Working Memory') => Promise<void> }, page: import('@playwright/test').Page) {
-  await projectLayer.switchLayer('Working Memory');
-  await page.locator('.v10-layer-expand-tab').filter({ hasText: 'Graph' }).click();
-}
+import { buildTestQuads, createWmAssertion } from '../helpers/devnet-publish.js';
+import { createVisibleDevnetContextGraph } from '../helpers/devnet-context-graph.js';
+import { NAMED_SUBGRAPH, PRIMARY_CG } from '../helpers/real-node.js';
 
 test.describe('Graph presentation — memory layer views', () => {
   test.beforeEach(async ({ shell, leftPanel }) => {
@@ -19,37 +16,49 @@ test.describe('Graph presentation — memory layer views', () => {
     await expect(page.locator('.v10-layer-expand-tab').filter({ hasText: 'Graph' })).toBeVisible();
   });
 
-  test('WM Graph tab renders canvas or loading state without error', async ({ projectLayer, page }) => {
-    await openLayerGraphTab(projectLayer, page);
-    await expect(page.locator('.v10-me-error')).toBeHidden();
-    const graphSurface = page.locator('canvas, .rdf-graph, .v10-layer-expand-body');
-    await expect(graphSurface.first()).toBeVisible({ timeout: 15_000 });
-  });
-
-  test('WM Items tab shows staging entities or empty state', async ({ projectLayer, page }) => {
-    await projectLayer.switchLayer('Working Memory');
-    await page.locator('.v10-layer-expand-tab').filter({ hasText: /^Entities$|^Items$/ }).click();
-    // Either real staged entities render, or the empty/staging state shows —
-    // both are valid for a real CG depending on what's currently in WM.
-    const hasEntities = await page
-      .locator('.v10-entity-card')
-      .first()
-      .isVisible()
-      .catch(() => false);
-    const hasEmpty = await page.getByText(/No .* yet|empty|staging|nothing/i).first().isVisible().catch(() => false);
-    expect(hasEntities || hasEmpty).toBe(true);
-  });
-
-  test('SWM layer renders without error banner', async ({ projectLayer, page }) => {
+  test('SWM layer lists the shared entity and reports no read problem', async ({ projectLayer }) => {
     await projectLayer.switchLayer('Shared Working Memory');
-    await expect(page.locator('.v10-me-error')).toBeHidden();
+    await expect(projectLayer.entityCard(`E2E SG ${NAMED_SUBGRAPH}`).first()).toBeVisible({ timeout: 20_000 });
+    await expect(projectLayer.readProblem).toHaveCount(0);
   });
 
   test('VM layer shows verifiable memory hero and entity list', async ({ projectLayer, page }) => {
     await projectLayer.switchLayer('Verifiable Memory');
-    await expect(page.locator('.v10-me-error')).toBeHidden();
     await expect(page.locator('.v10-vm-hero-stats [data-stat-id="triples"] .v10-stat-strip-label')).toHaveText('Stored triples (data + provenance)', { timeout: 15_000 });
+    await expect(projectLayer.entityCard('E2E Pipeline').first()).toBeVisible({ timeout: 20_000 });
+    await expect(projectLayer.readProblem).toHaveCount(0);
   });
+});
+
+// A graph of its own: the canvas is only drawn for linked entities, and in the shared graph any
+// other test's import could provide those.
+test('WM layer lists staged entities, and its Graph tab draws the link between them', async ({ shell, leftPanel, projectLayer, page }) => {
+  const stamp = Date.now();
+  const cg = await createVisibleDevnetContextGraph(`graph-presentation-${stamp}`, `Graph presentation ${stamp}`);
+  const from = buildTestQuads(cg.id, stamp, `Graph from ${stamp}`);
+  const to = buildTestQuads(cg.id, stamp + 1, `Graph to ${stamp}`);
+  const staged = await createWmAssertion({
+    contextGraphId: cg.id,
+    name: `graph-presentation-${stamp}`,
+    quads: [...from, ...to, {
+      subject: from[0]!.subject,
+      predicate: 'http://schema.org/relatedLink',
+      object: to[0]!.subject,
+      graph: from[0]!.graph,
+    }],
+  });
+  expect(staged.ok, `staging the two entities failed: ${staged.status} ${staged.body}`).toBe(true);
+
+  await shell.goto();
+  await leftPanel.expandProject(cg.name);
+  await projectLayer.switchLayer('Working Memory');
+  await expect(projectLayer.entityCard(`Graph from ${stamp}`)).toBeVisible({ timeout: 20_000 });
+  await expect(projectLayer.entityCard(`Graph to ${stamp}`)).toBeVisible();
+  await expect(projectLayer.readProblem).toHaveCount(0);
+
+  await projectLayer.openLayerTab('Graph');
+  await expect(page.locator('.v10-graph-canvas canvas').first()).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText('Connected graph appears when this layer has linked entities.')).toHaveCount(0);
 });
 
 test.describe('Graph presentation — subgraph detail', () => {
@@ -64,16 +73,17 @@ test.describe('Graph presentation — subgraph detail', () => {
     await expect(page.locator(sel.subgraph.crossLayerStrip)).toBeVisible({ timeout: 15_000 });
   });
 
-  test('subgraph Graph tab mounts detail body', async ({ shell, leftPanel, projectLayer, subgraphBar, page }) => {
+  test('subgraph Graph tab shows the seeded entity', async ({ shell, leftPanel, projectLayer, subgraphBar, page }) => {
     await shell.goto();
     await leftPanel.expandProject(PRIMARY_CG);
     await projectLayer.switchLayer('Subgraphs');
     await subgraphBar.waitForBar();
-    await subgraphBar.clickFirstScopeChip();
-    const graphTab = page.locator('.v10-layer-expand-tab, button').filter({ hasText: /^Graph$/i });
-    if (await graphTab.first().isVisible().catch(() => false)) {
-      await graphTab.first().click();
-    }
+    await subgraphBar.clickChip(NAMED_SUBGRAPH);
     await expect(page.locator(sel.subgraph.detail)).toBeVisible();
+    await projectLayer.openLayerTab('Graph');
+    // The seeded entity has no links, so the graph lists it beside the canvas instead of drawing it.
+    await expect(
+      page.locator('.v10-graph-singleton-item').filter({ hasText: `E2E SG ${NAMED_SUBGRAPH}` }).first(),
+    ).toBeVisible({ timeout: 20_000 });
   });
 });

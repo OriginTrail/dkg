@@ -58,6 +58,7 @@ import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 
 const CONTEXT_GRAPH_URI_PREFIX = 'did:dkg:context-graph:';
+const ON_CHAIN_HASH = `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`;
 const SYSTEM_IDS = new Set<string>(Object.values(SYSTEM_CONTEXT_GRAPHS));
 
 /** Chain classifications one pass may start; the rest wait for the next pass. */
@@ -361,9 +362,15 @@ async function copyMissingFactsToMeta(
   // predicate it lacks is carried over, so a stale ontology value never adds
   // a second name or binding. Who may access the graph is never carried over:
   // only `_meta` states it.
-  const metaPredicates = new Set((await rowsOf(store, metaGraph, subject)).map((row) => row.predicate));
+  const metaRows = await rowsOf(store, metaGraph, subject);
+  const metaPredicates = new Set(metaRows.map((row) => row.predicate));
+  // Any peer can write to ontology. Which registration a graph with a known
+  // owner has is said by the owner's wallet on the chain or by its metadata.
+  const hasOwner = metaPredicates.has(DKG_ONTOLOGY.DKG_CURATOR)
+    || /^0x[0-9a-f]{40}\//iu.test(subject.slice(CONTEXT_GRAPH_URI_PREFIX.length));
   const inserts: Quad[] = ontologyRows
-    .filter((row) => !metaPredicates.has(row.predicate) && !ACCESS_ROW_ROOT_PREDICATES.has(row.predicate))
+    .filter((row) => !metaPredicates.has(row.predicate) && !ACCESS_ROW_ROOT_PREDICATES.has(row.predicate)
+      && !(hasOwner && (row.predicate === CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE || row.predicate === ON_CHAIN_HASH)))
     .map((row) => ({ subject, predicate: row.predicate, object: row.object, graph: metaGraph }));
   // Provenance activity IRIs embed the graph id, so they move with it.
   for (const activity of activities) {

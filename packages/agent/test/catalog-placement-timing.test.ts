@@ -1,3 +1,4 @@
+import { admittedPlacement } from './support/admitted-placement.js';
 import { pinnedPrivatePlacementAuthorityV1 } from './support/finalized-placement-decision-fixture.js';
 /**
  * GH#3081 — the catalog placement timing: how the time from one observer call to the end of its
@@ -574,12 +575,12 @@ describe('catalog placement timing through the finalized-private supervisor', ()
       listLocalAuthorAddresses: () => [AUTHOR],
       acceptsPublicRootLane: () => true,
       readFinalizedPlacementAuthority: () => pinnedPrivatePlacementAuthorityV1(repairMarker()),
-      readRepairRevision: () => ({ scopeIdentity: 'scope-1', headRevision: 'head-1' }),
+      readRepairObservation: () => ({ kind: 'active', revision: { scopeIdentity: 'scope-1', headRevision: 'head-1' } }),
       readPrivateFailure: () => null,
       writePrivateFailures: () => {},
       listFinalizedPrivateRepairs: () => markers,
       listFinalizedPrivateRepairsAsync: async () => markers,
-      repairFinalizedPrivatePlacement: repair,
+      repairFinalizedPrivatePlacement: admittedPlacement(repair),
       reconcile: async () => null,
       warn: () => {},
       placementTiming: () => timing,

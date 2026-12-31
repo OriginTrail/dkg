@@ -1,3 +1,4 @@
+import { stubSelectedSwmRetry } from './_helpers/stub-selected-swm-retry.js';
 import { describe, expect, it, vi } from 'vitest';
 import { PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
 import { CATCHUP_ON_CONNECT_COOLDOWN_MS } from '../src/dkg-agent-constants.js';
@@ -11,7 +12,6 @@ import {
   flushTimers,
   peerSyncSessionDriver,
 } from './_helpers/sync-on-connect-test-fixture.js';
-
 const PEER_A = '12D3KooWSmU3owJvB9sFw8uApDgKrv2VBMecsGGvgAc4Gq6hB57M';
 
 describe('RFC-64 peer-job accounting and order', () => {
@@ -33,7 +33,7 @@ describe('RFC-64 peer-job accounting and order', () => {
       connectionKey: null,
     });
     const order: string[] = [];
-    agent.trySelectedSwmRetryFromPeer = vi.fn(async (_peerId, onSyncAccounting) => {
+    const selected = stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       order.push('selected');
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
@@ -57,7 +57,7 @@ describe('RFC-64 peer-job accounting and order', () => {
     runner.finish();
 
     expect(order).toEqual(['selected', 'ordinary']);
-    expect(agent.trySelectedSwmRetryFromPeer).toHaveBeenCalledOnce();
+    expect(selected).toHaveBeenCalledOnce();
     expect(agent.trySyncFromPeer).toHaveBeenCalledOnce();
   });
 
@@ -86,7 +86,7 @@ describe('RFC-64 peer-job accounting and order', () => {
     };
     agent.getSyncReconcilerProbe = vi.fn(async () => refreshedProbe);
     const order: string[] = [];
-    agent.trySelectedSwmRetryFromPeer = vi.fn(async () => {
+    stubSelectedSwmRetry(agent).mockImplementation(async () => {
       order.push('selected');
       return 'not-started';
     });
@@ -129,7 +129,7 @@ describe('RFC-64 peer-job accounting and order', () => {
       connectionKey: null,
     });
     const order: string[] = [];
-    agent.trySelectedSwmRetryFromPeer = vi.fn(async () => {
+    stubSelectedSwmRetry(agent).mockImplementation(async () => {
       order.push('selected');
       return 'synced';
     });
@@ -323,7 +323,7 @@ describe('RFC-64 peer-job accounting and order', () => {
       PEER_A,
       Date.now() - CATCHUP_ON_CONNECT_COOLDOWN_MS - 1,
     );
-    const selectedRetry = vi.spyOn(agent, 'trySelectedSwmRetryFromPeer').mockResolvedValue('synced');
+    const selectedRetry = stubSelectedSwmRetry(agent).mockResolvedValue('synced');
     expect(agent.queueSyncFromPeerOnConnect(
       PEER_A,
       handleSyncError,
@@ -342,7 +342,7 @@ describe('RFC-64 peer-job accounting and order', () => {
       connectionKey: null,
     });
     agent.selectedSwmBootstrapAdmission.request(PEER_A, ['selected-cg']);
-    agent.trySelectedSwmRetryFromPeer = async () => 'deferred-backpressure';
+    stubSelectedSwmRetry(agent).mockImplementation(async () => 'deferred-backpressure');
     agent.trySyncFromPeer = async (
       _peerId,
       onSyncAccounting,
@@ -382,14 +382,14 @@ describe('RFC-64 peer-job accounting and order', () => {
       protocolsKey: PROTOCOL_SYNC,
       connectionKey: null,
     });
-    agent.trySelectedSwmRetryFromPeer = async (_peerId, onSyncAccounting) => {
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
         fresh: false,
         progress: true,
       });
       return 'synced';
-    };
+    });
     agent.trySyncFromPeer = async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
@@ -434,14 +434,14 @@ describe('RFC-64 peer-job accounting and order', () => {
       });
       return 'synced';
     };
-    agent.trySelectedSwmRetryFromPeer = async (_peerId, onSyncAccounting) => {
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'retry',
         fresh: false,
         progress: false,
       });
       return 'synced';
-    };
+    });
     const runner = createSyncOnConnectPeerJobRunnerForTest(agent, PEER_A);
 
     await runner.runAutomaticSelectedThenOrdinary();
@@ -493,7 +493,7 @@ describe('RFC-64 peer-job accounting and order', () => {
       }
       return 'synced' as const;
     });
-    agent.trySelectedSwmRetryFromPeer = selectedRun;
+    stubSelectedSwmRetry(agent).mockImplementation(selectedRun);
     let markOrdinaryStarted!: () => void;
     let releaseOrdinary!: () => void;
     const ordinaryStarted = new Promise<void>((resolve) => { markOrdinaryStarted = resolve; });
@@ -551,14 +551,14 @@ describe('RFC-64 peer-job accounting and order', () => {
       protocolsKey: PROTOCOL_SYNC,
       connectionKey: null,
     });
-    agent.trySelectedSwmRetryFromPeer = async (_peerId, onSyncAccounting) => {
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
         fresh: false,
         progress: true,
       });
       return 'synced';
-    };
+    });
     agent.trySyncFromPeer = async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'retry',
@@ -584,9 +584,9 @@ describe('RFC-64 peer-job accounting and order', () => {
       protocolsKey: PROTOCOL_SYNC,
       connectionKey: null,
     });
-    agent.trySelectedSwmRetryFromPeer = async () => {
+    stubSelectedSwmRetry(agent).mockImplementation(async () => {
       throw new SyncBackpressureBusyError('sync queue full');
-    };
+    });
     const applyJobAccounting = vi.spyOn(agent, 'applySyncOnConnectAccounting');
     const runner = createSyncOnConnectPeerJobRunnerForTest(agent, PEER_A);
 
@@ -651,7 +651,7 @@ describe('RFC-64 peer-job accounting and order', () => {
       connectionKey: null,
     });
     const selectedFailure = new Error('selected sync failed');
-    agent.trySelectedSwmRetryFromPeer = async () => { throw selectedFailure; };
+    stubSelectedSwmRetry(agent).mockImplementation(async () => { throw selectedFailure; });
     const ordinaryRun = vi.fn(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
@@ -710,14 +710,14 @@ describe('RFC-64 peer-job accounting and order', () => {
     const probeB = { protocolsKey: PROTOCOL_SYNC, connectionKey: 'connection-b' };
     const probes = [probeA, probeB];
     agent.getSyncReconcilerProbe = vi.fn(async () => probes.shift()!);
-    agent.trySelectedSwmRetryFromPeer = async (_peerId, onSyncAccounting) => {
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
         fresh: false,
         progress: true,
       });
       return 'synced';
-    };
+    });
     const ordinaryFailure = new Error('ordinary failed after reconnect');
     agent.trySyncFromPeer = async () => { throw ordinaryFailure; };
     const runner = createSyncOnConnectPeerJobRunnerForTest(agent, PEER_A);
@@ -751,7 +751,7 @@ describe('RFC-64 peer-job accounting and order', () => {
     const probes = [probeA, probeB];
     agent.getSyncReconcilerProbe = vi.fn(async () => probes.shift()!);
     const selectedFailure = new Error('selected failed on old connection');
-    agent.trySelectedSwmRetryFromPeer = async () => { throw selectedFailure; };
+    stubSelectedSwmRetry(agent).mockImplementation(async () => { throw selectedFailure; });
     agent.trySyncFromPeer = async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
@@ -790,12 +790,12 @@ describe('RFC-64 peer-job accounting and order', () => {
       protocolsKey: PROTOCOL_SYNC,
       connectionKey: null,
     });
-    agent.trySelectedSwmRetryFromPeer = async (_peerId, onSyncAccounting) => {
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.(selectedDefers
         ? { reconcilerDisposition: 'defer', fresh: false, progress: true }
         : { reconcilerDisposition: 'clear', fresh: true, progress: false });
       return 'synced';
-    };
+    });
     agent.trySyncFromPeer = async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.(selectedDefers
         ? { reconcilerDisposition: 'clear', fresh: true, progress: false }
@@ -830,14 +830,14 @@ describe('RFC-64 peer-job accounting and order', () => {
       protocolsKey: PROTOCOL_SYNC,
       connectionKey: null,
     });
-    agent.trySelectedSwmRetryFromPeer = async (_peerId, onSyncAccounting) => {
+    stubSelectedSwmRetry(agent).mockImplementation(async (_peerId, onSyncAccounting) => {
       onSyncAccounting?.({
         reconcilerDisposition: 'clear',
         fresh: false,
         progress: true,
       });
       return 'synced';
-    };
+    });
     const applyJobAccounting = vi.spyOn(agent, 'applySyncOnConnectAccounting');
     const runner = createSyncOnConnectPeerJobRunnerForTest(agent, PEER_A);
 
@@ -883,11 +883,11 @@ describe('RFC-64 peer-job accounting and order', () => {
     let markSelectedStarted!: () => void;
     const selectedRelease = new Promise<void>((resolve) => { releaseSelected = resolve; });
     const selectedStarted = new Promise<void>((resolve) => { markSelectedStarted = resolve; });
-    agent.trySelectedSwmRetryFromPeer = async () => {
+    stubSelectedSwmRetry(agent).mockImplementation(async () => {
       markSelectedStarted();
       await selectedRelease;
       return 'deferred-backpressure';
-    };
+    });
     const authorized = {
       kind: 'rfc64-authorized-swm-recovery-v1' as const,
       providerPeerId: PEER_A,

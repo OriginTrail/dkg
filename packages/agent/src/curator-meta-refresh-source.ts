@@ -20,6 +20,7 @@ export function curatorMetaRefreshSourceKey(peerId: string, options: CuratorMeta
       options.expectedCuratorAddress?.toLowerCase() ?? null,
       options.requirePublicDefinition === true,
       options.trustedCuratorPeerId === peerId,
+      options.beforeShare !== undefined,
     ]),
     proof: options.approvedMember ?? options.memberProof,
   };

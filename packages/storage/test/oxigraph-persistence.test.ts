@@ -14,7 +14,11 @@ import {
   existsSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
+  renameSync,
   rmSync,
+  statSync,
+  truncateSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,6 +31,7 @@ const flushBarrier = vi.hoisted(() => ({
   onSnapshotCaptured: null as (() => void) | null,
   releaseSnapshot: null as Promise<void> | null,
   onSnapshotCommitted: null as (() => void) | null,
+  failNextSnapshot: null as Error | null,
 }));
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -34,11 +39,21 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     open: async (...args: unknown[]) => {
-      if (flushBarrier.tmpPath && String(args[0]) === flushBarrier.tmpPath && args[1] === 'w') {
+      const file = await Reflect.apply(actual.open, undefined, args);
+      if (!flushBarrier.tmpPath || String(args[0]) !== flushBarrier.tmpPath || args[1] !== 'w') return file;
+      // The sync is the first step after the rows are captured.
+      const sync = file.sync.bind(file);
+      file.sync = async () => {
         flushBarrier.onSnapshotCaptured?.();
-        if (flushBarrier.releaseSnapshot) await flushBarrier.releaseSnapshot;
-      }
-      return Reflect.apply(actual.open, undefined, args);
+        const held = flushBarrier.releaseSnapshot;
+        flushBarrier.releaseSnapshot = null;
+        if (held) await held;
+        const failure = flushBarrier.failNextSnapshot;
+        flushBarrier.failNextSnapshot = null;
+        if (failure) throw failure;
+        await sync();
+      };
+      return file;
     },
     rename: async (...args: unknown[]) => {
       await Reflect.apply(actual.rename, undefined, args);
@@ -77,6 +92,7 @@ describe('OxigraphStore persistence', () => {
     flushBarrier.onSnapshotCaptured = null;
     flushBarrier.releaseSnapshot = null;
     flushBarrier.onSnapshotCommitted = null;
+    flushBarrier.failNextSnapshot = null;
     try { rmSync(dir, { recursive: true, force: true }); } catch { /* */ }
   });
 
@@ -125,6 +141,32 @@ describe('OxigraphStore persistence', () => {
     await slow.flush();
     expect(await hydrated()).toBe(SAMPLE.length + 1);
     await slow.close();
+  });
+
+  it.each([
+    ['a replaced record', (store: OxigraphStore, graph: string, subject: string, quads: Quad[]) =>
+      store.replaceSubject(graph, subject, quads)],
+    ['a group of assets', (store: OxigraphStore, graph: string, subject: string, quads: Quad[]) =>
+      store.replaceAssetGroup([{ graphUri: 'http://ex.org/data', graphQuads: [], metaGraphUri: graph, metadataSubject: subject, metadataQuads: quads }])],
+  ] as const)('saves %s with neither flush() nor close()', async (_name, replace) => {
+    const path = join(dir, 'store.nq');
+    const [alice] = SAMPLE;
+    const namesOnDisk = async () => {
+      const copy = new OxigraphStore(path, { readOnly: true });
+      try {
+        const result = await copy.query(`SELECT ?name WHERE { GRAPH <${alice.graph}> { <${alice.subject}> ?p ?name } }`);
+        return result.type === 'bindings' ? result.bindings.map((row) => row.name) : [];
+      } finally { await copy.close(); }
+    };
+    const store = new OxigraphStore(path);
+    try {
+      await store.insert(SAMPLE);
+      await store.flush();
+      expect(await namesOnDisk()).toEqual(['"Alice"']);
+
+      await replace(store, alice.graph, alice.subject, [{ ...alice, object: '"Alice B."' }]);
+      await vi.waitFor(async () => expect(await namesOnDisk()).toEqual(['"Alice B."']), { timeout: 2_000 });
+    } finally { await store.close(); }
   });
 
   it('a corrupt persist file is quarantined and constructor throws loudly', () => {
@@ -188,8 +230,8 @@ describe('OxigraphStore persistence', () => {
     const first = new OxigraphStore(path);
     await first.insert(SAMPLE);
 
-    // The mocked tmp-file open occurs after flushNow() captures the first
-    // N-Quads snapshot. Hold it there, then add a sentinel that cannot be in
+    // The mocked file sync occurs after the first N-Quads snapshot is
+    // captured. Hold it there, then add a sentinel that cannot be in
     // that snapshot and start close() while the background flush is in flight.
     await snapshotCaptured;
     const sentinel: Quad = {
@@ -214,6 +256,44 @@ describe('OxigraphStore persistence', () => {
     await second.close();
   });
 
+  it.each(['flush', 'close'] as const)('%s retries a failed background save and preserves the final-save result', async barrier => {
+    for (const failFinal of [false, true]) {
+      const path = join(dir, `${barrier}-${failFinal}.nq`);
+      const first = new OxigraphStore(path, { flushDelayMs: 10 });
+      await first.flush(); // A known empty durable baseline.
+      let captured!: () => void;
+      const capture = new Promise<void>(resolve => { captured = resolve; });
+      let rejectBackground!: (error: Error) => void;
+      const held = new Promise<void>((_resolve, reject) => { rejectBackground = reject; });
+      let attempts = 0;
+      flushBarrier.tmpPath = `${path}.tmp`;
+      flushBarrier.onSnapshotCaptured = () => { attempts += 1; captured(); };
+      flushBarrier.releaseSnapshot = held;
+      try {
+        await first.insert(SAMPLE);
+        await capture;
+        await first.insert([{ subject: 'urn:after-capture', predicate: 'urn:value', object: '"sentinel"', graph: 'urn:graph' }]);
+        const pending = first[barrier]();
+        const checked = failFinal ? expect(pending).rejects.toThrow('final EIO') : expect(pending).resolves.toBeUndefined();
+        if (failFinal) flushBarrier.failNextSnapshot = new Error('final EIO');
+        rejectBackground(new Error('background EIO'));
+        await checked;
+        expect(attempts).toBe(2);
+        // Read before cleanup gets a chance to save: the explicit barrier owns durability.
+        const reopened = new OxigraphStore(path, { readOnly: true });
+        try {
+          expect(await reopened.countQuads()).toBe(failFinal ? 0 : SAMPLE.length + 1);
+          expect(await reopened.query('ASK { GRAPH <urn:graph> { <urn:after-capture> <urn:value> "sentinel" } }'))
+            .toEqual({ type: 'boolean', value: !failFinal });
+        } finally { await reopened.close(); }
+      } finally {
+        rejectBackground(new Error('test cleanup'));
+        flushBarrier.tmpPath = null; flushBarrier.failNextSnapshot = null;
+        await first.close();
+      }
+    }
+  });
+
   it('mkdir-style errors during flush surface through close()', async () => {
     // Pointing persistPath at a sibling of an existing FILE (so the
     // ancestor `mkdir(dir, {recursive: true})` will work) is hard to
@@ -236,5 +316,115 @@ describe('OxigraphStore persistence', () => {
       'SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } }',
     );
     expect(r.type).toBe('bindings');
+  });
+
+  it('automatically saves writes made after an in-flight capture without another mutation', async () => {
+    const path = join(dir, 'overlap.nq');
+    let captured!: () => void;
+    const capture = new Promise<void>(resolve => { captured = resolve; });
+    let release!: () => void;
+    flushBarrier.tmpPath = `${path}.tmp`;
+    flushBarrier.onSnapshotCaptured = captured;
+    flushBarrier.releaseSnapshot = new Promise<void>(resolve => { release = resolve; });
+    let saves = 0;
+    flushBarrier.onSnapshotCommitted = () => { saves += 1; flushBarrier.tmpPath = `${path}.tmp`; };
+    const store = new OxigraphStore(path, { flushDelayMs: 10 });
+    try {
+      await store.insert([SAMPLE[0]!]);
+      await capture;
+      await store.insert([SAMPLE[1]!]);
+      // Let the old scheduler's second timer fire while the first save is still in flight.
+      await new Promise(resolve => setTimeout(resolve, 50));
+      release();
+      // Both saves sync to disk, which takes seconds on a busy runner.
+      await vi.waitFor(() => expect(saves, 'saves that reached the file').toBe(2), { timeout: 20_000 });
+      const copy = new OxigraphStore(path, { readOnly: true });
+      try { expect(await copy.countQuads()).toBe(2); } finally { await copy.close(); }
+    } finally { release(); await store.close(); }
+  }, 30_000);
+
+  describe('a save with nothing new', () => {
+    // Every save renames a new file over the old one.
+    const fileOf = (path: string) => statSync(path, { bigint: true }).ino;
+
+    it('leaves the file alone, however the last save was started', async () => {
+      const path = join(dir, 'store.nq');
+      const store = new OxigraphStore(path, { flushDelayMs: 10 });
+      await store.insert(SAMPLE);
+      await store.flush();
+      const first = fileOf(path);
+      await store.flush();
+      expect(fileOf(path)).toBe(first);
+
+      await store.insert([{ ...SAMPLE[0]!, object: '"in the background"' }]);
+      await vi.waitFor(() => expect(readFileSync(path, 'utf8')).toContain('in the background'), { timeout: 20_000 });
+      const second = fileOf(path);
+      await store.flush();
+      await store.close();
+      expect(fileOf(path)).toBe(second);
+
+      const reopened = new OxigraphStore(path);
+      expect(await reopened.countQuads()).toBe(3);
+      await reopened.close();
+      expect(fileOf(path)).toBe(second);
+    });
+
+    it.each([
+      ['removed', (path: string) => rmSync(path)],
+      ['emptied', (path: string) => truncateSync(path)],
+      ['cut off', (path: string) => truncateSync(path, 60)],
+      ['replaced by a file of the same length', (path: string) => {
+        writeFileSync(`${path}.other`, readFileSync(path, 'utf8').replace('Alice', 'Carol'));
+        renameSync(`${path}.other`, path);
+      }],
+    ])('writes the file again when somebody else has %s it', async (_what, change) => {
+      const path = join(dir, 'store.nq');
+      const names = () => new OxigraphStore(path, { readOnly: true })
+        .query('SELECT ?name WHERE { GRAPH <http://ex.org/g1> { ?s <http://schema.org/name> ?name } } ORDER BY ?name');
+      const everything = { type: 'bindings', bindings: [{ name: '"Alice"' }, { name: '"Bob"' }] };
+      const store = new OxigraphStore(path);
+      await store.insert(SAMPLE);
+      await store.flush();
+      change(path);
+      await store.flush();
+      expect(await names()).toEqual(everything);
+      await store.close();
+
+      // Also when the store was only opened, and had never saved itself.
+      const reopened = new OxigraphStore(path);
+      change(path);
+      await reopened.close();
+      expect(await names()).toEqual(everything);
+    });
+
+    it('still saves what a write changed before it failed', async () => {
+      const path = join(dir, 'store.nq');
+      const store = new OxigraphStore(path, { flushDelayMs: 60_000 });
+      await store.insert(SAMPLE);
+      await store.flush();
+      const engine = (store as unknown as { store: { delete(quad: unknown): void } }).store;
+      const remove = engine.delete.bind(engine);
+      vi.spyOn(engine, 'delete').mockImplementationOnce(remove).mockImplementationOnce(() => { throw new Error('second delete failed'); });
+      await expect(store.delete(SAMPLE)).rejects.toThrow('second delete failed');
+      await store.close();
+      const reopened = new OxigraphStore(path, { readOnly: true });
+      expect(await reopened.countQuads()).toBe(1);
+    });
+
+    it('saves again after a failed save, without another write', async () => {
+      const path = join(dir, 'store.nq');
+      const store = new OxigraphStore(path, { flushDelayMs: 60_000 });
+      await store.insert(SAMPLE.slice(0, 1));
+      await store.flush();
+      await store.insert(SAMPLE.slice(1));
+      flushBarrier.tmpPath = `${path}.tmp`;
+      flushBarrier.onSnapshotCaptured = null;
+      flushBarrier.failNextSnapshot = new Error('no space');
+      await expect(store.flush()).rejects.toThrow('no space');
+      await store.flush();
+      const reopened = new OxigraphStore(path, { readOnly: true });
+      expect(await reopened.countQuads()).toBe(SAMPLE.length);
+      await store.close();
+    });
   });
 });

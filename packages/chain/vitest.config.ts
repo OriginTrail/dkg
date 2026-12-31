@@ -17,6 +17,8 @@ export default defineConfig({
     // EVM integration scope. Avoid executing it again in the primary shards.
     exclude: ['**/node_modules/**', '**/dist/**', 'test/archive/**', ...EVM_TEST_SCOPES.chain.files],
     testTimeout: 120_000,
+    // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
+    hookTimeout: 60_000,
     globalSetup: ['test/hardhat-global-setup.ts'],
     maxWorkers: 1,
     env: hardhatEnv,

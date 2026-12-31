@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: agent+human
 doc_type: reference
+description: "The exact words to use for each step of publishing a Knowledge Asset, so that agents, logs and people describe its state the same way."
 ---
 
 # Knowledge Asset Publish Lifecycle Language

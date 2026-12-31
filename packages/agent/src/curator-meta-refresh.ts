@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { randomUUID } from 'node:crypto';
 import {
-  assertSafeIri,
   contextGraphDataGraphUri,
   contextGraphMetaGraphUri,
   createOperationContext,
@@ -12,8 +10,8 @@ import {
   type PeerResolver,
 } from '@origintrail-official/dkg-core';
 import {
-  tryReplaceSubjectAtomically,
-  tryUpdateWithTouchedGraphs,
+  supportsAtomicSparqlModify,
+  tryReplaceSubjectProjection,
   type Quad,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
@@ -35,26 +33,33 @@ import { getSyncBackpressureBusyError } from './sync/backpressure.js';
 import { getSyncCheckpointKey, type SyncCheckpointStore } from './sync/checkpoint/state.js';
 import { fetchFreshContextGraphMeta } from './sync/requester/fresh-meta-fetch.js';
 import { watchCuratorSnapshotForApprovedMember } from './internal/context-graph-authority/approved-member-metadata-pending.js';
-import { insertWithOversizeGuard, type OversizeDrop } from './sync/oversize-filter.js';
+import { filterOversizedSyncQuads, type OversizeDrop } from './sync/oversize-filter.js';
 import type {
   SyncPageFetchOptions,
   SyncPageResult,
 } from './sync/requester/page-fetch.js';
 import type { SyncPhase } from './sync/auth/request-build.js';
+import { throwIfOperationAborted, untilOperationAborted } from './bounded-operation.js';
 import { curatorMetaRefreshSourceKey, sameCuratorMetaRefreshSource, type CuratorMetaRefreshSource } from './curator-meta-refresh-source.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { isCanonicalAuthoritativeContextGraphId } from
   './context-graph-binding-state.js';
+import { namedRegistration } from './context-graph-own-registration.js';
 import { ensureCuratorConnected } from './curator-peer-connection.js';
 import {
-  DELEGATION_SUBJECT_PREDICATES,
   memberListOf,
-  readLocalMemberListRootRows,
-  replaceCuratorMetaDefinitionSparql,
-  replaceCuratorMetaProjectionSparql,
+  hasLocalMemberList,
+  prepareCuratorMetaReplacement,
   snapshotNamesCurator,
   withoutMemberList,
 } from './curator-meta-member-list.js';
+import {
+  BEFORE_SHARE_REQUEST_LIMIT_MS,
+  isAnswerTakenBeforeShare,
+  readFromOwnerPeer,
+  withinBeforeShareLimit,
+  type CuratorMetaBeforeShare,
+} from './curator-meta-before-share.js';
 import {
   learnPeerSubGraphs,
   readLocalSubGraphNames,
@@ -65,6 +70,9 @@ import {
   noteCuratorMetaRefreshStarted,
   noteCuratorRegistrationRefusal,
 } from './curator-registration-refusal.js';
+import { judgeFormerMembers, settleFormerMembers } from './member-readmission.js';
+import { countStatedRegistration, isRelayedRegistrationClaim } from './peer-stated-registration.js';
+import { unprovenDelegations } from './private-graph-member-proof.js';
 
 export interface CuratorMetaRefreshOptions {
   signal?: AbortSignal;
@@ -78,6 +86,14 @@ export interface CuratorMetaRefreshOptions {
   curatorDialAddressHint?: string;
   /** Bypass the normal auth-probe cooldown for an explicit recovery event. */
   force?: boolean;
+  /**
+   * Set by the refresh before a share (`internal/share-member-list-refresh.ts`),
+   * which keeps its own pauses: the cooldown neither holds it back nor starts
+   * with it, so a member that shares often still looks up an unknown author at
+   * once. When it stores the answer, and its own time limit, are described in
+   * `curator-meta-before-share.ts`.
+   */
+  beforeShare?: CuratorMetaBeforeShare;
   /**
    * Require the fetched snapshot to make this approved local member usable,
    * judged under the authenticated access policy the caller resolved: a
@@ -143,6 +159,7 @@ export interface CuratorMetaRefreshAgent {
   readonly node: { libp2p: Libp2pConnectHost };
   readonly peerResolver: Pick<PeerResolver, 'connect'>;
   readonly store: TripleStore;
+  readonly chain?: { readonly deploymentId?: string };
   readonly writeLocks: Map<string, Promise<void>>;
   readonly syncCheckpoints: Pick<SyncCheckpointStore, 'delete'>;
   readonly oversizeTombstoneLog: {
@@ -188,6 +205,7 @@ export interface CuratorMetaRefreshAgent {
     sub: CuratorBoundSubscription,
     newOnChainId: string,
   ): void;
+  makeWayForNamedRegistration?(contextGraphId: string, named: string | undefined): Promise<void>;
   recordCgWireId?(localCgId: string, wireId: string | null): void;
   persistContextGraphSubscription?(contextGraphId: string): void;
 }
@@ -219,23 +237,6 @@ interface AuthoritativeMetaSnapshot {
 }
 
 const CURATOR_AGENT_DID_PREFIX = 'did:dkg:agent:';
-
-/**
- * Registration claims a relayed (unauthenticated-source) snapshot may not
- * carry into the local projection. `OnChainId` / `OnChainHash` are the chain
- * binding `applyCuratorRegistrationBinding` and the cgId resolver read;
- * `registrationStatus` is the local registration state machine's fence. Only
- * the `unregistered` placeholder survives: it is what the author writes for an
- * unregistered graph and it can only make metadata confirmation stricter.
- */
-function isRelayedRegistrationClaim(predicate: string, object: string): boolean {
-  if (
-    predicate === `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId`
-    || predicate === `${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainHash`
-  ) return true;
-  return predicate === DKG_ONTOLOGY.DKG_REGISTRATION_STATUS
-    && stripLiteral(object).trim().toLowerCase() !== 'unregistered';
-}
 
 /** Drop every root-subject chain-registration claim from a relayed snapshot. */
 export function stripRelayedRegistrationBindingQuads(
@@ -373,45 +374,6 @@ function inFlightCuratorMetaRefreshesFor(
   return refreshes;
 }
 
-function curatorMetaRefreshAbortError(reason: unknown): Error {
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
-    err.name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
-    return err;
-  }
-  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
-  err.name = 'AbortError';
-  return err;
-}
-
-function throwIfCuratorMetaRefreshAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) throw curatorMetaRefreshAbortError(signal.reason);
-}
-
-function waitForSharedRefresh(
-  work: Promise<boolean>,
-  signal: AbortSignal | undefined,
-): Promise<boolean> {
-  if (!signal) return work;
-  if (signal.aborted) return Promise.reject(curatorMetaRefreshAbortError(signal.reason));
-  return new Promise<boolean>((resolve, reject) => {
-    const onAbort = () => reject(curatorMetaRefreshAbortError(signal.reason));
-    signal.addEventListener('abort', onAbort, { once: true });
-    work.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
 async function fetchAuthoritativeMetaSnapshot(
   agent: CuratorMetaRefreshAgent,
   contextGraphId: string,
@@ -443,6 +405,7 @@ async function fetchAuthoritativeMetaSnapshot(
   const omissionWatch = approvedMember !== undefined && options.trustedCuratorPeerId === curatorPeerId
     ? await watchCuratorSnapshotForApprovedMember(agent, contextGraphId, curatorPeerId, approvedMember)
     : undefined;
+  const askedAt = Date.now();
   // A fresh session from offset 0, admitted as control-plane traffic (the
   // attribution of every caller is listed in `fetchFreshContextGraphMeta`).
   const result = await fetchFreshContextGraphMeta(agent, ctx, curatorPeerId, contextGraphId, {
@@ -450,10 +413,16 @@ async function fetchAuthoritativeMetaSnapshot(
     // metadata, so even the small control-plane subset can sit behind many
     // pages. Use the normal bounded sync budget instead of a special 10-second
     // cap that made sufficiently populated private CGs impossible to join.
-    deadline: () => Date.now() + SYNC_TOTAL_TIMEOUT_MS,
+    deadline: () => {
+      const startedAt = Date.now();
+      // A lookup that waited for its turn left the owner too little time to answer:
+      // running into its limit then says nothing about the owner.
+      if (startedAt - askedAt < BEFORE_SHARE_REQUEST_LIMIT_MS / 2) options.beforeShare?.onReached();
+      return startedAt + SYNC_TOTAL_TIMEOUT_MS;
+    },
     signal: options.signal,
   });
-  throwIfCuratorMetaRefreshAborted(options.signal);
+  throwIfOperationAborted(options.signal);
 
   // The shared N-Quads parser admits any graph under the CG prefix. This
   // trusted-control path retains only the exact requested root `_meta` graph.
@@ -552,193 +521,58 @@ async function fetchAuthoritativeMetaSnapshot(
 }
 
 /**
- * Install `authoritative` as the graph's curator projection. A refusal before
- * its first write leaves the projection unchanged. Subject-based stores also
- * recheck root activation after awaited delegation commits: a late refusal
- * preserves the root definition, while earlier admitted delegation writes remain.
+ * Install the root definition and its delegations in one selective transaction.
+ * The replacement stays in memory until activation: no caller-visible scratch graph.
  */
 async function atomicallyReplaceCuratorMetaSnapshot(
   agent: CuratorMetaRefreshAgent,
   contextGraphId: string,
   authoritative: AuthoritativeMetaSnapshot,
-  ctx: OperationContext,
 ): Promise<boolean> {
+  if (!supportsAtomicSparqlModify(agent.store)) {
+    throw new Error('Triple store does not declare atomic curator metadata replacement');
+  }
   // A relayed member list fills an empty one; one this node holds changes only
   // through the curator. Refreshes of one graph run one at a time.
-  const localMemberRows = authoritative.relayedMemberList === undefined
-    ? []
-    : await readLocalMemberListRootRows(
+  const keepsLocalMemberList = authoritative.relayedMemberList !== undefined
+    && await hasLocalMemberList(
       agent.store,
       contextGraphMetaGraphUri(contextGraphId),
       contextGraphDataGraphUri(contextGraphId),
     );
-  const keepsLocalMemberList = localMemberRows.length > 0;
-  const snapshot = keepsLocalMemberList
-    ? authoritative.quads
-    : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];
+  const served = keepsLocalMemberList ? authoritative.quads : [...authoritative.quads, ...(authoritative.relayedMemberList ?? [])];
+  const unproven = await unprovenDelegations(contextGraphId, agent.chain?.deploymentId, served);
+  const former = await judgeFormerMembers(agent.store, contextGraphId, served, authoritative.relayedMemberList === undefined ? 'curator-list' : 'other-node');
+  const snapshot = [...served.filter((quad) => !unproven.has(quad) && !former.outdated.has(quad)), ...former.added];
   const activationHolds = async (): Promise<boolean> => (
     (authoritative.approvedMember === undefined || await authoritative.approvedMember.stillHolds())
     && preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot)
   );
   const metaGraph = contextGraphMetaGraphUri(contextGraphId);
-  const contextGraphUri = contextGraphDataGraphUri(contextGraphId);
-  const delegationPrefix = `did:dkg:agent-delegation:${contextGraphId}:`;
   const invalidateTargetProjections = () => {
     agent.contextGraphMetaProjection.markDirty(contextGraphId);
     agent.invalidateListContextGraphsCache();
   };
 
-  // A remote endpoint can safely replace one subject in a shared graph without
-  // staging a second graph. Prefer that primitive here. Besides avoiding the
-  // whole-projection staging race under concurrent VM materialization, the
-  // ordering is fail closed: new delegation proofs land before the root ACL,
-  // the root subject is the activation boundary, and stale delegations are
-  // removed only after their allowedAgent row is gone.
-  if (typeof agent.store.replaceSubject === 'function') {
-    const [localRevocations, existingDelegationSubjects] = await Promise.all([
-      agent.store.query(`
-        SELECT ?o WHERE {
-          GRAPH <${assertSafeIri(metaGraph)}> {
-            <${assertSafeIri(contextGraphUri)}> <${DKG_ONTOLOGY.DKG_REVOKED_AGENT}> ?o .
-          }
-        }
-      `, { source: 'agent.metaRefresh.readLocalRevocations' }),
-      agent.store.query(`
-        SELECT DISTINCT ?s WHERE {
-          GRAPH <${assertSafeIri(metaGraph)}> {
-            ?s (
-              ${DELEGATION_SUBJECT_PREDICATES.map(predicate => `<${predicate}>`).join(' | ')}
-            ) ?delegationValue .
-          }
-          FILTER(STRSTARTS(STR(?s), ${JSON.stringify(delegationPrefix)}))
-        }
-      `, { source: 'agent.metaRefresh.readLocalDelegations' }),
-    ]);
-    if (
-      localRevocations.type !== 'bindings'
-      || existingDelegationSubjects.type !== 'bindings'
-    ) {
-      throw new Error('Curator metadata replacement requires control-plane bindings');
-    }
-
-    const desiredBySubject = new Map<string, Quad[]>();
-    for (const quad of snapshot) {
-      const rows = desiredBySubject.get(quad.subject) ?? [];
-      rows.push(quad);
-      desiredBySubject.set(quad.subject, rows);
-    }
-    const rootRows = desiredBySubject.get(contextGraphUri) ?? [];
-    const localRevocationRows: Quad[] = localRevocations.bindings
-      .filter((row) => typeof row['o'] === 'string')
-      .map((row) => ({
-        subject: contextGraphUri,
-        predicate: DKG_ONTOLOGY.DKG_REVOKED_AGENT,
-        object: row['o']!,
-        graph: metaGraph,
-      }));
-    const rootRowKeys = new Set(rootRows.map((quad) => `${quad.predicate}\u0000${quad.object}`));
-    const rootReplacement = [
-      ...rootRows,
-      ...[...localRevocationRows, ...localMemberRows].filter(
-        (quad) => !rootRowKeys.has(`${quad.predicate}\u0000${quad.object}`),
-      ),
-    ];
-    const desiredDelegations = [...desiredBySubject.entries()]
-      .filter(([subject]) => subject.startsWith(delegationPrefix))
-      .sort(([left], [right]) => left.localeCompare(right));
-    // A snapshot without a member list removes no delegation this node holds.
-    const existingDelegations = new Set(keepsLocalMemberList ? [] : (
-      existingDelegationSubjects.bindings
-        .map((row) => row['s'])
-        .filter((subject): subject is string => (
-          typeof subject === 'string' && subject.startsWith(delegationPrefix)
-        ))
-    ));
-
-    // Each subject below is its own commit, and a delegation for an agent the
-    // current root already allows takes effect as soon as it lands. So the
-    // acceptance is asked before the first of them: a refusal must leave the
-    // projection exactly as it was, and no store API commits them together.
-    if (!(await activationHolds())) return false;
-    invalidateTargetProjections();
-    try {
-      const replaceSubject = async (subject: string, quads: Quad[]): Promise<void> => {
-        const replaced = await tryReplaceSubjectAtomically(
-          agent.store,
-          metaGraph,
-          subject,
-          quads,
-          { source: 'agent.metaRefresh.replaceSubject' },
-        );
-        if (!replaced) {
-          throw new Error('Triple store lost atomic subject-replacement capability');
-        }
-      };
-      for (const [subject, quads] of desiredDelegations) {
-        await replaceSubject(subject, quads);
-        existingDelegations.delete(subject);
-      }
-      if (!(await activationHolds())) return false;
-      await replaceSubject(contextGraphUri, rootReplacement);
-      for (const staleSubject of [...existingDelegations].sort()) {
-        await replaceSubject(staleSubject, []);
-      }
-    } finally {
-      invalidateTargetProjections();
-    }
-    return true;
+  const filtered = filterOversizedSyncQuads(snapshot);
+  if (filtered.dropped.length) {
+    agent.oversizeTombstoneLog.record(filtered.dropped, 'curator-meta-refresh');
+    throw new Error('Refusing partial curator metadata replacement: snapshot contains oversized literals');
   }
-
-  const stagingGraph = `urn:dkg:curator-meta-refresh:${randomUUID()}`;
+  const projection = prepareCuratorMetaReplacement(contextGraphId, metaGraph, snapshot, keepsLocalMemberList);
+  // Preparation performs no writes. Revalidate immediately before activation.
+  if (!(await activationHolds())) return false;
+  invalidateTargetProjections();
   try {
-    const staged = await insertWithOversizeGuard(
-      (kept) => agent.store.insert(
-        kept.map((quad) => ({ ...quad, graph: stagingGraph })),
-        { source: 'agent.metaRefresh.stage' },
-      ),
-      snapshot,
-      { recordDrops: (drops, seam) => agent.oversizeTombstoneLog.record(drops, seam) },
-      'curator-meta-refresh',
-    );
-    if (staged.length !== snapshot.length) {
-      throw new Error(
-        `Refusing partial curator metadata replacement: staged ${staged.length}/${snapshot.length} triples`,
-      );
-    }
-    // Staged rows sit in a scratch graph until the update below activates the
-    // whole projection at once, so the acceptance is asked right before it.
-    if (!(await activationHolds())) return false;
-
-    // A decorated store can commit its inner UPDATE and then throw while
-    // appending a changelog marker. Invalidate before and after the attempt so
-    // no authorization read can retain the previous ACL across that window.
-    invalidateTargetProjections();
-    let replaced = false;
-    try {
-      replaced = await tryUpdateWithTouchedGraphs(
-        agent.store,
-        keepsLocalMemberList
-          ? replaceCuratorMetaDefinitionSparql(contextGraphId, metaGraph, stagingGraph)
-          : replaceCuratorMetaProjectionSparql(contextGraphId, metaGraph, stagingGraph),
-        [metaGraph],
-        { source: 'agent.metaRefresh.replace', writtenGraphs: [metaGraph] },
-      );
-    } finally {
-      invalidateTargetProjections();
-    }
-    if (!replaced) {
+    if (!(await tryReplaceSubjectProjection(agent.store, projection, { source: 'agent.metaRefresh.replace' }))) {
       throw new Error('Triple store does not support atomic curator metadata replacement');
     }
+    if (former.pending !== undefined) await settleFormerMembers(agent.store, contextGraphId, former.pending);
+    if (authoritative.relayedMemberList === undefined) await countStatedRegistration(agent.store, contextGraphId);
     return true;
   } finally {
-    try {
-      await agent.store.dropGraph(stagingGraph, { source: 'agent.metaRefresh.cleanup' });
-    } catch (cleanupError) {
-      agent.log.warn(
-        ctx,
-        `Failed to clean curator metadata staging graph: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-      );
-    }
+    // A decorated store can commit and then throw while appending its changelog.
+    invalidateTargetProjections();
   }
 }
 
@@ -756,25 +590,34 @@ async function executeCuratorMetaRefresh(
     curatorPeerId,
     options.signal,
     ctx,
-    throwIfCuratorMetaRefreshAborted,
+    throwIfOperationAborted,
     options.curatorDialAddressHint,
   );
   const connected = typeof connectionResult === 'boolean'
     ? connectionResult
     : await connectionResult;
-  if (!connected) {
-    return false;
-  }
+  if (!connected) return false;
 
   try {
-    const snapshot = await fetchAuthoritativeMetaSnapshot(
-      agent,
-      contextGraphId,
-      curatorPeerId,
-      options,
-      ctx,
-    );
+    const fetchSnapshot = (signal: AbortSignal | undefined) => (
+      fetchAuthoritativeMetaSnapshot(agent, contextGraphId, curatorPeerId, { ...options, signal }, ctx));
+    const snapshot = options.beforeShare === undefined
+      ? await fetchSnapshot(options.signal)
+      : await readFromOwnerPeer(agent, contextGraphId, curatorPeerId, ctx, fetchSnapshot, options.signal);
     if (!snapshot) return false;
+    if (options.beforeShare !== undefined) {
+      // The limit of a refresh before a share ends here: what follows is local.
+      const unproven = await unprovenDelegations(contextGraphId, agent.chain?.deploymentId, snapshot.quads);
+      const former = await judgeFormerMembers(agent.store, contextGraphId, snapshot.quads, 'curator-list');
+      const answer = [...snapshot.quads.filter((quad) => !unproven.has(quad) && !former.outdated.has(quad)), ...former.added];
+      const isTaken = await isAnswerTakenBeforeShare(agent, contextGraphId, answer, new Set(former.pending?.readmitted.keys()), ctx);
+      options.beforeShare.onAnswer(isTaken);
+      if (!isTaken) {
+        agent.syncCheckpoints.delete(snapshot.checkpointKey);
+        return true;
+      }
+    }
+    if (!options.ignoreRegistrationBinding) await agent.makeWayForNamedRegistration?.(contextGraphId, namedRegistration(contextGraphId, snapshot.quads));
     if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
       // Counted, so a caller that retries failed refreshes does not fetch it again.
       noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
@@ -783,7 +626,7 @@ async function executeCuratorMetaRefresh(
         + `its registration conflicts with owned slot ${agent.subscribedContextGraphs?.get(contextGraphId)?.onChainId}`);
       return false;
     }
-    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot, ctx))) {
+    if (!(await atomicallyReplaceCuratorMetaSnapshot(agent, contextGraphId, snapshot))) {
       if (!preservesCuratorRegistrationBinding(agent, contextGraphId, snapshot.quads)) {
         noteCuratorRegistrationRefusal(agent, contextGraphId, curatorPeerId, refresh);
       }
@@ -809,7 +652,7 @@ async function executeCuratorMetaRefresh(
     );
     return true;
   } catch (error) {
-    throwIfCuratorMetaRefreshAborted(options.signal);
+    throwIfOperationAborted(options.signal);
     // Refused at once by its admission, which reports it (one line per interval for this fetch).
     if (getSyncBackpressureBusyError(error)?.reason !== 'queue_full') {
       agent.log.warn(
@@ -819,7 +662,7 @@ async function executeCuratorMetaRefresh(
     }
     return false;
   } finally {
-    agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
+    if (options.beforeShare === undefined) agent.metaRefreshTimestamps.set(contextGraphId, Date.now());
   }
 }
 
@@ -833,27 +676,31 @@ function scheduleCuratorMetaRefresh(
   const refreshes = inFlightCuratorMetaRefreshesFor(agent);
   const existingState = refreshes.get(contextGraphId);
   const source = curatorMetaRefreshSourceKey(curatorPeerId, options);
-  const execute = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
+  const run = (runOptions: CuratorMetaRefreshOptions) => executeCuratorMetaRefresh(
     agent,
     contextGraphId,
     curatorPeerId,
     runOptions,
     ctx,
   );
+  // The limit belongs to the run, so a run that waited for another one has it too.
+  const execute = (runOptions: CuratorMetaRefreshOptions) => (runOptions.beforeShare === undefined
+    ? run(runOptions)
+    : withinBeforeShareLimit((signal) => run({ ...runOptions, signal }), runOptions.signal));
 
   if (existingState) {
     // Explicit post-approval/credential events queue one fresh generation;
     // concurrent followers share it. Different curator sources also serialize
     // by target graph so two snapshot replacements can never race.
     if (!options.force && sameCuratorMetaRefreshSource(existingState.activeSource, source)) {
-      return waitForSharedRefresh(existingState.active, options.signal);
+      return untilOperationAborted(existingState.active, options.signal);
     }
     if (
       options.force
       && existingState.queued
       && sameCuratorMetaRefreshSource(existingState.queuedSource, source)
     ) {
-      return waitForSharedRefresh(existingState.queued, options.signal);
+      return untilOperationAborted(existingState.queued, options.signal);
     }
 
     const predecessor = existingState.active;
@@ -881,7 +728,7 @@ function scheduleCuratorMetaRefresh(
       }
     };
     queued.then(cleanup, cleanup);
-    return waitForSharedRefresh(queued, options.signal);
+    return untilOperationAborted(queued, options.signal);
   }
 
   const refresh = execute(options);
@@ -916,7 +763,7 @@ function runResolvedCuratorMetaRefresh(
   curatorPeerId: string | undefined,
   options: CuratorMetaRefreshOptions,
 ): Promise<boolean> {
-  throwIfCuratorMetaRefreshAborted(options.signal);
+  throwIfOperationAborted(options.signal);
   if (!curatorPeerId || curatorPeerId === agent.peerId) return Promise.resolve(false);
   return scheduleCuratorMetaRefresh(
     agent,
@@ -935,7 +782,7 @@ export function runCuratorMetaRefreshFromPeer(
   options: CuratorMetaRefreshOptions = {},
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
-  throwIfCuratorMetaRefreshAborted(options.signal);
+  throwIfOperationAborted(options.signal);
   if (curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
     return Promise.resolve(false);
   }
@@ -957,8 +804,8 @@ export async function runCuratorMetaRefresh(
   options: CuratorMetaRefreshOptions = {},
 ): Promise<boolean> {
   const refreshAgent = agent as CuratorMetaRefreshAgent;
-  throwIfCuratorMetaRefreshAborted(options.signal);
-  if (curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
+  throwIfOperationAborted(options.signal);
+  if (options.beforeShare === undefined && curatorMetaRefreshCoolingDown(refreshAgent, contextGraphId, options.force)) {
     return false;
   }
 

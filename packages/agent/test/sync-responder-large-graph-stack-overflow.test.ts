@@ -13,8 +13,8 @@ import { createResponderSyncRowListMemo } from '../src/sync/responder/snapshot-c
  * of a data graph into one array before applying its snapshot budget. When a
  * graph exceeded V8's argument-spread limit (~1.25e5), the responder crashed.
  *
- * This drives the real paged path against a logical 200k-row graph and proves
- * no individual store response or responder page exceeds 500 rows.
+ * This drives the real path against a logical 200k-row graph. The store gives
+ * it in several answers, and no responder page exceeds 500 rows.
  */
 describe('sync responder tolerates a shared-memory graph larger than the spread limit', () => {
   it('serves a >limit fresh SWM-data graph without a stack overflow', async () => {

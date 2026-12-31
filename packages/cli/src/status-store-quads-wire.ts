@@ -30,7 +30,7 @@ export interface StoreQuadsStatusFields {
 }
 
 /**
- * How an external store answered a cheap reachability check (`ASK`) made for
+ * How an external store answered a bounded reachability check made for
  * this request: it answered, it failed, or it gave no answer in time. No
  * answer is not reported as unreachable, because a busy store, or a busy
  * daemon store scheduler, delays the check too.
@@ -52,7 +52,7 @@ export interface StatusQueryOptions {
    * COUNT at most once per {@link STORE_QUADS_CACHE_TTL_MS}.
    */
   includeStoreQuads?: boolean;
-  /** Check, with a cheap `ASK`, that the store answers at all. */
+  /** Check whether the store can answer a small read. */
   probeStore?: boolean;
 }
 

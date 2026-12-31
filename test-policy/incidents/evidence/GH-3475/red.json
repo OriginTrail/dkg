@@ -15,10 +15,10 @@
     "--outputFile=<report>"
   ],
   "exitCode": 1,
-  "rawReportSha256": "f701bb63e3c2de534fcdc605ffb0bc74ebaf0b4e2fff9d20bc853f63d7007598",
+  "rawReportSha256": "fa0c5c7fc4a0de545e97522cdca39cc84af016e2072ca276758d5e3f890c287f",
   "retainedReport": {
     "file": "test-policy/incidents/evidence/GH-3475/red-report.json",
-    "sha256": "905145f8936487e1b2686d64d0487a1c272ba3ff30659b66ca094177b4b5ad40",
+    "sha256": "0c07fcf8dc076713f898f431dd43a34bdc1d6d394f03a284ff11435a3ac38a10",
     "normalization": "checkout paths replaced with <checkout>; JSON formatted"
   },
   "assertions": [
@@ -29,11 +29,12 @@
       "fullName": "follow-up pull of a peer's own agent profile a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
       "status": "failed",
       "title": "a Core pulls the agents graph again when its connect-time pull lacked the peer's own profile",
-      "duration": 2753.5526250000003,
+      "duration": 2687.953207999999,
       "failureMessages": [
-        "AssertionError: expected [ { \u2026(3) } ] to deeply equal [ { \u2026(3) }, { \u2026(3) } ]\n    at <checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts:74:38\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.0.18/node_modules/@vitest/runner/dist/index.js:915:20"
+        "AssertionError: expected [ { \u2026(3) } ] to deeply equal [ { \u2026(3) }, { \u2026(3) } ]\n    at <checkout>/packages/agent/test/peer-profile-follow-up-agent.test.ts:74:38\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:20"
       ],
-      "meta": {}
+      "meta": {},
+      "tags": []
     }
   ]
 }

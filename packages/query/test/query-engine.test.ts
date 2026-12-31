@@ -1,3 +1,4 @@
+import type { MeasuredDiscovery } from '../src/query-store-read-context.js';
 import { createQueryStoreReadContext, QueryMaterializationBudget } from '../src/query-store-read-context.js';
 import type { ScopedContentGraphDiscoverySnapshot } from '../src/scoped-content-graph-discovery-memo.js';
 import { describe, it, expect, beforeEach, expectTypeOf, vi } from 'vitest';
@@ -775,7 +776,7 @@ describe('DKGQueryEngine', () => {
       const exactReads = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
-          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p ?o'));
+          sparql.includes(`GRAPH <${vmGraph}>`) && sparql.includes('ORDER BY ?s ?p '));
       const exactCounts = trackedQuery.calls
         .map(([sparql]) => sparql)
         .filter((sparql) =>
@@ -985,19 +986,14 @@ describe('DKGQueryEngine', () => {
   });
 
   // ───────────────────────────────────────────────────────────────────
-  // #789 Codex review: when a user query carries an inner UNION over a
-  // multi-graph view, `wrapWithGraphUnion` reports the shape as unsupported (a nested
-  // UnionNode would crash Blazegraph) and `queryMultipleGraphs` falls
-  // back to per-graph execution. The fallback MUST merge results in a
-  // FORM-AWARE way — flattening every form into `bindings` silently
-  // corrupts CONSTRUCT/DESCRIBE (drops quads), ASK (drops the boolean),
-  // and SELECT with solution-set modifiers (LIMIT/ORDER BY/DISTINCT/
-  // aggregates can't be reconstructed from per-graph slices).
+  // #789: a query whose pattern is a UNION over a multi-graph view answers in
+  // its own form (quads, a boolean or rows), with DISTINCT, ORDER BY, LIMIT and
+  // aggregates applied to the whole answer.
   //
   // The `verifiable-memory` view resolves to TWO graphs — the root
   // `<cg>` graph plus every `<cg>/_verifiable_memory/*` sub-graph — so
-  // seeding one VM sub-graph reaches the multi-graph fallback path.
-  describe('#789 multi-graph inner-UNION fallback is form-aware', () => {
+  // seeding one VM sub-graph makes the read span both.
+  describe('#789 a UNION over several graphs keeps the form of the query', () => {
     const VM_SUB = `${GRAPH}/_verifiable_memory/vm1`;
     const E1 = 'urn:vm:e1';
     const E2 = 'urn:vm:e2';
@@ -1059,6 +1055,7 @@ describe('DKGQueryEngine', () => {
       const query = `${form} WHERE {
         { ?s <http://ex.org/p1> ?v } UNION { ?s <http://ex.org/p2> ?v }
       }`;
+      await store.insert([q('urn:swm:e3', 'http://ex.org/p2', '"shared-val"', `${GRAPH}/_shared_memory/a/1`)]);
       const originalQuery = store.query.bind(store);
       const originalList = async (prefix: string, options?: StoreQueryOptions) => (await store.listGraphs(options)).filter(graph => graph.startsWith(prefix));
       const content: number[] = [];
@@ -1067,7 +1064,7 @@ describe('DKGQueryEngine', () => {
       store.query = async (...args) => {
         const result = await originalQuery(...args);
         // Registry and authority answers are node work: only the slices and the content are charged.
-        if (args[0].includes('http://ex.org/p1')) content.push(size(result));
+        if (args[0].includes('<http://ex.org/p1>')) content.push(size(result));
         return result;
       };
       store.listGraphsByPrefix = async (...args) => {
@@ -1076,7 +1073,7 @@ describe('DKGQueryEngine', () => {
         return result;
       };
       await new DKGQueryEngine(store).query(query, {
-        contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory',
+        contextGraphId: CONTEXT_GRAPH, includeSharedMemory: true,
       });
       expect(content).toHaveLength(2);
       const ceiling = discoveryBytes + Math.max(...content);
@@ -1084,48 +1081,31 @@ describe('DKGQueryEngine', () => {
       expect(ceiling).toBeLessThan(total);
       content.length = 0; discoveryBytes = 0;
       await expect(new DKGQueryEngine(store).query(query, {
-        contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory', maxMaterializedBytes: ceiling,
+        contextGraphId: CONTEXT_GRAPH, includeSharedMemory: true, maxMaterializedBytes: ceiling,
       })).rejects.toMatchObject({ code: 'QUERY_MATERIALIZATION_TOO_LARGE', maxBytes: ceiling, actualBytes: total });
       // Neither discovery nor the first content read can be the rejection.
       expect(content).toHaveLength(2);
       expect(discoveryBytes + content[0]).toBeLessThanOrEqual(ceiling);
       expect(discoveryBytes + content[1]).toBeLessThanOrEqual(ceiling);
       await expect(new DKGQueryEngine(store).query(query, {
-        contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory', maxMaterializedBytes: total,
+        contextGraphId: CONTEXT_GRAPH, includeSharedMemory: true, maxMaterializedBytes: total,
       })).resolves.toBeDefined();
     });
 
-    it('SELECT with a solution-set modifier (ORDER BY) is rejected, not silently corrupted', async () => {
-      await expect(
-        engine.query(
-          `SELECT ?s ?v WHERE {
-             { ?s <http://ex.org/p1> ?v } UNION { ?s <http://ex.org/p2> ?v }
-           } ORDER BY ?v`,
-          { contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory' },
-        ),
-      ).rejects.toThrow(/cannot be evaluated across graphs/i);
-    });
-
-    it('SELECT with LIMIT is rejected too (per-graph slices would over-count)', async () => {
-      await expect(
-        engine.query(
-          `SELECT ?s ?v WHERE {
-             { ?s <http://ex.org/p1> ?v } UNION { ?s <http://ex.org/p2> ?v }
-           } LIMIT 1`,
-          { contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory' },
-        ),
-      ).rejects.toThrow(/cannot be evaluated across graphs/i);
-    });
-
-    it('rejects a UCHAR-spelled LIMIT before the per-graph fallback can over-count', async () => {
-      await expect(
-        engine.query(
-          String.raw`SELECT ?s ?v WHERE {
-             { ?s <http://ex.org/p1> ?v } UNION { ?s <http://ex.org/p2> ?v }
-           } \u004cIMIT 1`,
-          { contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory' },
-        ),
-      ).rejects.toThrow(/cannot be evaluated across graphs/i);
+    it.each([
+      ['ORDER BY', '?s ?v', 'ORDER BY DESC(?v)', [{ s: E2, v: '"vm-val"' }, { s: E1, v: '"root-val"' }]],
+      ['LIMIT', '?s ?v', 'ORDER BY ?v LIMIT 1', [{ s: E1, v: '"root-val"' }]],
+      ['a UCHAR-spelled LIMIT', '?s ?v', String.raw`ORDER BY ?v \u004cIMIT 1`, [{ s: E1, v: '"root-val"' }]],
+      ['OFFSET', '?s ?v', 'ORDER BY ?v LIMIT 1 OFFSET 1', [{ s: E2, v: '"vm-val"' }]],
+      ['GROUP BY', '?s', 'GROUP BY ?s ORDER BY ?s', [{ s: E1 }, { s: E2 }]],
+    ])('SELECT with %s covers every graph', async (_name, projection, modifiers, expected) => {
+      const result = await engine.query(
+        `SELECT ${projection} WHERE {
+           { ?s <http://ex.org/p1> ?v } UNION { ?s <http://ex.org/p2> ?v }
+         } ${modifiers}`,
+        { contextGraphId: CONTEXT_GRAPH, view: 'verifiable-memory' },
+      );
+      expect(result.bindings).toEqual(expected);
     });
   });
 
@@ -1257,8 +1237,7 @@ describe('DKGQueryEngine', () => {
     // #1599 review: the VALUES fast path changed execution for EVERY multi-graph
     // query form with a locatable WHERE block, but only SELECT was covered above.
     // CONSTRUCT and ASK are part of the engine contract and have had shape
-    // regressions before (#789), so pin them through the new VALUES path too —
-    // without an inner UNION (which would divert to the per-graph fallback).
+    // regressions before (#789), so pin them through the new VALUES path too.
     it('CONSTRUCT over the SWM view uses the single read and keeps the quad shape', async () => {
       const quads: Quad[] = [];
       for (let i = 0; i < 4; i++) {
@@ -2260,7 +2239,7 @@ describe('DKGQueryEngine', () => {
     // Wrap the memoized partition-discovery routine directly — that is
     // what the in-flight cache de-dupes across concurrent scans.
     const discoveryTarget = engine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const origDiscovery = discoveryTarget.discoverScopedContentGraphDiscovery.bind(engine);
     const partitionDiscoverySpy = recorder((...a: unknown[]) => origDiscovery(...a));
@@ -2294,7 +2273,7 @@ describe('DKGQueryEngine', () => {
     ]);
 
     const discoveryTarget = engine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const original = discoveryTarget.discoverScopedContentGraphDiscovery.bind(engine);
     const discoverySpy = recorder((...args: unknown[]) => original(...args));
@@ -2340,7 +2319,7 @@ describe('DKGQueryEngine', () => {
     // discovery routine directly to pin "discovered once per completed
     // scan, re-discovered after the in-flight promise settles".
     const discoveryTarget = engine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const origDiscovery = discoveryTarget.discoverScopedContentGraphDiscovery.bind(engine);
     const partitionDiscoverySpy = recorder((...a: unknown[]) => origDiscovery(...a));
@@ -2404,7 +2383,7 @@ describe('DKGQueryEngine', () => {
     }) as unknown as OxigraphStore;
     const externalWriterEngine = new DKGQueryEngine(maskedRevisionStore);
     const discoveryTarget = externalWriterEngine as unknown as {
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     const original = discoveryTarget.discoverScopedContentGraphDiscovery.bind(externalWriterEngine);
     const discoverySpy = recorder((...args: unknown[]) => original(...args));
@@ -2491,7 +2470,7 @@ describe('DKGQueryEngine', () => {
       await workerStore.flush();
       const workerEngine = new DKGQueryEngine(workerStore);
       const discoveryTarget = workerEngine as unknown as {
-        discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+        discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
       };
       const original = discoveryTarget.discoverScopedContentGraphDiscovery.bind(workerEngine);
       const discoverySpy = recorder((...args: unknown[]) => original(...args));
@@ -2528,8 +2507,8 @@ describe('DKGQueryEngine', () => {
   }, 15_000);
 
   it('does not retain a discovery crossed by a local generation change', async () => {
-    const firstDiscovery = deferred<ScopedContentGraphDiscoverySnapshot>();
-    const secondDiscovery = deferred<ScopedContentGraphDiscoverySnapshot>();
+    const firstDiscovery = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
+    const secondDiscovery = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
     let discoveryCalls = 0;
     const target = engine as unknown as {
       resolveScopedContentGraphDiscovery: (
@@ -2537,7 +2516,7 @@ describe('DKGQueryEngine', () => {
         reads: object,
         subGraphName?: string,
       ) => Promise<ScopedContentGraphDiscoverySnapshot>;
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     target.discoverScopedContentGraphDiscovery = async () => {
       discoveryCalls += 1;
@@ -2551,19 +2530,19 @@ describe('DKGQueryEngine', () => {
     const afterWrite = target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, reads);
     expect(discoveryCalls).toBe(2);
 
-    secondDiscovery.resolve({ inventory: ['urn:graph:fresh'], partitions: [] });
-    await expect(afterWrite).resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [] });
-    firstDiscovery.resolve({ inventory: ['urn:graph:stale'], partitions: [] });
+    secondDiscovery.resolve({ snapshot: { inventory: ['urn:graph:fresh'], partitions: [] }, byteCount: 32 });
+    await expect(afterWrite).resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [], childContextGraphs: new Set() });
+    firstDiscovery.resolve({ snapshot: { inventory: ['urn:graph:stale'], partitions: [] }, byteCount: 32 });
     await expect(beforeWrite).resolves.toEqual({ inventory: ['urn:graph:stale'], partitions: [] });
 
     await expect(target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, reads))
-      .resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [] });
+      .resolves.toEqual({ inventory: ['urn:graph:fresh'], partitions: [], childContextGraphs: new Set() });
     expect(discoveryCalls).toBe(2);
   });
 
   it('keeps concurrent discovery isolated across execution lanes', async () => {
-    const laneA = deferred<ScopedContentGraphDiscoverySnapshot>();
-    const laneB = deferred<ScopedContentGraphDiscoverySnapshot>();
+    const laneA = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
+    const laneB = deferred<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>();
     let discoveryCalls = 0;
     const target = engine as unknown as {
       resolveScopedContentGraphDiscovery: (
@@ -2571,7 +2550,7 @@ describe('DKGQueryEngine', () => {
         reads: object,
         subGraphName?: string,
       ) => Promise<ScopedContentGraphDiscoverySnapshot>;
-      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<ScopedContentGraphDiscoverySnapshot>;
+      discoverScopedContentGraphDiscovery: (...args: unknown[]) => Promise<MeasuredDiscovery<ScopedContentGraphDiscoverySnapshot>>;
     };
     target.discoverScopedContentGraphDiscovery = async () => {
       discoveryCalls += 1;
@@ -2581,8 +2560,8 @@ describe('DKGQueryEngine', () => {
     const first = target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, createQueryStoreReadContext(store, { source: 'dashboard.wm' }));
     const second = target.resolveScopedContentGraphDiscovery(CONTEXT_GRAPH, createQueryStoreReadContext(store, { source: 'dashboard.vm' }));
     expect(discoveryCalls).toBe(2);
-    laneA.resolve({ inventory: ['urn:graph:a'], partitions: [] });
-    laneB.resolve({ inventory: ['urn:graph:b'], partitions: [] });
+    laneA.resolve({ snapshot: { inventory: ['urn:graph:a'], partitions: [] }, byteCount: 32 });
+    laneB.resolve({ snapshot: { inventory: ['urn:graph:b'], partitions: [] }, byteCount: 32 });
     await Promise.all([first, second]);
   });
 

@@ -48,7 +48,7 @@ import {
   type EpochFunding,
   type EpochTimes,
   type EpochTotals,
-  type KnowledgeAssetExtension,
+  type KnowledgeAssetExtension, type KnowledgeAssetExtensionOptions,
   type MarketplaceChain,
   type MarketplaceChainAdapter,
   type MarketplaceContracts,
@@ -132,7 +132,7 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   abstract getEvmChainId(): Promise<bigint>;
   abstract getPublishingConvictionAccountInfo(accountId: bigint): Promise<V10PublishingConvictionAccountInfo | null>;
   /** On MockChainAdapter, beside the Knowledge Assets it extends (mock-adapter.ts). */
-  abstract extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: MarketplaceWriteOptions): Promise<KnowledgeAssetExtension>;
+  abstract extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions): Promise<KnowledgeAssetExtension>;
   abstract signTypedDataAs(
     address: string,
     domain: ethers.TypedDataDomain,
@@ -177,14 +177,15 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
   /** The base fee the mock's latest block reports, in wei. */
   mockBaseFee: bigint | null = 10n ** 6n;
 
+  // The mock has fixed storage addresses and no Hub updates.
+  async *marketplaceDomainHistory(blocks: readonly number[]) {
+    if (blocks.length) yield (await this.getMarketplaceContracts()).requestDomain;
+  }
   async getMarketplaceContracts(): Promise<MarketplaceContracts> {
     const chainId = await this.getEvmChainId();
-    return {
-      chainId: Number(chainId),
-      ...ADDRESSES,
+    return { chainId: Number(chainId), ...ADDRESSES,
       requestDomain: requestDomain(chainId, ADDRESSES.queryInferenceStorage),
-      grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions),
-    };
+      grantDomain: grantDomain(chainId, ADDRESSES.serviceSubscriptions) };
   }
 
   async getEpochTimes(): Promise<EpochTimes> {
@@ -564,9 +565,9 @@ export abstract class MockMarketplaceMethods extends MockMarketplaceVersionMetho
     return identityId > 0n ? SCALE18 : 0n;
   }
 
-  async profileExists(identityId: bigint): Promise<boolean> {
-    return identityId > 0n;
-  }
+  async profileExists(identityId: bigint): Promise<boolean> { return identityId > 0n; }
+
+  async getNodeName(identityId: bigint): Promise<string> { return identityId > 0n ? `Node ${identityId}` : ''; }
 
   async getNodeStake(identityId: bigint): Promise<bigint> {
     return identityId > 0n ? MOCK_NODE_STAKE : 0n;

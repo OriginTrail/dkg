@@ -1,4 +1,6 @@
 import { scriptChainBoundary } from './helpers/wallet-rpc-init-boundary.js';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { EVMChainAdapter } from '@origintrail-official/dkg-chain';
 import { constructConfiguredChainAdapter } from '../../agent/src/configured-chain-adapter.js';
@@ -77,5 +79,29 @@ describe('wallet RPC configuration across daemon and agent adapter construction'
       expect(send.mock.calls.filter(([method]) => method === 'eth_blockNumber')).toHaveLength(1);
       expect(await adapter.getPublishingConvictionContracts()).toMatchObject({ nft: NFT, token: TOKEN, walletRpcUrls: ['https://wallet.example'] });
     } finally { held.release(); adapter.destroy(); }
+  });
+});
+
+describe('the file of the marketplace grants across daemon and agent adapter construction', () => {
+  const fixture = installDaemonLifecycleWiringFixture();
+
+  it('is in place when the adapter is made: its first read of the grants saves its progress there', async () => {
+    mocks.loadOpWallets.mockResolvedValue({ wallets: [{ privateKey: KEY, address: ADDRESS }] });
+    await fixture.captureCreateArg({ nodeRole: 'edge' }, async (config: DKGAgentConfig) => {
+      const { chain } = constructConfiguredChainAdapter(config);
+      if (!(chain instanceof EVMChainAdapter)) throw new Error('Expected the configured EVM adapter');
+      // Only the chain is scripted: a contract without grants, 20,000 blocks old.
+      Object.assign(chain, {
+        init: async () => undefined,
+        resolveContract: async () => ({ getAddress: async () => NFT, filters: { BuyerAdded: () => ({}) } }),
+        resolveContractDeployBlock: async () => ({ fromBlock: 1, head: 20_000, scanProviders: [] }),
+        queryEventLogsPage: async () => ({ logs: [], provider: {} }),
+      });
+      try {
+        await expect(chain.listBuyerAccounts(TOKEN)).resolves.toEqual([]);
+        const saved = await readFile(join(fixture.tempHome!, 'marketplace', 'buyer-grants.json'), 'utf8');
+        expect(JSON.parse(saved)).toEqual({ [`evm:100:${NFT}:${TOKEN}`]: { anchor: 1, through: 20_000, events: [] } });
+      } finally { chain.destroy(); }
+    });
   });
 });

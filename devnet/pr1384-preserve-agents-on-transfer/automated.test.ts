@@ -96,7 +96,7 @@ async function freshPcaAndRecipient(
   state: DevnetState,
 ): Promise<{ accountId: bigint; A: ethers.Wallet; B: ethers.Wallet }> {
   const { accountId, admin: A } = await createFreshPca(state);
-  const B = ethers.Wallet.createRandom().connect(state.provider);
+  const B = new ethers.Wallet(ethers.Wallet.createRandom().privateKey, state.provider);
   await setEth(state, B.address, '100');
   return { accountId, A, B };
 }

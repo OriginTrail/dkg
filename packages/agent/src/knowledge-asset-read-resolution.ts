@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { workingMemoryIdentityRule } from '@origintrail-official/dkg-core';
 import type { AssertionHistoryDescriptor, DKGAgent } from './dkg-agent.js';
 import {
   admitContextGraphReadCaller,
@@ -64,6 +65,8 @@ export type KnowledgeAssetReadInput = {
 
 export interface KnowledgeAssetReadOptions {
   callerAgentAddress?: string;
+  /** The caller administers the node and may name the drafts of any agent on it. */
+  readsEveryDraft?: boolean;
   signal?: AbortSignal;
 }
 
@@ -117,7 +120,32 @@ export async function resolveKnowledgeAssetRead(
   }
   const admission = admitContextGraphReadCaller(decision, caller);
   if (admission.outcome !== 'admitted') return { ...admission, target: null };
-  return { ...admission, target: await resolveTarget() };
+  if (caller === undefined || options.readsEveryDraft) return { ...admission, target: await resolveTarget() };
+  // A draft is read by its own agent. The address alone decides, before any lookup of the asset.
+  const readsDraft = input.layer === 'wm' || input.lookup === 'quads';
+  if (readsDraft && agentAddress !== undefined && !isSameLocalAgent(agent, agentAddress, caller)) {
+    return { outcome: 'refused', decision: admission.decision, target: null };
+  }
+  const target = await resolveTarget();
+  const { descriptor } = target;
+  if (!descriptor) return { ...admission, target };
+  // A name is looked up among the assets of one agent; a number names its own.
+  const author = (target.kind === 'name' ? agentAddress : undefined) ?? descriptor.agentAddress;
+  if (isSameLocalAgent(agent, author, caller)
+    || (!readsDraft && isSharedOrPublished(descriptor))) return { ...admission, target };
+  // For everybody else a draft has the answer of a name that is not there.
+  return { ...admission, target: { ...target, name, descriptor: null } };
+}
+
+/** One agent in any letter case; the default agent also under the node's peer ID. */
+function isSameLocalAgent(agent: DKGAgent, left: string, right: string): boolean {
+  const { ownerOf } = workingMemoryIdentityRule({ defaultAgentAddress: agent.getDefaultAgentAddress?.(), peerId: agent.peerId });
+  const owner = ownerOf(left);
+  return owner !== undefined && owner === ownerOf(right);
+}
+
+function isSharedOrPublished(descriptor: AssertionHistoryDescriptor): boolean {
+  return descriptor.status === 'swm-shared' || descriptor.status === 'vm-confirmed';
 }
 
 /** Resource lookup only; transport callers own any operator authorization. */

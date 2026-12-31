@@ -6,7 +6,8 @@ import {
 } from '@origintrail-official/dkg-core';
 import {
   CURRENT_READ_GRAPH_VERSIONS, servingReadGraphGeneration,
-  type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule, type SparqlEngineFamily,
+  type ReadGraphStateRow, type ReadGraphVersions, type WorkingMemoryIdentityRule,
+  type SparqlEngineFamily, type QueryOptions as StoreQueryOptions,
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
@@ -27,6 +28,13 @@ export interface ViewReadGraphs {
   serves?(key: ReadGraphKey): boolean;
   /** The state row of a read graph in the node's process-wide copy, or `undefined` while it has none. */
   state(readGraph: string): ReadGraphStateRow | undefined;
+  /**
+   * How often the registry of a read graph's context graph was left unread. The registry can change and change back
+   * meanwhile, with the read graph back at the generation it had: a plan made before is not current after.
+   */
+  registryTimesUnread?(readGraph: string): number;
+  /** Refresh an externally rebuilt ready row under the writer's locks; never clear a local dirty fence. */
+  refreshReadyState?(readGraph: string, options?: StoreQueryOptions): Promise<void>;
   /** Which agent owns the drafts written under a working-memory address. */
   readonly identity: WorkingMemoryIdentityRule;
   /** What a view query without `semantics` gets on a context graph; `per-asset` when absent. */
@@ -46,6 +54,8 @@ export interface MergedViewDatasetPlan {
   readonly kind: 'merged';
   readonly readGraph: string;
   readonly generation: number;
+  /** {@link ViewReadGraphs.registryTimesUnread} when it was made. */
+  readonly registryTimesUnread?: number;
 }
 
 export const VIEW_NOT_READY_RETRY_AFTER_SECONDS = 10;
@@ -143,7 +153,7 @@ export function planViewDataset(
   if (row === undefined && requested === undefined) return { kind: 'per-asset' };
   const generation = servingReadGraphGeneration(row, target.readGraphs.versions ?? CURRENT_READ_GRAPH_VERSIONS);
   if (generation === undefined) throw new ViewNotReadyError();
-  return { kind: 'merged', readGraph: target.readGraph, generation };
+  return mergedPlan(target.readGraphs, target.readGraph, generation);
 }
 
 /**
@@ -158,15 +168,21 @@ export function mergedViewDatasetPlan(
     const target = mergedReadGraph(view, contextGraphId, options, readGraphs, 'sample');
     if (target.kind === 'unsupported') return undefined;
     const generation = servingGeneration(target.readGraphs, target.readGraph);
-    return generation === undefined ? undefined : { kind: 'merged', readGraph: target.readGraph, generation };
+    return generation === undefined ? undefined : mergedPlan(target.readGraphs, target.readGraph, generation);
   } catch {
     return undefined;
   }
 }
 
-/** Whether a merged query's read graph is still ready at the generation it was planned with. */
+function mergedPlan(readGraphs: ViewReadGraphs, readGraph: string, generation: number): MergedViewDatasetPlan {
+  const registryTimesUnread = readGraphs.registryTimesUnread?.(readGraph);
+  return { kind: 'merged', readGraph, generation, ...(registryTimesUnread === undefined ? {} : { registryTimesUnread }) };
+}
+
+/** Whether a merged query's read graph is still ready at the generation it was planned with, and was not paused since. */
 export function isViewDatasetPlanCurrent(plan: MergedViewDatasetPlan, readGraphs: ViewReadGraphs): boolean {
-  return servingGeneration(readGraphs, plan.readGraph) === plan.generation;
+  return servingGeneration(readGraphs, plan.readGraph) === plan.generation
+    && readGraphs.registryTimesUnread?.(plan.readGraph) === plan.registryTimesUnread;
 }
 
 /** Constrain only the named portions of a merged read, retaining its default-graph patterns. */

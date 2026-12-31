@@ -1,3 +1,5 @@
+import { parseOldSyncRequest } from './fixtures/sync-request-parser-10.0.20.fixture.js';
+import { ContextGraphResolveMethods } from '../src/dkg-agent-cg-resolve.js';
 import { describe, it, expect } from 'vitest';
 import { buildSyncRequestEnvelope, type SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 
@@ -39,6 +41,28 @@ const baseParams = (sinceBatchId?: string, syncSessionId?: string) => {
 const EXACT_UAL = 'did:dkg:base:84532/0x0000000000000000000000000000000000000001/7';
 
 describe('Phase C sync envelope — sinceBatchId is unsigned', () => {
+  it('keeps session and delta boundaries when negotiating refusals with either envelope', async () => {
+    const { params } = baseParams('42', 'session-1');
+    const api = ContextGraphResolveMethods.prototype;
+    for (const needsAuth of [true, false]) {
+      const agent = Object.assign(Object.create(api), {
+        isPrivateContextGraph: async () => needsAuth,
+        subscribedContextGraphs: new Map([['mfacts', { synced: true, metaSynced: true }]]),
+        hasConfirmedMetaState: async () => true, findLocalAgentForContextGraph: async () => undefined,
+        peerId: params.requesterPeerId, computeSyncDigest: params.computeSyncDigest, chain: params,
+      }) as never;
+      for (const phase of ['data', 'meta'] as const) {
+        const bytes = await api.buildSyncRequest.call(agent, 'mfacts', 5, 100, false, params.targetPeerId, phase, undefined, '42', 'session-1');
+        expect(new TextDecoder().decode(bytes).startsWith('{')).toBe(needsAuth);
+        if (!needsAuth && phase === 'data') expect(parseOldSyncRequest(bytes)).toMatchObject({
+          phase: 'data', offset: 5, syncSessionId: 'session-1', sinceBatchId: '42',
+        });
+        const request = api.parseSyncRequest.call(agent, bytes);
+        if (phase === 'data') expect(request).toMatchObject({ refusalV1: true, syncSessionId: 'session-1', sinceBatchId: '42' });
+        else expect(request.refusalV1).not.toBe(true);
+      }
+    }
+  });
   it('does not feed sinceBatchId or syncSessionId into the signed digest', async () => {
     const without = baseParams(undefined);
     const withHint = baseParams('42', 'session-1');

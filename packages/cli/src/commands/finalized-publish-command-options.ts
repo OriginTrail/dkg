@@ -15,7 +15,7 @@ const CLI_ERROR_LABELS: Partial<Record<keyof KnowledgeAssetFinalizedPublishOptio
 
 export function addFinalizedPublishOptions(command: Command): Command {
   return command
-    .option('--publish-epochs <count>', 'On-chain publish lifetime in epochs (default: 12; PCA-funded publishes may coerce to PCA lock duration)')
+    .option('--publish-epochs <count>', 'Initial lifetime in epochs (default 12, or eligible PCA lock). An explicit lifetime must match the PCA lock exactly or the signer pays full TRAC.')
     .option('--pricing-policy <policy>', `Token pricing basis (supported: ${PUBLICATION_PRICING_POLICIES.join(', ')})`)
     .option('--publisher-node-identity-id <id>', 'Publisher node identity id override; use 0 for no-attribution');
 }
@@ -24,6 +24,11 @@ export function parseFinalizedPublishOptions(opts: CliFinalizedPublishInput): Kn
   const parsed = parseCliFinalizedPublishOptions(opts);
   if (!parsed.ok) {
     throw new Error(formatFinalizedPublishOptionError(parsed.error, CLI_ERROR_LABELS, { quoteField: false }));
+  }
+  if (parsed.options.publishEpochs !== undefined) {
+    console.warn(
+      `Explicit publish lifetime of ${parsed.options.publishEpochs} epochs. PCA funding requires an exact lock match. A shorter or longer lifetime charges the signing wallet full TRAC.`,
+    );
   }
   return parsed.options;
 }

@@ -1,27 +1,20 @@
 /**
- * OT-RFC-73 P10b: the share sweep through the production wiring (plan section 5.3, AC7): the sweep is created AFTER the queue and over the queue's OWN store object
- * (`agent.store`, the object `dkg-agent.ts` hands to `TripleStoreAsyncPromoteQueue`), reached through `agent.promoteQueue`, so an admission still pending through
- * the queue (a lost-ack enqueue) protects its job from the sweep. When the wiring is broken the daemon says so and keeps running without retention.
+ * OT-RFC-73 P10b: the share sweep is created by agent.promoteQueue, which binds its own store and admission coordinator.
+ * An admission still pending through the queue (a lost-ack enqueue) protects its job, including when agent.store exposes a different wrapper.
  *
  * The last block pins the two hand-offs of the factory: the operator's resolved settings into the core (a lost window would make the core fall back to 7 days and
  * delete what the operator asked to keep, AC7/D-6), and the core's counters and the sweep's mode out to the periodic usage line (delete-gate item 1 reads the pass
  * gauge; the startup log and the usage line must say the mode the sweep really runs in).
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
 import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { OxigraphStore, StoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
-import { TripleStoreAsyncPromoteQueue, createShareRetention, type AsyncPromoteQueueConfig } from '@origintrail-official/dkg-publisher';
+import { TripleStoreAsyncPromoteQueue, type AsyncPromoteQueueConfig } from '@origintrail-official/dkg-publisher';
 import { resolveRetentionConfig } from '../src/retention-config.js';
 import { startRetention } from '../src/daemon/retention-sweeps.js';
 import { createShareRetentionSweep, shareRetentionSweepFactory } from '../src/daemon/retention-share-sweep.js';
 import { formatAsyncAdmissionUsageLine, type AsyncAdmissionUsageSample } from '../src/daemon/async-admission-usage-log.js';
 import type { RetentionAgent } from '../src/daemon/retention-timer.js';
-
-// A spy that delegates to the real core: the hand-off tests read the config the factory passed, every other test runs the real thing.
-vi.mock('@origintrail-official/dkg-publisher', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@origintrail-official/dkg-publisher')>();
-  return { ...actual, createShareRetention: vi.fn(actual.createShareRetention) };
-});
 
 const DAY = 24 * 3_600_000;
 const GRAPH = 'urn:dkg:promote-queue:control-plane';
@@ -105,7 +98,7 @@ describe('the share sweep over the production wiring', () => {
     expect(await present(raw)).toBe(false);
   });
 
-  it('reads agent.promoteQueue first: with no queue yet, the factory makes it (over agent.store) before it looks for the coordinator', async () => {
+  it('obtains retention from the lazily created agent queue', async () => {
     const raw = new OxigraphStore();
     stores.push(raw);
     const agent = Object.create(DKGAgent.prototype) as DKGAgent & { store: TripleStore; _promoteQueue?: unknown };
@@ -113,7 +106,7 @@ describe('the share sweep over the production wiring', () => {
     expect(agent._promoteQueue).toBeUndefined();
     const log = vi.fn();
     const sweep = createShareRetentionSweep({ agent, settings: settingsFor('report'), log });
-    expect(sweep).toBeDefined();                                                    // had the queue not been made first, the core would have refused
+    expect(sweep).toBeDefined();                                                    // the queue owns the sweep's dependencies
     expect(log).not.toHaveBeenCalled();
     expect(agent._promoteQueue).toBeInstanceOf(TripleStoreAsyncPromoteQueue);
   });
@@ -124,44 +117,45 @@ describe('the share sweep over the production wiring', () => {
     expect(shareRetentionSweepFactory.create({ agent: untouchable, settings: settingsFor('report', { mode: 'off' }), log: vi.fn() })).toBeUndefined();
   });
 
-  describe('when the queue was not made over agent.store (a wiring defect)', () => {
-    /** The queue exists, but over another object; `agent.store` has no coordinator. A spy records every call made on `agent.store`. */
-    function brokenAgent() {
+  describe('when the queue and agent expose different wrappers over the same data', () => {
+    function wrappedAgent() {
       const raw = new OxigraphStore();
       stores.push(raw);
       const calls: string[] = [];
+      const queueCalls: string[] = [];
       const store = wrapped(raw, (name, run) => async (...args) => { calls.push(name); return run(...args); });
+      const queueStore = wrapped(raw, (name, run) => async (...args) => { queueCalls.push(name); return run(...args); });
       const agent = Object.create(DKGAgent.prototype) as DKGAgent & { store: TripleStore; _promoteQueue: unknown };
       agent.store = store;
-      agent._promoteQueue = new TripleStoreAsyncPromoteQueue(wrapped(raw), {});
-      return { raw, agent, calls };
+      agent._promoteQueue = new TripleStoreAsyncPromoteQueue(queueStore, {});
+      return { agent, calls, queueCalls };
     }
 
-    it.each(['report', 'delete'] as const)('%s mode: an error naming the cause is logged, no sweep exists, the daemon keeps running, and not one store call was made', (mode) => {
-      const { agent, calls } = brokenAgent();
+    it.each(['report', 'delete'] as const)('%s mode uses the queue store without reading agent.store', async (mode) => {
+      const { agent, calls, queueCalls } = wrappedAgent();
       const log = vi.fn();
-      expect(createShareRetentionSweep({ agent, settings: settingsFor(mode), log })).toBeUndefined();     // no throw
-      expect(log).toHaveBeenCalledTimes(1);
-      const line = String(log.mock.calls[0]![0]);
-      expect(line).toMatch(new RegExp(`^\\[error\\] \\[retention\\] share retention \\(mode=${mode}\\) was NOT started - SHARE_RETENTION_ADMISSION_UNAVAILABLE: `));
-      expect(line).toContain(GRAPH);
-      expect(line).toContain('wiring defect');
-      expect(line).toContain('keeps running with share retention off');
+      const sweep = createShareRetentionSweep({ agent, settings: settingsFor(mode), log });
+      expect(sweep).toBeDefined();
+      expect(await sweep!.runBatch()).toMatchObject({ deleted: 0, scanned: 0 });
+      expect(queueCalls.length).toBeGreaterThan(0);
+      expect(log).not.toHaveBeenCalled();
       expect(calls).toEqual([]);
     });
 
-    it('through the starter: no timer, no usage figures, nothing thrown into the daemon', async () => {
+    it('the starter owns one timer and drains it at shutdown', async () => {
       vi.useFakeTimers();
       try {
-        const { agent, calls } = brokenAgent();
+        const { agent, calls, queueCalls } = wrappedAgent();
         const log = vi.fn();
         const handle = startRetention({ runtime: 'daemon-admission', settings: settingsFor('delete'), agent, log });
-        expect(handle.usage()).toEqual([]);
-        expect(vi.getTimerCount()).toBe(0);
+        expect(handle.usage()).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(1);
         await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(queueCalls.length).toBeGreaterThan(0);
         expect(calls).toEqual([]);
-        expect(log.mock.calls.map(call => String(call[0])).filter(line => line.includes('[error]'))).toHaveLength(1);
+        expect(log.mock.calls.map(call => String(call[0])).filter(line => line.includes('[error]'))).toHaveLength(0);
         await expect(handle.stop()).resolves.toBeUndefined();
+        expect(vi.getTimerCount()).toBe(0);
       } finally {
         vi.useRealTimers();
       }
@@ -223,24 +217,25 @@ const jobPresent = async (raw: TripleStore, id: string): Promise<boolean> => {
 
 describe('the share factory hands the operator\'s settings to the core and the core\'s figures to the usage line', () => {
   const stores: OxigraphStore[] = [];
-  beforeEach(() => { vi.mocked(createShareRetention).mockClear(); });              // the calls of the earlier blocks are not this block's
+  let createRetention: MockInstance<TripleStoreAsyncPromoteQueue['createRetention']>;
+  beforeEach(() => { createRetention = vi.spyOn(TripleStoreAsyncPromoteQueue.prototype, 'createRetention'); });
   afterEach(async () => {
+    createRetention.mockRestore();
     vi.useRealTimers();
     await Promise.all(stores.splice(0).map(store => store.close().catch(() => undefined)));
   });
   const OPERATOR = { intervalMs: 5_000, batchSize: 7, succeededMaxAgeMs: 10 * DAY, benignFailedMaxAgeMs: 12 * DAY, rescanIntervalMs: 120_000 };
 
   describe('settings into the core', () => {
-    it.each(['report', 'delete'] as const)('%s mode: the core is created over agent.store with every resolved value, none dropped or defaulted', (mode) => {
+    it.each(['report', 'delete'] as const)('%s mode: the queue receives every resolved value, none dropped or defaulted', (mode) => {
       const agent = Object.create(DKGAgent.prototype) as DKGAgent & { store: TripleStore };
       agent.store = wrapped(new OxigraphStore());
       stores.push(agent.store as unknown as OxigraphStore);
       const sweep = createShareRetentionSweep({ agent, settings: settingsFor(mode, OPERATOR), log: vi.fn() })!;
-      const created = vi.mocked(createShareRetention).mock.calls;
+      const created = createRetention.mock.calls;
       expect(created).toHaveLength(1);
-      const { store, ...rest } = created[0]![0];
-      expect(store).toBe(agent.store);                                              // the queue's own object, not a wrapper of it
-      expect(rest).toStrictEqual({ mode, ...OPERATOR });
+      expect(created[0]![0]).toStrictEqual({ mode, ...OPERATOR });
+      expect(createRetention.mock.contexts[0]).toBe(agent.promoteQueue);
       expect(sweep).toMatchObject({ queue: 'share', mode, intervalMs: OPERATOR.intervalMs });
     });
 
@@ -249,14 +244,14 @@ describe('the share factory hands the operator\'s settings to the core and the c
       agent.store = wrapped(new OxigraphStore());
       stores.push(agent.store as unknown as OxigraphStore);
       createShareRetentionSweep({ agent, settings: settingsFor('delete', { benignFailedMaxAgeMs: null }), log: vi.fn() });
-      expect(vi.mocked(createShareRetention).mock.calls[0]![0].benignFailedMaxAgeMs).toBeNull();
+      expect(createRetention.mock.calls[0]![0].benignFailedMaxAgeMs).toBeNull();
     });
 
     it('a failure of the core that is not the admission refusal is not swallowed: the factory throws it (the starter logs it)', () => {
       const agent = Object.create(DKGAgent.prototype) as DKGAgent & { store: TripleStore };
       agent.store = wrapped(new OxigraphStore());
       stores.push(agent.store as unknown as OxigraphStore);
-      vi.mocked(createShareRetention).mockImplementationOnce(() => { throw new Error('succeededMaxAgeMs must be at least 86400000 ms (24 hours)'); });
+      createRetention.mockImplementationOnce(() => { throw new Error('succeededMaxAgeMs must be at least 86400000 ms (24 hours)'); });
       const log = vi.fn();
       expect(() => createShareRetentionSweep({ agent, settings: settingsFor('delete'), log })).toThrow('at least 86400000 ms');
       expect(log).not.toHaveBeenCalled();
@@ -266,7 +261,7 @@ describe('the share factory hands the operator\'s settings to the core and the c
       const agent = { store: wrapped(new OxigraphStore()), promoteQueue: undefined } as unknown as RetentionAgent;
       stores.push(agent.store as unknown as OxigraphStore);
       expect(() => createShareRetentionSweep({ agent, settings: settingsFor('report'), log: vi.fn() })).toThrow('the share promote queue is unavailable');
-      expect(createShareRetention).not.toHaveBeenCalled();
+      expect(createRetention).not.toHaveBeenCalled();
     });
   });
 

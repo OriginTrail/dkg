@@ -212,6 +212,17 @@ describe('the check after the read', () => {
     expect(isViewDatasetPlanCurrent(plan, readGraphs([row(VM, 'dirty', 7)]))).toBe(false);
     expect(isViewDatasetPlanCurrent(plan, readGraphs([]))).toBe(false);
   });
+
+  it('ends when the registry was left unread since, with the read graph back at the planned generation', () => {
+    let times = 2;
+    const source = { ...readGraphs([row(VM)]), registryTimesUnread: () => times };
+    const made = planViewDataset('verifiable-memory', CG, { semantics: 'merged' }, source) as MergedViewDatasetPlan;
+    expect(made).toEqual({ ...plan, registryTimesUnread: 2 });
+    expect(mergedViewDatasetPlan('verifiable-memory', CG, {}, source)).toEqual(made);
+    expect(isViewDatasetPlanCurrent(made, source)).toBe(true);
+    times += 1;
+    expect(isViewDatasetPlanCurrent(made, source)).toBe(false);
+  });
 });
 
 describe('the dataset of a merged query', () => {

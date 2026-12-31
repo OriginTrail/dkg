@@ -11,22 +11,17 @@
  * text is final, so the asset graphs and the read graphs change together or
  * not at all. The adapter keeps its own staging, cleanup and receipt handling.
  *
- * An `insert` never carries a plan: the layer adds the read-graph quads to the
- * same call, which is one request on every adapter. When the inserted quads
- * change membership (a registry fact in a `_meta` graph) and so need
- * operations, the layer sends that write as one `update` instead: the
- * `INSERT DATA` with its operations around it. Every other write that changes
- * triples carries a plan, and an adapter declares which of those methods it
- * can send in one request ({@link ReadGraphAdapterCapabilities}). The layer
- * never hands a plan to a method its adapter has not declared, and the daemon
- * refuses read graphs on a store whose adapter leaves any of them out
- * ({@link missingReadGraphMethods}).
+ * An insert adds the read-graph quads to the caller's quads and carries the
+ * membership-revision operations in the same request. Every data-changing
+ * method declares whether it can send such a plan atomically. The layer never
+ * hands a plan to an undeclared method; daemon startup refuses read graphs if
+ * the adapter leaves out any implemented write method.
  *
  * With no plan, or a plan with no operations, an adapter sends exactly the
  * request it sends today.
  */
 
-import type { QueryOptions, TripleStore } from '../triple-store.js';
+import type { QueryOptions, SelectResult, TripleStore } from '../triple-store.js';
 
 /** How a store with read graphs treats one method of {@link TripleStore}. */
 export type ReadGraphMaintenance =
@@ -101,6 +96,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
   readGraphInventory: 'read',
   listGraphsByPrefix: 'read',
   deleteBySubjectPrefix: 'delete-matching',
+  replaceSubjectProjection: 'declared',
   update: 'declared',
   countQuads: 'read',
   flush: 'read',
@@ -108,7 +104,7 @@ export const READ_GRAPH_METHOD_MAINTENANCE = Object.freeze({
 } as const satisfies Record<TripleStoreMethodName, ReadGraphMaintenance>);
 
 type MethodsCarryingPlans<T extends Record<string, ReadGraphMaintenance>> = {
-  [K in keyof T]: T[K] extends 'read' | 'none' | 'insert' ? never : K;
+  [K in keyof T]: T[K] extends 'read' | 'none' ? never : K;
 }[keyof T];
 
 /** The write methods whose adapter sends a {@link ReadGraphWritePlan} in the request that changes the data. */
@@ -117,7 +113,7 @@ export type ReadGraphPlannedMethod = MethodsCarryingPlans<typeof READ_GRAPH_METH
 /** Every method in {@link ReadGraphPlannedMethod}, in a fixed order. */
 export const READ_GRAPH_PLANNED_METHODS: readonly ReadGraphPlannedMethod[] = Object.freeze(
   (Object.keys(READ_GRAPH_METHOD_MAINTENANCE) as TripleStoreMethodName[])
-    .filter((method): method is ReadGraphPlannedMethod => !['read', 'none', 'insert'].includes(READ_GRAPH_METHOD_MAINTENANCE[method]))
+    .filter((method): method is ReadGraphPlannedMethod => !['read', 'none'].includes(READ_GRAPH_METHOD_MAINTENANCE[method]))
     .sort(),
 );
 
@@ -154,11 +150,24 @@ export interface ReadGraphAdapterCapabilities {
   /** The planned methods this adapter sends in one request with the data change. */
   readonly methods: readonly ReadGraphPlannedMethod[];
   /**
-   * Whether the engine runs update requests one at a time. When it does, a
-   * request whose response was lost cannot interleave with a later one; when
-   * it does not, the layer marks the read graphs of such a write dirty.
+   * Whether the engine runs update requests one at a time, in the order it
+   * takes them in. When it does, a request whose response was lost cannot
+   * interleave with a later one, and has run or never will once later ones
+   * were answered; when it does not, the layer marks the read graphs of such a
+   * write dirty.
    */
   readonly serialUpdates: boolean;
+  /**
+   * Whether every update an earlier process of the node sent has landed or
+   * been dropped before the store answers this process: the store is a
+   * process the node itself runs, which each start of the node replaces and
+   * never adopts. Only the start-up that lets builds an earlier process left
+   * go on reads it (`./startup.ts`); within one process {@link serialUpdates}
+   * still decides. Absent means it is not known. A store that applies one
+   * update at a time needs no such promise: start-up's first request waits
+   * behind whatever the earlier process sent.
+   */
+  readonly settlesEarlierProcessUpdates?: boolean;
   /**
    * Whether the adapter sends, in one request like any other delete, a planned
    * `delete` whose quads include a blank node and a planned `deleteByPattern`
@@ -169,6 +178,53 @@ export interface ReadGraphAdapterCapabilities {
    * read graphs dirty and sends the delete without one.
    */
   readonly plansBlankNodeDeletes?: boolean;
+  /**
+   * How a build reads a member graph too large for one copy, to copy it in windows (`./member-window-copy.ts`):
+   * - `'offset'`: in pages by `OFFSET`, for an engine that reads an unchanged graph in one order on every request;
+   * - `'stream'`: in one read, streamed ({@link ReadGraphStreamingAdapter}), for an engine that keeps no position in
+   *   a graph. Blazegraph's `OFFSET` pages take other triples from one request to the next, and its positional read
+   *   (`bd:slice`) caches where a graph starts, which goes stale when a graph before it changes.
+   *
+   * Absent means the adapter knows of no such read, as for an endpoint behind the generic SPARQL adapter: a window
+   * read in an order of its own could leave triples out of every copy. A build then copies a member graph over the
+   * budget whole, in one operation, as it did before windows.
+   */
+  readonly memberPages?: 'offset' | 'stream';
+  /**
+   * The time one batch of a read-graph job should take on this engine (`ReadGraphBatching.targetBatchMs`), where the
+   * job's own batching names none. Absent, or not a positive number, means the job's default. A batch grows only while
+   * it takes under a quarter of its target and halves when it takes longer, so an engine whose smallest batch takes
+   * about that quarter declares a longer target: at the default its batches shrink to one member graph and stay there.
+   */
+  readonly batchTargetMs?: number;
+}
+
+/** One SELECT whose rows are read a batch at a time: the answer is read no further until the batch is taken. */
+export interface SelectRowStream {
+  /** Hand the rows to `consume` in batches of at most `batchSize`. Resolves with the number of rows. */
+  read(batchSize: number, consume: (rows: Array<Record<string, string>>) => Promise<void>): Promise<number>;
+  /** Stop reading, and ask the store to end the query. Nothing once the rows are all read. */
+  cancel(): Promise<void>;
+}
+
+/** The reads of an adapter that declares `memberPages: 'stream'`, each admitted like any read of the store. */
+export interface ReadGraphStreamingAdapter {
+  /** One SELECT, its rows streamed. */
+  streamSelect(sparql: string, options?: QueryOptions): Promise<SelectRowStream>;
+  /**
+   * One SELECT that may take minutes before it answers, read whole: the count that ends a copy from a streamed read. It
+   * answers from one state of the store, whatever writes land while it runs, and no other request waits for it: once it
+   * is sent it holds none of the store's slots, so it may take longer than the store gives one operation. Nothing bounds
+   * how many run at once: the builder, its one caller, runs one job at a time. Absent, the count is an ordinary `query`
+   * under the read graph's lock, for which the writes to its members wait.
+   */
+  longSelect?(sparql: string, options?: QueryOptions): Promise<SelectResult>;
+}
+
+/** The streamed reads of a store object, or `undefined` when it has none. */
+export function streamingAdapterOf(store: unknown): ReadGraphStreamingAdapter | undefined {
+  return typeof store === 'object' && store !== null && typeof (store as Partial<ReadGraphStreamingAdapter>).streamSelect === 'function'
+    ? store as ReadGraphStreamingAdapter : undefined;
 }
 
 /** An adapter that declares its read-graph capabilities. */
@@ -181,6 +237,12 @@ export function readGraphCapabilitiesOf(store: unknown): ReadGraphAdapterCapabil
   if (typeof store !== 'object' || store === null || !('readGraphCapabilities' in store)) return undefined;
   const capabilities = (store as Partial<ReadGraphCapableAdapter>).readGraphCapabilities;
   return typeof capabilities === 'object' && capabilities !== null ? capabilities : undefined;
+}
+
+/** The batch target an adapter declares ({@link ReadGraphAdapterCapabilities.batchTargetMs}), where it is a positive number. */
+export function declaredBatchTargetMs(capabilities: ReadGraphAdapterCapabilities | undefined): number | undefined {
+  const ms = capabilities?.batchTargetMs;
+  return ms !== undefined && Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 /**

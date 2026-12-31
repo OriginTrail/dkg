@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_DEVNET_RPC, devnetPortEnv, nodeReachable, pidAlive, restartNodeAndWait, rpcUrlFromNode1Config } from './node-lifecycle.js';
+import { devnetRpc } from './devnet-rpc.js';
 import { root, paths, servers, pidFile, sleeper, zombie, exited, listen } from './node-lifecycle-fixture.js';
 
 describe('port resolution', () => {
@@ -16,6 +17,15 @@ describe('port resolution', () => {
     expect(rpcUrlFromNode1Config(paths.devnetDir)).toBe('http://127.0.0.1:8600');
     writeFileSync(join(paths.devnetDir, 'node1', 'config.json'), '{ not json');
     expect(rpcUrlFromNode1Config(paths.devnetDir)).toBe(DEFAULT_DEVNET_RPC);
+  });
+
+  it('a suite goes to the chain of its own devnet, whatever holds the usual port, unless DEVNET_RPC names another', () => {
+    writeNode1Config({ chain: { rpcUrl: 'http://127.0.0.1:8600' } });
+    vi.stubEnv('DEVNET_RPC', '');
+    expect(devnetRpc(paths.devnetDir)).toBe('http://127.0.0.1:8600');
+    vi.stubEnv('DEVNET_RPC', 'http://127.0.0.1:8700');
+    expect(devnetRpc(paths.devnetDir)).toBe('http://127.0.0.1:8700');
+    vi.unstubAllEnvs();
   });
 
   it('devnetPortEnv takes the Hardhat port from the rpcUrl the suite passes and the API / libp2p bases from node1\'s config', () => {

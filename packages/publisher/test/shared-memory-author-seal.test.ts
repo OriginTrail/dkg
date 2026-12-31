@@ -34,6 +34,8 @@ import {
   keepSharedMemoryAuthorSeal,
   sharedMemoryAuthorSealFields,
   sharedMemoryShareSignedBy,
+  sharedMemoryShareSigner,
+  signedMessageDigest,
   verifySharedMemoryAuthorSeal,
   type SharedMemoryAuthorSealShare,
 } from '../src/shared-memory-author-seal.js';
@@ -256,6 +258,17 @@ describe('sharedMemoryShareSignedBy', () => {
     expect(sharedMemoryShareSignedBy(await deliveryOf(await signed(message)), CG, AUTHOR.address.toLowerCase())).toBe(true);
   });
 
+  it.each([
+    ['plain text', 'share bytes'], ['text outside ASCII', 'Čačak, 東京, 🧪'], ['an empty message', ''], ['a long message', 'ü'.repeat(70_000)],
+  ])('reads the digest and the signer as ethers does for %s', async (_what, text) => {
+    const bytes = new TextEncoder().encode(text);
+    const digest = signedMessageDigest(bytes);
+    expect(digest).toBe(ethers.hashMessage(bytes));
+    const signature = await AUTHOR.signMessage(bytes);
+    expect(ethers.recoverAddress(digest, signature)).toBe(ethers.verifyMessage(bytes, signature));
+    expect(sharedMemoryShareSigner(await deliveryOf(await signed(bytes)), CG)).toBe(AUTHOR.address);
+  });
+
   it('refuses an unsigned delivery, another signer, another graph and other bytes', async () => {
     expect(sharedMemoryShareSignedBy({ signedPayload: message }, CG, AUTHOR.address)).toBe(false);
     expect(sharedMemoryShareSignedBy(await deliveryOf(await signed(message, STRANGER)), CG, AUTHOR.address)).toBe(false);
@@ -367,6 +380,17 @@ describe('keepSharedMemoryAuthorSeal', () => {
     expect(await hasShareCompleteMarker(store)).toBe(true);
   });
 
+  it.each([[1, 2], [2, 1]])('keeps version 2 alone when versions %i and %i arrive at the same time', async (...versions) => {
+    const store = new OxigraphStore();
+    const shares = await Promise.all(versions.map((version) => verifiedOf(version === 1 ? 'one' : 'two', version)));
+    await Promise.all(shares.map((share) => keepSharedMemoryAuthorSeal(store, share)));
+    const rows = await rowsOf(store, contextGraphAssertionUri(CG, AUTHOR.address, NAME, SUB));
+    expect(rows.filter((row) => row.predicate === ASSERTION_SEAL_PREDICATES.ASSERTION_VERSION)).toHaveLength(1);
+    const kept = await keptSeal(store);
+    expect(kept?.seal.assertionVersion).toBe('2');
+    expect(ethers.hexlify(kept!.seal.merkleRoot)).toBe(ethers.hexlify(rootOf('two')));
+  });
+
   it('does not bind a name this node published when it holds no seal of it', async () => {
     const store = new OxigraphStore();
     await store.insert([{
@@ -457,13 +481,20 @@ describe('SharedMemoryHandler keeps the author seal a share carries', () => {
   it('keeps the seal when a share of the same version with other content is refused', async () => {
     const store = new OxigraphStore();
     const handler = new SharedMemoryHandler(store, new TypedEventBus());
-    await handler.handle(await signed(shareMessage('one', await sealOf('one'))), PEER_ID);
+    const timestampMs = Date.now() - 5_000;
+    await handler.handle(await signed(shareMessage('one', await sealOf('one'), { timestampMs })), PEER_ID);
 
-    const conflicting = shareMessage('two', await sealOf('two'), { shareOperationId: 'op-conflicting' });
+    const conflicting = shareMessage('two', await sealOf('two'), { shareOperationId: 'op-conflicting', timestampMs });
     expect(await handler.handle(await signed(conflicting), PEER_ID)).toMatchObject({ applied: false });
     const candidate = await keptSeal(store);
     expect(candidate?.seal.assertionVersion).toBe('1');
     expect(ethers.hexlify(candidate!.seal.merkleRoot)).toBe(ethers.hexlify(rootOf('one')));
+    expect(await hasShareCompleteMarker(store)).toBe(true);
+
+    // One that was made later is taken, and its seal with it.
+    const later = shareMessage('two', await sealOf('two'), { shareOperationId: 'op-later', timestampMs: timestampMs + 1 });
+    expect(await handler.handle(await signed(later), PEER_ID)).toMatchObject({ applied: true });
+    expect(ethers.hexlify((await keptSeal(store))!.seal.merkleRoot)).toBe(ethers.hexlify(rootOf('two')));
     expect(await hasShareCompleteMarker(store)).toBe(true);
   });
 

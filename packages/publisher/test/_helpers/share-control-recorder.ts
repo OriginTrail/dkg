@@ -29,7 +29,7 @@ export const ROUTING_TEST_METHODS: readonly string[] = Object.freeze([
 ]);
 
 /** Plumbing that never reaches the scheduler and is not a queue call. */
-const NOT_A_STORE_CALL: ReadonlySet<string> = new Set(['getPressureSnapshot', 'then', 'constructor']);
+const NOT_A_STORE_CALL: ReadonlySet<string> = new Set(['getPressureSnapshot', 'getWriteRevision', 'then', 'constructor']);
 
 export interface RecordedStoreCall {
   readonly index: number;

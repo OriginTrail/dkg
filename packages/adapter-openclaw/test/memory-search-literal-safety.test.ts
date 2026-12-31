@@ -17,6 +17,7 @@ const searchTerms = [
   'café',
   'Привет',
   '🧠📚',
+  'quay"3\\north\r\nwall',
 ];
 
 afterEach(() => vi.restoreAllMocks());

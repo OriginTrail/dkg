@@ -19,7 +19,7 @@ import { SERVICE_CLASS_INFERENCE, type MarketplaceChainAdapter } from '@origintr
 import { callTargetOf, type CatalogQueryDefinition } from './calls.js';
 import type { Gateway } from './gateway.js';
 import { DEFAULT_LANDING } from './landing.js';
-import type { BatchRecord, ReceiptState } from './ledger.js';
+import type { BatchRecord, ReceiptState, SellerLedger } from './ledger.js';
 import type { OfferQuad } from './offer-codec.js';
 import { TERM_EPOCHS, type Listing } from './offer-job.js';
 import { CALL_OFFERS, callServiceOfferQuads, type CallServiceOffer, type OfferedCall } from './offers-call.js';
@@ -29,6 +29,50 @@ import type { SellerCallService } from './seller-call.js';
 import { DEFAULT_BACKEND_TIMEOUT_MS, type Seller, type SellerService } from './seller.js';
 import type { ServiceEdit } from './settings.js';
 import { amount } from './views.js';
+
+export interface SellerActivityAnswer {
+  epoch: number;
+  pruned: boolean;
+  calls: {
+    callId: string;
+    at: number;
+    serviceId: string;
+    subscriptionId: string;
+    budgetIndex: number;
+    buyer: string | null;
+    units: number;
+    value: string;
+    valueTrac: string;
+    state: ReceiptState;
+    tx: string | null;
+    counted: string | null;
+    countedTrac: string | null;
+    fault?: string;
+  }[];
+}
+
+/** Project only receipt activity fields. Request contents and signatures stay in the ledger. */
+export function sellerActivityView(ledger: SellerLedger, epoch: number): SellerActivityAnswer {
+  const { pruned, receipts } = ledger.activitySnapshot(epoch);
+  return {
+    epoch,
+    pruned,
+    calls: receipts.map(row => ({
+      callId: row.requestDigest,
+      at: row.completedAt,
+      serviceId: row.serviceId,
+      subscriptionId: row.subscriptionId,
+      budgetIndex: row.budgetIndex,
+      buyer: row.buyer ?? null,
+      units: Number(row.units),
+      ...amount('value', BigInt(row.valueWei)),
+      state: row.state,
+      tx: row.state === 'landed' ? row.tx ?? null : null,
+      ...(row.counted === undefined ? { counted: null, countedTrac: null } : amount('counted', row.counted)),
+      ...(row.state === 'refused' && row.fault !== undefined ? { fault: row.fault } : {}),
+    })),
+  };
+}
 
 /** How many batches the landing page lists, newest first. */
 const RECENT_BATCHES = 50;
@@ -156,7 +200,7 @@ export interface OfferingDetail {
   priceTrac: string;
   nextPrice: string;
   nextPriceTrac: string;
-  /** Whether the next price is the settings' own, which every later epoch keeps; a price set for the next epoch holds for it alone. */
+  /** Whether the next price continues past its first epoch. */
   standing: boolean;
   /**
    * Other sellers of the service this epoch, in the sharding table, cheapest first; `null` while buying is off, since
@@ -430,7 +474,7 @@ async function offeringDetail(
   nodeAdmin: boolean,
 ): Promise<OfferingDetail> {
   const id = service.serviceId.toLowerCase();
-  const { price, nextPrice } = await seller.pricesOf(id);
+  const { price, nextPrice, standing } = await seller.pricesOf(id);
   const backend = seller.backends.get(id)!;
   const published = seller.offers?.publishedOf(id);
   const d = demand.get(id);
@@ -455,7 +499,7 @@ async function offeringDetail(
     timeoutMs: service.backendTimeoutMs ?? DEFAULT_BACKEND_TIMEOUT_MS,
     ...amount('price', price),
     ...amount('nextPrice', nextPrice),
-    standing: nextPrice === service.pricePerUnit,
+    standing,
     others: others ? (others.get(id) ?? []) : null,
     demand: { calls: d?.calls ?? 0, buyers: d?.buyers.size ?? 0 },
     offer: published ? { kaId: published.kaId, validUntilEpoch: published.offer.validUntilEpoch, signedAt: published.offer.signedAt } : null,
@@ -474,7 +518,7 @@ async function callOfferingDetail(
   others: Map<string, OtherSellerPrice[]> | undefined,
 ): Promise<OfferingDetail> {
   const id = service.serviceId;
-  const { price, nextPrice } = await seller.pricesOf(id);
+  const { price, nextPrice, standing } = await seller.pricesOf(id);
   const sold = seller.calls.definitionOf(id);
   const published = seller.callOffers?.publishedOf(id);
   const definition = sold ?? published?.offer.definition;
@@ -505,7 +549,7 @@ async function callOfferingDetail(
     maxResultBytes: service.maxResultBytes,
     ...amount('price', price),
     ...amount('nextPrice', nextPrice),
-    standing: nextPrice === service.pricePerUnit,
+    standing,
     others: others ? (others.get(id) ?? []) : null,
     demand: { calls: d?.calls ?? 0, buyers: d?.buyers.size ?? 0 },
     offer: published ? { kaId: published.kaId, validUntilEpoch: published.offer.validUntilEpoch, signedAt: published.offer.signedAt } : null,

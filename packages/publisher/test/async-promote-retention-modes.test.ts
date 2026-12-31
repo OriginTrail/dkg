@@ -2,10 +2,11 @@
  * OT-RFC-73 P10a: the modes (`off`, `report`, `delete`), the counters and the per-pass report gauge, the batch log, the clock guard, the fault injection between
  * sibling deletes, and the identity of the admission coordinator the sweep consults.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore, StoreSchedulerBusyError, type TripleStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncPromoteQueue } from '../src/async-promote-queue-impl.js';
 import { PromoteAdmissionAttempt, PromoteAdmissionCoordinator } from '../src/promote-admission.js';
+import { POST_COMMIT_ERRORS } from './_helpers/share-listing-models.js';
 import { jobSubject } from '../src/async-promote-queue-utils.js';
 import { ShareRetentionAdmissionUnavailableError, createShareRetention, type ShareRetentionBatchResult } from '../src/async-promote-retention.js';
 import { emptyClassCounts } from '../src/async-promote-retention-policy.js';
@@ -611,6 +612,19 @@ describe('the admission coordinator the sweep consults is the queue\'s own', () 
     await put(raw, mk('lost-ack-1', 'succeeded', {}, 10 * W));
     return { raw, store, queue };
   }
+  it('settles a lost admission before replaying two failed jobs for the same assertion', async () => {
+    const { raw, store, queue } = await lostAckQueue();
+    await raw.deleteByPattern({ subject: jobSubject('lost-ack-1'), graph: GRAPH });
+    const request = { contextGraphId: 'cg', assertionName: 'lost', agentAddress: AG, entities: 'all' };
+    const attempt = { count: 1, maxRetries: 5, lastError: POST_COMMIT_ERRORS.code };
+    await put(raw, mk('earlier', 'failed', { request, attempt }, 2 * W),
+      mk('lost-ack-1', 'failed', { request, attempt }, W));
+    expect(PromoteAdmissionCoordinator.for(store, GRAPH).hasPendingJob('lost-ack-1')).toBe(true);
+    const events = await queue.recoverPostCommitFailures();
+    expect(events.map(event => event.jobId)).toEqual(['earlier']);
+    expect(PromoteAdmissionCoordinator.for(store, GRAPH).hasPendingJob('lost-ack-1')).toBe(false);
+  });
+
   /** Another object over the same data: the coordinator of the queue's store object is not its coordinator. */
   const anotherObjectOver = (raw: TripleStore) => new Proxy(raw, { get(t, p) { const v = Reflect.get(t, p, t); return typeof v === 'function' ? v.bind(t) : v; } }) as TripleStore;
   const direct = (store: TripleStore, over: Record<string, unknown> = {}) =>
@@ -638,10 +652,10 @@ describe('the admission coordinator the sweep consults is the queue\'s own', () 
     expect(await present(raw, 'lost-ack-1')).toBe('');
   });
 
-  it('a sweep over the queue\'s own store object, with nothing standing in for the queue, keeps the pending admission (pending_admission) in both active modes', async () => {
-    const { raw, store } = await lostAckQueue();
+  it('the queue-bound sweep keeps a pending admission in both active modes', async () => {
+    const { raw, queue } = await lostAckQueue();
     for (const mode of ['delete', 'report'] as const) {
-      expect(await direct(store, { mode }).runBatch()).toMatchObject({ deleted: 0, wouldDelete: 0, kept: { pending_admission: 1 } });
+      expect(await queue.createRetention({ mode, intervalMs: 60_000, now: () => NOW, monotonicNow: () => 0, logger: captureLogger() }).runBatch()).toMatchObject({ deleted: 0, wouldDelete: 0, kept: { pending_admission: 1 } });
     }
     expect(await present(raw, 'lost-ack-1')).not.toBe('');
   });
@@ -665,12 +679,12 @@ describe('the admission coordinator the sweep consults is the queue\'s own', () 
     // a graph the queue was not built with is refused the same way, over the queue's own store object
     expect(() => direct(store, { graphUri: 'urn:test:other-control' })).toThrow(ShareRetentionAdmissionUnavailableError);
     expect(PromoteAdmissionCoordinator.existing(store, 'urn:test:other-control')).toBeUndefined();
-    // the queue's own store object, and the queue's coordinator passed in, are accepted
-    expect(() => direct(store)).not.toThrow();
+    // Even the queue's own store requires explicit ownership in the low-level factory.
+    expect(() => direct(store)).toThrow(ShareRetentionAdmissionUnavailableError);
     expect(() => direct(other, { admissions: PromoteAdmissionCoordinator.existing(store, GRAPH) })).not.toThrow();
   });
 
-  it('the non-creating lookup finds exactly the coordinator the queue made, and mode off needs none (it never judges a job)', async () => {
+  it('queue-bound construction does not consult the registry, and mode off needs no coordinator', async () => {
     const raw = new OxigraphStore();
     expect(PromoteAdmissionCoordinator.existing(raw, GRAPH)).toBeUndefined();
     const { store: spied, log } = spy(raw);
@@ -682,7 +696,11 @@ describe('the admission coordinator the sweep consults is the queue\'s own', () 
     const queued = new TripleStoreAsyncPromoteQueue(raw, { now: () => NOW });
     expect(queued).toBeDefined();
     expect(PromoteAdmissionCoordinator.existing(raw, GRAPH)).toBe(PromoteAdmissionCoordinator.for(raw, GRAPH));
-    expect(() => direct(raw)).not.toThrow();                                               // built after the queue: accepted
+    const lookup = vi.spyOn(PromoteAdmissionCoordinator, 'existing').mockImplementation(() => { throw new Error('registry lookup forbidden'); });
+    try {
+      expect(() => queued.createRetention({ mode: 'report', intervalMs: 60_000 })).not.toThrow();
+      expect(lookup).not.toHaveBeenCalled();
+    } finally { lookup.mockRestore(); }
   });
 
   it('a delete invalidates the coordinator\'s observation of the job it removed', async () => {

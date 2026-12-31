@@ -16,7 +16,7 @@ import { createServer, type IncomingMessage, type Server } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter, marketplaceChainOf, type MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import {
@@ -287,13 +287,13 @@ describe('a call with tools through the gateway', () => {
   const call = (chat: unknown = CHAT) => gateway.chatCompletion(caller, chat);
 
   /** The seller, on its directory: a second one there is the first restarted. */
-  const sellerOf = (tools: boolean) => new Seller({
+  const sellerOf = (tools: boolean, connector = backend) => new Seller({
     chain, dir: join(dir, 'seller'), signer: NODE.address, peerId: 'seller-peer', stopServingSeconds: 180, tickSeconds: 300,
-    services: [{ model: MODEL, serviceId: SERVICE, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector: backend, tools }],
+    services: [{ model: MODEL, serviceId: SERVICE, pricePerUnit: PRICE, capacity: null, provenance: 'upstream-claimed', connector, tools }],
   });
 
   /** Buyer and seller on one mock chain, as gateway.test.ts sets them up; `tools` is whether the seller's service takes them. */
-  async function setUp(tools: boolean): Promise<void> {
+  async function setUp(tools: boolean, connector = backend): Promise<void> {
     mock = new MockChainAdapter('mock:31337', NODE.address);
     mock.setMockACKSigner(NODE);
     chain = marketplaceChainOf(mock)!;
@@ -301,7 +301,7 @@ describe('a call with tools through the gateway', () => {
     const buyer = new Buyer({ chain, store: new BuyerStore(join(dir, 'buyer')), config: { enabled: true, buyerWallet: NODE.address, prefundLeadSeconds: 7_200, tickSeconds: 300 } });
     const { epoch } = await chain.getEpochTimes();
     await buyer.fund({ epoch, source: { kind: 'wallet' }, services: [{ serviceId: SERVICE, serviceClass: 1, value: 10n ** 6n, maxPricePerUnit: 100n }] });
-    seller = sellerOf(tools);
+    seller = sellerOf(tools, connector);
     await seller.load();
     await seller.tick();
     const domain = (await chain.getMarketplaceContracts()).requestDomain;
@@ -406,6 +406,39 @@ describe('a call with tools through the gateway', () => {
     const changed = await call({ ...CHAT, tools: TOOLS });
     expect(changed.status).toBe(502);
     expect(body(changed)).toMatchObject({ error: { code: 'bad_receipt' }, problem: 'result_mismatch' });
+  });
+
+  it.each([
+    ['max_output_tokens', 'length', ''],
+    ['content_filter', 'content_filter', 'filtered'],
+  ])('meters Responses stopped at %s and routes the next call to the same seller', async (reason, finish, content) => {
+    await setUp(true, connectorOf({
+      kind: 'openai', api: 'responses', baseUrl: 'https://example.invalid/v1', model: 'reasoner', reasoningEffortWithTools: 'medium',
+    }));
+    const message = (text: string) => ({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+    const first = { type: 'function_call', name: 'list_deployments', call_id: 'c1', arguments: '{}', status: 'completed' };
+    const fetch = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(Response.json({
+        status: 'incomplete', incomplete_details: { reason },
+        output: [...(content ? [message(content)] : []), first, { ...first, status: 'incomplete', call_id: 'c2', arguments: '{"id":' }],
+        usage: { input_tokens: 40, output_tokens: 20, output_tokens_details: { reasoning_tokens: 10 } },
+      }))
+      .mockResolvedValueOnce(Response.json({
+        status: 'completed', output: [message('done')], usage: { input_tokens: 12, output_tokens: 1 },
+      }));
+    try {
+      const cut = await call({ ...CHAT, tools: TOOLS });
+      expect(cut.status).toBe(200);
+      expect(body(cut).choices).toEqual([{ index: 0, message: { role: 'assistant', content }, finish_reason: finish }]);
+      expect(body(cut).usage).toEqual({ prompt_tokens: 40, completion_tokens: 20, total_tokens: 60 });
+      expect(answers[0]).toMatchObject({ ok: true, receipt: { units: '60' } });
+      const next = await call({ ...CHAT, tools: TOOLS });
+      expect(next.status).toBe(200);
+      expect(body(next).choices[0].message.content).toBe('done');
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      fetch.mockRestore();
+    }
   });
 
   it('answers with text alone when the backend stopped before the end, keeping its reason: its calls may be cut short', async () => {

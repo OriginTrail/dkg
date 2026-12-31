@@ -10,6 +10,7 @@ import { Badge, StatusGlyph } from '../../components/ds/Badge.js';
 import { Loading } from '../../components/ds/Loading.js';
 import { ExternalMark } from '../../components/ds/ExternalMark.js';
 import { RetryButton } from '../../components/ds/RetryButton.js';
+import { OPERATOR_ONLY_MESSAGE } from '../../http.js';
 
 /**
  * Hardware-wallet management for the node's on-chain identity keys.
@@ -104,6 +105,9 @@ export function IdentityWalletsSection({ blockExplorerUrl }: { blockExplorerUrl:
           <span>Couldn&apos;t load identity wallet management: {query.message}.</span>
           <RetryButton onClick={refreshQuery} />
         </div>
+      )}
+      {query.status === 'forbidden' && (
+        <p className="v10-modal-warning ds-card-nested" role="status">{OPERATOR_ONLY_MESSAGE}</p>
       )}
       {data && !data.hasProfile && (
         <p className="v10-modal-warning ds-card-nested" role="status">This node does not have an on-chain identity profile yet.</p>

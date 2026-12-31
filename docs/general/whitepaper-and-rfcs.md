@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Read the OriginTrail whitepaper and find the public technical proposals, called OT-RFCs, that guide how the DKG develops over time."
 ---
 
 # Whitepaper & RFCs

@@ -13,9 +13,9 @@
  *     installer reads `network/<name>.json` for chain RPC, Hub
  *     address, and relay multiaddrs — already shipped for testnet
  *     on Base Sepolia)
- *   - The Cursor rule, hook templates, AGENTS.md, .dkg/config.yaml
- *     template that the installer materialises into the operator's
- *     workspace
+ *   - Which setup files apply: the Cursor rule, hooks and
+ *     .dkg/config.yaml. The installer writes the texts that come with
+ *     the installed package, not the ones in the manifest
  *   - A reference to the project's Phase 7 ontology so the agent
  *     can pull guide + .ttl on session-start
  *
@@ -219,16 +219,24 @@ export function substitutePlaceholders(
   body: string,
   values: Partial<Record<ManifestPlaceholder, string>>,
 ): string {
-  let out = body;
-  for (const ph of MANIFEST_PLACEHOLDERS) {
-    const v = values[ph];
-    if (v == null) continue;
-    // Order matters: replace the most specific form first so
-    // `{{sh:name}}` doesn't get eaten by the `{{name}}` pass when the
-    // raw value itself contains the literal substring `{{sh:name}}`.
-    out = out.split(`{{sh:${ph}}}`).join(shellSingleQuote(v));
-    out = out.split(`{{json:${ph}}}`).join(jsonStringLiteral(v));
-    out = out.split(`{{${ph}}}`).join(v);
-  }
-  return out;
+  // One pass over the template, so a value that itself contains `{{…}}` stays as it is.
+  return body.replace(/\{\{(?:(sh|json):)?(\w+)\}\}/g, (literal, form: string | undefined, name: string) => {
+    const v = (MANIFEST_PLACEHOLDERS as readonly string[]).includes(name) ? values[name as ManifestPlaceholder] : undefined;
+    if (v == null) return literal;
+    return form === 'sh' ? shellSingleQuote(v) : form === 'json' ? jsonStringLiteral(v) : v;
+  });
+}
+
+/**
+ * Apply the substitution inside each string of a JSON template, so a value
+ * with a backslash or a quote still gives valid JSON. For templates whose
+ * placeholders sit inside strings, such as the hook command lines.
+ */
+export function substituteInJson(
+  body: string,
+  values: Partial<Record<ManifestPlaceholder, string>>,
+): string {
+  const filled = JSON.parse(body, (_key, value) =>
+    typeof value === 'string' ? substitutePlaceholders(value, values) : value);
+  return JSON.stringify(filled, null, 2);
 }

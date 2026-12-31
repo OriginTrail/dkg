@@ -162,6 +162,17 @@ describe('QueryHandler', () => {
       expect(response.error).toContain('SERVICE');
     });
 
+    it('does not call ENTITIES_BY_TYPE results truncated when there are exactly as many as asked for', async () => {
+      const response = await handler.handle(
+        makeRequest({ lookupType: 'ENTITIES_BY_TYPE', rdfType: SCHEMA_PERSON, limit: 2 }),
+        'peer-1',
+      );
+
+      expect(response.entityUris).toHaveLength(2);
+      expect(response.resultCount).toBe(2);
+      expect(response.truncated).toBe(false);
+    });
+
     it('limits ENTITIES_BY_TYPE results', async () => {
       const response = await handler.handle(
         makeRequest({
@@ -290,6 +301,20 @@ describe('QueryHandler', () => {
       const r3 = await handler.handle(makeRequest({ entityUri: ENTITY_A }), 'peer-spammer');
       expect(r3.status).toBe('RATE_LIMITED');
       expect(r3.error).toContain('Retry after');
+    });
+
+    it('answers a peer again a minute after its first question', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        const handler = new QueryHandler(engine, { defaultPolicy: 'public', rateLimitPerMinute: 1 });
+        const ask = async () => (await handler.handle(makeRequest({ entityUri: ENTITY_A }), 'peer-a')).status;
+        expect(await ask()).toBe('OK');
+        vi.setSystemTime(Date.now() + 59_999);
+        expect(await ask()).toBe('RATE_LIMITED');
+        vi.setSystemTime(Date.now() + 1);
+        expect(await ask()).toBe('OK');
+        expect(await ask()).toBe('RATE_LIMITED');
+      } finally { vi.useRealTimers(); }
     });
 
     it('does not rate limit different peers', async () => {
@@ -425,6 +450,41 @@ describe('QueryHandler', () => {
         expect(r.status).toBe('OK');
       }
       expect(resolverCalls).toBe(1);
+    });
+
+    it('decides a name by the policy, caps and chain state of the context graph that owns it', async () => {
+      const chainAsked: string[] = [];
+      const withOwner = (config: ConstructorParameters<typeof QueryHandler>[1]) => new QueryHandler(engine, config, {
+        isContextGraphPublic: async (cg) => { chainAsked.push(cg); return false; },
+        policyContextGraphId: async (cg) => {
+          if (cg.endsWith('/unreadable')) throw new Error('unreadable');
+          return cg.includes('/_') ? null : cg.split('/')[0]!;
+        },
+      });
+      const ask = (handler: QueryHandler, contextGraphId: string) =>
+        handler.handle(makeRequest({ entityUri: ENTITY_A, contextGraphId }), 'peer-1');
+
+      const open = withOwner({ defaultPolicy: 'public', contextGraphs: { closed: { policy: 'deny' }, 'closed/open': { policy: 'public' } } });
+      expect((await ask(open, 'kept')).status).toBe('OK');
+      expect((await ask(open, 'kept/sub')).status).toBe('OK');
+      expect(await ask(open, 'closed/sub')).toMatchObject({
+        status: 'ACCESS_DENIED', error: "Context graph 'closed/sub' is not queryable" });
+      expect((await ask(open, 'closed/open')).status).toBe('OK');
+      expect((await ask(open, 'kept/_private')).status).toBe('ACCESS_DENIED');
+      expect((await ask(open, 'kept/unreadable')).status).toBe('ACCESS_DENIED');
+
+      chainAsked.length = 0;
+      expect((await ask(withOwner({ defaultPolicy: 'deny' }), 'kept/sub')).status).toBe('ACCESS_DENIED');
+      expect(chainAsked).toEqual(['kept']);
+    });
+
+    it('ENTITY_BY_UAL is decided by the context graph that owns the resolved name', async () => {
+      const ask = (policy: 'public' | 'deny') => new QueryHandler(
+        fakeEngine('kept/sub'), { defaultPolicy: 'public', contextGraphs: { kept: { policy } } },
+        { policyContextGraphId: async (cg) => cg.split('/')[0]! },
+      ).handle(makeRequest({ lookupType: 'ENTITY_BY_UAL', contextGraphId: undefined, ual: 'did:dkg:ual:ka-3' }), 'peer-1');
+      expect((await ask('public')).status).toBe('OK');
+      expect((await ask('deny')).status).toBe('ACCESS_DENIED');
     });
 
     it('ENTITY_BY_UAL against an on-chain-public CG is allowed on a default-deny config (🔴 2)', async () => {

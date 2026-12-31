@@ -1,5 +1,6 @@
+import { readRollbackTarget } from '../update/rollback-target.js';
 import { Command } from 'commander';
-import { readFileSync, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { spawn, execSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
@@ -22,8 +23,8 @@ import {
   readApiPort, dkgDir, logPath, ensureDkgDir, removeApiPort,
   apiPortPath,
   resolveChainConfig,
-  releasesDir, activeSlot, swapSlot,
-  slotEntryPoint, isStandaloneInstall, repoDir, isDkgMonorepo,
+  swapSlot,
+  isStandaloneInstall, repoDir, isDkgMonorepo,
   resolveContextGraphs, resolveNetworkDefaultContextGraphs,
   readNodeRoleFromConfigSync,
   type DkgConfig,
@@ -89,7 +90,6 @@ import { registerUpdateCommand } from './update.js';
 import {
   checkRollbackStores,
   prepareRollbackStores,
-  readSlotVersion,
   type PreparedRollbackStores,
 } from '../update/rollback-stores.js';
 
@@ -158,24 +158,36 @@ program
     const rollbackConfig = await loadConfig().catch(() => null);
     const rollbackRole = rollbackConfig?.nodeRole ?? 'edge';
 
-    if (rollbackRole === 'edge') {
-      const previousVersionPath = join(dkgDir(), 'previous-version');
-      if (!existsSync(previousVersionPath)) {
-        console.error(
-          "No rollback target recorded. ~/.dkg/previous-version is absent — either this is the first install, or a previous 'dkg update' did not record a target.\n",
-        );
-        console.error(
-          'To roll back manually, run:\n' +
-            `  npm install -g @origintrail-official/dkg@<version>\n\n` +
-            'See https://www.npmjs.com/package/@origintrail-official/dkg?activeTab=versions for available versions.',
-        );
-        process.exit(1);
+    const selected = await readRollbackTarget(rollbackRole);
+    if (selected.kind === 'none') {
+      switch (selected.reason) {
+        case 'edge-missing':
+          console.error("No rollback target recorded. ~/.dkg/previous-version is absent — either this is the first install, or a previous 'dkg update' did not record a target.\n");
+          console.error('To roll back manually, run:\n' +
+            '  npm install -g @origintrail-official/dkg@<version>\n\n' +
+            'See https://www.npmjs.com/package/@origintrail-official/dkg?activeTab=versions for available versions.');
+          break;
+        case 'edge-empty':
+          console.error('~/.dkg/previous-version is empty; cannot determine rollback target.');
+          break;
+        case 'slots-uninitialized':
+          console.error('Blue-green slots not initialized. Nothing to roll back.');
+          break;
+        case 'slot-missing':
+          console.error(`Slot ${selected.slot} does not exist. Cannot roll back.`);
+          break;
+        case 'slot-unbuilt':
+          console.error(`Slot ${selected.slot} has no build output. Run "dkg update" first to prepare it.`);
+          break;
+        default: {
+          const unreachable: never = selected;
+          throw new Error(`Unknown rollback target: ${String(unreachable)}`);
+        }
       }
-      const targetVersion = readFileSync(previousVersionPath, 'utf-8').trim();
-      if (!targetVersion) {
-        console.error('~/.dkg/previous-version is empty; cannot determine rollback target.');
-        process.exit(1);
-      }
+      process.exit(1);
+    }
+    if (selected.kind === 'edge') {
+      const targetVersion = selected.version;
 
       // An Edge activates the rollback target by reinstalling it, with the
       // stores readied and held through the reinstall.
@@ -199,29 +211,14 @@ program
       return;
     }
 
-    // Core path: blue-green slot flip.
-    const current = await activeSlot();
-    if (!current) {
-      console.error('Blue-green slots not initialized. Nothing to roll back.');
-      process.exit(1);
-    }
-
-    const target = current === 'a' ? 'b' : 'a';
-    const targetDir = join(releasesDir(), target);
-    if (!existsSync(targetDir)) {
-      console.error(`Slot ${target} does not exist. Cannot roll back.`);
-      process.exit(1);
-    }
-    const targetEntry = slotEntryPoint(targetDir);
-    if (!targetEntry) {
-      console.error(`Slot ${target} has no build output. Run "dkg update" first to prepare it.`);
-      process.exit(1);
-    }
+    // Core path: activate exactly the target the startup guard inspects.
+    const target = selected.slot;
+    const targetDir = selected.directory;
     if (!ensureRollbackNodeUiBundle(targetDir, target)) {
       process.exit(1);
     }
 
-    const targetVersion = readSlotVersion(targetDir);
+    const targetVersion = selected.version;
     if (!await checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
     // A Core activates the rollback target by switching its blue-green slot.
     if (!await executeRollbackActivation(() => swapSlot(target), {

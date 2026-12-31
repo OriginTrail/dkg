@@ -88,4 +88,19 @@
 .v10-pca-card-error { display: flex; flex-direction: column; gap: var(--space-8); font-size: var(--fs-control); color: var(--text-secondary); }
 .v10-pca-card-skeleton { min-height: 180px; opacity: 0.5; }
 
-
+.v10-pca-discovered-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-12);
+  flex-wrap: wrap;
+  margin: var(--space-8) 0;
+  font-size: var(--fs-label);
+  line-height: var(--lh-body);
+  color: var(--text-tertiary);
+}
+.v10-center-content[data-narrow] .v10-pca-section-head > .v10-pca-overview-cta-group {
+    justify-content: flex-end;
+    margin-left: auto; }
+/* PCAs / Already have a PCA?: the title, then the wallet control's action row, which carries the ID check. */
+.v10-pca-section-head.v10-pca-section-head-stacked { flex-direction: column; align-items: stretch; gap: var(--space-8); }
+.v10-pca-check { display: grid; gap: var(--space-4); }
