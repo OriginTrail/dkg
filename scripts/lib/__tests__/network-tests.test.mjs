@@ -357,7 +357,9 @@ test('a failure with a known fault is told apart from a new one, and a note that
   assert.match(runTable(verdict([failed('a')], [], [{ id: 'a', known: { what: 'old shares come back', issue: null } }])), /known fault, no issue yet: old shares/);
 
   // Whatever kept the suite from running or stopped it is something else.
-  for (const a of [[], [failed('a', 'CANCELLED')], [failed('a', 'NOT_RUN')], [failed('a', 'FAIL:NODE_DOWN')], [{ ...failed('a'), problem: 'no Blazegraph on node4' }]]) {
+  assert.match(runTable(verdict([failed('a', 'FAIL:NODE_DOWN')], [])), /FAIL \(left a node down\)/);
+  for (const a of [[], [failed('a', 'CANCELLED')], [failed('a', 'NOT_RUN')], [failed('a', 'FAIL:NODE_DOWN')],
+    [failed('a', 'FAIL:OTHER')], [failed('a', 'FAIL:0')], [{ ...failed('a'), problem: 'no Blazegraph on node4' }]]) {
     assert.doesNotMatch(runTable(verdict(a, [])), /known fault/);
   }
   // It explains and does not excuse: a required suite still fails the run.

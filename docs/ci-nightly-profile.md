@@ -50,7 +50,7 @@ Open the scheduled dispatcher's **Network results and seven-night history** summ
 It shows changes from the previous UTC date, including advisory failures on a green
 build, and links to the exact child commit and run attempt. Two changes in pass/fail
 outcome between adjacent dates in the last seven UTC dates flag a suite as unstable.
-Missing dates interrupt comparisons. This is a signal to investigate, not a
+Missing dates, retries and partial runs interrupt comparisons. This is a signal to investigate, not a
 diagnosis. A skipped suite, missing result, unexercised case, unexpected store, wrong
 commit or incomplete attempt cannot count as a clean pass. For one-graph promotion a
 missing overlap on the deciding check emits `NOT RUN`. The suite remains red and
@@ -86,7 +86,9 @@ Run the following from a trusted DKG checkout with Node 22+, `unzip` and an auth
 `gh` with read access to Actions and contents. Use a completed full `ci.yml` nightly
 profile or `network-tests.yml` run with `suites=all`, one copy of each suite and no
 additional serial job. Supply the expected full release commit and the GitHub **child**
-run ID. Optionally append a previous full run ID to compare outcomes.
+run ID. Optionally append a previous full run ID to compare outcomes. A complete
+first attempt with suite failures is a valid baseline. A partial or retried
+baseline stops comparison with exit 2.
 
 ```sh
 node scripts/ci/review-network.mjs candidate "$CANDIDATE_SHA" "$RUN_ID" "$PREVIOUS_RUN_ID"

@@ -130,6 +130,8 @@ export function candidate(commit, id, previous, source = github) {
   if (previous === undefined) return review([current]);
   const baseline = networkRun(previous, { source });
   assert(baseline.id !== current.id && baseline.createdAt < current.createdAt, 'Comparison requires a different preceding run');
+  // A genuine first-attempt failure is useful evidence of recovery. A subset or a rerun is not.
+  assert(baseline.comparable, 'Comparison requires a complete first-attempt baseline');
   return review([current, baseline]);
 }
 

@@ -110,6 +110,54 @@ test('full direct candidate passes both claimed fixes, no manual run earns a nig
   assert.throws(() => candidate(commit, 200, undefined, source), /Invalid network/);
 });
 
+test('a candidate can demonstrate recovery only against a complete first-attempt comparison', () => {
+  const { source, children, tables } = fixtures(2);
+  const compare = () => candidate(commit, 200, 201, source);
+  const baseline = tables[1];
+  children[1].conclusion = baseline.networkResult = 'failure';
+  baseline.passed = false;
+  fail(row(baseline, 'greenfield-10min'));
+  const report = compare();
+  assert.equal(report.verdict, 'PASS');
+  assert.equal(row(report.current, 'greenfield-10min').trend, 'recovered');
+  const complete = baseline.rows;
+  baseline.rows = [row(baseline, 'greenfield-10min')];
+  assert.throws(compare, /complete first-attempt baseline/);
+  baseline.rows = complete;
+  children[1].run_attempt = 2;
+  complete.forEach(r => { r.attempt = 2; });
+  assert.throws(compare, /complete first-attempt baseline/);
+});
+
+test('partial and retried nights show the current result without claiming a recovery or instability', () => {
+  for (const i of [0, 1]) {
+    for (const change of [
+      f => { f.tables[i].rows = [row(f.tables[i])]; },
+      f => { f.children[i].run_attempt = 2; f.tables[i].rows.forEach(r => { r.attempt = 2; }); },
+      f => { f.parents[i].run_attempt = f.receipts[i].attempt = 2; },
+    ]) {
+      const f = fixtures(3);
+      fail(row(f.tables[1]));
+      change(f);
+      const suite = row(scheduledReview({ ...dispatch, attempt: f.parents[0].run_attempt }, f.source).current);
+      assert.equal(suite.trend, 'pass');
+      assert.equal(suite.unstable, false);
+    }
+  }
+});
+
+test('health distinguishes numeric failures and node exits from absent or unknown results', () => {
+  const f = fixtures(1);
+  const entry = fail(row(f.tables[0]));
+  for (const [result, state] of [
+    ['FAIL:12', 'fail'], ['FAIL:NODE_DOWN', 'fail'], ['MISSING', 'missing'], ['NO_RESULT', 'missing'],
+    ['PENDING', 'missing'], ['NOT_RUN', 'missing'], ['FAIL:0', 'invalid'], ['FAIL:OTHER', 'invalid'], [['PASS'], 'invalid'],
+  ]) {
+    entry.result = result;
+    assert.equal(row(f.report().current).state, state, String(result));
+  }
+});
+
 test('incomplete, stale, contradictory and duplicate rows never pass or advance a streak', () => {
   for (const [state, mutate] of [
     ['skipped', r => Object.assign(r, { passed: false, result: 'SKIPPED' })],

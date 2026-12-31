@@ -32,11 +32,22 @@ export function jobResult({ name, suites, network, reportDirs, stores, commit, v
   };
 }
 
-const WORDS = {
-  CANCELLED: 'stopped (time limit)', RUNNING: 'stopped (time limit)', PENDING: 'not run', NOT_RUN: 'not run',
-  SKIPPED: 'SKIPPED (could not test anything)', MISSING: 'suite file missing', 'FAIL:NODE_DOWN': 'FAIL (left a node down)', NO_RESULT: 'no result from the job',
-};
-const inWords = (result) => WORDS[result] ?? result.replace(/^FAIL:(\d+)$/, 'FAIL (exit $1)');
+/** Decode the raw suite result once for display and review. Only a numeric exit can match a known fault. */
+export function decodeResult(result) {
+  switch (result) {
+    case 'PASS': return { kind: 'pass', label: 'PASS' };
+    case 'CANCELLED':
+    case 'RUNNING': return { kind: 'interrupted', label: 'stopped (time limit)' };
+    case 'PENDING':
+    case 'NOT_RUN': return { kind: 'missing', label: 'not run' };
+    case 'MISSING': return { kind: 'missing', label: 'suite file missing' };
+    case 'NO_RESULT': return { kind: 'missing', label: 'no result from the job' };
+    case 'SKIPPED': return { kind: 'skipped', label: 'SKIPPED (could not test anything)' };
+    case 'FAIL:NODE_DOWN': return { kind: 'fail', label: 'FAIL (left a node down)' };
+  }
+  const exit = typeof result === 'string' && /^FAIL:([1-9]\d*)$/.exec(result)?.[1];
+  return exit ? { kind: 'fail', label: `FAIL (exit ${exit})`, exit } : { kind: 'invalid', label: typeof result === 'string' ? result : 'invalid result' };
+}
 
 /** "1-2 oxigraph-server, 3-4 blazegraph, 5-6 sparql-http" */
 export function storesInWords(stores) {
@@ -68,7 +79,7 @@ export function summarizeRun(jobs, results, commit, networkResult, suites = [], 
     return job.suites.map((id) => {
       const suite = got?.suites.find((candidate) => candidate.id === id);
       const result = suite?.result ?? 'NO_RESULT';
-      return { job: job.name, id, advisory: Boolean(job.advisory), result, seconds: suite?.seconds ?? 0, passed: result === 'PASS' && !problem, problem,
+      return { job: job.name, id, advisory: Boolean(job.advisory), result, seconds: suite?.seconds ?? 0, passed: decodeResult(result).kind === 'pass' && !problem, problem,
         note: suite?.note ?? '', notRun: suite?.notRun ?? 0,
         known: suites.find((candidate) => candidate.id === id)?.known ?? null,
         version: got?.version ?? null, commit: got?.commit ?? null, stores: got?.stores ?? null, attempt: got?.attempt ?? null };
@@ -82,7 +93,7 @@ export function summarizeRun(jobs, results, commit, networkResult, suites = [], 
 
 // Only a suite that ran and failed can have met its known fault. One that left no result, or had the wrong network, did not.
 // Even then another check may have failed: only its log says which.
-const mayBeKnown = (row) => Boolean(row.known) && !row.problem && row.result.startsWith('FAIL:') && row.result !== 'FAIL:NODE_DOWN';
+const mayBeKnown = (row) => Boolean(row.known) && !row.problem && Boolean(decodeResult(row.result).exit);
 const knownInWords = ({ known: { what, issue } }) => `known fault, ${issue ? `#${issue}` : 'no issue yet'}: ${what}`;
 
 const cell = (text) => String(text).replaceAll('|', '\\|').replaceAll('\n', ' ');
@@ -98,7 +109,7 @@ export function runTable({ commit, networkResult, passed, rows }, { title = 'Net
   for (const row of rows) {
     // A pass with parts that could not run is no full pass.
     const notRun = row.notRun ? `**${row.notRun} ${row.notRun === 1 ? 'line says' : 'lines say'} NOT RUN**` : null;
-    const result = [row.passed ? 'PASS' : `**${inWords(row.result)}**`, notRun, row.note, row.problem, row.attempt > 1 ? `attempt ${row.attempt}` : null,
+    const result = [row.passed ? 'PASS' : `**${decodeResult(row.result).label}**`, notRun, row.note, row.problem, row.attempt > 1 ? `attempt ${row.attempt}` : null,
       row.advisory && !row.passed ? 'only a warning' : null, mayBeKnown(row) ? `may be the ${knownInWords(row)}` : null].filter(Boolean).join('; ');
     const version = row.commit ? `${row.version} (${row.commit.slice(0, 10)})` : 'unknown';
     lines.push(`| ${[row.id, row.job, result, (row.seconds / 60).toFixed(1), version, storesInWords(row.stores)].map(cell).join(' | ')} |`);

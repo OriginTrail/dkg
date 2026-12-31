@@ -1,6 +1,7 @@
 // Read network-tests.json as observations, including the advisory rows that GitHub allows to fail.
 // The manifest is the one at the tested commit. Never infer completeness from a green workflow.
 import { planJobs, rootScript, suitesFromManifest } from './devnet-suites.mjs';
+import { decodeResult } from './network-report.mjs';
 
 // A test with the right name but a different command cannot demonstrate a repair.
 // A store-only Vitest -t filter in either the manifest or package.json can omit arrival and expiration.
@@ -26,17 +27,16 @@ function coversFix(suite, scripts) {
 }
 
 function status(row, job, commit, attempt) {
-  if (!row || ['MISSING', 'NO_RESULT', 'NOT_RUN', 'PENDING'].includes(row.result)) return 'missing';
+  if (!row) return 'missing';
+  const { kind } = decodeResult(row.result);
+  if (kind === 'missing' || kind === 'invalid') return kind;
   if (row.commit !== commit || row.job !== job.name || row.advisory !== job.advisory || row.attempt !== attempt
     || row.problem !== null || !Number.isSafeInteger(row.notRun) || row.notRun < 0
-    || row.passed !== (row.result === 'PASS') || typeof row.note !== 'string') return 'invalid';
+    || row.passed !== (kind === 'pass') || typeof row.note !== 'string') return 'invalid';
   if (job.network === 'none' ? row.stores !== 'no devnet' : !stores.every((s, i) => row.stores?.[`node${i + 1}`] === s)) return 'invalid';
-  if (row.result === 'SKIPPED') return 'skipped';
+  if (kind === 'skipped') return kind;
   if (row.notRun > 0 || /not exercised/i.test(row.note)) return 'unexercised';
-  if (['CANCELLED', 'RUNNING'].includes(row.result)) return 'interrupted';
-  if (row.result === 'PASS') return 'pass';
-  if (/^FAIL:(?:[1-9]\d*|NODE_DOWN)$/.test(row.result)) return 'fail';
-  return 'invalid';
+  return kind;
 }
 
 // link is present only for the scheduled dispatcher. Its identity comes from the parent run, never from a
@@ -60,10 +60,11 @@ export function observation({ run, manifest, scripts, table, link }) {
     return { id, job: job.name, advisory: job.advisory, state, known: Boolean(suite.known || row?.known) };
   }));
   const complete = byId.size === ids.length && table.rows.length === ids.length && rows.every(row => executed(row.state));
-  const clean = complete && conclusion === 'success' && attempt === 1 && table.networkResult === 'success' && table.passed === true
-    && (!link || (link.attempt === 1 && link.conclusion === 'success'))
+  const comparable = complete && attempt === 1 && (!link || link.attempt === 1);
+  const clean = comparable && conclusion === 'success' && table.networkResult === 'success' && table.passed === true
+    && (!link || link.conclusion === 'success')
     && rows.every(row => row.advisory || row.state === 'pass');
-  return { id, commit, attempt, conclusion, date: run.created_at.slice(0, 10), createdAt: run.created_at, link, complete, clean, rows };
+  return { id, commit, attempt, conclusion, date: run.created_at.slice(0, 10), createdAt: run.created_at, link, complete, comparable, clean, rows };
 }
 
 const dayOf = date => new Date(date).toISOString().slice(0, 10);
@@ -72,9 +73,7 @@ function consecutive(nights) {
   const seen = new Set();
   for (const [i, night] of nights.entries()) {
     const { link } = night;
-    if (night.error || !night.clean || link?.event !== 'schedule' || !positive(link.parent) || !positive(night.id)
-      || link.parent === night.id || seen.has(link.parent) || seen.has(night.id)
-      || dayOf(Date.parse(nights[0].link.date) - i * 86_400_000) !== link.date) return i;
+    if (night.error || !night.clean || link.parent === night.id || seen.has(link.parent) || seen.has(night.id)) return i;
     seen.add(link.parent);
     seen.add(night.id);
   }
@@ -91,7 +90,6 @@ function trend(states) {
 // A candidate compares two explicitly chosen runs. Scheduled reports compare adjacent UTC dates only.
 function calendarWeek(nights) {
   const [current, ...history] = nights;
-  if (!current.link) return nights;
   const start = Date.parse(current.link.date);
   const byDate = Map.groupBy(history, n => n.link?.date);
   const week = [byDate.has(current.link.date) ? { ...current, error: 'Duplicate dispatchers' } : current];
@@ -107,12 +105,13 @@ function calendarWeek(nights) {
 
 // Newest first. Gaps are explicit, never filtered out to get seven green results.
 export function review(observations) {
-  const nights = calendarWeek(observations);
+  const scheduled = observations[0].link?.event === 'schedule';
+  const nights = scheduled ? calendarWeek(observations) : observations;
   const [current] = nights;
-  const count = consecutive(nights);
+  const count = scheduled ? consecutive(nights) : 0;
   const rows = current.rows.map(row => {
     const prior = nights.map(n => n.rows.find(other => row.id === other.id));
-    const states = prior.map(r => r?.state ?? 'missing');
+    const states = prior.map((r, i) => nights[i].comparable && !nights[i].error ? r?.state : undefined);
     const changes = states.filter((state, i) => executed(state) && executed(states[i + 1]) && state !== states[i + 1]);
     let streak = 0;
     for (const item of prior.slice(0, count)) {
@@ -120,7 +119,7 @@ export function review(observations) {
       streak++;
     }
     const unstable = changes.length >= 2 || row.state === 'unstable';
-    return { ...row, trend: trend(states), streak, unstable };
+    return { ...row, trend: states[0] ? trend(states) : row.state, streak, unstable };
   });
   // Setting required on one entry makes its entire matrix job required, including suites marked "after".
   const proposal = [];
