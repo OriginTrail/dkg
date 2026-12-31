@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { prepareCiRoutes, routeReport } from '../../ci/inspect-ci-routes.mjs';
-import { GitHubApiError, runCiPolicyInspector } from '../../ci/inspect-ci-policy.mjs';
+import { controllerFileReader, GitHubApiError, runCiPolicyInspector } from '../../ci/inspect-ci-policy.mjs';
 import { CONTROLLER_POLICY_FILES } from '../../ci/trusted-controller-pins.mjs';
 import { REPO_ROOT, TRUSTED_CI_CONTROLLER_SHA as pin } from './ci-plan-fixtures.mjs';
 
@@ -92,7 +92,7 @@ function fixture(endpoint, { stale = true, paths = files } = {}) {
 }
 
 async function replay(inspection, get) {
-  const prepared = await prepareCiRoutes(inspection, get);
+  const prepared = await prepareCiRoutes(inspection, get, controllerFileReader(get));
   const result = await prepared.inspect();
   assert.equal(result.revision, prepared.revision);
   return result;
@@ -322,11 +322,13 @@ test('replay is advisory on protected branches and runs for each controller-poli
   const workflow = parse(read('.github/workflows/supply-chain-scan.yml'));
   const job = workflow.jobs['scanner-freshness'];
   for (const file of CONTROLLER_POLICY_FILES) assert.ok(workflow.on.push.paths.includes(file), file);
-  assert.match(job.if, /github.ref_protected/);
-  assert.match(job.if, /github.repository == 'OriginTrail\/dkg'/);
-  assert.doesNotMatch(job.if, /pull_request/);
-  assert.match(job.if, /github.event_name == 'schedule'/);
-  assert.match(job.if, /github.event_name == 'push'/);
+  // Pin the full expression, including operators and grouping. Checking its
+  // terms alone would miss e.g. `github.ref_protected || ...` admitting PRs.
+  assert.equal(job.if.trim().replace(/\s+/g, ' '), [
+    "github.repository == 'OriginTrail/dkg' && github.ref_protected &&",
+    "(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/testnet-canary') &&",
+    "(github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event_name == 'push')",
+  ].join(' '));
   assert.deepEqual(job.permissions, { contents: 'read' });
   assert.equal(job['continue-on-error'], true);
   assert.ok(job.steps.some((step) => step.run?.includes('--routes --output ci-policy.json')));

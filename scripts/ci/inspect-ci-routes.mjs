@@ -20,12 +20,12 @@ async function protectedTip(branch, get) {
   return { commit: tip.commit.sha, tree: tip.commit.commit.tree.sha };
 }
 
-async function stagePlanner(directory, ref, get) {
+async function stagePlanner(directory, ref, readControllerFile) {
   if (!sha.test(ref)) throw new Error('controller requires an immutable revision');
   fs.mkdirSync(directory);
   for (const file of ['ci-delta.mjs', 'ci-routing.mjs']) {
     const name = `scripts/lib/${file}`;
-    const data = await get(`contents/${name}?ref=${ref}`);
+    const data = await readControllerFile(name, ref);
     if (data?.type !== 'file' || data.path !== name || data.encoding !== 'base64'
         || typeof data.content !== 'string' || !sha.test(data.sha)) {
       throw new Error(`invalid controller file ${name} at ${ref}`);
@@ -61,16 +61,16 @@ function selection(controller, file) {
 
 // Keep the verified commit/tree pair private. Freshness sees its commit,
 // and replay always receives the same protected tip, even if the branch moves.
-export async function prepareCiRoutes(snapshot, get) {
+export async function prepareCiRoutes(snapshot, get, readControllerFile) {
   const { pin } = snapshot.controller;
   const { provenance } = snapshot.checks;
   if (!sha.test(pin) || provenance.status !== 'pass') throw new Error('unverified controller pin');
   const source = provenance.details.protectedHistory;
   const head = await protectedTip(policy.controllerFreshnessBranch, get);
-  return { revision: head.commit, inspect: () => inspectCiRoutes(pin, source, head, get) };
+  return { revision: head.commit, inspect: () => inspectCiRoutes(pin, source, head, get, readControllerFile) };
 }
 
-async function inspectCiRoutes(pin, source, head, get) {
+async function inspectCiRoutes(pin, source, head, get, readControllerFile) {
   const history = source === policy.controllerFreshnessBranch ? head : await protectedTip(source, get);
   // Freshness may have fetched the bytes to inspect their IDs. Verify
   // ancestry and both planners before importing anything from those bytes.
@@ -92,8 +92,10 @@ async function inspectCiRoutes(pin, source, head, get) {
 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-policy-'));
   try {
-    const pinnedUrl = await stagePlanner(path.join(directory, 'pin'), pin, get);
-    const currentUrl = pin === head.commit ? pinnedUrl : await stagePlanner(path.join(directory, 'protected'), head.commit, get);
+    const pinnedUrl = await stagePlanner(path.join(directory, 'pin'), pin, readControllerFile);
+    const currentUrl = pin === head.commit
+      ? pinnedUrl
+      : await stagePlanner(path.join(directory, 'protected'), head.commit, readControllerFile);
     const [active, current] = await Promise.all([import(pinnedUrl), import(currentUrl)]);
     const omissions = [];
     for (const file of files) {

@@ -152,9 +152,22 @@ export async function inspectCiPolicyProtections({
   return snapshot;
 }
 
+// One reader per inspection. Cache the raw promise, including rejected reads:
+// freshness records missing files as drift while replay requires valid bytes.
+export function controllerFileReader(get) {
+  const reads = new Map();
+  const request = async (file, ref) => get(`contents/${file}?ref=${encodeURIComponent(ref)}`);
+  return (file, ref) => {
+    const key = `${file}\0${ref}`;
+    if (!reads.has(key)) reads.set(key, request(file, ref));
+    return reads.get(key);
+  };
+}
+
 export async function inspectCiPolicyFreshness({
   inspection,
   revision,
+  readControllerFile,
   token,
   requestJson = githubRequest,
 }) {
@@ -171,14 +184,14 @@ export async function inspectCiPolicyFreshness({
   }
 
   try {
+    const read = readControllerFile ?? controllerFileReader((endpoint) => requestJson(`repos/${repository}/${endpoint}`, token));
     const controllerFiles = await Promise.all(CONTROLLER_POLICY_FILES.map(async (filePath) => {
-      const endpoint = `repos/${repository}/contents/${filePath}`;
       // A file missing at one ref (a controller file added after the pin) is
       // drift to report, not an inspection error.
       const blobSha = async (ref) => {
         let contents;
         try {
-          contents = await requestJson(`${endpoint}?ref=${encodeURIComponent(ref)}`, token);
+          contents = await read(filePath, ref);
         } catch (error) {
           if (error instanceof GitHubApiError && error.status === 404) return null;
           throw error;
@@ -338,18 +351,10 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
       snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
     } else {
       try {
-        // Share controller bytes by path and immutable revision, including
-        // rejected reads such as a 404 at the pin.
-        const responses = new Map();
-        const request = async (endpoint) => (requestJson ?? githubRequest)(endpoint, token);
-        const repository = `repos/${snapshot.policy.repository}/`;
-        const load = (endpoint) => {
-          if (!endpoint.startsWith(`${repository}contents/`)) return request(endpoint);
-          if (!responses.has(endpoint)) responses.set(endpoint, request(endpoint));
-          return responses.get(endpoint);
-        };
-        const replay = await prepareCiRoutes(snapshot, (endpoint) => load(repository + endpoint));
-        snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: replay.revision, requestJson: load });
+        const get = (endpoint) => (requestJson ?? githubRequest)(`repos/${snapshot.policy.repository}/${endpoint}`, token);
+        const readControllerFile = controllerFileReader(get);
+        const replay = await prepareCiRoutes(snapshot, get, readControllerFile);
+        snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: replay.revision, readControllerFile });
         if (snapshot.checks.freshness.status === 'error') {
           throw new Error(`incomplete controller evidence: ${snapshot.checks.freshness.error}`);
         }
