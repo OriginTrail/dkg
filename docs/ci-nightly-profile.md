@@ -44,6 +44,66 @@ longer than all of its steps, because GitHub cancels a job there and the run wit
 hand, is in [`scripts/lib/qa/README.md`](../scripts/lib/qa/README.md#side-by-side-on-githubs-machines).
 PRs, protected pushes, merge groups and standard dispatches skip the suites.
 
+### Review nightly network health
+
+Open the scheduled dispatcher's **Network results and seven-night history** summary.
+It shows changes from the previous scheduled run, including advisory failures on a green
+build, and links to the exact child commit and run attempt. Two changes in pass/fail
+outcome within a week flag a suite as unstable. This is a signal to investigate, not a
+diagnosis. A skipped suite, missing result, unexercised case, unexpected store, wrong
+commit or incomplete attempt cannot count as a clean pass. For one-graph promotion a
+missing overlap is reported as unexercised and the failed suite remains red.
+
+The dispatcher's blocking wait still determines the nightly verdict. A second job with
+read-only permissions runs even when that wait fails. The `network-review` artifact
+(retained 14 days) contains the following files.
+
+- `nightly-child.json` binds this scheduled parent and attempt to the child ID from
+  the dispatch API. Although all children use `workflow_dispatch`, only scheduled
+  parents on main supply a night. There is no backfill from older unrelated runs.
+- `network-review.json` includes all suite results, recent history, and per-suite
+  streaks. Missing or unreadable history breaks a streak. In the first week after
+  rollout, older runs without a dispatch record show as gaps.
+- `network-proposal.json` lists jobs ready for review against the tested canary SHA.
+  Each proposed entry needs seven consecutive UTC dates with distinct successful
+  first-attempt scheduled dispatches and children, complete matching tables and
+  a pass for that suite on every night with no known fault. Another advisory test
+  can fail without disqualifying a clean suite. A shared job needs all its suites to
+  qualify. Any missing, partial or retried night breaks eligibility.
+
+Review the proposal before setting `"required": true` on the matching job leader in
+`devnet/suites.json` through a PR. Check the listed affected suites and update the
+explicit required-suite expectation in `scripts/lib/__tests__/network-tests.test.mjs`.
+The report never edits the manifest, pushes changes or grants permission to release.
+A failed report cannot override a failed child. Inspect the original table if the
+review artifact or its summary is incomplete.
+
+### Check the candidate network evidence
+
+Run the following from a trusted DKG checkout with Node 22+, `unzip` and an authenticated
+`gh` with read access to Actions and contents. Use a completed full `ci.yml` nightly
+profile or `network-tests.yml` run with `suites=all`, one copy of each suite and no
+additional serial job. Supply the expected full release commit and the GitHub **child**
+run ID. Optionally append a previous full run ID to compare outcomes.
+
+```sh
+node scripts/ci/review-network.mjs candidate "$CANDIDATE_SHA" "$RUN_ID" "$PREVIOUS_RUN_ID"
+```
+
+This downloads only the run metadata, its manifest and the small network table archive
+for each requested run. Each request has a 20-second limit and a 2 MiB cap. A partial
+selection or a retry cannot prove the fixes. Keep the Markdown output with the release
+notes. Exit 0 means the entire network review passed. Exit 1 requires investigation of
+the recorded observations. Exit 2 indicates unavailable or invalid evidence or arguments.
+
+Before claiming the fixes, look for **PASS** on both `answers-expired-shares` and
+`rfc38-member-from-member`. The first checks catalog-only arrival, expiration across
+stores and preservation of published assets. The second checks all seven triples on
+the returning member with the curator offline. On **INVESTIGATE**, record the run and
+attempt, issue and owner, inspect the masked logs and obtain new evidence on the
+candidate. This review is advisory. Keep the separate serial devnet, upgrade,
+accumulated-state and release-evidence checks.
+
 ### Giving a suite a place
 
 `pnpm test:devnet:manifest` runs in every PR. It fails for a suite, a devnet script
