@@ -240,6 +240,17 @@ export function memberPublishOutcome(answer) {
   return { verdict: PUBLISH_DENIAL.test(said) ? 'refused' : 'unexercised', why };
 }
 
+// The case runner still needs to track an unauthorized publish in later reads.
+export function memberPublishResult(record, answer) {
+  const { verdict, why } = memberPublishOutcome(answer);
+  const actor = record.author.label;
+  const what = describe(record);
+  if (verdict === 'refused') return { outcome: 'pass', verdict, text: `${actor}'s own publish of ${what} was refused by the publish policy: ${why}` };
+  if (verdict === 'published') return { outcome: 'fail', verdict, text: `${actor}, not the curator, published ${what} to Verified Memory: ${why}` };
+  return { outcome: 'fail', verdict, notRun: true,
+    text: `not exercised: ${actor}'s own publish of ${what} failed for another reason than the publish policy: ${why}` };
+}
+
 /**
  * The refusal codes of a report's create that a client retries: the node
  * knows the graph but has not synced it for writes yet, could not validate the

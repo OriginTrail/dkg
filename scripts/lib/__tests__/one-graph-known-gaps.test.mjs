@@ -5,13 +5,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  catchupDataTriples, definitionInTime, heldAtSubscribe, memberPublishOutcome, postPromotionCheck, promotionOutcome, promotionResult,
+  catchupDataTriples, definitionInTime, heldAtSubscribe, memberPublishOutcome, memberPublishResult, postPromotionCheck, promotionOutcome, promotionResult,
   subGraphListing, subGraphWriteResult, syncedAfterRemedyResult, syncedAtEndResult,
 } from '../qa/one-graph-promotion.mjs';
 import { classify } from '../qa/known-gaps.mjs';
 import { createReport } from '../member-sharing/report.mjs';
-import { prepareLargeGraph } from '../one-graph/graphs.mjs';
-import { createReports, recordMemberPublish } from '../one-graph/reports.mjs';
+import { prepareBusyTransfer } from '../one-graph/busy-transfer.mjs';
+import { createReports } from '../one-graph/reports.mjs';
 import { pollUntil } from '../one-graph/poll.mjs';
 import { author, CG, LABEL, node } from './one-graph-fixtures.mjs';
 
@@ -59,29 +59,37 @@ test('only an inconclusive member publish emits NOT RUN, a confirmed violation s
   ]) {
     const lines = [];
     const report = createReport({ 3: 'publish policy' }, { print: line => lines.push(line) });
-    assert.equal(recordMemberPublish(report, record, answer), verdict);
+    const decision = memberPublishResult(record, answer);
+    assert.equal(decision.verdict, verdict);
+    report.record(3, decision);
     assert.match(lines[0], /\[FAIL\] case 3:/);
     assert.equal(lines[0].includes('NOT RUN'), verdict === 'unexercised');
     assert.deepEqual(report.summary('results'), ['3']);
   }
 });
 
-test('a graph creation or fill failure marks case 6 NOT RUN and never returns a partial graph', async () => {
+test('failed graph setup or a direct edge link marks case 6 NOT RUN and prevents the transfer', async () => {
   const size = { assets: 2, triples: 5 };
   const graph = { id: CG };
-  for (const failure of ['createGraph', 'fillLargeGraph', null]) {
+  for (const failure of ['createGraph', 'fillLargeGraph', 'direct link', null]) {
     const lines = [];
     const report = createReport({ 6: 'large transfer' }, { print: line => lines.push(line) });
     const graphs = { createGraph: async () => graph, fillLargeGraph: async () => 13 };
-    if (failure) graphs[failure] = async () => { throw new Error('unavailable'); };
-    const result = await prepareLargeGraph({ graphs, report, curator: author, io: {} }, size);
+    const edges = { topologyProblems: async () => ({
+      problems: failure === 'direct link' ? ['direct link between edgeA and edgeB'] : [], relayedPairs: ['edgeA and edgeB'],
+    }) };
+    if (failure && failure !== 'direct link') graphs[failure] = async () => { throw new Error('unavailable'); };
+    const result = await prepareBusyTransfer({ graphs, report, curator: author, io: {}, edges }, size);
     if (!failure) {
       assert.deepEqual(result, { graph, took: 13 });
-      assert.deepEqual(lines, []);
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /NOTE.*linked through a relay/);
       continue;
     }
     assert.equal(result, null);
-    assert.match(lines[0], /\[FAIL\] case 6: NOT RUN .*unavailable/);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], /\[FAIL\] case 6: NOT RUN /);
+    assert.match(lines[0], failure === 'direct link' ? /direct link between edgeA and edgeB/ : /unavailable/);
     assert.deepEqual(report.summary('results'), ['6']);
   }
 });

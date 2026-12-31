@@ -54,6 +54,25 @@ import {
 } from '../qa/one-graph-promotion.mjs';
 import { settled } from './reports.mjs';
 
+/** Case 6 cannot exercise a busy transfer without a fully populated graph. */
+export async function prepareBusyTransfer({ graphs, io, curator, report, edges }, size) {
+  let graph, took;
+  try {
+    graph = await graphs.createGraph(curator, 'large', { publishPolicy: 0 });
+    took = await graphs.fillLargeGraph(io, curator, graph, size);
+  } catch (error) {
+    report.fail(6, `the large graph could not be set up: ${error?.message ?? error}; case 6 did not run`, { notRun: true });
+    return null;
+  }
+  const { problems, relayedPairs } = await edges.topologyProblems();
+  if (problems.length) {
+    report.fail(6, `before the large transfer: the Edges do not reach each other through relays only: ${problems.join('; ')}`, { notRun: true });
+    return null;
+  }
+  report.note(`case 6, before the large transfer: no direct link between Edges; linked through a relay: ${relayedPairs.join(', ') || 'none'}`);
+  return { graph, took };
+}
+
 const secs = ms => Math.round(ms / 1000);
 // How often the curator promotes a report, from edgeB's subscribe to the large graph on.
 const PROMOTE_EVERY_MS = 8_000;

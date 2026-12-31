@@ -191,17 +191,17 @@ import { brief, openDevnet, waitFor } from './lib/member-sharing/devnet.mjs';
 import { createReport } from './lib/member-sharing/report.mjs';
 import { describe, subscriptionResults } from './lib/qa/member-sharing.mjs';
 import {
-  admissionPolicyProblem, catchupDataTriples, definitionInTime, heldAtSubscribe, pairOutcome, parseAdmissions,
+  admissionPolicyProblem, catchupDataTriples, definitionInTime, heldAtSubscribe, memberPublishResult, pairOutcome, parseAdmissions,
   postPromotionCheck, profileStatusProblems, promotionOutcome, promotionResult, subGraphListing, subGraphWriteResult, syncedAfterRemedyResult,
   syncedAtEndResult,
 } from './lib/qa/one-graph-promotion.mjs';
-import { busyEdge } from './lib/one-graph/busy-transfer.mjs';
+import { busyEdge, prepareBusyTransfer } from './lib/one-graph/busy-transfer.mjs';
 import { OneGraphEdges } from './lib/one-graph/edges.mjs';
 import { promotionRound } from './lib/one-graph/promotion-round.mjs';
 import { pollUntil } from './lib/one-graph/poll.mjs';
-import { createGraphs, prepareLargeGraph } from './lib/one-graph/graphs.mjs';
+import { createGraphs } from './lib/one-graph/graphs.mjs';
 import { inheritedDkgEnv, PROFILE_CONFIG, PROFILE_ENV, PROFILE_NAMES } from './lib/one-graph/profile.mjs';
-import { createReports, recordMemberPublish, settled } from './lib/one-graph/reports.mjs';
+import { createReports, settled } from './lib/one-graph/reports.mjs';
 
 const SUITE_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const REPO_ROOT = process.env.DEVNET_REPO_ROOT || SUITE_ROOT;
@@ -612,7 +612,9 @@ async function run() {
     const fromWhat = `${edgeA.role}'s own publish`;
     const unpublished = io.watch(io.pairs(3, a2, edges.running, 'unpublished', { pending: true, fromWhat }));
     const { answer, at } = await io.ownPublish(edgeA, a2);
-    if (recordMemberPublish(report, a2, answer) === 'published') {
+    const own = memberPublishResult(a2, answer);
+    report.record(3, own);
+    if (own.verdict === 'published') {
       // It is in Verified Memory now: the later cases expect it there and out of shared memory.
       promoted.add(a2);
       unpublished.cancel();
@@ -671,10 +673,10 @@ async function run() {
     moreWatches.push(io.watch(io.pairs(6, record, others(curator), 'swm')));
   }
   await settle(moreWatches);
-  const prepared = await prepareLargeGraph({ graphs, io, curator, report }, { assets: LARGE_ASSETS, triples: LARGE_TRIPLES });
-  const large = prepared?.graph;
-  if (large) say(`large graph published: ${LARGE_ASSETS} assets of ${LARGE_TRIPLES} triples in ${prepared.took} s (${elapsed()})`);
-  if (large && await precondition(6, 'before the large transfer')) {
+  const prepared = await prepareBusyTransfer({ graphs, io, curator, report, edges }, { assets: LARGE_ASSETS, triples: LARGE_TRIPLES });
+  if (prepared) {
+    const large = prepared.graph;
+    say(`large graph published: ${LARGE_ASSETS} assets of ${LARGE_TRIPLES} triples in ${prepared.took} s (${elapsed()})`);
     const busy = await busyEdge({ devnet, edges, graphs, io, report, caseId: 6, boundMs: BOUND_MS, stamp: STAMP, ensureDefinition, promote: promoteChecked }, main, { ...large, assets: LARGE_ASSETS },
       [a2, c2, ...more].filter(record => !record.error && !promoted.has(record)));
     shared.push(...busy.shared);

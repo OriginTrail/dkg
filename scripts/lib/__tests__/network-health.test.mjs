@@ -26,6 +26,7 @@ const runAt = (offset, parent) => ({
   id: (parent ? 100 : 200) + offset, head_sha: commit, run_attempt: 1, repository, head_repository: repository,
   path: parent ? '.github/workflows/nightly-ci.yml' : '.github/workflows/ci.yml',
   event: parent ? 'schedule' : 'workflow_dispatch', head_branch: parent ? 'main' : 'testnet-canary',
+  updated_at: `2026-12-${31 - offset}T04:28:11Z`,
   status: 'completed', conclusion: 'success', created_at: `2026-12-${31 - offset}T02:28:${parent ? '01' : '03'}Z`,
 });
 function full(list = manifest, selection = 'night', revision = commit) {
@@ -323,6 +324,19 @@ test('scheduled changes compare adjacent UTC dates only, explicit candidate comp
   }
 });
 
+test('a unique canary child must be created within the dispatcher time window', () => {
+  const f = fixtures();
+  const later = { ...runAt(2, false), id: 207 };
+  f.children.push(later);
+  f.tables.push(full());
+  f.receipts[2].child = later.id;
+  assert.ok(f.report().proposal.length);
+  later.created_at = '2026-12-29T04:28:12Z';
+  const report = f.report();
+  assert.equal(report.previous[1].error, 'Missing or invalid nightly evidence');
+  assert.deepEqual(report.proposal, []);
+});
+
 test('a later queued dispatcher on the current UTC date prevents a proposal', () => {
   const f = fixtures();
   assert.ok(f.report().proposal.length);
@@ -498,6 +512,10 @@ esac
   assert.equal(run('nightly').status, 0);
   assert.deepEqual(saved('network-proposal.json'), { commit, jobs: [] });
   assert.equal(saved('network-review.json').previous[2].error, 'Missing or invalid nightly evidence');
+  f.receipts[3].attempt = 1;
+  receipt(3);
+  assert.equal(run('nightly').status, 0);
+  assert.deepEqual(saved('network-proposal.json'), { commit, jobs: expected });
   fail(row(f.tables[0]));
   const item = table(0);
   assert.equal(direct().status, 1);
@@ -508,7 +526,10 @@ esac
   assert.match(summary, /Network review — INVESTIGATE/);
   assert.ok(summary.includes('`answers-expired-shares` | new failure'));
   assert.deepEqual(saved('nightly-child.json'), { parent: 100, child: 200, attempt: 1 });
-  assert.deepEqual(saved('network-proposal.json'), { commit, jobs: [] });
+  // Fail only the affected advisory job. Other clean jobs retain all seven nights.
+  const remaining = expected.filter(job => !job.affectedSuites.includes(FIXES[0]));
+  assert.ok(remaining.length > 0 && remaining.length < expected.length);
+  assert.deepEqual(saved('network-proposal.json'), { commit, jobs: remaining });
   assert.equal(saved('network-review.json').current.id, 200);
   for (const bad of [{ expired: true }, { size_in_bytes: 5_000_000 }, { workflow_run: { id: 201, head_sha: commit } }]) {
     save('listing-200', { total_count: 1, artifacts: [{ ...item, ...bad }] });

@@ -101,7 +101,7 @@ export function scheduledReview({ parentId, attempt, child, result }, source = g
   }
   for (const run of history) {
     try {
-      assert(run.status === 'completed', 'Incomplete dispatcher');
+      assert(run.status === 'completed' && Date.parse(run.updated_at) >= Date.parse(run.created_at), 'Incomplete dispatcher');
       nights.push(linkedNight(run, source));
     } catch {
       // Keep the gap and show which dispatcher to inspect. Never reach around a gap for an older pass.
