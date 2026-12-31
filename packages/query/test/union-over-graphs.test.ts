@@ -310,8 +310,9 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       expect(names).toHaveLength(2 * graphs.length);
       expect(await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o }`, options)).toEqual(names);
       expect(await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o . # every name\n }`, options)).toEqual(names);
-      const onePart = { ...options, includeSharedMemory: undefined }, named = (triple: string) => triple.slice(triple.indexOf('"'));
-      const inOrder = (await triples(`CONSTRUCT WHERE { ?s <${NAME}> ?o }`, onePart)).sort((a, b) => (named(a) < named(b) ? -1 : 1));
+      const onePart = { ...options, includeSharedMemory: undefined };
+      const inOrder = (await graphByGraph(options.includeSharedMemory ? PUBLISHED : graphs, `?s <${NAME}> ?o`))
+        .sort((a, b) => (a.o! < b.o! ? -1 : 1)).map(row => `${row.s} ${NAME} ${row.o}`);
       for (const [order, triple] of [['?o', inOrder[0]], ['DESC(?o)', inOrder.at(-1)]]) {
         expect(await triples(`PREFIX p: <urn:p:> construct where { ?s p:name ?o } ORDER BY ${order} LIMIT 1`, onePart), order).toEqual([triple]);
       }
@@ -409,8 +410,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(found).toHaveLength(2);
     const [stored, ...others] = new Set(found.map(row => row.o));
     expect(others).toEqual([]);
+    expect(stored).toMatch(/^_:/);
     const { quads: made = [] } = await query(`CONSTRUCT { _:item <${NEXT}> ?o } WHERE { ?s <${NEXT}> ?o }`, options);
     expect(made.map(({ object }) => object)).toEqual([stored, stored]);
+    for (const { subject } of made) expect(subject).toMatch(/^_:/);
     expect(new Set([stored, ...made.map(({ subject }) => subject)]).size).toBe(3);
   });
 

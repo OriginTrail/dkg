@@ -219,11 +219,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       throw new Error('withheldGraphRoots applies only to queries without a contextGraphId');
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
-    const callerScope = this.sparqlEngine === 'blazegraph' ? countRowsWithoutBindings(initialGraphScope) : initialGraphScope;
     switch (plan.kind) {
-      // The scoped rewrites put GRAPH blocks and subselects around the pattern, which a short CONSTRUCT cannot hold.
-      case 'scoped': return this.queryScoped(writeOutConstructTemplate(callerScope), options, plan, this.requireReadDatasets(reads));
-      case 'view': return this.queryView(writeOutConstructTemplate(callerScope), plan.options, this.requireReadDatasets(reads), reads.catalog);
+      case 'scoped': return this.queryScoped(this.prepareForContextGraph(initialGraphScope), options, plan, this.requireReadDatasets(reads));
+      case 'view': return this.queryView(this.prepareForContextGraph(initialGraphScope), plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
         const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
         if (policy.kind === 'withheld') assertWithheldGraphQuery(initialGraphScope);
@@ -241,6 +239,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         });
       }
     }
+  }
+
+  /**
+   * The forms that a read in a context graph writes in another way first. Its rewrites put GRAPH blocks and subselects
+   * around the pattern, which a short CONSTRUCT cannot hold, and Blazegraph's `COUNT(*)` leaves out some rows.
+   */
+  private prepareForContextGraph(scope: PreparedGraphScope): PreparedGraphScope {
+    return writeOutConstructTemplate(this.sparqlEngine === 'blazegraph' ? countRowsWithoutBindings(scope) : scope);
   }
 
   /** On Oxigraph a scoped read selects its graphs through its dataset, so a read without one is refused. */
