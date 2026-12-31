@@ -70,6 +70,8 @@ chain, so a node on 10.2.8 is updated and restarted without further steps.
   limit, when a call's body is too large.
 - When an asset is shared again before it is published, every node keeps the later
   share, in whichever order the two arrive. (#2964)
+- A catch-up from a member's node that you name brings the shares that their
+  authors have signed, also while the graph's owner is offline.
 - Once an asset is published, its shared memory stays clear: a late share or a
   sync from another node no longer brings the published version, or an older one,
   back. A change that you share next appears as before.
