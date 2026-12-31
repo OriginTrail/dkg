@@ -1750,8 +1750,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
       const classified = await sendFanOutPeer(
         peerId,
-        () => this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
-          messageId: `swm-topup-${shareOperationId}-${peerId}`,
+        destination => this.messenger.sendReliable(destination, PROTOCOL_SWM_UPDATE, payload, {
+          messageId: `swm-topup-${shareOperationId}-${destination}`,
           timeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
         }),
         reason => this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`),

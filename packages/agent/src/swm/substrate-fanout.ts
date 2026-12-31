@@ -512,8 +512,8 @@ export async function executeSubstrateFanOut(
   if (members.length === 0) return result;
 
   await Promise.allSettled(members.map(async (peerId) => {
-    const record = await sendFanOutPeer(peerId, () =>
-      substrate.sendReliable(peerId, protocolId, payload, { timeoutMs: sendTimeoutMs }));
+    const record = await sendFanOutPeer(peerId, destination =>
+      substrate.sendReliable(destination, protocolId, payload, { timeoutMs: sendTimeoutMs }));
     switch (record.outcome) {
       case 'delivered':
         result.delivered += 1;
@@ -542,10 +542,10 @@ export async function executeSubstrateFanOut(
 
 /** Report thrown sends exactly like terminal failures in both delivery paths. */
 export async function sendFanOutPeer(
-  peerId: string, send: () => Promise<ReliableSendResult>, onThrow?: (reason: string) => void,
+  peerId: string, send: (destination: string) => Promise<ReliableSendResult>, onThrow?: (reason: string) => void,
 ): Promise<FanOutPeerRecord> {
   try {
-    return classifySendResult(peerId, await send());
+    return classifySendResult(peerId, await send(peerId));
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);
     onThrow?.(error);

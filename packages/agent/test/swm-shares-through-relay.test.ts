@@ -600,6 +600,22 @@ describe('a share into a public graph that has followers', () => {
       expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
     });
 
+    it('drops an unreachable subscriber and suppresses both routes after a thrown top-up', async () => {
+      const answer = vi.fn((): typeof RETRY_LATER => { throw new Error('transport unavailable'); }).mockReturnValueOnce(RETRY_LATER);
+      const { host, agent, share } = await agentWith({ subscribers: [PEER_A], followers: [], answer });
+      host.rfc64LegacySwmApplyAllowedForScope = () => false;
+      expect(await share(null)).toEqual([PEER_A]);
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toMatchObject({ expectedMembers: [PEER_A] });
+      await agent.invokeSwmSubstrateTopUpForTests({
+        shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: [PEER_A],
+      });
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toBeUndefined();
+      expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
+      expect(await share(null)).toEqual([]);
+      expect(await share('reports')).toEqual([]);
+      expect(answer).toHaveBeenCalledTimes(2);
+    });
+
     it('still remembers a refusal on the direct root lane', async () => {
       const { host, share } = await agentWith({ subscribers: [PEER_A], followers: [], answer: () => REFUSED });
       host.rfc64LegacySwmApplyAllowedForScope = () => true;
