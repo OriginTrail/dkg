@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix } from 'node:path';
 import test from 'node:test';
@@ -15,6 +15,9 @@ import { fixture } from './release-evidence-fixture.mjs';
 const path = '.github/workflows/integration-rehearsal.yml';
 const workflow = file => parse(readFileSync(join(REPO_ROOT, file), 'utf8'));
 const { on, permissions, jobs } = workflow(path);
+const summaryStep = jobs.summary.steps.at(-1);
+const upload = jobs.solidity.steps.find(s => s.uses?.startsWith('actions/upload-artifact@')).with;
+const download = jobs.summary.steps.find(s => s.uses?.startsWith('actions/download-artifact@') && s.with.pattern).with;
 const commit = 'a'.repeat(40);
 const runner = 'packages/evm-module/scripts/run-ci-shard.sh';
 const suites = ['greenfield-10min', 'node-store-persistence', 'agent-restart-gossip'];
@@ -24,19 +27,11 @@ const empty = { stats: { tests: 0, passes: 0, pending: 0, failures: 0 }, tests: 
 // A pattern download preserves one directory per artifact. A named download
 // places the files directly at the destination.
 function shardArtifact(shard, attempt) {
-  const upload = jobs.solidity.steps.find(s => s.uses?.startsWith('actions/upload-artifact@')).with;
-  const download = jobs.summary.steps.find(s => s.uses?.startsWith('actions/download-artifact@') && s.with.pattern).with;
   const expand = text => text.replaceAll('${{ github.run_attempt }}', String(attempt))
     .replaceAll('${{ matrix.shard }}', String(shard));
   const name = expand(upload.name);
   const file = expand(upload.path);
-  assert.equal(upload['if-no-files-found'], 'error');
-  assert.equal(name, `rehearsal-${attempt}-${shard}`);
-  assert.equal(expand(download.pattern), `rehearsal-${attempt}-*`);
-  assert.ok(posix.matchesGlob(name, expand(download.pattern)));
-  assert.equal(download['merge-multiple'] ?? false, false);
-  assert.equal(download.path, '${{ runner.temp }}/reports');
-  return { file, downloaded: join(name, basename(file)) };
+  return { file, name, pattern: expand(download.pattern), downloaded: join(name, basename(file)) };
 }
 
 function temporary(t) {
@@ -55,7 +50,13 @@ test('only an explicit branch dispatch at the requested workflow commit can star
     PATH: process.env.PATH, GITHUB_REF_TYPE: 'branch', GITHUB_SHA: commit, GITHUB_WORKFLOW_SHA: commit,
     EXPECTED: commit, GITHUB_RUN_ATTEMPT: '1', GITHUB_OUTPUT: join(temporary(t), 'out'), ...env,
   } });
-  assert.equal(run({}).status, 0);
+  const output = join(temporary(t), 'identity');
+  assert.equal(run({ GITHUB_OUTPUT: output }).status, 0);
+  assert.match(readFileSync(output, 'utf8'), /^started=[1-9]\d*\nattempt=1\n$/);
+  assert.deepEqual(jobs.identity.outputs, {
+    started: '${{ steps.check.outputs.started }}', attempt: '${{ steps.check.outputs.attempt }}',
+  });
+  assert.equal(step.id, 'check');
   for (const bad of [{ GITHUB_REF_TYPE: 'tag' }, { EXPECTED: 'b'.repeat(40) }, { GITHUB_WORKFLOW_SHA: 'b'.repeat(40) },
     { GITHUB_SHA: 'b'.repeat(40) }, { EXPECTED: 'abc', GITHUB_SHA: 'abc', GITHUB_WORKFLOW_SHA: 'abc' }]) {
     assert.equal(run(bad).status, 1);
@@ -63,7 +64,11 @@ test('only an explicit branch dispatch at the requested workflow commit can star
   for (const name of ['solidity', 'transport', 'network']) assert.equal(jobs[name].needs, 'identity');
   assert.deepEqual(jobs.summary.needs, ['identity', 'solidity', 'network', 'transport']);
   assert.equal(jobs.summary.if, "always() && needs.identity.result == 'success'");
-  assert.match(jobs.summary.steps.at(-1).run, /node scripts\/ci\/integration-rehearsal\.mjs/);
+  assert.equal(summaryStep.run, 'node scripts/ci/integration-rehearsal.mjs "$RUNNER_TEMP/reports"');
+  assert.equal(summaryStep.if, 'always()');
+  assert.equal(summaryStep.env.NEEDS_JSON, '${{ toJSON(needs) }}');
+  assert.equal(summaryStep['continue-on-error'] ?? false, false);
+  assert.equal(jobs.summary['continue-on-error'] ?? false, false);
   for (const job of [jobs.solidity, jobs.summary]) {
     assert.equal(job.steps[0].with.ref, '${{ github.sha }}');
     assert.equal(job.steps[0].with['persist-credentials'], false);
@@ -85,7 +90,16 @@ test('the rehearsal reuses the PR shards, RPC assertions and three required devn
   const network = jobs.summary.steps.find(s => s.uses?.startsWith('actions/download-artifact@') && s.with.name);
   assert.equal(network.with.name, 'network-tests-table');
   assert.equal(network.with.path, '${{ runner.temp }}/reports');
-  assert.equal(jobs.summary.steps.at(-1).run, 'node scripts/ci/integration-rehearsal.mjs "$RUNNER_TEMP/reports"');
+  assert.equal(upload['if-no-files-found'], 'error');
+  assert.equal(download['merge-multiple'] ?? false, false);
+  assert.equal(download.path, '${{ runner.temp }}/reports');
+  for (const attempt of [1, 2]) for (const shard of jobs.solidity.strategy.matrix.shard) {
+    const { name, pattern, file } = shardArtifact(shard, attempt);
+    assert.equal(name, `rehearsal-${attempt}-${shard}`);
+    assert.equal(pattern, `rehearsal-${attempt}-*`);
+    assert.ok(posix.matchesGlob(name, pattern));
+    assert.equal(file, `packages/evm-module/test-results/solidity-${shard}.json`);
+  }
   const plan = planJobs(readSuites(), { selection: jobs.network.with.suites });
   assert.deepEqual(plan.flatMap(job => job.suites), suites);
   assert.ok(plan.every(job => !job.advisory));
@@ -108,7 +122,11 @@ rm compiled
 test "$*" = 'hardhat typechain --show-stack-traces'
 test ! -d typechain
 mkdir -p typechain/contracts
-echo 'createContextGraph: TypedContractMethod' > typechain/contracts/ContextGraphs.ts
+if [[ "$MODE" == stale ]]; then
+  echo 'legacyMethod: TypedContractMethod' > typechain/contracts/ContextGraphs.ts
+else
+  echo 'createContextGraph: TypedContractMethod' > typechain/contracts/ContextGraphs.ts
+fi
 `, { mode: 0o755 });
   writeFileSync(join(root, 'pnpm'), `#!/bin/bash
 set -eu
@@ -133,7 +151,6 @@ fi
     const result = run(i);
     assert.equal(result.status, 0, result.stderr);
     const { file } = shardArtifact(i, 2);
-    assert.equal(file, `packages/evm-module/test-results/solidity-${i}.json`);
     assert.deepEqual(JSON.parse(readFileSync(join(root, file), 'utf8')), report);
     assert.ok(posix.matchesGlob(file, ciUpload.with.path));
     assert.deepEqual(readFileSync(join(pkg, 'selected'), 'utf8').trim().split('\n'), files.filter((_, n) => n % 4 === i - 1));
@@ -144,11 +161,18 @@ fi
   const invalid = run(1, 'empty');
   assert.notEqual(invalid.status, 0);
   assert.match(invalid.stderr, /Mocha report has no verified passing tests/);
+  rmSync(join(pkg, 'selected'));
+  const stale = run(1, 'stale');
+  assert.notEqual(stale.status, 0);
+  assert.match(stale.stdout, /bindings missing createContextGraph method/);
+  assert.equal(existsSync(join(pkg, 'selected')), false, 'Hardhat tests must not start with stale bindings');
   assert.notEqual(run(5).status, 0);
 });
 
 test('only complete evidence from the same attempt and checkout can pass the summary', t => {
-  const reports = temporary(t);
+  const runnerTemp = temporary(t);
+  const reports = join(runnerTemp, 'reports');
+  mkdirSync(reports);
   const needs = {
     identity: { result: 'success', outputs: { started: '100', attempt: '2' } },
     network: { result: 'success' }, solidity: { result: 'success' },
@@ -194,9 +218,12 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     actual.commit = head;
     for (const row of actual.rows) row.commit = head;
     writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(actual));
-    const result = spawnSync(process.execPath, ['scripts/ci/integration-rehearsal.mjs', reports], {
+    const env = Object.fromEntries(Object.entries(summaryStep.env)
+      .filter(([, expression]) => expression === '${{ toJSON(needs) }}')
+      .map(([key]) => [key, JSON.stringify(needs)]));
+    const result = spawnSync('bash', ['-e', '-c', summaryStep.run], {
       cwd: REPO_ROOT, encoding: 'utf8', env: { ...process.env, GITHUB_SHA: head, GITHUB_RUN_ATTEMPT: '2',
-        GITHUB_STEP_SUMMARY: summary, NEEDS_JSON: JSON.stringify(needs) },
+        GITHUB_STEP_SUMMARY: summary, RUNNER_TEMP: runnerTemp, ...env },
     });
     assert.equal(readFileSync(summary, 'utf8'), result.stdout.trimEnd() + '\n');
     return result;
