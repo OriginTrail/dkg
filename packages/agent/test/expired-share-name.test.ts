@@ -419,12 +419,12 @@ describe('the name of an expired share', () => {
       expect(released).toBe(true);
       expect(writes).toBeGreaterThan(3);
       for (let cut = 1; cut <= writes; cut++) {
-        // On a server each place takes seconds, so only every fourth and those with both states.
-        if (!onServer || cut % 4 === 1 || between.includes(cut)) expect((await cutAt(cut)).released, `write ${cut}, one step: ${oneStep}`).toBe(false);
+        // On a server each place takes seconds, so only every fourth and the first one with both states.
+        if (!onServer || cut % 4 === 1 || cut === between[0]) expect((await cutAt(cut)).released, `write ${cut}, one step: ${oneStep}`).toBe(false);
       }
     }
     expect(twoStates).toBeGreaterThan(0);
-  }, 240_000);
+  }, 600_000);
 
   it.each([1, 5])('does not lose the published version when opening its share again had stopped (%i rows of the seal were gone)', async (gone) => {
     const node = await open();

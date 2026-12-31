@@ -57,6 +57,7 @@ const NO_LISTING = 'listing failed';
 /** Each kind of request reads the store only after its `before` hook, and answers only after its `after` hook. */
 class OvertakenListingStore extends SentWritesStore {
   listings = 0;
+  answeredListings = 0;
   presenceReads = 0;
   presenceReadsAtOnce = 0;
   lastPresenceOptions: QueryOptions | undefined;
@@ -96,6 +97,7 @@ class OvertakenListingStore extends SentWritesStore {
     if (this.failListing) throw new Error(NO_LISTING);
     const graphs = await super.listGraphs(options);
     await this.afterListing();
+    this.answeredListings++;
     return graphs;
   }
 
@@ -685,6 +687,8 @@ describe('a write that commits after its failure was reported', () => {
     await write(inner);
     hold.release();
     await turns(2);
+    // The listing ends in the background.
+    await vi.waitFor(() => expect(inner.answeredListings).toBe(2), { timeout: 10_000 });
     expect(await inner.held()).not.toEqual(before);
     expect((await store.listGraphs()).sort()).toEqual(await inner.held());
     expect(inner.presenceReads).toBe(2);
