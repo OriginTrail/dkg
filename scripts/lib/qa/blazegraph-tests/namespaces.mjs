@@ -15,7 +15,7 @@ export const NAME = /^blazegraph-tests-[0-9a-f-]{36}$/;
 const OURS = /\/namespace\/blazegraph-tests-[0-9a-f-]{36}\/sparql(?:\?|$)/;
 
 /** One for all copies of this module in a test process: `src` and `dist` may both be loaded. */
-export const state = globalThis[Symbol.for('blazegraph-tests')] ??= { made: [], paths: new Map(), tookMs: 0, open: 0, asked: false };
+export const state = globalThis[Symbol.for('blazegraph-tests')] ??= { made: [], paths: new Map(), tookMs: 0, open: 0, calls: 0, asked: false };
 
 /** The address of a new namespace, or of the one that this path already has, as for a file that is opened again. */
 export function namespaceFor(path, options, xml) {
@@ -63,6 +63,7 @@ export function countOpenCalls(target, source) {
       if (typeof answer?.then === 'function') {
         const done = () => { state.open -= 1; };
         state.open += 1;
+        state.calls += 1;
         answer.then(done, done);
       }
       return answer;

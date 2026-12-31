@@ -23,15 +23,27 @@ async function answered() {
 }
 
 const advance = vi.advanceTimersByTimeAsync;
+/** What an answer sets off at this same moment of the test's clock belongs to the move, too: until nothing is asked any more. */
+async function settled() {
+  await answered();
+  for (let calls = -1, rounds = 0; calls !== state.calls && rounds < 100; rounds += 1) {
+    calls = state.calls;
+    await advance.call(vi, 0);
+    await answered();
+  }
+}
 vi.advanceTimersByTimeAsync = async (ms) => {
   await answered();
   // One long move would also pass the time limits of the calls that it starts on its way. So it goes in steps.
   const step = Math.max(1, Math.ceil(ms / 60));
   for (let left = ms; left > 0; left -= step) {
     await advance.call(vi, Math.min(step, left));
-    await answered();
+    await settled();
   }
-  if (!(ms > 0)) await advance.call(vi, ms);
+  if (!(ms > 0)) {
+    await advance.call(vi, ms);
+    await settled();
+  }
   return vi;
 };
 for (const name of ['advanceTimersToNextTimerAsync', 'runAllTimersAsync', 'runOnlyPendingTimersAsync']) {

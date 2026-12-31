@@ -332,8 +332,8 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
   name a store (`WHOLE` and `SOME` in `blazegraph-tests/plan.mjs`). `skip` in the list below names those that can't work
   there. One that you name yourself runs anyway. The files of `cli` run with the newer Node that CI uses for them.
 - **The list of known cases** is `blazegraph-tests/known.json`. It says which cases are red there, sorted by the reason.
-  Most of them test something that only the built-in store has, or expect it to answer at once. `fault` and `open` are
-  the ones to work on.
+  Most of them test something that only the built-in store has, or expect it to answer at once. Those under `fault` have an
+  issue, and nobody has looked at those under `open` yet.
 - **What counts as new.** A red case that isn't on the list, stays red when its file runs a second time alone, and is
   green on the built-in store of the same machine. The page of the run shows such cases with their first line. A
   file that doesn't end is shown, too.
@@ -342,6 +342,8 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
   `seconds.json` with the times by which the files are shared out. Take over from them what you have looked at.
 - **Tests with Blazegraph cases of their own** run those, too: every file gets the address of an empty namespace in
   `BLAZEGRAPH_TEST_URL`. The nightly uses the image that nodes run, while the lane in `ci.yml` has an older server.
+- **A store that opens in another process** stays what the test names, for example when it starts a whole node. For those the
+  local networks have Blazegraph nodes.
 - **A control runs first on every machine** (`blazegraph-tests/works.control.mjs`). It fails when the tests would quietly
   use the built-in store, and then nothing else runs there.
 
