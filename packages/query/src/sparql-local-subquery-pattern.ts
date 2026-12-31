@@ -138,13 +138,13 @@ type OriginSort = { kind: 'visible' } | {
   inputs: string[];
 };
 
-function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginSort | undefined {
+function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginSort | { kind: 'compound' } {
   const visible = new Set(select.outputs.map(output => output.logicalName));
   let hidden: OriginSort | undefined;
   for (const { variables, expression } of orderExpressions(scope, select.entry)) {
     const hiddenNames = variables.filter(name => !visible.has(name));
     if (!hiddenNames.length) continue;
-    if (hidden || !expression) return;
+    if (hidden || !expression) return { kind: 'compound' };
     // Mixed expressions can depend on projection aliases. Carry the other
     // inputs through the projection before evaluating that sort key.
     const inputs = hiddenNames.length === variables.length ? [] : [...new Set(hiddenNames)].map(name => '?' + name);
@@ -209,7 +209,12 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     const { open, close } = operand(entry);
     if (isSparqlKeyword(tokens, open - 1, 'MINUS')) {
       const span = { start: tokens[open - 1]!.start, end: tokens[close]!.end };
-      if (!outputs.length) return { ...span, kind: 'omit' };
+      if (!outputs.length) {
+        // An empty visible domain cannot remove a mapping. Drop the
+        // optional group separator too, even across whitespace or comments.
+        const separator = tokens[close + 1];
+        return { start: span.start, end: separator?.raw === '.' ? separator.end : span.end, kind: 'omit' };
+      }
       return { ...span, kind: 'minus', domain: outputs.map(output => output.source), plan: planSelect(node, willReplay) };
     }
     return { start: tokens[entry.selectTokenIndex]!.start, end: tokens[entry.endTokenIndex]!.start,
@@ -230,11 +235,23 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     const projection = entry.wildcard ? names.join(' ') + ' ' : '';
     const order = { start: closing.end, end: slice };
     const deferred = sliced && local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
-    const sort = sliced && !willReplay && !select.children.length && names.length && !deferred
-      ? originSort(scope, select) : undefined;
-    const strategy = !sliced ? { kind: 'direct' as const, projection }
-      : sort ? { kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank }
-      : { kind: 'page' as const };
+    function chooseStrategy() {
+      if (!sliced) return { kind: 'direct' as const, projection };
+      if (!willReplay && !select.children.length && names.length && !deferred) {
+        const sort = originSort(scope, select);
+        if (sort.kind !== 'compound') {
+          return { kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank };
+        }
+        if (local.volatile) {
+          throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
+        }
+      }
+      if (local.volatile && !deferred && !willReplay) {
+        throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+      }
+      return { kind: 'page' as const };
+    }
+    const strategy = chooseStrategy();
     const children = select.children.map(child => planOperand(child, willReplay || strategy.kind === 'page'));
     const descendant = children.some(child => child.kind !== 'omit' && child.plan.volatile);
     const volatile = local.volatile || descendant;
@@ -249,11 +266,6 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     };
     if (strategy.kind !== 'page') return { ...layout, ...strategy, volatile };
     if (descendant) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    if (local.calls.length && !deferred && !willReplay) {
-      throw new ScopedQueryViolationError(!children.length && names.length
-        ? 'unsupported compound hidden ordering on a volatile nested page'
-        : 'cannot replay a volatile expression in a nested solution page');
-    }
     const page = pageProjection(select, deferred);
     const tieBreak = willReplay && page.keys.length ? replayOrder(entry, page.keys) : '';
     return { ...layout, ...strategy, volatile, page, tieBreak };

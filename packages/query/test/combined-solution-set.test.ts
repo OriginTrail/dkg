@@ -201,6 +201,15 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await minus('?s', NEXT)).toEqual([{ s: 'urn:item:a' }]);
   });
 
+  it('removes the separator of a variable-free MINUS between two triples', async () => {
+    const text = (minus: string) => `SELECT ?s WHERE {
+      ?s <${NAME}> ?name . ${minus} ?s <${KIND}> ?kind
+    } ORDER BY ?s`;
+    const expected = await rows(text(''));
+    expect(expected.length).toBeGreaterThan(0);
+    expect(await rows(text('MINUS { SELECT * WHERE { <urn:a> <urn:b> <urn:c> } } .'))).toEqual(expected);
+  });
+
   it('restores OPTIONAL only from the winning graph and retains an unmatched winner', async () => {
     const page = (layer: string) => rows(`SELECT ?s ?note WHERE {
       { SELECT ?s WHERE { ?s <${VIA}> "${layer}" } LIMIT 1 }
@@ -285,10 +294,12 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     } ORDER BY ?y`;
     expect(await rows(page)).toEqual([]);
     expect(await rows(page.replace(`?y <${NEXT}>`, `?y <${NOTE}>`))).toEqual([{ y: 'urn:item:b' }]);
-    const wildcard = page.replace('SELECT ?x ?y', 'SELECT *')
-      .replace('SELECT ?x WHERE {', 'SELECT ?x WHERE { { SELECT ?x WHERE {')
-      .replace('} ORDER BY ?x', '} } } ORDER BY ?x')
-      .replace(`?y <${NEXT}>`, `?y <${NOTE}>`);
+    const replay = page.replace('SELECT ?x WHERE {', 'SELECT ?x WHERE { { SELECT ?x WHERE {')
+      .replace('} ORDER BY ?x', '} } } ORDER BY ?x');
+    expect(await rows(replay)).toEqual([]);
+    expect(await rows(replay.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
+      .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
+    const wildcard = replay.replace('SELECT ?x ?y', 'SELECT *').replace(`?y <${NEXT}>`, `?y <${NOTE}>`);
     expect(await rows(wildcard)).toEqual([{ y: 'urn:item:b' }]);
     expect(await rows(page.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
       .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
