@@ -62,9 +62,11 @@ export function countOpenCalls(target, source) {
       const answer = value.apply(this, args);
       if (!(answer instanceof Promise)) return answer;
       state.open += 1;
+      const id = state.seq = (state.seq ?? 0) + 1;
+      (state.names ??= new Map()).set(id, `${name} ${args.map((a) => typeof a === 'string' ? a.replace(/\s+/g, ' ').slice(0, 90) : a?.source ?? '').join(' ')}`);
       state.calls += 1;
       // The caller gets this promise, so a call that fails unheard still shows.
-      return answer.finally(() => { state.open -= 1; });
+      return answer.finally(() => { state.open -= 1; state.names.delete(id); });
     };
     Object.defineProperty(target, name, { configurable: true, writable: true, value: counted });
   }

@@ -213,6 +213,9 @@ jobs:
           MINUTES: '75'
           NO_COLOR: '1'
         run: node scripts/blazegraph-tests.mjs run /tmp/blazegraph-plan.json "$MACHINE" /tmp/blazegraph-out
+      - name: Show the trace
+        if: always()
+        run: for f in /tmp/blazegraph-out/work/*.log; do echo "== $f"; sed -E 's/\x1b\[[0-9;]*m//g' "$f" | awk '/TRACE round/{on=/begins/} on||/TRACE/{print}' | cut -c1-420 | head -900; done
       - name: Upload the results
         if: always()
         timeout-minutes: 3
