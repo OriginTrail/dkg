@@ -39,6 +39,8 @@ describe('countRowsWithoutBindings', () => {
     ['a list with several variables', `VALUES (?x ?y) { (UNDEF UNDEF) } ${FIXED}`],
     ['an assignment that may fail', `${FIXED} BIND(1/0 AS ?x)`],
     ['alternatives', `{ ${FIXED} } UNION { ?s ?p ?o }`],
+    ['a nested SELECT', `SELECT ?o WHERE { ${FIXED} OPTIONAL { <urn:s> <urn:q> ?o } }`],
+    ['a nested SELECT in a named graph', `GRAPH <urn:g> { SELECT ?o WHERE { ${FIXED} OPTIONAL { <urn:s> <urn:q> ?o } } }`],
   ])('counts every row with %s', (_name, pattern) => {
     expect(counted(`SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`)).toBe(`SELECT (COUNT(1) AS ?n) WHERE { ${pattern} }`);
   });
@@ -75,7 +77,9 @@ describe('readEmptyGraphBlocks', () => {
       .toBe(`PREFIX u: <urn:> SELECT ?copy WHERE { VALUES ?g { <urn:a> <urn:b> } ${held('?g')} ${spelled} }`);
     expect(read(`SELECT * WHERE { GRAPH $g {} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`))
       .toBe(`SELECT * WHERE { VALUES $g { <urn:a> } ${held('$g')} OPTIONAL { VALUES ?g { <urn:c> } } VALUES ?g { <urn:a> } }`);
-    expect(read('ASK { GRAPH <urn:g> {} FILTER NOT EXISTS { GRAPH <urn:h> {} } }')).toBe(`ASK { GRAPH <urn:g> {} FILTER NOT EXISTS { ${held('<urn:h>')} } }`);
+    // A FILTER EXISTS directly inside an EXISTS is false to Blazegraph wherever the EXISTS is a part of an expression.
+    expect(read('ASK { GRAPH <urn:g> {} FILTER(1 = 2 || EXISTS { GRAPH <urn:h> {} }) }'))
+      .toBe('ASK { GRAPH <urn:g> {} FILTER(1 = 2 || EXISTS { GRAPH <urn:h> { ?__dkgHeldSubject ?__dkgHeldPredicate ?__dkgHeldObject } }) }');
   });
 
   it('takes no name of the caller', () => {
@@ -83,7 +87,8 @@ describe('readEmptyGraphBlocks', () => {
       'SELECT ?__dkgHeldSubject WHERE { FILTER EXISTS { GRAPH ?__dkgHeldSubject { ?__dkgHeldSubject0 ?__dkgHeldPredicate ?__dkgHeldObject } } }');
   });
 
-  it.each(['SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }', 'ASK { GRAPH <urn:g> {} }', 'SELECT * WHERE { GRAPH ?g { {} } }', 'SELECT * WHERE { ?s ?p ?o }'])('keeps %s', (source) => {
+  it.each(['SELECT * WHERE { GRAPH ?g { ?s ?p ?o } }', 'ASK { GRAPH <urn:g> {} }', 'SELECT * WHERE { GRAPH ?g { {} } }', 'SELECT * WHERE { ?s ?p ?o }',
+    'SELECT * WHERE { ?s ?p ?o FILTER(1 = 2 || EXISTS { GRAPH <urn:g> {} }) }'])('keeps %s', (source) => {
     expect(read(source)).toBe(source);
   });
 });
