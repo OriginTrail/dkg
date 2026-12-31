@@ -68,6 +68,16 @@ function recordQueries(store: OxigraphStore): string[] {
   return queries;
 }
 
+function expectLegacyRootReads(queries: string[], ual: string, count: number) {
+  const roots = queries.filter(query => query.includes(ROOT_ENTITY_PRED));
+  expect(roots).toHaveLength(count);
+  for (const query of roots) {
+    expect(query).toContain(ual);
+    expect(query).not.toContain(wsMetaGraph);
+    expect(query).not.toContain(wsGraph);
+  }
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
 });
@@ -88,7 +98,7 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     expect(await reconcileOne(chain, fh, 941n)).toBe('no-swm');
 
     expect(queries.length).toBeGreaterThan(0);
-    expect(queries.filter((sparql) => sparql.includes(ROOT_ENTITY_PRED))).toEqual([]);
+    expectLegacyRootReads(queries, await ualFor(chain, 941n), 2);
     expect(queries.filter((sparql) => sparql.includes(`<${wsGraph}>`))).toEqual([]);
     expect(insert).not.toHaveBeenCalled();
     const promoted = await store.query(
@@ -97,7 +107,7 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     expect(promoted).toEqual({ type: 'boolean', value: false });
   });
 
-  it('still answers already-confirmed from the historical confirmed marker', async () => {
+  it('requests recovery for a historical marker without published data and skips unrelated workspace rows', async () => {
     const store = new OxigraphStore();
     const chain = new MockChainAdapter();
     const fh = new FinalizationHandler(store, chain);
@@ -111,8 +121,8 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
     }]);
     const queries = recordQueries(store);
 
-    expect(await reconcileOne(chain, fh, 942n)).toBe('already-confirmed');
-    expect(queries.filter((sparql) => sparql.includes(ROOT_ENTITY_PRED))).toEqual([]);
+    expect(await reconcileOne(chain, fh, 942n)).toBe('no-swm');
+    expectLegacyRootReads(queries, await ualFor(chain, 942n), 1);
   });
 
   it('classifies a KA as none when only historical workspace operations exist', async () => {
@@ -127,6 +137,6 @@ describe('chain reconcile of a KA with no local graph-scoped state', () => {
       { contextGraphId: LOCAL_CG, onChainCgId: ON_CHAIN_CG.toString(), ual: await ualFor(chain, 943n), kaId: 943n },
       createOperationContext('system'),
     )).toEqual({ kind: 'none' });
-    expect(queries.filter((sparql) => sparql.includes(ROOT_ENTITY_PRED))).toEqual([]);
+    expectLegacyRootReads(queries, await ualFor(chain, 943n), 1);
   });
 });

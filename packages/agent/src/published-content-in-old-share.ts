@@ -11,15 +11,12 @@
  * many thousands and are never searched.
  */
 
+import { legacyLayerGraphs, publishedContentFilter, type AssetInNamespace } from './legacy-asset-graphs.js';
+import type { OldSharePolicy } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
-  LEGACY_TRUST_LEVEL_PREDICATE,
   MemoryLayer,
-  TRUST_LEVEL_PREDICATE,
-  WORKSPACE_OWNER_PREDICATE,
   assertSafeIri,
-  contextGraphDataUri,
-  contextGraphLayerUriCandidates,
   contextGraphMetaUri,
   createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
@@ -36,23 +33,8 @@ import {
 
 const DKG = 'http://dkg.io/ontology/';
 
-interface AssetInNamespace {
-  readonly contextGraphId: string;
-  readonly ual: string;
-  readonly subGraphName?: string;
-}
-
-/** The asset's own share graph, in lower case and in the checksum spelling older nodes wrote. None for a UAL without author and number. */
-function shareGraphs({ contextGraphId, ual, subGraphName }: AssetInNamespace): string[] {
-  let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
-  try {
-    scope = createGraphKnowledgeAssetScope(ual, 1);
-  } catch {
-    return [];
-  }
-  return contextGraphLayerUriCandidates(
-    contextGraphId, MemoryLayer.SharedWorkingMemory, ethers.getAddress(scope.agentAddress), scope.kaNumber, subGraphName,
-  );
+function shareGraphs(asset: AssetInNamespace): string[] {
+  return legacyLayerGraphs(asset, MemoryLayer.SharedWorkingMemory);
 }
 
 /** Whether the graph's metadata describes the asset as graph-scoped or, with `orShare`, the asset has rows in shared memory. */
@@ -100,7 +82,7 @@ const COMPARE_AGAIN_AFTER_MS = 12 * 60 * 60 * 1_000;
 /**
  * The rows of the asset's share, if they give the Merkle root the chain has.
  *
- * With `inOlderLayout` the node lists the asset as published in the layout from
+ * In compare mode the node lists the asset as published in the layout from
  * before each asset had a graph of its own. Where that data is complete there
  * is nothing to do, so only a share with a row that it lacks counts.
  *
@@ -121,18 +103,17 @@ async function compareOldShares(
   store: TripleStore,
   chain: ChainAdapter | undefined,
   asset: AssetInNamespace & {
-    readonly onChainCgId: string;
     readonly kaId: bigint;
     readonly merkleRoot: Uint8Array;
-    readonly inOlderLayout: boolean;
+    readonly oldShare: OldSharePolicy;
   },
   unmatched: UnmatchedOldShares,
 ): Promise<PublishedContentInOldShare> {
   if (typeof chain?.getMerkleLeafCount !== 'function' || typeof chain.getMerkleRootCount !== 'function') return { status: 'none' };
-  const lacking = asset.inOlderLayout
-    ? [contextGraphDataUri(asset.contextGraphId), contextGraphDataUri(asset.contextGraphId, asset.onChainCgId)]
-      .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ')
-    : '';
+  const { oldShare } = asset;
+  if (oldShare.mode === 'skip') return { status: 'none' };
+  const lacking = oldShare.mode === 'recover' ? '' : oldShare.publishedGraphs
+    .map(graph => `FILTER NOT EXISTS { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } }`).join(' ');
   for (const graphUri of shareGraphs(asset)) {
     const held = await store.query(
       `ASK { GRAPH <${assertSafeIri(graphUri)}> { ?s ?p ?o } ${lacking} }`,
@@ -181,7 +162,7 @@ export async function shareSaysMoreThanPublished(store: TripleStore, asset: Asse
   for (const graph of shareGraphs(asset)) {
     const more = await store.query(
       `ASK { GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o } FILTER NOT EXISTS { GRAPH <${assertSafeIri(published)}> { ?s ?p ?o } }
-        FILTER(?p NOT IN (<${TRUST_LEVEL_PREDICATE}>, <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>)) }`,
+        ${publishedContentFilter('?p')} }`,
       { source: 'agent.finalization.oldShare.more' },
     );
     if (more.type !== 'boolean' || more.value) return true;

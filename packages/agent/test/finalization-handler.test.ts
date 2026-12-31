@@ -359,7 +359,10 @@ describe('FinalizationHandler.handleChainReconciledKC (Phase B)', () => {
     const outcome = await handler.handleChainReconciledKC(input(merkleRoot), createOperationContext('system'));
     expect(outcome).toBe('no-swm');
     expect(sharedMemoryReads).toHaveLength(0);
-    expect(operationReads).toHaveLength(0);
+    expect(operationReads).toHaveLength(1);
+    expect(operationReads[0]).toContain(UAL);
+    expect(operationReads[0]).not.toContain(contextGraphWorkspaceMetaGraphUri(CONTEXT_GRAPH));
+    expect(operationReads[0]).not.toContain(contextGraphWorkspaceGraphUri(CONTEXT_GRAPH));
 
     const perCgGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}`;
     const promoted = await store.query(
@@ -474,6 +477,8 @@ describe('FinalizationHandler.handleChainReconciledKC (Phase B)', () => {
     const metaGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}/_meta`;
     await store.insert([
       { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: metaGraph },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/rootEntity', object: ENTITY, graph: `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}/_meta` },
+      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Reconciled"', graph: `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}` },
     ]);
 
     const outcome = await handler.handleChainReconciledKC(input(merkleRoot), createOperationContext('system'));
@@ -493,6 +498,8 @@ describe('FinalizationHandler.handleChainReconciledKC (Phase B)', () => {
     const labelMetaGraph = `did:dkg:context-graph:${CONTEXT_GRAPH}/_meta`;
     await store.insert([
       { subject: UAL, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: labelMetaGraph },
+      { subject: UAL, predicate: 'http://dkg.io/ontology/rootEntity', object: ENTITY, graph: `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}/_meta` },
+      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Reconciled"', graph: `did:dkg:context-graph:${CONTEXT_GRAPH}/context/${ON_CHAIN_CG}` },
     ]);
 
     const outcome = await handler.handleChainReconciledKC(input(merkleRoot), createOperationContext('system'));
