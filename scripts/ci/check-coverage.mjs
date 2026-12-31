@@ -80,6 +80,14 @@ export function changedLinesFromDiff(diff) {
   return changed;
 }
 
+// Keep evidence failures separate from measurements that miss a threshold.
+export class CoverageShortfall extends Error {
+  constructor(message, uncovered = []) {
+    super(message);
+    this.uncovered = uncovered;
+  }
+}
+
 export function changedCoverage(coverage, changes, root, minimum) {
   let total = 0;
   let covered = 0;
@@ -91,11 +99,14 @@ export function changedCoverage(coverage, changes, root, minimum) {
       if (!executable.has(line)) continue;
       total++;
       if (executable.get(line) > 0) covered++;
-      else uncovered.push(`${file}:${line}`);
+      else uncovered.push({ file, line });
     }
   }
   const percent = total ? covered * 100 / total : 100;
-  if (percent + 1e-9 < minimum) throw new Error(`changed executable lines ${covered}/${total} (${percent.toFixed(2)}%) < ${minimum}%: ${uncovered.join(', ')}`);
+  if (percent + 1e-9 < minimum) {
+    const locations = uncovered.map(({ file, line }) => `${file}:${line}`).join(', ');
+    throw new CoverageShortfall(`changed executable lines ${covered}/${total} (${percent.toFixed(2)}%) < ${minimum}%: ${locations}`, uncovered);
+  }
   return { total, covered, percent, minimum };
 }
 
@@ -107,15 +118,15 @@ export function checkPackageCoverage(name, { root = ROOT, base } = {}) {
   for (const metric of ['lines', 'branches', 'functions', 'statements']) {
     const actual = coverage.totals[metric]?.pct;
     const minimum = policy.thresholds[metric];
-    if (!Number.isFinite(actual) || !Number.isFinite(minimum) || actual < minimum) {
-      throw new Error(`${name}: ${metric} coverage ${actual}% is below ${minimum}%`);
-    }
+    if (!Number.isFinite(actual) || !Number.isFinite(minimum)) throw new Error(`${name}: missing or invalid ${metric} coverage or floor`);
+    if (actual < minimum) throw new CoverageShortfall(`${name}: ${metric} coverage ${actual}% is below ${minimum}%`);
   }
   const files = JSON.parse(fs.readFileSync(path.join(root, 'packages', name, 'coverage/coverage-summary.json'), 'utf8'));
   for (const [file, floors] of Object.entries(policy.preservedFiles ?? {})) {
     const entry = files[path.join(root, 'packages', name, file)] ?? files[file];
     for (const [metric, minimum] of Object.entries(floors)) {
-      if (!Number.isFinite(entry?.[metric]?.pct) || entry[metric].pct < minimum) throw new Error(`${name}/${file}: preserved ${metric} floor ${minimum}% not met`);
+      if (!Number.isFinite(entry?.[metric]?.pct) || !Number.isFinite(minimum)) throw new Error(`${name}/${file}: missing or invalid preserved ${metric} coverage or floor`);
+      if (entry[metric].pct < minimum) throw new CoverageShortfall(`${name}/${file}: preserved ${metric} floor ${minimum}% not met`);
     }
   }
   const result = { package: name, totals: coverage.totals, sourceFiles: coverage.sourceFiles, reportedFiles: coverage.reportedFiles };

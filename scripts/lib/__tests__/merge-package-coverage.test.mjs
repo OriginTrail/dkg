@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { mergePackageCoverage } from '../merge-package-coverage.mjs';
 import { checkPackageCoverage } from '../../ci/check-coverage.mjs';
+import { describeCoverageFailure, presentCoverageFailure } from '../../ci/coverage-diagnostics.mjs';
+import { preflight } from '../../ci/coverage-preflight.mjs';
 
 test('shards merge hit maps, retain untouched source and enforce package floors', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dkg-merge-coverage-'));
@@ -30,11 +32,43 @@ test('shards merge hit maps, retain untouched source and enforce package floors'
   const writePolicy = () => fs.writeFileSync(path.join(root, 'test-policy/coverage-baselines.json'), JSON.stringify(policy));
   writePolicy();
   assert.equal(checkPackageCoverage('core', { root }).sourceFiles, 2);
+  const measured = expected => error => {
+    const failure = describeCoverageFailure(error, { name: 'core', base: 'HEAD; false' });
+    assert.equal(failure.title, 'Coverage below threshold for core');
+    assert.match(failure.details, expected);
+    assert.equal(failure.command, 'node scripts/ci/coverage-preflight.mjs core');
+    assert.equal(presentCoverageFailure(failure).annotations.length, 1);
+    return true;
+  };
+  const incomplete = expected => error => {
+    const failure = describeCoverageFailure(error, { name: 'core' });
+    assert.match(failure.title, /evidence incomplete or invalid/);
+    assert.match(failure.details, expected);
+    assert.equal(failure.command, undefined);
+    return true;
+  };
   policy.packages.core.thresholds.lines = 67; writePolicy();
-  assert.throws(() => checkPackageCoverage('core', { root }), /lines coverage.*below 67/);
+  // A passing suite below the floor must reach the same verifier as CI.
+  assert.throws(() => preflight(['core'], {
+    run: (_exe, args) => {
+      assert.ok(args.includes('--coverage.thresholds.lines=0'));
+      mergePackageCoverage(root, 'core', receipts);
+    },
+    check: name => checkPackageCoverage(name, { root }),
+  }), measured(/lines coverage 66.66% is below 67/));
   policy.packages.core.thresholds.lines = 66;
   policy.packages.core.preservedFiles = { 'src/untouched.ts': { lines: 1 } }; writePolicy();
-  assert.throws(() => checkPackageCoverage('core', { root }), /preserved lines floor/);
+  const check = () => checkPackageCoverage('core', { root });
+  assert.throws(check, measured(/preserved lines floor/));
+
+  const summary = path.join(directory, 'coverage/coverage-summary.json');
+  const report = JSON.parse(fs.readFileSync(summary, 'utf8'));
+  delete report[path.join(root, untouched)].lines.pct;
+  fs.writeFileSync(summary, JSON.stringify(report));
+  assert.throws(check, incomplete(/missing or invalid preserved lines/));
+  delete report.total.functions.pct;
+  fs.writeFileSync(summary, JSON.stringify(report));
+  assert.throws(check, incomplete(/missing or invalid functions/));
   const escaped = [{ package: 'core', coverage: { 'packages/core/src/../../secret.ts': coverage('secret.ts', [1]) } }];
   assert.throws(() => mergePackageCoverage(root, 'core', escaped), /escaped production source/);
   assert.throws(() => mergePackageCoverage(root, 'core', []), /no coverage to merge/);
