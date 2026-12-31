@@ -86,6 +86,9 @@ describe('legacy published presence', () => {
     const expectChainCheck = async () => {
       const target = handler();
       await expect(classify(target, 'one')).resolves.toEqual({ kind: 'present' });
+      chain.root = computeFlatKCRootV10([row], []);
+      await expect(reconcile(target, 'one')).resolves.toBe('already-confirmed');
+      chain.root = computeFlatKCRootV10(ROWS, []);
       await expect(reconcile(target, 'one')).resolves.toBe('no-swm');
     };
     await store.insert([label(other, 'three')]);
