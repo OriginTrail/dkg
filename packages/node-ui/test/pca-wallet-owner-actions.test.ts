@@ -362,6 +362,26 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     }
   });
 
+  it.each([
+    ['destination', { to: OWNER }, SECOND_ACTION_HASH],
+    ['calldata', { input: '0xcd' }, SECOND_ACTION_HASH],
+    ['value', { value: 1n }, SECOND_ACTION_HASH],
+    ['receipt hash', {}, ACTION_HASH],
+  ] as const)('rejects a claimed repricing with unexpected %s', async (_, patch, mined) => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const original = { to: NFT, input: '0xab', value: 0n, hash: ACTION_HASH };
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({
+        reason: 'repriced', replacedTransaction: original,
+        transaction: { ...original, hash: SECOND_ACTION_HASH, ...patch },
+      });
+      return receipt(mined);
+    });
+    await expect(h.submitter.setPrimaryNode('7', '42')).rejects.toBeInstanceOf(WalletTxStepError);
+    expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
+  });
+
   it('changes the primary node with one wallet signature and no allowance request', async () => {
     const h = makeHarness();
     const node = (1n << 72n) - 1n;

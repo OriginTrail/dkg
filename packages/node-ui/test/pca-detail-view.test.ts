@@ -400,9 +400,10 @@ describe('ConvictionDetailView §8A owner-gating', () => {
   });
 
   it.each([
+    ['transferred', new Error('must not sign'), 'owner wallet'],
     ['refused', new WalletTxStepError('action', Object.assign(new Error('user rejected'), { code: 4001 })), 'You rejected the primary node change'],
     ['unconfirmed', new WalletReceiptWaitError('0xpendingprimary', new Error('timeout'), 'action'), '0xpendingprimary'],
-  ] as const)('resolves the wallet owner again without falling back to the daemon on a %s primary change', async (_, error, feedback) => {
+  ] as const)('resolves the wallet owner again without falling back to the daemon on a %s primary change', async (scenario, error, feedback) => {
     useWalletStore.setState({
       provider: { request: vi.fn() } as any,
       providerInfo: null,
@@ -420,9 +421,11 @@ describe('ConvictionDetailView §8A owner-gating', () => {
       setInputValue(container.querySelector('input[aria-label="New primary node ID"]') as HTMLInputElement, '42');
       await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
       mocks.fetchPca.mockClear();
+      if (scenario === 'transferred') mocks.fetchPca.mockResolvedValue(snap({ owner: '0x' + 'e'.repeat(40), primaryNode: '1' }));
       await act(async () => { btn(container, '[data-testid="pca-primary-btn"]').dispatchEvent(new MouseEvent('click', { bubbles: true })); });
       expect(mocks.fetchPca).toHaveBeenCalled();
-      expect(mocks.walletPrimary).toHaveBeenCalledExactlyOnceWith('7', '42');
+      if (scenario === 'transferred') expect(mocks.walletPrimary).not.toHaveBeenCalled();
+      else expect(mocks.walletPrimary).toHaveBeenCalledExactlyOnceWith('7', '42');
       expect(mocks.pcaSetPrimaryNode).not.toHaveBeenCalled();
       await waitForText(container, feedback);
       expect(container.textContent).not.toContain('Primary node changed to');
