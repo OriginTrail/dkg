@@ -17,6 +17,7 @@ import { ethers } from 'ethers';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { FinalizationHandler } from '../src/finalization-handler.js';
+import { hasGraphScopedMetadata } from '../src/published-content-in-old-share.js';
 import { graphsHolding, publicGraph, shareText, startFollowing, type RuleNode } from './_helpers/graph-rule-nodes.js';
 import { connect, eventually, sharedChain, startNode, stopNodesAfterEach } from './_helpers/listed-member-nodes.js';
 import { persistenceOf, receiveList } from './support/listed-copy-nodes.js';
@@ -131,9 +132,44 @@ describe('a newly published asset whose listed copy still lies in shared memory'
     });
   }, 60_000);
 
-  it('is stored from the copy, without a peer, when the chain confirms it', async () => {
+  it.each([1, 2, 3, 4, 5, 6, 7, 8])('is stored from the copy, without a peer, when the chain confirms it %i', async (round) => {
+    console.log(`TRACE round ${round} begins ${Date.now()}`);
+    const made = (Reflect.get(globalThis, Symbol.for('blazegraph-tests')) as { made: string[] } | undefined)?.made ?? [];
+    const raw = async (name: string, sparql: string, limit?: number) => {
+      const answer = await globalThis.fetch(`${process.env.BLAZEGRAPH_TESTS_SERVER}/namespace/${name}/sparql`, { method: 'POST', body: sparql,
+        headers: { 'content-type': 'application/sparql-query; charset=utf-8', accept: 'application/sparql-results+json', ...(limit ? { 'X-BIGDATA-MAX-QUERY-MILLIS': String(limit) } : {}) } });
+      const text = await answer.text();
+      if (!answer.ok) throw new Error(`${answer.status}`);
+      return JSON.parse(text) as { boolean?: boolean; results?: { bindings: Record<string, { value: string }>[] } };
+    };
+    if (made.length > 0) {
+      let text = '';
+      await hasGraphScopedMetadata({ query: async (asked: string) => { text = asked; return { type: 'boolean', value: false }; } } as never, { contextGraphId: graph, ual }, true);
+      const parts = text.replace(/^ASK \{ /, '').replace(/ \}$/, '').split(' UNION ');
+      let mine = '';
+      for (const name of made.slice(-4)) { try { if ((await raw(name, `ASK ${parts[3]}`)).boolean) mine = name; } catch { /* gone */ } }
+      const U = (...of: number[]) => of.map(n => parts[n - 1]).join(' UNION ');
+      const forms: Record<string, string> = {
+        'as it is, 1 2 3 4 5': text, '1 2 3 4': `ASK { ${U(1, 2, 3, 4)} }`, '1 4': `ASK { ${U(1, 4)} }`, '2 4': `ASK { ${U(2, 4)} }`, '3 4': `ASK { ${U(3, 4)} }`,
+        '4 5': `ASK { ${U(4, 5)} }`, '5 4': `ASK { ${U(5, 4)} }`, '4 1 2 3 5': `ASK { ${U(4, 1, 2, 3, 5)} }`, '4': `ASK { ${U(4)} }`, '4 4': `ASK { ${U(4, 4)} }`,
+        'SELECT LIMIT 1, 1 2 3 4 5': `SELECT ?value WHERE { ${U(1, 2, 3, 4, 5)} } LIMIT 1`, 'SELECT 1 2 3 4 5': `SELECT ?value WHERE { ${U(1, 2, 3, 4, 5)} }`,
+      };
+      const out: string[] = [];
+      for (const [name, sparql] of Object.entries(forms)) for (const limit of [undefined, 35_000]) {
+        let no = 0;
+        for (let turn = 0; turn < 20; turn++) { const answer = await raw(mine, sparql, limit); if (!(answer.boolean ?? answer.results!.bindings.length > 0)) no++; }
+        out.push(`${name}${limit ? ' +limit' : ''}: ${no}`);
+      }
+      console.log(`TRACE wrong of 20 | ${out.join(' | ')}`);
+      const sizes = await raw(mine, 'SELECT ?g (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } } GROUP BY ?g');
+      if (round === 1) for (const row of sizes.results!.bindings) console.log(`TRACE graph ${row['n']!.value} ${row['g']!.value}`);
+      const about = await raw(mine, `SELECT ?g ?s ?p ?o WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STR(?s) = "${ual}" || STR(?o) = "${ual}" || CONTAINS(STR(?g), "_shared_memory/")) }`);
+      if (round === 1) for (const row of about.results!.bindings) console.log(`TRACE row ${['g', 's', 'p', 'o'].map(name => row[name]!.value.slice(0, 130)).join(' | ')}`);
+    }
     const pass = await reader.agent.runVmReconcileForCg(graph);
 
-    expect({ fetched, open: pass.unresolvedOrdinals, layers: await layers() }).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
+    const found = { fetched, open: pass.unresolvedOrdinals, layers: await layers() };
+    console.log(`TRACE round ${round} ends ${Date.now()} ${JSON.stringify(found)} ${JSON.stringify(pass)}`);
+    expect(found).toEqual({ fetched: [], open: 0, layers: [MemoryLayer.VerifiableMemory] });
   }, 60_000);
 });
