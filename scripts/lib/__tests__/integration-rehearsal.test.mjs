@@ -88,6 +88,7 @@ test('the rehearsal reuses the PR shards, RPC assertions and three required devn
   assert.equal(jobs.transport.uses, './.github/workflows/chain-rpc-node26.yml');
   assert.equal(jobs.network.uses, './.github/workflows/network-tests.yml');
   const network = jobs.summary.steps.find(s => s.uses?.startsWith('actions/download-artifact@') && s.with.name);
+  assert.equal(network.if, 'always()');
   assert.equal(network.with.name, 'network-tests-table');
   assert.equal(network.with.path, '${{ runner.temp }}/reports');
   assert.equal(upload['if-no-files-found'], 'error');
@@ -169,7 +170,7 @@ fi
   assert.notEqual(run(5).status, 0);
 });
 
-test('only complete evidence from the same attempt and checkout can pass the summary', t => {
+function completeEvidence(t, commit) {
   const runnerTemp = temporary(t);
   const reports = join(runnerTemp, 'reports');
   mkdirSync(reports);
@@ -185,6 +186,18 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     name: job.name, commit, attempt: 2, problem: null, stores,
     suites: job.suites.map(id => ({ id, result: 'PASS', notRun: 0 })),
   })), commit, 'success', [], 2);
+  for (let i = 1; i <= 4; i++) {
+    const file = join(reports, shardArtifact(i, 2).downloaded);
+    mkdirSync(dirname(file));
+    writeFileSync(file, JSON.stringify(report));
+  }
+  const saveTable = value => writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(value));
+  saveTable(table);
+  return { runnerTemp, reports, needs, plan, stores, table, saveTable };
+}
+
+test('the rehearsal requires one independent job per suite and respects its planned name', t => {
+  const { plan, table } = completeEvidence(t, commit);
   const renamed = structuredClone(plan);
   renamed[0].name = 'renamed-job';
   const options = { plan: renamed, suites, commit, attempt: 2 };
@@ -197,27 +210,14 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     Object.assign(invalid[0], change);
     assert.equal(rehearsalNetwork(matching, { ...options, plan: invalid }).passed, false);
   }
-  const check = (changes = {}, network = table) => {
-    writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(network));
-    return rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160, ...changes });
-  };
-  for (let i = 1; i <= 4; i++) {
-    const file = join(reports, shardArtifact(i, 2).downloaded);
-    mkdirSync(dirname(file));
-    writeFileSync(file, JSON.stringify(report));
-    if (i < 4) assert.equal(check().passed, false);
-  }
-  assert.equal(check().passed, true);
-  assert.match(check().summary, /60s since the identity check/);
-  // Execute the workflow command with the actual checkout and otherwise
-  // successful job metadata. Missing evidence must turn the job red.
+});
+
+function cliFixture(t) {
   const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT, encoding: 'utf8' }).trim();
+  const { runnerTemp, reports, needs, table, saveTable } = completeEvidence(t, head);
   const cli = () => {
+    saveTable(table);
     const summary = join(temporary(t), 'summary.md');
-    const actual = structuredClone(table);
-    actual.commit = head;
-    for (const row of actual.rows) row.commit = head;
-    writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(actual));
     const env = Object.fromEntries(Object.entries(summaryStep.env)
       .filter(([, expression]) => expression === '${{ toJSON(needs) }}')
       .map(([key]) => [key, JSON.stringify(needs)]));
@@ -228,6 +228,11 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     assert.equal(readFileSync(summary, 'utf8'), result.stdout.trimEnd() + '\n');
     return result;
   };
+  return { cli, reports, needs, table };
+}
+
+test('the workflow command exits nonzero with a missing shard even when all jobs succeeded', t => {
+  const { cli, reports } = cliFixture(t);
   const green = cli();
   assert.equal(green.status, 0, green.stderr);
   assert.match(green.stdout, /Integration rehearsal · PASS/);
@@ -237,7 +242,34 @@ test('only complete evidence from the same attempt and checkout can pass the sum
   assert.equal(red.status, 1, red.stderr);
   assert.match(red.stdout, /INCOMPLETE OR FAILED/);
   assert.match(red.stdout, /Hardhat 1\/4 \| FAILED OR MISSING/);
-  writeFileSync(first, JSON.stringify(report));
+});
+
+test('a failed network job keeps the passing suite results visible without accepting stale evidence', t => {
+  const { cli, needs, table } = cliFixture(t);
+  needs.network.result = 'failure';
+  table.networkResult = 'failure';
+  table.passed = false;
+  Object.assign(table.rows[0], { result: 'FAIL:1', passed: false });
+  const result = cli();
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /Network jobs [|] FAILED OR MISSING/);
+  assert.match(result.stdout, /greenfield-10min [|] FAILED OR MISSING/);
+  assert.match(result.stdout, /node-store-persistence [|] PASS/);
+  assert.match(result.stdout, /agent-restart-gossip [|] PASS/);
+  table.rows[1].attempt = 1;
+  const stale = cli();
+  assert.equal(stale.status, 1, stale.stderr);
+  assert.match(stale.stdout, /node-store-persistence [|] FAILED OR MISSING/);
+});
+
+test('only complete evidence from the same attempt and checkout can pass the summary', t => {
+  const { needs, reports, table, stores, saveTable } = completeEvidence(t, commit);
+  const check = (changes = {}, network = table) => {
+    saveTable(network);
+    return rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160, ...changes });
+  };
+  assert.equal(check().passed, true);
+  assert.match(check().summary, /60s since the identity check/);
   for (const job of Object.keys(needs)) for (const result of ['failure', 'skipped', 'cancelled', undefined]) {
     assert.equal(check({ needs: { ...needs, [job]: { ...needs[job], result } } }).passed, false, job);
   }

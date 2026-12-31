@@ -97,7 +97,9 @@ jobs:
           pattern: rehearsal-${{ github.run_attempt }}-*
           path: ${{ runner.temp }}/reports
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        if: always() && needs.network.result == 'success'
+        # Failed jobs can still publish usable per-suite results. The summary
+        # checks the attempt and requires the network workflow itself to pass.
+        if: always()
         with:
           name: network-tests-table
           path: ${{ runner.temp }}/reports
