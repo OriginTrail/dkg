@@ -398,21 +398,26 @@ it('classifies internal limits without logging and logs once when rendering a pa
 
 
 it('preserves one diagnostic through assertion, async publish and durable-share rendering', () => {
-  const records: string[] = [];
-  Logger.setSink(record => { records.push(record.message); });
+  const records: boolean[] = [];
+  let current: ReturnType<typeof mockResponse> | undefined;
+  Logger.setSink(record => {
+    if (record.message.includes('TEST_ASSERTION_LIMIT')) records.push(current?.writableEnded === true);
+  });
   const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
   const error = { code: 'STORE_INTERNAL_LIMIT', limitName: 'TEST_ASSERTION_LIMIT', limitBytes: 1, actualBytes: 2 };
   const context = { contextGraphId: 'cg', name: 'asset', phase: 'swm-share' as const };
-  const count = () => records.filter(message => message.includes('TEST_ASSERTION_LIMIT')).length;
+  const count = () => records.length;
   try {
     classifyAssertionError(error);
     expect(count()).toBe(0);
     const ordinary = mockResponse();
+    current = ordinary;
     respondAssertionError(ordinary, error);
     expect(count()).toBe(1);
     expect(ordinary.statusCode).toBe(503);
     for (const phase of ['pre-enqueue', 'enqueue'] as const) {
       const before = count(), res = mockResponse();
+      current = res;
       respondAsyncVmPublishError(res, error, phase);
       expect(count()).toBe(before + 1);
       expect(res.headers['Retry-After']).toBe('1');
@@ -423,6 +428,7 @@ it('preserves one diagnostic through assertion, async publish and durable-share 
       const failure = classifySynchronousShareFailure(new DurableShareFailure(error, { state, jobId: 'job' }), context);
       expect(count()).toBe(before);
       const res = mockResponse();
+      current = res;
       renderAssertionFailure(res, failure, partialDurableShareFailure({ status: 'sealed' }, failure.body, 'asset'));
       expect(count()).toBe(before + 1);
       expect(res.statusCode).toBe(503);
@@ -432,5 +438,6 @@ it('preserves one diagnostic through assertion, async publish and durable-share 
         retryKnowledgeAssetName: 'asset', failedPhase: 'swm-share' });
       expect(JSON.parse(res.body!)).not.toHaveProperty('storeDiagnostic');
     }
+    expect(records).toEqual(Array(7).fill(true));
   } finally { Logger.setSink(null); stderr.mockRestore(); }
 });
