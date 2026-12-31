@@ -5,6 +5,7 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { validateNode26Evidence } from '../lib/ci-results.mjs';
+import { completeNetworkPass } from '../lib/qa/network-report.mjs';
 import { checkMochaReport } from './check-mocha-report.mjs';
 
 const suites = ['greenfield-10min', 'node-store-persistence', 'agent-restart-gossip'];
@@ -48,9 +49,7 @@ export function rehearsalSummary({ commit, head, attempt, needs, reports, now })
   rows.push(['Network jobs', network && needs.network?.result === 'success'
     && table.passed === true && table.networkResult === 'success']);
   for (const suite of suites) {
-    const row = network && table.rows.find(item => item?.id === suite);
-    rows.push([suite, Boolean(row && row.commit === commit && row.attempt === attempt
-      && row.advisory === false && row.result === 'PASS' && row.passed === true && row.notRun === 0 && row.problem === null)]);
+    rows.push([suite, network && table.rows.some(row => completeNetworkPass(row, { suite, commit, attempt }))]);
   }
   const passed = rows.every(([, ok]) => ok);
   const summary = [

@@ -50,6 +50,18 @@ export function storesInWords(stores) {
   return groups.map(({ store, from, to }) => `${from === to ? from : `${from}-${to}`} ${store}`).join(', ') || 'unknown';
 }
 
+const passedSuite = (result, problem) => result === 'PASS' && !problem;
+
+// A rehearsal requires fresh evidence for a standalone, required six-node job.
+// The general table also supports advisory jobs, partial reruns and jobs without a devnet.
+const backends = ['oxigraph-server', 'oxigraph-server', 'blazegraph', 'blazegraph', 'sparql-http', 'sparql-http'];
+export function completeNetworkPass(row, { suite, commit, attempt }) {
+  return row?.id === suite && row.job === suite && row.commit === commit && row.attempt === attempt
+    && row.advisory === false && row.passed === true && row.notRun === 0
+    && row.problem === null && passedSuite(row.result, row.problem)
+    && backends.every((backend, i) => row.stores?.[`node${i + 1}`] === backend);
+}
+
 /**
  * The whole run. `jobs` is the plan, so a job without a result file still has its rows. A run passes when every suite
  * of the plan passed, on the planned commit, on a network with the right stores, and GitHub says that all jobs ended well
@@ -68,7 +80,7 @@ export function summarizeRun(jobs, results, commit, networkResult, suites = [], 
     return job.suites.map((id) => {
       const suite = got?.suites.find((candidate) => candidate.id === id);
       const result = suite?.result ?? 'NO_RESULT';
-      return { job: job.name, id, advisory: Boolean(job.advisory), result, seconds: suite?.seconds ?? 0, passed: result === 'PASS' && !problem, problem,
+      return { job: job.name, id, advisory: Boolean(job.advisory), result, seconds: suite?.seconds ?? 0, passed: passedSuite(result, problem), problem,
         note: suite?.note ?? '', notRun: suite?.notRun ?? 0,
         known: suites.find((candidate) => candidate.id === id)?.known ?? null,
         version: got?.version ?? null, commit: got?.commit ?? null, stores: got?.stores ?? null, attempt: got?.attempt ?? null };

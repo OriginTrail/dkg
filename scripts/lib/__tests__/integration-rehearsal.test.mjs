@@ -7,6 +7,7 @@ import test from 'node:test';
 import { parse } from 'yaml';
 import { rehearsalSummary } from '../../ci/integration-rehearsal.mjs';
 import { planJobs, readSuites } from '../qa/devnet-suites.mjs';
+import { summarizeRun } from '../qa/network-report.mjs';
 import { REPO_ROOT, node26Evidence } from './ci-plan-fixtures.mjs';
 import { fixture } from './release-evidence-fixture.mjs';
 
@@ -114,9 +115,13 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     network: { result: 'success' }, solidity: { result: 'success' },
     transport: { result: 'success', outputs: { evidence: JSON.stringify(node26Evidence()) } },
   };
-  const table = { commit, passed: true, networkResult: 'success', rows: suites.map(id => ({
-    id, result: 'PASS', commit, attempt: 2, passed: true, notRun: 0, advisory: false, problem: null,
-  })) };
+  const plan = planJobs(readSuites(), { selection: jobs.network.with.suites });
+  const stores = { node1: 'oxigraph-server', node2: 'oxigraph-server', node3: 'blazegraph',
+    node4: 'blazegraph', node5: 'sparql-http', node6: 'sparql-http' };
+  const table = summarizeRun(plan, plan.map(job => ({
+    name: job.name, commit, attempt: 2, problem: null, stores,
+    suites: job.suites.map(id => ({ id, result: 'PASS', notRun: 0 })),
+  })), commit, 'success', [], 2);
   const check = (changes = {}, network = table) => {
     writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(network));
     return rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160, ...changes });
@@ -135,8 +140,22 @@ test('only complete evidence from the same attempt and checkout can pass the sum
   }
   assert.equal(check({ head: 'b'.repeat(40) }).passed, false);
   assert.equal(check({ attempt: 3 }).passed, false);
+  const stale = structuredClone(needs);
+  stale.identity.outputs.attempt = '1';
+  const staleResult = check({ needs: stale });
+  assert.equal(staleResult.passed, false);
+  assert.match(staleResult.summary, /Commit and attempt \| FAILED OR MISSING/);
   assert.equal(check({ needs: { ...needs, transport: { result: 'success' } } }).passed, false);
+  const incomplete = structuredClone(needs);
+  const evidence = node26Evidence();
+  evidence.assertions.pop();
+  incomplete.transport.outputs.evidence = JSON.stringify(evidence);
+  const rpcResult = check({ needs: incomplete });
+  assert.equal(rpcResult.passed, false);
+  assert.match(rpcResult.summary, /Node 26 RPC transport \| FAILED OR MISSING/);
   for (const change of [{ commit: 'other' }, { attempt: 1 }, { id: suites[1] }, { notRun: 1 },
+    { job: suites[1] }, { stores: null }, { stores: { ...stores, node4: 'oxigraph-server' } },
+    { stores: { ...stores, node6: null } }, { problem: undefined },
     { advisory: true }, { result: 'SKIPPED' }, { passed: false }, { problem: 'missing store' }]) {
     const altered = structuredClone(table);
     Object.assign(altered.rows[0], change);
