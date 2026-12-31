@@ -1029,7 +1029,10 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
         return jsonResponse(res, 403, { error: msg });
       }
       if (err?.code === 'CONTEXT_GRAPH_WALLET_MEMBERSHIP') {
-        return jsonResponse(res, 409, { error: msg, code: err.code });
+        return jsonResponse(res, 409, {
+          error: `${msg} Use dkg context-graph add-agent or POST /api/context-graph/{id}/add-participant with agentAddress.`,
+          code: err.code,
+        });
       }
       if (msg.includes('Invalid peer ID format')) {
         return jsonResponse(res, 400, { error: msg });

@@ -1464,10 +1464,9 @@ export class ContextGraphMethods extends DKGAgentBase {
     // on a wallet-managed private graph. Read both lists in one snapshot.
     const membership = await this.getCgMeta(contextGraphId);
     const existingAllowlist = membership.allowedPeers;
-    if (!existingAllowlist.length && membership.accessPolicy !== 'public' && membership.allowedAgents.length) {
+    if (!existingAllowlist.length && membership.accessPolicy !== 'public' && membership.hasAgentGate) {
       throw Object.assign(new Error(
         `Private context graph "${contextGraphId}" uses wallet membership. ` +
-        'Use dkg context-graph add-agent or POST /api/context-graph/{id}/add-participant with agentAddress. ' +
         'A peer invitation cannot start a node list on this graph.',
       ), { code: 'CONTEXT_GRAPH_WALLET_MEMBERSHIP' });
     }

@@ -124,14 +124,25 @@ describe('the member list before a share', () => {
     await Promise.all(stores.splice(0).map((store) => store.close()));
   });
 
-  it('prevents a peer invitation from starting a node list on a wallet-only graph', async () => {
-    const rows = ownerRows([OWNER, FIRST, LATE]);
-    await expect(afterPeerInvitations(rows, FIRST_PEER)).rejects.toMatchObject({
-      code: 'CONTEXT_GRAPH_WALLET_MEMBERSHIP', message: expect.stringContaining('add-agent'),
-    });
+  it.each([DKG_ONTOLOGY.DKG_ALLOWED_AGENT, DKG_ONTOLOGY.DKG_PARTICIPANT_AGENT])(
+    'keeps a wallet-only graph using %s free of peer restrictions', async predicate => {
+      const rows = ownerRows([OWNER, FIRST, LATE]).map(row =>
+        row.predicate === DKG_ONTOLOGY.DKG_ALLOWED_AGENT ? { ...row, predicate } : row);
+      await expect(afterPeerInvitations(rows, FIRST_PEER)).rejects.toMatchObject({
+        code: 'CONTEXT_GRAPH_WALLET_MEMBERSHIP',
+      });
+      const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+      expect(persisted.allowedPeers).toEqual([]);
+      expect([...persisted.allowedAgents, ...persisted.participantAgents]).toHaveLength(3);
+    },
+  );
+
+  it('still invites a peer to a public graph with wallet members', async () => {
+    const rows = ownerRows([OWNER, FIRST]).map(row =>
+      row.predicate === DKG_ONTOLOGY.DKG_ACCESS_POLICY ? { ...row, object: '"public"' } : row);
+    await afterPeerInvitations(rows, FIRST_PEER);
     const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
-    expect(persisted.allowedPeers).toEqual([]);
-    expect(persisted.allowedAgents).toHaveLength(3);
+    expect(persisted.allowedPeers).toContain(FIRST_PEER);
   });
 
   /** The owner's rows after the owner invited these peers, one after the other, the way its node writes them. */
