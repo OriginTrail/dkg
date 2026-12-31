@@ -145,6 +145,19 @@ export const ISSUED_BEFORE_SECONDS = 30;
 export const MAX_UNSETTLED_PER_SELLER = 8;
 const DEFAULT_MAX_TOKENS = 512;
 
+// Only a subset of a chat request reaches inferenceBodyFromWire. Do not silently drop
+// media alongside otherwise valid text and then reserve a paid text completion.
+function includesMedia(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const fields = raw as Record<string, unknown>;
+  const modes = fields.modalities;
+  if (modes != null && !(Array.isArray(modes) && modes.length === 1 && modes[0] === 'text')) return true;
+  return ['audio', 'input_audio', 'image', 'image_url', 'images', 'video', 'video_url', 'attachments'].some(key => {
+    const value = fields[key];
+    return value != null && !(Array.isArray(value) && value.length === 0);
+  });
+}
+
 export interface GatewayDeps {
   chain: MarketplaceChainAdapter;
   buyerWallet: string;
@@ -431,6 +444,9 @@ export class Gateway {
     const invalid = (message: string) => fail(400, 'bad_request', message);
     if (typeof call?.model !== 'string' || call.model === '') return invalid('model is required');
     if (call.stream != null && typeof call.stream !== 'boolean') return invalid('stream must be a boolean');
+    if (includesMedia(call) || (Array.isArray(call.messages) && call.messages.some(includesMedia))) {
+      return invalid('This chat endpoint accepts text and tool calls only. Remove media inputs and output options.');
+    }
     let body: InferenceBody;
     try {
       body = inferenceBodyFromWire({
