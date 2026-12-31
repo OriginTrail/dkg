@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { contextGraphDataUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
+import { contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
 import { generateKCMetadata, computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import {
   BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint, BlazegraphStore,
@@ -118,6 +118,23 @@ it('reads both published and private members in one native Blazegraph snapshot',
         'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
         'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
       ]);
+
+      const named = { contextGraphId, onChainCgId: '42', subGraphName: 'alpha', ual: ual + '-alpha' };
+      const sameRoot = 'urn:shared:name';
+      const nameRow = (subject: string, name: string) => ({
+        subject, predicate: 'http://dkg.io/ontology/subGraphName', object: `"${name}"`, graph: meta,
+      });
+      for (const name of ['alpha', 'beta']) {
+        const subject = ual + '-' + name;
+        await store.insert([
+          { subject, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph: meta },
+          { ...directLink(sameRoot), subject }, nameRow(subject, name),
+          { ...first, subject: sameRoot, graph: contextGraphSubGraphUri(contextGraphId, name) },
+        ]);
+      }
+      expect(await legacyPublishedPresence(store, named)).toMatchObject({ status: 'present' });
+      await store.insert([nameRow(ual + '-beta', 'alpha')]);
+      expect(await legacyPublishedPresence(store, named)).toMatchObject({ status: 'missing' });
     } finally {
       await store.close();
     }

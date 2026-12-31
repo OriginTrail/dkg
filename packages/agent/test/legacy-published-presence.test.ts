@@ -70,6 +70,46 @@ describe('legacy published presence', () => {
     await expectLegacyCopy(target);
   });
 
+  it('distinguishes disjoint subgraphs from ambiguous and shared owners of a public subject', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const row = ROWS[0]!;
+    const label = (subject: string, name: string) => ({ subject, predicate: DKG + 'subGraphName', object: `"${name}"`, graph });
+    const other = UAL + '0';
+    await store.insert([label(UAL, 'one'), label(other, 'two'), ...[UAL, other].flatMap(subject => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject, predicate: DKG + 'entity', object: row.subject, graph },
+    ])]);
+    await insert(contextGraphSubGraphUri(CG, 'one'), [row]);
+    await insert(contextGraphSubGraphUri(CG, 'two'), [EXTRA]);
+    await expectLegacyCopy(handler(), 'one');
+    await expectLegacyCopy(handler());
+    await store.insert([label(other, 'three')]);
+    await expectMissing(handler(), 'one');
+    await store.delete([label(other, 'two'), label(other, 'three')]);
+    await expectMissing(handler(), 'one');
+    await store.insert([label(other, 'one')]);
+    await expectMissing(handler(), 'one');
+  });
+
+  it('rechecks the chain root when only a token carries the private commitment', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const subject = UAL + '/1';
+    const secret = new Uint8Array(32).fill(34);
+    const row = ROWS[0]!;
+    chain.root = computeFlatKCRootV10([row], [secret]);
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+      { subject, predicate: DKG + 'partOf', object: UAL, graph },
+      { subject, predicate: DKG + 'entity', object: row.subject, graph },
+      { subject, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"`, graph },
+    ]);
+    await insert(contextGraphDataUri(CG), [row]);
+    await expectLegacyCopy(handler());
+    chain.root = new Uint8Array(32).fill(7);
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+  });
+
   it('requires a named asset in its own subgraph even when other graphs contain every root', async () => {
     await listInOlderLayout();
     await insert(contextGraphDataUri(CG), ROWS);
