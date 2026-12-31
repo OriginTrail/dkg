@@ -27,11 +27,10 @@ export function openStoreCalls(store: TripleStore): () => number {
     const own = Object.hasOwn(store, name) ? calls[name] : undefined;
     calls[name] = (...args) => {
       const answer = (own ?? (Object.getPrototypeOf(store) as Record<string, Call>)[name]!).apply(store, args);
-      if (answer instanceof Promise) {
-        open += 1;
-        answer.then(done, done);
-      }
-      return answer;
+      if (!(answer instanceof Promise)) return answer;
+      open += 1;
+      // The caller gets this promise, so a call that fails unheard still shows.
+      return answer.finally(done);
     };
   }
   return () => open;
