@@ -130,6 +130,7 @@ test('the shared Hardhat runner compiles, rebuilds bindings, partitions files on
   writeFileSync(join(root, 'find'), `#!/bin/bash
 set -eu
 test "$*" = 'test -type f -name *.test.ts'
+if [[ "$MODE" == partial ]]; then echo 'test/a.test.ts'; exit 1; fi
 printf '%s\\n' ${files.toReversed().map(file => "'" + file + "'").join(' ')}
 `, { mode: 0o755 });
   writeFileSync(join(root, 'npx'), `#!/bin/bash
@@ -185,6 +186,9 @@ if [[ "$MODE" == failed ]]; then exit 17; fi
   const leftBehind = JSON.parse(readFileSync(join(root, shardArtifact(1, 2).file), 'utf8'));
   assert.equal(checkMochaReport(leftBehind).passed, 1);
   rmSync(join(pkg, 'selected'));
+  const partial = run(1, 'partial');
+  assert.notEqual(partial.status, 0);
+  assert.equal(existsSync(join(pkg, 'selected')), false, 'partial discovery must not run Hardhat tests');
   const stale = run(1, 'stale');
   assert.notEqual(stale.status, 0);
   assert.match(stale.stdout, /bindings missing createContextGraph method/);
@@ -274,6 +278,27 @@ test('a run-level network failure blocks a green matrix without hiding its passi
     assert.match(result.summary, /Network jobs [|] FAILED OR MISSING/);
     for (const id of suites) assert.ok(result.summary.includes('| ' + id + ' | PASS |'));
   }
+});
+
+test('missing and duplicate rows invalidate their suite without hiding other valid results', t => {
+  const { reports, needs, table, saveTable, plan } = completeEvidence(t, commit);
+  const check = () => rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160 });
+  const [first, ...rest] = table.rows;
+  for (const rows of [rest, [first, first, ...rest]]) {
+    saveTable({ ...table, rows });
+    const result = check();
+    assert.equal(result.passed, false);
+    assert.match(result.summary, /Network jobs [|] FAILED OR MISSING/);
+    assert.ok(result.summary.includes('| ' + first.id + ' | FAILED OR MISSING |'));
+    for (const { id } of rest) assert.ok(result.summary.includes('| ' + id + ' | PASS |'));
+  }
+  const options = { suites, plan, commit, attempt: 2 };
+  const foreign = rehearsalNetwork({ ...table, commit: 'b'.repeat(40) }, options);
+  assert.equal(foreign.passed, false);
+  assert.ok(foreign.results.every(([, ok]) => !ok));
+  const duplicate = rehearsalNetwork(table, { ...options, plan: [...plan, plan[0]] });
+  assert.equal(duplicate.passed, false);
+  assert.deepEqual(duplicate.results.map(([, ok]) => ok), [false, true, true]);
 });
 
 test('a failed network job keeps the passing suite results visible without accepting stale evidence', t => {
