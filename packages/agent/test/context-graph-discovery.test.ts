@@ -1826,7 +1826,8 @@ describe('listContextGraphs merge', () => {
     const originalRowBudget = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
     const originalScanBudget = DKGAgentBase.LIST_CONTEXT_GRAPHS_SCAN_BUDGET_MS;
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS', {
-      value: 1,
+      // Enough for a row's own reads when a server answers them, and shorter than the scan below.
+      value: 500,
       configurable: true,
     });
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_SCAN_BUDGET_MS', {
@@ -1844,7 +1845,7 @@ describe('listContextGraphs merge', () => {
       const originalQuery = store.query.bind(store);
       (store as any).query = recorder(async (query: string, options?: any) => {
         if (query.includes('SELECT ?ctxGraph ?name ?desc ?creator ?created ?curator ?access ?isSystem')) {
-          await new Promise(resolve => setTimeout(resolve, 20));
+          await new Promise(resolve => setTimeout(resolve, 700));
           return {
             type: 'bindings',
             bindings: [{
@@ -1936,18 +1937,16 @@ describe('listContextGraphs merge', () => {
       await agent.start();
 
       let sawAbort = false;
-      let scanSettled: Promise<void> | undefined;
       (store as any).listGraphs = recorder(async (options?: any) => {
-        scanSettled = new Promise(resolve => setTimeout(resolve, 1_200));
-        await scanSettled;
-        sawAbort = options?.signal?.aborted === true;
+        await new Promise(resolve => setTimeout(resolve, 1_200));
+        // Other parts of the node may list the graphs meanwhile, too.
+        sawAbort ||= options?.signal?.aborted === true;
         return [];
       });
 
       await expect(agent.listContextGraphs({ callerAgentAddress: null }))
         .rejects.toThrow('storage context graph scan');
-      await scanSettled;
-      expect(sawAbort).toBe(true);
+      await vi.waitFor(() => expect(sawAbort).toBe(true), { timeout: 5_000 });
     } finally {
       Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS', {
         value: originalRowBudget,
@@ -2130,7 +2129,7 @@ describe('listContextGraphs merge', () => {
       registrationCalls += 1;
       expect(actualIdentityId).toBe(identityId);
       expect(ethers.getAddress(actualAddress)).toBe(ethers.getAddress(member));
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await new Promise(resolve => setTimeout(resolve, 700));
       return registered;
     });
 
@@ -2150,7 +2149,8 @@ describe('listContextGraphs merge', () => {
     const originalRowBudget = DKGAgentBase.LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS;
     const originalAuthBudget = DKGAgentBase.LIST_CONTEXT_GRAPHS_AUTH_BUDGET_MS;
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_ROW_BUDGET_MS', {
-      value: 1,
+      // Enough for a row's own reads when a server answers them, and shorter than the chain's answer above.
+      value: 500,
       configurable: true,
     });
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_AUTH_BUDGET_MS', {

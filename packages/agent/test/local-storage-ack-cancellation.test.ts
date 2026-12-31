@@ -74,13 +74,14 @@ describe('local StorageACK cancellation through the registered real handler', ()
       await base.insert(quads);
       const insert = vi.spyOn(base, 'insert');
       const seenSignals: AbortSignal[] = [];
+      let queryDelayMs = 300;
       const store = new Proxy(base as TripleStore, {
         get(target, property, receiver) {
           if (property === 'query') {
             return async (...args: unknown[]) => {
               const options = args.at(-1) as QueryOptions;
               if (options?.signal) seenSignals.push(options.signal);
-              await new Promise((resolve) => setTimeout(resolve, 45));
+              await new Promise((resolve) => setTimeout(resolve, queryDelayMs));
               return (target.query as (...args: unknown[]) => unknown).apply(target, args);
             };
           }
@@ -152,18 +153,20 @@ describe('local StorageACK cancellation through the registered real handler', ()
             publisherPeerId: 'publisher-0',
           });
       const protocol = kind === 'publish' ? PROTOCOL_STORAGE_ACK : PROTOCOL_STORAGE_UPDATE_ACK;
-      const send = local.createACKTransportFactory({ sendTimeoutMs: 10 })().sendP2P;
+      // Longer than what comes before the first query, also when a server answers it, and shorter than that query.
+      const send = local.createACKTransportFactory({ sendTimeoutMs: 100 })().sendP2P;
       const insertsBeforeSend = insert.mock.calls.length;
-      await expect(send(local.peerId, protocol, data)).rejects.toThrow(/timed out after 10ms/);
-      await expect(send(local.peerId, protocol, data)).rejects.toThrow(/timed out after 10ms/);
+      await expect(send(local.peerId, protocol, data)).rejects.toThrow(/timed out after 100ms/);
+      await expect(send(local.peerId, protocol, data)).rejects.toThrow(/timed out after 100ms/);
       expect(seenSignals).toHaveLength(1);
       expect(seenSignals.every((signal) => signal.aborted)).toBe(true);
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await new Promise((resolve) => setTimeout(resolve, 350));
       expect(insert).toHaveBeenCalledTimes(insertsBeforeSend);
       expect(sign).not.toHaveBeenCalled();
       expect(seenSignals).toHaveLength(1);
 
-      const healthySend = local.createACKTransportFactory({ sendTimeoutMs: 200 })().sendP2P;
+      queryDelayMs = 0;
+      const healthySend = local.createACKTransportFactory({ sendTimeoutMs: 5_000 })().sendP2P;
       await healthySend(local.peerId, protocol, data);
       expect(sign).toHaveBeenCalledOnce();
     });
