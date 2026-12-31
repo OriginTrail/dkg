@@ -325,7 +325,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       }
       const items = await graphByGraph(graphs, `?s <${NAME}> ?name ; <${NEXT}> ?next`);
       expect(items).toHaveLength(graphs.length);
-      expect([...built.values()].map(String).sort()).toEqual(items.map(row => `${NAME} ${row.name},${NEXT} ${row.next}`).sort());
+      const inAnyOrder = (nodes: readonly string[][]) => nodes.map(node => [...node].sort().join()).sort();
+      expect(inAnyOrder([...built.values()])).toEqual(inAnyOrder(items.map(row => [`${NAME} ${row.name}`, `${NEXT} ${row.next}`])));
     });
 
     it('counts a match that binds no variable', async () => {
@@ -343,7 +344,8 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       const found = await select('SELECT ?g WHERE { GRAPH ?g {} }', options);
       expect(inScope(found).sort()).toEqual([...graphs].sort());
       expect(found.every(row => Object.keys(row).join() === 'g')).toBe(true);
-      expect(await select('SELECT * WHERE { GRAPH ?g { } }', options)).toHaveLength(found.length);
+      const byGraph = (rows: readonly Row[]) => [...rows].sort((a, b) => a.g!.localeCompare(b.g!));
+      expect(byGraph(await select('SELECT * WHERE { GRAPH ?g { } }', options))).toEqual(byGraph(found));
       expect(inScope(await select(`SELECT ?g ?s WHERE { GRAPH ?g {} . GRAPH ?g { ?s <${KIND}> ?o } }`, options)).sort()).toEqual([...graphs].sort());
       expect(await select('SELECT ?g WHERE { GRAPH ?g {} FILTER(?g = <urn:nothing>) }', options)).toEqual([]);
       const first = `GRAPH <${graphs[0]}>`;
