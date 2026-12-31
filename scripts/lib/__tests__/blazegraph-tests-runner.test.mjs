@@ -55,15 +55,17 @@ test('a new failure gets a second try alone and then one on Oxigraph, and nothin
     'flaky on blazegraph': [{ x: 'Error: late' }, { x: '' }],
     'listed on blazegraph': [{ x: 'Error: usual' }],
     'anywhere on blazegraph': [{ x: 'Error: no' }], 'anywhere on oxigraph': [{ x: 'Error: no' }],
+    'differs on blazegraph': [{ x: 'Error: no' }], 'differs on oxigraph': [{ x: 'Error: no fixture' }],
     'green on blazegraph': [{ x: '' }],
   });
   const known = { red: { 'packages/query/listed': { clock: { x: 'usual' } }, 'packages/query/green': { clock: { x: 'usual' } } } };
-  const { control, files } = await run(['new', 'flaky', 'listed', 'anywhere', 'green'], known);
+  const { control, files } = await run(['new', 'flaky', 'listed', 'anywhere', 'differs', 'green'], known);
   assert.equal(control, true);
-  assert.deepEqual(calls(), ['control on blazegraph', 'new + flaky + listed + anywhere + green on blazegraph', 'new on blazegraph', 'new on oxigraph', 'flaky on blazegraph', 'anywhere on blazegraph', 'anywhere on oxigraph']);
+  assert.deepEqual(calls(), ['control on blazegraph', 'new + flaky + listed + anywhere + differs + green on blazegraph', 'new on blazegraph', 'new on oxigraph', 'flaky on blazegraph',
+    'anywhere on blazegraph', 'anywhere on oxigraph', 'differs on blazegraph', 'differs on oxigraph']);
   const kinds = Object.fromEntries(Object.entries(files).map(([file, record]) => [path.basename(file),
-    Object.entries(judge(file, record, known)).filter(([, ones]) => ones.length).map(([kind, ones]) => `${kind}: ${ones.map(({ name, without }) => name + (without ?? '')).join(', ')}`).join('; ')]));
-  assert.deepEqual(kinds, { new: 'fresh: x', flaky: 'once: x', listed: 'known: x', anywhere: 'everywhere: x', green: 'green: x' });
+    Object.entries(judge(file, record, known)).filter(([, ones]) => ones.length).map(([kind, ones]) => `${kind}: ${ones.map(({ name, without, there }) => [name, without, there].filter(Boolean).join(' / ')).join(', ')}`).join('; ')]));
+  assert.deepEqual(kinds, { new: 'fresh: x', flaky: 'once: x', listed: 'known: x', anywhere: 'everywhere: x', differs: 'fresh: x / Error: no fixture', green: 'green: x' });
   assert.equal(files['packages/query/green'].namespaces, 2);
 });
 

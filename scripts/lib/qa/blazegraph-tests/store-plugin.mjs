@@ -7,6 +7,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const NAMESPACES = fileURLToPath(new URL('./namespaces.mjs', import.meta.url));
+const STORE = fileURLToPath(new URL('./store.mjs', import.meta.url));
 const HERE = dirname(NAMESPACES);
 /** The root has neither Vitest nor our packages. This one has both. */
 const HAS_BOTH = resolve(HERE, '../../../../packages/query/package.json');
@@ -45,25 +46,15 @@ export function blazegraphInPlaceOfOxigraph() {
           import ${real};
           import { OxigraphStore } from ${JSON.stringify(`${MARK}${folder}/oxigraph`)};
           import { registerTripleStoreAdapter } from ${module('../triple-store')};
-          registerTripleStoreAdapter('oxigraph-worker', async (options) =>
-            new OxigraphStore(options?.path, { readOnly: options?.readOnly === true }));`;
+          import { registerInPlaceOfWorker } from ${JSON.stringify(STORE)};
+          registerInPlaceOfWorker(OxigraphStore, registerTripleStoreAdapter);`;
       }
       return `
         import { BlazegraphStore } from ${module('blazegraph')};
         import { renderBlazegraphNamespaceXml } from ${module('../blazegraph-namespace-manager')};
         import { registerTripleStoreAdapter } from ${module('../triple-store')};
-        import { countOpenCalls, namespaceFor } from ${JSON.stringify(NAMESPACES)};
-        export class OxigraphStore extends BlazegraphStore {
-          constructor(path, options = {}) { super(namespaceFor(path, options, renderBlazegraphNamespaceXml)); }
-          async flush() {}
-        }
-        countOpenCalls(OxigraphStore.prototype, BlazegraphStore.prototype);
-        registerTripleStoreAdapter('oxigraph', async (options) =>
-          new OxigraphStore(undefined, { readOnly: options?.readOnly === true }));
-        registerTripleStoreAdapter('oxigraph-persistent', async (options) => {
-          if (!options?.path) throw new Error('oxigraph-persistent requires options.path');
-          return new OxigraphStore(options.path, { readOnly: options.readOnly === true });
-        });`;
+        import { storeInPlaceOfOxigraph } from ${JSON.stringify(STORE)};
+        export const OxigraphStore = storeInPlaceOfOxigraph({ BlazegraphStore, renderBlazegraphNamespaceXml, registerTripleStoreAdapter });`;
     },
   };
 }
