@@ -551,9 +551,8 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
           execute: async before => {
             const confirmed = confirmedPublishResult();
             write = before({ txHash: confirmed.onChainResult.txHash });
-            return confirmed;
+            return { kind: 'published' as const, publishResult: confirmed };
           },
-          confirmation: value => value,
         });
         if (result.kind !== 'succeeded') throw result.error;
         expect(warn).toHaveBeenCalledOnce();
@@ -568,16 +567,20 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
     it('only warns on confirmed transactions with a hash and no durable record', async () => {
       const warn = vi.spyOn(Logger.prototype, 'warn');
       try {
-        for (const confirmation of [
-          () => ({ ...confirmedPublishResult(), status: 'tentative' as const }),
-          () => ({ status: 'confirmed' as const }),
-          () => undefined,
-          () => { throw new Error('diagnostic unavailable'); },
-        ]) {
+        const confirmed = confirmedPublishResult();
+        const emptyHash = { ...confirmed, onChainResult: { ...confirmed.onChainResult, txHash: '' } };
+        for (const value of [
+          { kind: 'published', publishResult: { ...confirmed, status: 'tentative' } },
+          { kind: 'published', publishResult: { status: 'confirmed' } },
+          { kind: 'published', publishResult: emptyHash },
+          { kind: 'detached' },
+          { kind: 'published', get publishResult(): never { throw new Error('diagnostic unavailable'); } },
+        ] as const) {
           const result = await executePublishWithWriteAhead({
-            confirmation, recordBeforeSend: async () => {}, execute: async () => 'done',
+            recordBeforeSend: async () => {}, execute: async () => value,
           });
-          expect(result).toEqual({ kind: 'succeeded', value: 'done' });
+          expect(result.kind).toBe('succeeded');
+          if (result.kind === 'succeeded') expect(result.value).toBe(value);
         }
         expect(warn).not.toHaveBeenCalled();
       } finally { warn.mockRestore(); }
@@ -586,7 +589,6 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
     it.each(['not-reached', 'rolled-back-pre-send', 'recorded-durable'] as const)(
       'proves no dispatch only without a durable write-ahead (%s)', async stage => {
         const result = await executePublishWithWriteAhead({
-          confirmation: () => undefined,
           recordBeforeSend: async () => { if (stage === 'rolled-back-pre-send') throw new Error('flush failed'); },
           execute: async onBeforeBroadcast => {
             if (stage !== 'not-reached') await onBeforeBroadcast({ txHash: '0x1234' });

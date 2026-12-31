@@ -1087,10 +1087,12 @@ export class TripleStoreAsyncLiftPublisher
       recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
         ...record, txHash: record.txHash as LiftJobHex, publicByteSize,
       }),
-      execute: onBeforeBroadcast => this.publishExecutor!({
-        walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
+      execute: async onBeforeBroadcast => ({
+        kind: 'published' as const,
+        publishResult: await this.publishExecutor!({
+          walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
+        }),
       }),
-      confirmation: value => value,
     });
     if (publishAttempt.kind === 'failed') {
       return await session.recordExecutionFailure(
@@ -1099,7 +1101,7 @@ export class TripleStoreAsyncLiftPublisher
         publishAttempt.evidence,
       );
     }
-    return await this.recordWorkerPublishResult(session, publishAttempt.value, { publicByteSize });
+    return await this.recordWorkerPublishResult(session, publishAttempt.value.publishResult, { publicByteSize });
   }
 
   private async processKnowledgeAssetVmPublish(session: WorkerLiftJobClaimSession): Promise<LiftJob> {
@@ -1226,7 +1228,6 @@ export class TripleStoreAsyncLiftPublisher
         this.executorProofHints.delete(claimed.jobId);
         return { kind: 'published' as const, publishResult };
       },
-      confirmation: value => value.kind === 'published' ? value.publishResult : undefined,
     });
     if (executionAttempt.kind === 'ambiguousBroadcast') {
       // Keep the transaction-bearing job and wallet for chain recovery. The demand
