@@ -25,15 +25,11 @@ export function addAttempts(row: Counts, answer: Partial<Counts>, count = 1): vo
  */
 export function collectCatchupAttempts(diagnostics: { attemptTotals?: CatchupAttemptTotals }) {
   const totals: CatchupAttemptTotals = { durable: { attempts: 0 }, sharedMemory: { attempts: 0 } };
-  return (plane: Plane, answer: (Partial<Counts> & { recoveryAttempts?: Counts }) | null) => {
-    if (!answer) return;
+  return (plane: Plane, answer: (Partial<Counts> & { recoveryAttempts?: Counts; notAttempted?: DurableSyncResult['notAttempted'] }) | null) => {
+    if (!answer || answer.notAttempted) return;
     const row = totals[plane];
     const counted = answer.recoveryAttempts;
     addAttempts(row, counted ?? answer, counted?.attempts);
-    // An admission refusal between slices is visible on the outcome alone.
-    if (counted && answer.deferredBackpressure && !counted.deferredBackpressure) {
-      row.deferredBackpressure = (row.deferredBackpressure ?? 0) + answer.deferredBackpressure;
-    }
     // Keep the wire shape for ordinary jobs. Publish both planes when admission
     // pressure occurs, including work before the first yield and after the last.
     if (answer.deferredBackpressure || counted?.deferredBackpressure) diagnostics.attemptTotals = totals;

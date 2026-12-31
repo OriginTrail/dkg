@@ -369,7 +369,15 @@ export class DurableRecoveryRunner {
       const deferred = <T extends DurableRecoveryDiagnostics>(value: T): T => (
         { ...value, deferredBackpressure: Math.max(1, value.deferredBackpressure ?? 0) }
       );
-      if (outcome === 'deferred') diagnostics = deferred(diagnostics);
+      if (outcome === 'deferred') {
+        diagnostics = deferred(diagnostics);
+        // A refusal while waiting for the next admission does not start
+        // a slice. Preserve that signal without inventing another fetch.
+        const last = peerExecutions.get(lastPeerId ?? '');
+        if (last && !last.diagnostics.deferredBackpressure) {
+          for (const row of [counts, last.counts]) row.deferredBackpressure = (row.deferredBackpressure ?? 0) + 1;
+        }
+      }
       return {
         outcome,
         // An ineligible continuation cannot erase evidence from slices that ran.
