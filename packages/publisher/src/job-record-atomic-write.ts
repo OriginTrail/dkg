@@ -1,23 +1,84 @@
+import { assertQuadLiteralsMutf8Safe, formatSparqlTerm, JAVA_WRITE_UTF_MAX_BYTES } from '@origintrail-official/dkg-core';
 import {
   controlStoreOptions,
+  findTripleStoreCapability,
+  readGraphCapabilitiesOf,
+  supportsAtomicSparqlModify,
   tryReplaceSubjectAndInsertAtomically,
+  tryUpdateWithTouchedGraphs,
+  type Quad,
+  type ReadGraphCapableAdapter,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { serializeJobRecord } from './async-lift-control-plane.js';
+import { CONTROL_CLAIM_TOKEN, CONTROL_PAYLOAD, CONTROL_STATUS, literal, serializeJobRecord } from './async-lift-control-plane.js';
 import type { LiftJob } from './lift-job.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 
-/** Reassert the immutable request and replace the job without exposing a dangling requestRef. */
-export async function persistLiftJobRecord(store: TripleStore, graphUri: string, job: LiftJob): Promise<void> {
+/** One options object serves every way to write a job: each is one logical write. */
+const WRITE_JOB = controlStoreOptions('publisher', 'publisher.asyncLift.writeJob');
+
+/**
+ * The record that a write replaces: the one with this status under the same claim, or any one under it. A claim token
+ * is used for one attempt, so both together name one record. They hold where the text of the payload would not: the
+ * attempt renews its lease with it.
+ */
+export type ReplacedLiftJobRecord = 'validated' | 'broadcast' | 'any';
+
+/**
+ * Can this store tie a write to the record it replaces? Only if it runs updates one at a time (`serialUpdates`).
+ * One that runs them side by side can check an update, finish another one, and then apply the first.
+ */
+export function canFenceLiftJobRecord(store: TripleStore): boolean {
+  const adapter = findTripleStoreCapability(store, (candidate): candidate is ReadGraphCapableAdapter =>
+    readGraphCapabilitiesOf(candidate) !== undefined);
+  return adapter?.readGraphCapabilities.serialUpdates === true && supportsAtomicSparqlModify(store);
+}
+
+/**
+ * Reassert the immutable request and replace the job without exposing a dangling requestRef.
+ * With `over`, and in a store that can check it, only the record it names is replaced.
+ */
+export async function persistLiftJobRecord(
+  store: TripleStore, graphUri: string, job: LiftJob, over?: ReplacedLiftJobRecord,
+): Promise<void> {
+  const claimToken = job.claim?.claimToken;
+  if (over && claimToken && canFenceLiftJobRecord(store)) return replaceNamedLiftJobRecord(store, graphUri, job, over, claimToken);
   const { jobRef, jobQuads, requestQuads } = serializeJobRecord(job, graphUri);
-  // One options object serves the atomic write and the fallback's delete and insert: they are one logical write.
-  const writeJob = controlStoreOptions('publisher', 'publisher.asyncLift.writeJob');
   // The storage try helper validates both groups before capability dispatch or refusal,
   // so the fallback also rejects malformed input before request reassertion.
-  const replaced = await tryReplaceSubjectAndInsertAtomically(store, graphUri, jobRef, jobQuads, requestQuads, writeJob);
+  const replaced = await tryReplaceSubjectAndInsertAtomically(store, graphUri, jobRef, jobQuads, requestQuads, WRITE_JOB);
   if (replaced) return;
   // Only absent capability / clean preflight refusal reaches this existing request-first path.
   // Execution errors propagate: replay after an uncertain commit could overwrite a later claim.
   await store.insert(requestQuads, controlStoreOptions('publisher', 'publisher.asyncLift.writeJobRequest'));
-  await replaceSubjectAtomicallyOrFallback(store, graphUri, jobRef, jobQuads, writeJob);
+  await replaceSubjectAtomicallyOrFallback(store, graphUri, jobRef, jobQuads, WRITE_JOB);
+}
+
+/**
+ * One update that changes the job only while the named record is stored. The store checks that when it applies the
+ * update, so one that was held up on its way finds the record of a later write and changes nothing. The store does
+ * not report that, so the payload is read back: a write that did nothing must not count.
+ */
+async function replaceNamedLiftJobRecord(
+  store: TripleStore, graphUri: string, job: LiftJob, over: ReplacedLiftJobRecord, claimToken: string,
+): Promise<void> {
+  const { jobRef, jobQuads } = serializeJobRecord(job, graphUri);
+  // The plain replacement checks this in every adapter, an update in none.
+  assertQuadLiteralsMutf8Safe(jobQuads, { maxBytes: JAVA_WRITE_UTF_MAX_BYTES, label: 'persistLiftJobRecord' });
+  const row = ({ predicate, object }: Pick<Quad, 'predicate' | 'object'>) =>
+    `${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })}`;
+  const inJob = (...rows: string[]) => `GRAPH <${graphUri}> { <${jobRef}> ${rows.join(' ;\n')} }`;
+  const claim = { predicate: CONTROL_CLAIM_TOKEN, object: literal(claimToken) };
+  const replaced = over === 'any' ? [claim] : [claim, { predicate: CONTROL_STATUS, object: literal(over) }];
+  await tryUpdateWithTouchedGraphs(store,
+    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} }`,
+    [graphUri], {
+      ...WRITE_JOB, writtenGraphs: [graphUri],
+      change: { removals: [{ graph: graphUri, subject: jobRef }], quads: jobQuads },
+    });
+  const payload = jobQuads.filter(({ predicate }) => predicate === CONTROL_PAYLOAD).map(row);
+  const kept = await store.query(`ASK { ${inJob(...payload)} }`, controlStoreOptions('publisher', 'publisher.asyncLift.verifyJob'));
+  if (kept.type !== 'boolean' || !kept.value) {
+    throw new Error(`The ${job.status} record of LiftJob ${job.jobId} was not written: the store holds another one than expected`);
+  }
 }

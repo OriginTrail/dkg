@@ -22,6 +22,7 @@ export { normalizeRfc64PublicCatalogReceiverReconcilerV1 } from './public-catalo
 
 import { isFinalizedChainAdmissionContention } from '@origintrail-official/dkg-chain';
 
+import { outsideCatalogExchange, withCatalogExchange } from '../internal/catalog-exchange.js';
 import {
   Rfc64CatalogProviderFailureAggregateV1,
   type Rfc64CatalogProviderTerminalFailureV1,
@@ -41,6 +42,7 @@ import {
   type Rfc64ReceiverLifecycleTaskV1,
   type Rfc64ReceiverSchedulingClassV1,
 } from './public-catalog-receiver-task-lifecycle-v1.js';
+import type { Rfc64CatalogApplyPaceV1 } from '../internal/catalog-apply-pace.js';
 import type { Rfc64PublicCatalogHeadAnnouncementV1 } from './public-catalog-transport-v1.js';
 
 export type {
@@ -77,6 +79,8 @@ export interface Rfc64PublicCatalogReceiverOptionsV1 {
    * receiver does not hardcode another layer's error shapes.
    */
   readonly isDeferrableError?: (error: unknown) => boolean;
+  /** Owned by the receiver from here on. Without one, lists are applied back to back. */
+  readonly applyPace?: Rfc64CatalogApplyPaceV1;
   readonly onHeadApplied?: (
     announcement: Rfc64PublicCatalogHeadAnnouncementV1,
     remotePeerId: string,
@@ -196,6 +200,10 @@ export interface Rfc64PublicCatalogReceiverStatsV1 {
   readonly admissionDeferred: number;
   /** Accepted heads currently waiting on the chain lane: neither queued nor active. */
   readonly deferred: number;
+  /** Times the rest of a graph ended in turn and its waiting heads were let through. */
+  readonly restsEnded: number;
+  /** Heads that skipped their rest because somebody waited for the receiver to be idle. */
+  readonly restsEndedForWaiter: number;
   readonly inFlight: number;
   readonly queued: number;
   readonly providerAttempts: number;
@@ -388,9 +396,8 @@ export class Rfc64PublicCatalogReceiverV1 {
   readonly #onError?: Rfc64PublicCatalogReceiverOptionsV1['onError'];
 
   /** Every exact head and its queued/deferred/terminal task lifecycle. */
-  readonly #tasks = new Rfc64ReceiverTaskLifecycleV1<ReceiverTaskV1>(
-    (task, result) => this.#observeTaskSettlement(task, result),
-  );
+  readonly #tasks: Rfc64ReceiverTaskLifecycleV1<ReceiverTaskV1>;
+  readonly #applyPace: Rfc64CatalogApplyPaceV1 | undefined;
   /** Execution promises only; task state and scope ownership live in #tasks. */
   readonly #active = new Set<Promise<void>>();
   readonly #closing = new AbortController();
@@ -405,6 +412,8 @@ export class Rfc64PublicCatalogReceiverV1 {
 
   #scheduled = 0;
   #admissionDeferred = 0;
+  #restsEnded = 0;
+  #restsEndedForWaiter = 0;
   #dedupedInFlight = 0;
   #dedupedAlreadyApplied = 0;
   #applied = 0;
@@ -427,6 +436,15 @@ export class Rfc64PublicCatalogReceiverV1 {
     const normalizedReconciler = normalizeRfc64PublicCatalogReceiverReconcilerV1(reconciler);
     this.#reconciler = normalizedReconciler;
     this.#isHeadSatisfied = normalizedReconciler.isHeadSatisfied;
+    this.#applyPace = options.applyPace;
+    this.#tasks = new Rfc64ReceiverTaskLifecycleV1<ReceiverTaskV1>(
+      (task, result) => this.#observeTaskSettlement(task, result),
+      options.applyPace,
+    );
+    this.#applyPace?.onRestOver((contextGraphId) => {
+      if (this.#tasks.nextTurn(contextGraphId)) this.#restsEnded += 1;
+      this.#pump();
+    });
     this.#maxConcurrent = rfc64ReceiverPositiveIntV1(
       options.maxConcurrent,
       DEFAULTS.maxConcurrent,
@@ -486,6 +504,11 @@ export class Rfc64PublicCatalogReceiverV1 {
   hasNoPendingTaskForHead(announcement: Rfc64PublicCatalogHeadAnnouncementV1): boolean {
     return !this.#closed
       && this.#tasks.pending(rfc64ReceiverHeadKeyV1(announcement)) === undefined;
+  }
+
+  /** Whether a background pull of this scope's current head has to wait for its graph's rest. */
+  holdsBackgroundPull(scope: Parameters<typeof rfc64ReceiverCatalogScopeKeyV1>[0]): boolean {
+    return this.#tasks.holdsBackgroundPull(rfc64ReceiverCatalogScopeKeyV1(scope));
   }
 
   /** Atomically retain all discovered providers before the first fetch starts. */
@@ -621,6 +644,8 @@ export class Rfc64PublicCatalogReceiverV1 {
       );
       this.#tasks.schedule(task);
     }
+    // A full queue drops the newest hint: resting heads never fill more than half of it.
+    if (this.#tasks.queuedCount * 2 > this.#maxQueue) this.#tasks.endRest();
     this.#pump();
   }
 
@@ -663,6 +688,7 @@ export class Rfc64PublicCatalogReceiverV1 {
       key,
       scopeKey: rfc64ReceiverCatalogScopeKeyV1(first.announcement),
       contextGraphId: first.announcement.contextGraphId,
+      authorAddress: first.announcement.authorAddress,
       catalogVersion: parseCatalogVersionV1(first.announcement.catalogVersion),
       schedulingPolicy: rfc64ReceiverSchedulingPolicyV1(schedulingClass),
       cancellation: new AbortController(),
@@ -775,8 +801,9 @@ export class Rfc64PublicCatalogReceiverV1 {
     if (evictedAmbient) this.#settleIdleWaiters();
   }
 
-  /** Resolve once no work is queued or in-flight. */
+  /** Resolve once no work is queued or in-flight; heads that come later and rest don't count. */
   whenIdle(): Promise<void> {
+    this.#endRestsForWaiter();
     return this.#whenIdle(() => this.#tasks.isIdle);
   }
 
@@ -790,10 +817,17 @@ export class Rfc64PublicCatalogReceiverV1 {
     contextGraphId: string,
     signal?: AbortSignal,
   ): Promise<void> {
+    if (signal?.aborted !== true) this.#endRestsForWaiter(contextGraphId);
     return this.#whenIdle(
       () => this.#tasks.isIdleForContextGraph(contextGraphId),
       signal,
     );
+  }
+
+  #endRestsForWaiter(contextGraphId?: string): void {
+    const ended = this.#tasks.endRestsForWaiter(contextGraphId);
+    this.#restsEndedForWaiter += ended;
+    if (ended > 0) this.#pump();
   }
 
   #whenIdle(isIdle: () => boolean, signal?: AbortSignal): Promise<void> {
@@ -828,6 +862,7 @@ export class Rfc64PublicCatalogReceiverV1 {
 
   /** Fence queued, deferred, and active work for one no-longer-selected CG. */
   cancelContextGraph(contextGraphId: string): void {
+    this.#applyPace?.forget(contextGraphId);
     this.#tasks.cancelContextGraph(
       contextGraphId,
       new Error(`RFC-64 receiver selection inactive for ${contextGraphId}`),
@@ -854,6 +889,7 @@ export class Rfc64PublicCatalogReceiverV1 {
       return;
     }
     this.#closed = true;
+    this.#applyPace?.close();
     this.#tasks.abortAll(new Error('RFC-64 public catalog receiver closing'));
     this.#tasks.clearDeferredTimers();
     this.#finalizeNonRunningAsClosed();
@@ -895,6 +931,8 @@ export class Rfc64PublicCatalogReceiverV1 {
       preemptedActive: this.#preemptedActive,
       admissionDeferred: this.#admissionDeferred,
       deferred: this.#tasks.deferredCount,
+      restsEnded: this.#restsEnded,
+      restsEndedForWaiter: this.#restsEndedForWaiter,
       inFlight: this.#tasks.activeCount,
       queued: this.#tasks.queuedCount,
       providerAttempts: this.#providerAttempts,
@@ -1148,11 +1186,14 @@ export class Rfc64PublicCatalogReceiverV1 {
           recordProviderAttempt();
           return { kind: 'already-applied', announcement: provider.announcement };
         }
-        const result = await this.#reconciler.reconcileHead(
+        // Applying a list holds up the shares of its graph. So only the first list of an author since
+        // the start is fetched in one go; the ones after it leave the shares time between them.
+        const fetching = this.#tasks.hasSettled(task.scopeKey) ? outsideCatalogExchange : withCatalogExchange;
+        const result = await fetching(async () => this.#reconciler.reconcileHead(
           provider.peerId,
           provider.announcement,
           task.cancellation.signal,
-        );
+        ));
         if (task.cancellation.signal.aborted) return { kind: 'aborted' };
         recordProviderAttempt();
         if (result === 'not-found') {

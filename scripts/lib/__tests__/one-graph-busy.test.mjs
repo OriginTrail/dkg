@@ -158,6 +158,21 @@ test('a transfer that pauses with assets missing stands still; one that is compl
   assert.deepEqual(still([lines[0], lines.at(-1)].join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 });
   assert.deepEqual(still(lines[0], '15:02:12'), { ms: 29_001, missing: 24, of: 24 });
   assert.deepEqual(still(lines[0], '15:02:14'), { ms: 31_001, missing: 24, of: 24 });
+  // Fetching the graph's shared memory from one peer after the other first is no standstill, however many turns that are, but one that
+  // holds the slot for so long is, also when a short one comes after it. A reserved slot is another one.
+  const other = (time, where = '') => `2026-12-26 ${time} sync ffff [DKGAgent] Sync backpressure running shared-memory:0xabc/one-graph-large-1:QP4sWZbL${where} (global inflight=1/1, queued=0/0)`;
+  const turns = [lines[0], other('15:02:05'), other('15:02:30'), other('15:02:55'), other('15:03:10', ' in a reserved shared-memory slot'), lines.at(-1)];
+  assert.deepEqual(still(turns.join('\n'), '15:03:20'), { ms: 24_001, missing: 24, of: 24 });
+  assert.deepEqual(still(turns.toSpliced(2, 1).join('\n'), '15:03:20'), { ms: 49_001, missing: 24, of: 24 });
+  assert.deepEqual(still(turns.toSpliced(3, 1).join('\n'), '15:03:20'), { ms: 47_001, missing: 24, of: 24 });
+  // Work on other graphs in the slot is no turn of this one: the graph waits all that time.
+  for (const label of ['shared-memory:0xabc/one-graph-main-1:QP4sWZbL', 'shared-memory:0xabc/one-graph-large-10:QP4sWZbL', 'durable:control-plane:QP4sWZbL']) {
+    const busy = turns.map(line => line.replace('shared-memory:0xabc/one-graph-large-1:QP4sWZbL', label));
+    assert.deepEqual(still(busy.join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 }, label);
+  }
+  // They count the same way as long as the transfer has not begun, and from the first count on, not before it.
+  assert.deepEqual(still(turns.slice(0, 3).join('\n'), '15:03:00'), { ms: 29_001, missing: 24, of: 24 });
+  assert.deepEqual(still([other('15:01:00'), lines[0], lines.at(-1)].join('\n'), '15:03:20'), { ms: 95_001, missing: 24, of: 24 });
   // A count that comes only after the first admission adds nothing before it.
   assert.deepEqual(still([lines[3], lines[4], lines[5]].join('\n'), '15:01:58'), { ms: 1001, missing: 17, of: 24 });
   // Complete after the second admission: what comes then is no standstill.
@@ -322,16 +337,27 @@ test('a promotion\'s delivery to the busy Edge counts once the transfer held the
   // graph until the transfer is through would deliver it then as well.
   const late = { received: life.to + 5, life, held: contended, left: { missing: 0, of: 24 }, delivery: true };
   assert.match(busyReceiptOutcome(result, late).text, /had ended by then$/);
-  // Once a promotion arrived during the transfer, it counts.
+  // Once a promotion met the transfer and arrived during it, the others are ordinary deliveries: this one, also when
+  // it was promoted after the transfer's end.
+  const met = 'another promotion met the transfer in the general slot and arrived during it';
   const shared = { ...late, deliveredDuring: true };
-  assert.deepEqual(busyReceiptOutcome(result, shared), {
-    outcome: 'pass', text: `${result.text}, after contending with the transfer for the general slot; the transfer had ended by then, and a promotion had arrived during it`,
-  });
-  // Not without that contention, not when the transfer stopped with assets missing, and not for a report.
-  assert.match(busyReceiptOutcome(result, { ...shared, held: idle }).text, /; not exercised: .* had ended by then$/);
+  for (const held of [contended, idle]) {
+    assert.deepEqual(busyReceiptOutcome(result, { ...shared, held }), { outcome: 'pass', text: `${result.text}, after the transfer had ended; ${met}` });
+  }
+  // Not when the transfer stopped with assets missing, and not for a report.
   assert.match(busyReceiptOutcome(result, { ...shared, left: { missing: 3, of: 24 } }).text, /stood still by then, with 3 of its 24 assets missing$/);
   assert.match(busyReceiptOutcome(result, { ...shared, left: null }).text, /; not exercised: .* had ended by then$/);
   assert.match(busyReceiptOutcome(result, { ...shared, delivery: false }).text, /; not exercised: .* had ended by then$/);
+  // So is one that arrives during the transfer without having met it in the slot, and one that arrives before it
+  // began. A report still has to meet it, and without that other promotion neither counts.
+  const paused = { received: receivedAt, life, held: idle, delivery: true, deliveredDuring: true };
+  const early = { ...paused, received: life.from - 5 };
+  assert.deepEqual(busyReceiptOutcome(result, paused), { outcome: 'pass', text: `${result.text}, between two admissions of the transfer; ${met}` });
+  assert.deepEqual(busyReceiptOutcome(result, early), { outcome: 'pass', text: `${result.text}, before the transfer began; ${met}` });
+  for (const one of [paused, early]) {
+    assert.match(busyReceiptOutcome(result, { ...one, delivery: false }).text, /; not exercised: no reading shows the transfer holding the general slot/);
+    assert.match(busyReceiptOutcome(result, { ...one, deliveredDuring: false }).text, /; not exercised: the transfer never held the general slot between the promotion and the delivery/);
+  }
 });
 
 test('successive transfer admissions around a receipt: the reading must date the running one before the receipt', () => {
@@ -551,7 +577,7 @@ function busyDevnet({ dir, cg, large, edgeB, transfer, reportDelayMs }) {
   };
 }
 
-function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, transferGapMs = 10_000, standstillMs, transferMs }) {
+function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, startMs, promoteEveryMs = 0, transferGapMs = 10_000, standstillMs, transferMs, listing }) {
   const dir = mkdtempSync(join(tmpdir(), 'one-graph-busy-'));
   const cg = '0xabc/one-graph-main-1';
   const main = { key: 'main', id: cg, resolved: cg, sub: 'reports' };
@@ -563,22 +589,26 @@ function busyCase({ transfer, reportDelayMs, promotions = [], boundMs = 1500, tr
   const lines = [];
   const report = createReport({ 6: 'a large Verified Memory transfer holds an Edge\'s only sync slot' }, { print: line => lines.push(line) });
   const io = createReports(scripted.devnet, { stamp: 'S', sub: 'reports', predicate: LABEL, type: 'urn:one-graph:Report', boundMs, definitionMs: 1000, syncedMs: 1000, pollMs: 100 });
+  if (listing) io.listingEntry = async () => listing;
   const records = promotions.map(({ n }) => ({ ...scripted.earlier(n, edgeA), graph: main }));
   const promoted = [];
+  const requestedAt = [];
   const ctx = {
-    devnet: scripted.devnet, edges: { curator, edgeA, edgeB }, graphs: { subscribe: async () => Date.now() }, io, report, caseId: 6, boundMs, transferGapMs, standstillMs, transferMs, stamp: 'S',
+    devnet: scripted.devnet, edges: { curator, edgeA, edgeB }, graphs: { subscribe: async () => Date.now() }, io, report, caseId: 6, boundMs, startMs, promoteEveryMs,
+    transferGapMs, standstillMs, transferMs, stamp: 'S',
     ensureDefinition: async () => { throw new Error('the transfer was seen: no definition remedy expected'); },
     // The curator's promotion: refused, or edgeB finalizes it locally `deliveredAfterMs` after the request, before the answer comes.
     promote: async (_caseId, record) => {
       const plan = promotions[records.indexOf(record)];
       promoted.push(record.value);
+      requestedAt.push(Date.now());
       if (plan.refused) return null;
       scripted.promoteAt(record, Date.now() + plan.deliveredAfterMs);
       await new Promise(resolve => setTimeout(resolve, plan.answerAfterMs));
       return Date.now();
     },
   };
-  return { run: () => busyEdge(ctx, main, large, records), lines, report, records, promoted, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  return { run: () => busyEdge(ctx, main, large, records), lines, report, records, promoted, requestedAt, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 test('the busy case passes a report and a promotion that reached edgeB while the transfer held its slot, and leaves a refused promotion out', { timeout: 20_000 }, async () => {
@@ -613,11 +643,12 @@ test('the busy case passes a report and a promotion that reached edgeB while the
 
 test('the busy case fails as not exercised when the report reached edgeB only after the transfer had ended', { timeout: 20_000 }, async () => {
   const now = Date.now();
-  // Delivered within its bound of 4 s, 2.5 s after the share; the transfer ended at 1.2 s, and no
-  // admission of it comes within the 2 s allowed for a gap.
-  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 1200 }], reportDelayMs: 2500, boundMs: 4000, transferGapMs: 2000 });
+  // Delivered within its bound of 4 s, 2.5 s after the share; the transfer ended at 1.2 s.
+  // The graph is complete by then, so the case doesn't wait for another admission.
+  const scenario = busyCase({ transfer: [{ from: now - 300, until: now + 1200 }], reportDelayMs: 2500, boundMs: 4000, transferGapMs: 15_000 });
   try {
     await scenario.run();
+    assert.ok(Date.now() - now < 15_000, `took ${Date.now() - now} ms`);
     const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
     assert.equal(failed.length, 1, scenario.lines.join('\n'));
     assert.match(failed[0], /"edgeA while edgeB is busy 1 \(1\)" .* at node9 \(edgeB\): in shared memory \d+ s after the share; not exercised: the transfer of the large graph had ended by then$/);
@@ -645,12 +676,94 @@ test('a promotion that waited for the busy slot may land after the transfer once
   const during = await run(150);
   assert.equal(during.length, 4, during.join('\n'));
   assert.deepEqual(during.filter(line => line.startsWith('[FAIL]')), []);
-  assert.equal(during.filter(line => /"earlier \(2\)" .*; the transfer had ended by then, and a promotion had arrived during it$/.test(line)).length, 2, during.join('\n'));
+  assert.equal(during.filter(line => /"earlier \(2\)" .*, after the transfer had ended; another promotion met the transfer .*$/.test(line)).length, 2, during.join('\n'));
   // The node may log what it has only after that one landed: nothing was brought in between.
   assert.deepEqual((await run(150, 5200)).filter(line => line.startsWith('[FAIL]')), []);
   // With both after its end nothing shows that the Edge served the other graph meanwhile.
   const after = await run(5000);
   assert.equal(after.filter(line => line.startsWith('[FAIL]') && line.endsWith('not exercised: the transfer of the large graph had ended by then')).length, 4, after.join('\n'));
+});
+
+test('a promotion that arrives while the transfer has left the slot counts once another one met it there', { timeout: 40_000 }, async () => {
+  // The first admission is over before the first promotion is answered; the next one starts after 3.5 s.
+  const run = async secondDeliveredAfterMs => {
+    const now = Date.now();
+    const scenario = busyCase({
+      transfer: [{ from: now - 300, until: now + 600, left: 14 }, { from: now + 3500, until: now + 9000 }], reportDelayMs: 300, boundMs: 6000,
+      promotions: [{ n: 1, deliveredAfterMs: 1500, answerAfterMs: 400 }, { n: 2, deliveredAfterMs: secondDeliveredAfterMs, answerAfterMs: 400 }],
+    });
+    try {
+      await scenario.run();
+      return scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: "earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim());
+    } finally {
+      scenario.cleanup();
+    }
+  };
+  const [one, none] = await Promise.all([run(4500), run(1200)]);
+  assert.equal(one.length, 4, one.join('\n'));
+  assert.deepEqual(one.filter(line => line.startsWith('[FAIL]')), []);
+  assert.equal(one.filter(line => /"earlier \(1\)" .*, between two admissions of the transfer; another promotion met the transfer .*$/.test(line)).length, 2, one.join('\n'));
+  assert.equal(one.filter(line => /"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, one.join('\n'));
+  // With both in the pause nothing shows that a delivery and the transfer wanted the slot at the same time.
+  assert.equal(none.filter(line => line.startsWith('[FAIL]') && line.includes('not exercised: the transfer never held the general slot between the promotion and the delivery')).length, 4, none.join('\n'));
+});
+
+test('the curator promotes one report after another from the subscribe on: one before the transfer begins is enough only with another during it', { timeout: 40_000 }, async () => {
+  // The transfer begins 2.5 s after the subscribe. The first report is there after 0.6 s, the second is promoted at 3 s and there 2 s later.
+  const run = async promotions => {
+    const now = Date.now();
+    const scenario = busyCase({ transfer: [{ from: now + 2500, until: now + 9000 }], reportDelayMs: 300, boundMs: 4000, promoteEveryMs: 3000, promotions });
+    try {
+      const { promoted } = await scenario.run();
+      assert.equal(promoted.length, promotions.length);
+      return {
+        requested: scenario.requestedAt.map(at => at - now), failed: scenario.report.summary('Results'),
+        atEdgeB: scenario.lines.filter(line => /^ {2}\[(PASS|FAIL)\] case 6: "earlier \(\d\)" .* at node9/.test(line)).map(line => line.trim()),
+      };
+    } finally {
+      scenario.cleanup();
+    }
+  };
+  const first = { n: 1, deliveredAfterMs: 600, answerAfterMs: 1500 };
+  const [both, alone] = await Promise.all([run([first, { n: 2, deliveredAfterMs: 2000, answerAfterMs: 400 }]), run([first])]);
+  // One every 3 s, counted from the subscribe; a timer can come a millisecond early. Counted from the first answer, the second would be due after 4.5 s.
+  assert.ok(both.requested[0] < 1000 && both.requested[1] > 2900 && both.requested[1] < 4400, String(both.requested));
+  assert.deepEqual(both.failed, [], both.atEdgeB.join('\n'));
+  assert.equal(both.atEdgeB.filter(line => /^\[PASS\] .*"earlier \(1\)" .*, before the transfer began; another promotion met the transfer /.test(line)).length, 2, both.atEdgeB.join('\n'));
+  assert.equal(both.atEdgeB.filter(line => /^\[PASS\] .*"earlier \(2\)" .*, after contending with the transfer for the general slot$/.test(line)).length, 2, both.atEdgeB.join('\n'));
+  assert.deepEqual(alone.failed, ['6']);
+  assert.equal(alone.atEdgeB.filter(line => line.startsWith('[FAIL]') && line.includes('not exercised: the transfer never held the general slot')).length, 2, alone.atEdgeB.join('\n'));
+});
+
+test('the busy case without a transfer fails, and still names the reports that were promoted', { timeout: 20_000 }, async () => {
+  const scenario = busyCase({
+    transfer: [{ from: Date.now() + 60_000, until: Date.now() + 61_000 }], reportDelayMs: 300, startMs: 1000,
+    promotions: [{ n: 1, deliveredAfterMs: 600, answerAfterMs: 400 }, { n: 2, refused: true }],
+  });
+  try {
+    const { shared, promoted } = await scenario.run();
+    assert.deepEqual(shared, []);
+    // The cases after this one expect it in Verified Memory.
+    assert.deepEqual(promoted.map(record => record.value), ['earlier (1)']);
+    const failed = scenario.lines.filter(line => line.startsWith('  [FAIL] case 6: '));
+    assert.equal(failed.length, 1, scenario.lines.join('\n'));
+    assert.match(failed[0], /not exercised: node9 \(edgeB\)'s transfer of the large graph was never seen in its general sync slot/);
+  } finally {
+    scenario.cleanup();
+  }
+});
+
+test('a busy case that ends with an error has made all its promotions by then', { timeout: 20_000 }, async () => {
+  const scenario = busyCase({
+    transfer: [{ from: Date.now() + 60_000, until: Date.now() + 61_000 }], reportDelayMs: 300, startMs: 500, promoteEveryMs: 1500,
+    promotions: [1, 2].map(n => ({ n, deliveredAfterMs: 100, answerAfterMs: 100 })), listing: { readable: true, defined: false },
+  });
+  try {
+    await assert.rejects(scenario.run(), /no definition remedy expected/);
+    assert.deepEqual(scenario.promoted, ['earlier (1)', 'earlier (2)']);
+  } finally {
+    scenario.cleanup();
+  }
 });
 
 test('the busy case fails a transfer that stands still with assets missing, and says so of a report that came then', { timeout: 20_000 }, async () => {

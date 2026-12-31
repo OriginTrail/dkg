@@ -170,6 +170,7 @@ function syncErrorMessage(error: unknown): string {
 export function isKnownRetryableSyncTransportInterruption(error: unknown): boolean {
   if (
     readSyncNotServableReply(error) !== null
+    || isSyncResponderPlanChangedError(error)
     || isSyncValidationRejection(error)
     || didSyncPeerRespond(error)
     || error instanceof SyncNotSentError
@@ -222,6 +223,15 @@ export function isSyncTargetSupersededError(error: unknown): error is SyncTarget
   return error instanceof SyncTargetSupersededError;
 }
 
+/**
+ * The peer answered that its plan of this read differs from its store: rows
+ * were written or removed since it counted them. That holds the one graph for
+ * a moment. It says nothing about the peer, the transport or the page size.
+ */
+export function isSyncResponderPlanChangedError(error: unknown): boolean {
+  return error instanceof Error && /\bsync (?:exact-graph )?(?:plan|cursor) changed\b/i.test(error.message);
+}
+
 /** This node decided not to send the request; it says nothing about the peer or the transport. */
 export class SyncNotSentError extends Error {}
 
@@ -231,7 +241,7 @@ export function isSyncBackoffWorthyError(error: unknown): boolean {
   // "closed-beta" or "presets".
   if (isSyncDenied(error) || error instanceof SyncNotSentError) return false;
   // The peer answered: it cannot serve this one request now. That holds the graph, not the peer.
-  if (readSyncNotServableReply(error) !== null) return false;
+  if (readSyncNotServableReply(error) !== null || isSyncResponderPlanChangedError(error)) return false;
 
   if (
     isSyncTransportFailure(error)

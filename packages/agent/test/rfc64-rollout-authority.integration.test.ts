@@ -87,6 +87,7 @@ import { deriveRfc64PublicSwmGraphV1 } from
   '../src/rfc64/catalog-semantic-authority-transition-v1.js';
 import { computeRfc64AppliedInventoryDigestV1 } from
   '../src/rfc64/public-catalog-inventory-completeness-v1.js';
+import { keepTransactionInAgent, revertTransaction } from './_helpers/kept-transaction.js';
 import { maintainRfc64SwmAuthorInventoryV1 } from
   '../src/rfc64/swm-author-inventory-producer-v1.js';
 import {
@@ -2007,7 +2008,16 @@ describe('RFC-64 rollout authority integration', () => {
     )).rejects.toThrow(/late-authority-returned-content/u);
     await expect(store.countQuads(graph)).resolves.toBe(PROJECTION_QUADS.length);
 
+    // Expired, but a transaction that publishes it can still be mined.
     config.sharedMemoryTtlMs = 60_000;
+    await keepTransactionInAgent(fixture.agent, { contextGraphId: CONTEXT_GRAPH_ID, name: fixture.assertionCoordinate, kaUal: fixture.kaUal });
+    await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
+      CONTEXT_GRAPH_ID,
+    )).rejects.toThrow(/late-authority-returned-content/u);
+    await expect(store.countQuads(graph)).resolves.toBe(PROJECTION_QUADS.length);
+
+    // It has failed. That it is still in the store holds nothing back.
+    await revertTransaction(fixture.agent);
     await expect(fixture.agent.promoteRfc64OwnerSignedSwmInventoriesV1(
       CONTEXT_GRAPH_ID,
     )).resolves.toMatchObject({ authors: 1, rows: 1 });
@@ -3928,24 +3938,26 @@ describe('RFC-64 rollout authority integration', () => {
         { kind: 'auto' },
       );
 
-      await vi.advanceTimersByTimeAsync(
-        RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
-      );
-      await runtime.whenIdle();
-      expect(reconcile).toHaveBeenCalledTimes(2);
+      const nextInterval = async () => {
+        await vi.advanceTimersByTimeAsync(
+          RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
+        );
+        await runtime.whenIdle();
+      };
+      for (const _interval of [1, 2]) {
+        await nextInterval();
+        expect(reconcile).toHaveBeenCalledTimes(2);
+      }
       expect(reconcile).toHaveBeenCalledWith(
         CONTEXT_GRAPH_ID,
         expect.any(AbortSignal),
         { kind: 'auto' },
       );
-      await vi.advanceTimersByTimeAsync(
-        RFC64_CATALOG_AUTHORITY_REFRESH_POLICY_V1.intervalMs,
-      );
-      await runtime.whenIdle();
-      // The fourth pass is the configured safety revalidation. It refreshes
+      await nextInterval();
+      // The third interval brings the configured safety revalidation. It refreshes
       // unchanged authority before the four-interval freshness deadline.
       expect(reconcile).toHaveBeenCalledTimes(3);
-      expect(readRevisions).toHaveBeenCalledTimes(4);
+      expect(readRevisions).toHaveBeenCalledTimes(5);
       await runtime.close();
       reconcile.mockClear();
       await vi.advanceTimersByTimeAsync(
@@ -7149,12 +7161,12 @@ describe('RFC-64 rollout authority integration', () => {
         selectionSource: 'operator-override',
       }),
     );
-    expect((edge as any).config.rfc64CatalogExecutionPlan).toMatchObject({
+    expect((edge as any).config.rfc64CatalogExecutionPlan).toEqual(expect.objectContaining({
       responsibilityDefaultMode: 'legacy',
       selectedAuthority: {},
       track2ContextGraphs: [],
       standaloneTrack2Enabled: false,
-    });
+    }));
     expect((edge as any).config.rfc64CatalogBootstrap).toBeUndefined();
     expect((edge as any).config.rfc64CatalogAuthoringPolicy).toBeUndefined();
     expect((edge as any).rfc64PublicCatalogServiceV1).toBeUndefined();
@@ -7194,12 +7206,12 @@ describe('RFC-64 rollout authority integration', () => {
         selectionSource: 'operator-override',
       }),
     );
-    expect((edge as any).config.rfc64CatalogExecutionPlan).toMatchObject({
+    expect((edge as any).config.rfc64CatalogExecutionPlan).toEqual(expect.objectContaining({
       responsibilityDefaultMode: 'legacy',
       selectedAuthority: {},
       track2ContextGraphs: [],
       standaloneTrack2Enabled: false,
-    });
+    }));
     expect((edge as any).config.rfc64CatalogDeploymentProfile).toBeUndefined();
     expect((edge as any).config.rfc64CatalogAccessPolicyAuthority).toBeUndefined();
     expect((edge as any).config.rfc64CatalogAuthoringPolicy).toBeUndefined();

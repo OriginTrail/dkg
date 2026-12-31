@@ -23,6 +23,7 @@ import { readShareInventorySizeV1, type ShareInventorySizeFilterV1 } from './rfc
 import type { StorageAckLedgerTimestampWriter } from './internal/storage-ack-ledger-timestamp-writer.js';
 
 import { createACKSendP2P } from './internal/storage-ack-owned-request.js';
+import { recoverAfterFence } from './internal/recovery-after-fence.js';
 import { resolvePrivateSwmRecoveryBudgetMs } from './sync/requester/private-swm-recovery-budget.js';
 import { PrivateAccessMethods } from './private-access-request.js';
 import { randomUUID } from 'node:crypto';
@@ -129,8 +130,7 @@ import {
 import { GraphManager, PrivateContentStore, createTripleStore, startReadGraphs, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
 import { canonicalRootlessLifecycleGraph } from './rootless-lifecycle-graph.js';
 import {
-  normalizeContextGraphDiscoveryScan,
-  legacyChainListScanOptions,
+  normalizeContextGraphDiscoveryScan, legacyChainListScanOptions,
   type DiscoverContextGraphsFromChainOptions,
   type NormalizedContextGraphDiscoveryScan,
 } from './context-graph-discovery-options.js';
@@ -187,6 +187,7 @@ import { DKGAgentWallet, type AgentWallet } from './agent-wallet.js';
 import { constructConfiguredChainAdapter } from './configured-chain-adapter.js';
 import { signsThroughExternalSigner } from './external-author-signing.js';
 import { releaseExpiredShare, withExpiredShareReleased, type NamedShare } from './expired-share-release.js';
+import { hasOpenPublish } from './late-publish-record.js';
 import { translateLegacySwmRetirementFence } from './internal/promote/assertion-promote-precommit.js';
 import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
 
@@ -571,6 +572,7 @@ import { MarketplaceAgentMethods } from './dkg-agent-marketplace.js';
 import { SwmChangeNoticeMethods } from './dkg-agent-swm-change-notice.js';
 import { WritePreflightGeneration, WritePreflightIdentityMethods, attachWritePreflightGeneration, withWritePreflightGeneration } from './dkg-agent-write-preflight.js';
 import { NodeHeldAuthorMethods, assertNodeHeldAuthorConfig } from './dkg-agent-node-held-author.js';
+import { ProvenShareMethods } from './dkg-agent-proven-shares.js';
 import { ContextGraphMethods } from './dkg-agent-context-graph.js';
 import { ContextGraphNameResolutionMethods } from './dkg-agent-cg-name-resolution.js';
 import { ListedMemberJoinMethods } from './dkg-agent-listed-member-join.js';
@@ -872,6 +874,7 @@ export class DKGAgent extends DKGAgentBase {
       privateRecoveryBudgetMs: resolvePrivateSwmRecoveryBudgetMs(),
       store: this.store,
       writeLocks: this.writeLocks,
+      isPublishOpen: (contextGraphId, kaUal) => this.isAnyPublishOpen(contextGraphId, kaUal),
       listSubGraphs: (contextGraphId) => this.listSubGraphs(contextGraphId),
       keptIdsInside: (contextGraphId) => keptContextGraphIdsInside(this, contextGraphId),
       createContextGraphSyncDeadline: remainingContextGraphs => createContextGraphSyncDeadline({ remainingContextGraphs }),
@@ -917,6 +920,11 @@ export class DKGAgent extends DKGAgentBase {
           input.assertionVersion,
         );
       },
+      onRootWriteFenced: (peerId, write) => recoverAfterFence(this, {
+        background: this.rfc64BackgroundWorkDispatcherV1,
+        isSubscribed: (contextGraphId) => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
+        info: (message) => this.log.info(createOperationContext('sync'), message),
+      }, peerId, write),
       recordDrops: (drops, seam) => this.oversizeTombstoneLog.record(drops, seam),
       invalidateListContextGraphsCache: () => this.invalidateListContextGraphsCache(),
       recoveryMutation: createSwmRecoveryMutationRuntimeV1({
@@ -1146,6 +1154,7 @@ export class DKGAgent extends DKGAgentBase {
             : 'committed'
         ))
       ),
+      isUnsettled: (contextGraphId) => this.isRfc64CatalogAuthorityUnsettledV1(contextGraphId),
       onRefreshFailure: (contextGraphId, error) => {
         this.log.warn(
           createOperationContext('system'),
@@ -1542,7 +1551,7 @@ export class DKGAgent extends DKGAgentBase {
       // is then; without one, the publisher never lets a paying wallet author. With local wallets the
       // node's own wallet authors what it publishes without a selected agent, like its default agent.
       authorSigner: signsThroughExternalSigner(chain) ? config.authorSigners?.defaultAuthor : undefined,
-      publisherAddress: config.publisherAddress,
+      publisherAddress: config.publisherAddress, publisherAddressResolverSuggests: true, // the resolver proposes one of the node's own wallets
       publisherAddressResolver: config.publisherAddress || useLegacyAdapterOperationalKeyFallback
         ? undefined
         : (contextGraphId?: bigint) => inferAdapterPublisherAddress(chain, contextGraphId),
@@ -3718,7 +3727,7 @@ export class DKGAgent extends DKGAgentBase {
       return { author, allocateKaNumber };
     };
     const namedShare = (contextGraphId: string, name: string, author: string, subGraphName?: string): NamedShare => ({
-      publisher: agent.publisher, store: agent.store, config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
+      publisher: agent.publisher, hasOpenPublish: kaUal => hasOpenPublish(agent, kaUal), config: agent.config, contextGraphId, name, agentAddress: author, subGraphName,
       finishConfirmedPublish: () => agent.finishConfirmedPublish(contextGraphId, name, { agentAddress: author, subGraphName }),
     });
     function finalize(contextGraphId: string, name: string, opts: PublicFinalizeOptions & WithFinalizeGuard):
@@ -4276,5 +4285,5 @@ export class DKGAgent extends DKGAgentBase {
   }
 }
 
-export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, RequesterJoinIntentMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods {}
-applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, RequesterJoinIntentMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, MarketplaceAgentMethods]);
+export interface DKGAgent extends PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods, ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, RequesterJoinIntentMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, ProvenShareMethods, MarketplaceAgentMethods {}
+applyMixins(DKGAgent, [PrivateAccessMethods, PublicSnapshotMethods, PublicSnapshotSessionMethods, PublicCheckpointMethods,ImportedArtifactMethods, ContextGraphMethods, ContextGraphNameResolutionMethods, ListedMemberJoinMethods, RequesterJoinIntentMethods, ContextGraphOnChainIdMethods, ContextGraphChainObservationMethods, SwmHostModeMethods, VmReconcileSchedulingMethods, VmPromotionMethods, PublishMethods, VmPublishIntentMethods, FinalizedVmPublishMethods, QueuedVmPublishMethods, LifecycleSyncMethods, SubscriptionRecoveryMethods, WorkspaceCryptoMethods, SwmSenderKeyReceiveMethods, AgentRegistryMethods, QueryMethods, ContextGraphPartitionQueryMethods, SwmSubstrateMethods, JoinRequestMethods, ContextGraphRegistryMethods, EndorseVerifyMethods, CclPolicyMethods, ContextGraphResolveMethods, OwnershipMethods, Rfc64CatalogMethods, Rfc64CatalogSyncMethods, Rfc64CatalogUpsertMethods, RegisteredPrivateEmptyVmMethods, Rfc64SwmCatalogProjectionMethods, Rfc64SwmCatalogProjectionSupervisorMethods, Rfc64CatalogAutoPublishMethods, Rfc64OwedShareInventoryMethods, Rfc64SwmRecoveryRuntimeMethods, Rfc64CatalogBootstrapMethods, Rfc64SeedStoreMethods, Rfc64SeedFetchMethods, Rfc64MetaBootstrapMethods, AgentsPhonebookMethods, SwmChangeNoticeMethods, WritePreflightIdentityMethods, NodeHeldAuthorMethods, ProvenShareMethods, MarketplaceAgentMethods]);

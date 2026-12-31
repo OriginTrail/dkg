@@ -4,6 +4,174 @@ All notable changes to the DKG V10 node are documented here. The format is based
 
 ## [Unreleased]
 
+## [10.2.9] - 2026-12-31
+
+Larger marketplace calls, fixes and improvements after 10.2.8. Nothing changes on
+chain, so a node on 10.2.8 is updated and restarted without further steps.
+
+### Added
+
+- Marketplace calls can be larger than 512 KiB: up to 5 MiB and 4,096 messages, to
+  a seller that names its model's context in `contextTokens`. Your node picks such
+  a seller and asks it for room before it signs the call.
+  `GET /api/marketplace/v1/models` shows the largest body per model, and a call
+  above it answers `413` `request_too_large` with that size. Both nodes need
+  10.2.9. A large call sets aside much more of the budget until it is answered, and
+  one that gets no answer keeps that amount until the epoch ends: read
+  "Large calls" in `docs/use-dkg/marketplace-buying.md` first. (#4564)
+- The daemon logs one `sync_progress` line every five minutes while sync has
+  something to report: how many graphs still recover, what was stored and what
+  held it up. Two lines in a row usually show whether a node is catching up or
+  stuck. (#4463, #2063)
+
+### Changed
+
+- Gnosis mainnet nodes use `mainnet-gnosis-marketplace` as their Marketplace
+  Context Graph, as Base mainnet nodes use `mainnet-base-marketplace`. A node
+  that turns the marketplace on needs no `contextGraphId` in its settings; a
+  node that names its own graph keeps it. (#4601)
+- When a marketplace seller refuses a call, or its model fails, your next call to
+  that seller takes over the amount set aside for it. Before, every refused call
+  kept its amount until the epoch ended.
+- A marketplace call with more tokens than the model takes answers `413`
+  `request_too_large` with the model's context length, so a client knows that it
+  has to shorten the conversation. Such calls don't count against the seller.
+  (#4564)
+- Large assets, of more than about 16,000 triples, are published, stored and
+  fetched in seconds on nodes with an Oxigraph server. (#4588)
+- A node answers within seconds for a context graph with many shares. Before, the
+  answer could take so long that the asking node gave up. (#4586)
+- Members of a private context graph receive many newly published assets sooner:
+  after the first one, up to ten travel together, with far fewer requests to the
+  owner's node.
+- A new member of a private context graph gets its first assets sooner. The node
+  no longer reads the member list again for every page of a download, and it looks
+  at a private graph in which nothing changes every 15 minutes, as documented.
+  (#4578)
+- Updates to an asset reach other nodes sooner: a node now notices them in its
+  own chain log within seconds instead of once a minute, at no extra chain
+  requests. An asset that is updated all the time is still refreshed about once
+  a minute. (#4567)
+- Subscribing to a public context graph that is not registered on chain is
+  faster: the node asks the owner's node beside its other peers and starts the
+  graph's shared-memory sync at once. (#4570)
+- While the store is overloaded or the chain endpoints do not answer, the node
+  waits longer between its tries to write the local records of a publish that is
+  already confirmed on chain (from 5 seconds up to 2 minutes). It tries again
+  within seconds when new content or another publish of the same asset waits for
+  it, and within about 35 seconds for a client that reads the job by its id.
+- Sharing stays fast on a node that is short of disk space, however many shares
+  it holds. (#4568)
+- A share or publish in a private context graph that waits because members have
+  no node on the graph's list of nodes now answers `409`
+  `CONTEXT_GRAPH_NODE_LIST_INCOMPLETE`. The text names those members and says how
+  the owner adds their nodes. (#4566)
+- The marketplace gateway now answers `413` `request_too_large`, naming the size
+  limit, when a call's body is too large.
+- When an asset is shared again before it is published, every node keeps the later
+  share, in whichever order the two arrive. (#2964)
+- A catch-up from a member's node that you name brings the shares that their
+  authors have signed, also while the graph's owner is offline.
+- Once an asset is published, its shared memory stays clear: a late share or a
+  sync from another node no longer brings the published version, or an older one,
+  back. A change that you share next appears as before.
+- Each node now applies its own time limit for shared memory also to shares that
+  reached it only through their author's signed list, counted from their arrival,
+  and later lists do not bring them back. (#4504)
+- A node reports a context graph as complete as soon as it has everything on its
+  authors' signed lists, also when a share arrives after the list that brought it.
+  A graph that already shows as incomplete for this reason clears with its
+  author's next share. (#3128)
+- A share that another node can't take at that moment, for example because it is
+  applying an author's list, arrives there within seconds. The sender tries again
+  after about 5, 15 and 30 seconds, and every try reaches the other node. Before,
+  only the first two did, and the share could take about five minutes.
+
+### Fixed
+
+- A node now receives another node's profile, assets and shared-memory metadata
+  even while they are being written to, and a private share looks for every
+  member's key at up to three Cores and says whose key is missing. (#4572)
+- A former owner who publishes the next version of an asset by name now gets
+  `403 KA_UPDATE_AUTHOR_NOT_OWNER`, and a queued publish ends at once instead of
+  being tried again. The guide says how the new owner updates the asset.
+- A node finds a peer again after the peer's address has changed: when every known
+  address fails, it asks the network once more for a current one. (#4594, #4514)
+- A newly published asset whose share a node already holds is fetched from another
+  node at once when the chain can't confirm it in that moment. Before, the asset
+  waited for the next pass, up to a minute.
+- On a node with several wallets, a publish now goes out from another wallet when
+  the one that the node chose can't pay the gas. If none can, the answer lists the
+  wallets and the gas needed, and an unlisted marketplace offer says whether gas
+  or TRAC is missing. (#4584)
+- Shares with letters such as é or č, or with an emoji, now reach every member and
+  are recognised there, whichever store each node uses, and one share that a store
+  can't take no longer holds back the others. (#4585)
+- An asset with many values of one property arrives in one go: a page that ended
+  between two of them could leave rows out or send them twice, and the transfer
+  then started again. (#4587)
+- A sync of a whole context graph goes on after the last row it sent. With long
+  values, a row could be left out when the graph changed at the same moment.
+- A queued publish that couldn't note its transaction in time, because the node's
+  database was slow, is now tried again by the node itself. Nothing had been sent,
+  but the job used to wait for an operator. (#4583)
+- New content of an asset can be queued for publishing while its share is still
+  being sent to other nodes, and after a restart during that time. (#4353)
+- The publish queue finishes an interrupted publish without waiting for the
+  catalog to sign the same asset. (#4306)
+- Shares into a private context graph go on working after the node's database was
+  slow for a while. Before, one update that ran out of time could make the node
+  refuse or retry later shares and publishes until it was restarted. (#4306)
+- Shares go through sooner in a private context graph that several members share
+  into at the same time: a node applies the members' long asset lists one by one
+  now and leaves time for the waiting shares in between. An asset that a node has
+  missed and gets only through such a list can arrive up to a minute later.
+- A node that couldn't take a peer's shares because it was just applying the
+  graph's list asks again as soon as it is done, instead of minutes later.
+- A node with many private publications stays responsive while it works through
+  them: it reads their list in small steps, and other requests run in between.
+  (#4599)
+- On a node with Blazegraph, `dkg status` now also tells when the database still
+  answers a simple question but can't read a graph any more. (#4597)
+- When an asset is updated soon after its publish, a node now checks the first
+  publish until it is confirmed and is done with it. Before, it could go on asking
+  the chain about it every five seconds, about 2,000 requests an hour, also after
+  a restart. (#4600)
+- Published content stays in place while a chain endpoint is slow to answer: a node
+  takes it back only when the transaction is missing five times in a row. Looks
+  without an answer no longer count. (#4600)
+- A node that keeps publishing into a graph hands over all the assets that
+  another node asks it for in one request. Before, any other write could end
+  such a transfer after two or three assets, and the rest came with the next
+  round. (#4562)
+- A node no longer warns of a failed transfer each time it has told another node
+  that it does not have an asset. (#4563)
+- A share is no longer refused when an older Blazegraph server leaves out a
+  value that it has, which can happen right after the server's start. The node
+  looks again first. (#4565)
+- A node's first start no longer fails when the download of its Oxigraph server
+  meets a busy server or a broken connection. The node asks up to three times.
+  (#4571)
+- A node with an external signer no longer loses a signing request because the
+  signer closes an idle connection at that very moment. (#4573)
+- Error messages name a chain endpoint as `[rpc]` in place of its whole address,
+  also when the address holds quotes or brackets.
+- When a node fetches several assets and the other node doesn't have one of them,
+  it keeps what has arrived in full and goes on with the others at once.
+- An asset keeps its shared copy while its publish is open: neither a later share,
+  nor a sync, nor another publish with `clearAfter` takes it away before the
+  result is known. When a publish clears no shares for that reason, its answer
+  names the asset it waits for.
+- The clean-up of expired shares keeps each share that a publish still needs, and
+  a context graph that fails no longer ends the round for the others.
+- Nodes on computers that are set to different languages accept each other's
+  shares: the checksum of a share no longer depends on the system's language.
+  (#2929)
+- When another node publishes an asset that you shared, your node also updates
+  its record if the chain endpoint or the store fails meanwhile: it looks again,
+  and the asset's name can be used again at once. Before, the name could be
+  refused until the share expired. (#4560)
+
 ## [10.2.8] - 2026-12-29
 
 Fixes and improvements after 10.2.7. Nothing changes on chain, so a node
@@ -9281,6 +9449,7 @@ Storage layout: no changes — KAV10's added `ReentrancyGuard` storage slot land
 - **T6: skip post-publish `dkg:trustLevel` stamps in KA leaf extraction** (`packages/random-sampling/src/kc-extractor.ts`, `packages/random-sampling/test/kc-extractor.test.ts`): the daemon stamps `dkg:trustLevel` (and the legacy `legacy:trustLevel`) onto KCs after publish to mark verification status. The off-chain prover's leaf extractor was hashing these post-publish triples into the proof leaves while the on-chain anchor was set at publish time and never saw them — causing leaf-count mismatch and `V10ProofLeafCountMismatchError` on every public-CG proof attempt. The extractor now filters both predicates via a `POST_PUBLISH_PREDICATES_TO_SKIP` set. Regression test pinned.
 - **T8: devnet publish + cli-invite scripts hardened** (`scripts/devnet-test-publish.sh`, `scripts/devnet-test-cli-invite.sh`, `scripts/_devnet-full-sweep.sh`): `devnet-test-publish.sh` rewritten to use the daemon's `dkg context-graph create` + `dkg context-graph register` CLI (was: hand-rolled HTTP calls with stale request shape). `devnet-test-cli-invite.sh` swapped hardcoded addresses for dynamic discovery, case-insensitive grep on member-status replies, timestamp-suffixed CG slugs for idempotency, corrected the API flow to `sign-join` then `request-join`, and raised polling timeouts. New `_devnet-full-sweep.sh` harness composes the whole suite and is the single command operators should run pre-release to verify a devnet cluster.
 - **prover: expanded `rs.tick.data-corrupted` diagnostics** (`packages/random-sampling/src/prover.ts`): on leaf-count mismatch the log now carries `expectedLeafCount`, `actualLeafCount`, `merkleRoot`, `ciphertextRoot`, and the offending KA id — enough signal to triage the next regression without re-running the sweep with `DEBUG=*`.
+
 ## [10.0.0-rc.9] - 2026-05-17
 
 **Universal Messenger substrate**: every short peer-to-peer DKG protocol (chat, skill request, query-remote, swm-sender-key, private-access, join-request, storage-ack, verify-proposal) now routes through a single reliability layer with at-least-once delivery, receiver-side dedup keyed by `messageId`, sender-side response cache (256 KiB inline; mark-only beyond), SQLite-persisted retry outbox surviving daemon restart, opportunistic flush on `connection:open`, DHT-walk-on-stall recovery, and per-protocol latency observability via `/api/slo`. Architecture in [`docs/messenger.md`](./docs/messenger.md); operator surfaces in [`docs/messenger-operator.md`](./docs/messenger-operator.md); migration recipe in [`docs/messenger-add-protocol.md`](./docs/messenger-add-protocol.md).

@@ -694,12 +694,17 @@ describe('the Marketplace Context Graph at boot', () => {
     expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
     expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
     expect(node.finishConfirmedPublish).toHaveBeenLastCalledWith('graph', 'offer-a');
-    // Shared, and its open transaction is recorded now: the asset is read again, and reopened like a published one.
-    [confirmedBefore, steps.length] = [false, 0];
-    node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return true; });
-    expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
-    expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
-    expect(node.settleOpenPublish).toHaveBeenLastCalledWith('did:dkg:test/offer-a');
+    // Shared, and published by the time its open transaction is settled, by that one or, when it failed, by another
+    // node: the asset is read again either way, and reopened like a published one.
+    confirmedBefore = false;
+    for (const isRecorded of [true, false]) {
+      [state, steps.length] = ['promoted', 0];
+      node.settleOpenPublish.mockClear();
+      node.settleOpenPublish.mockImplementationOnce(async () => { state = 'published'; return isRecorded; });
+      expect(await assets.publish('offer-a', quads)).toEqual({ kaId: 42n });
+      expect(steps).toEqual(['reopenEmpty', 'discard', 'create', 'write', 'promote']);
+      expect(node.settleOpenPublish.mock.calls).toEqual([['did:dkg:test/offer-a']]);
+    }
     // Still open: the offer keeps its content, also when that is a renewal of a published version.
     steps.length = 0;
     node.settleOpenPublish.mockRejectedValue(Object.assign(new Error('not confirmed yet'), { code: 'RPC_TIMEOUT' }));

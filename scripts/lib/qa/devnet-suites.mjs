@@ -7,14 +7,14 @@ import { fileURLToPath } from 'node:url';
 export const IN_A_ROW = 'all-in-a-row';
 export const MAX_TIMES = 10;
 // What one run may start: every suite once and the run in a row, with a little room.
-export const MAX_JOBS = 90;
+export const MAX_JOBS = 100;
 // GitHub stops a job after six hours, whatever its own limit says.
 const LONGEST_JOB_MINUTES = 355;
 // Install, download the build, start the network and save the logs: usually 5 to 10 minutes.
 const AROUND_THE_SUITES_MINUTES = 40;
 // The same with every step at its limit in the workflow. A job has to end by the limit of a step, which is a failure:
 // one that reaches its own limit is cancelled, and that turns a run red although the suite only warns.
-const STEP_LIMITS_MINUTES = 115;
+const STEP_LIMITS_MINUTES = 120;
 
 /** Every suite in its order: the comprehensive ones, then the extras. */
 export function readSuites(file = new URL('../../../devnet/suites.json', import.meta.url)) {

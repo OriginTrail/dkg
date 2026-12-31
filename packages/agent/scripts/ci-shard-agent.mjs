@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Four real-Hardhat shards and six existing-unit-config shards, weighted from
+ * Five real-Hardhat shards and seven existing-unit-config shards, weighted from
  * reviewed JUnit timings. Unknown files retain a conservative 60s estimate.
  * Discovery uses Vitest itself and every eligible file is assigned once.
  *
- * node scripts/ci-shard-agent.mjs <shardId> 10 [--config]
+ * node scripts/ci-shard-agent.mjs <shardId> 12 [--config]
  * --config prints the selected Vitest config without running discovery.
  */
 import { AGENT_SHARD_COUNT, agentShardDescriptor, planAgentShards } from '../../../scripts/ci/plan-agent-shards.mjs';

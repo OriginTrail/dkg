@@ -89,7 +89,8 @@ async function serveKnowledgeAssetRoutes(agent: DKGAgent, agentAddress: string):
       await handleKnowledgeAssetsRoutes(ctx);
       if (!res.writableEnded) { res.writeHead(404); res.end('{}'); }
     } catch (error) {
-      res.writeHead(500); res.end(JSON.stringify({ error: String(error) }));
+      console.error(error);
+      res.writeHead(500); res.end('{"error":"the route failed"}');
     }
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

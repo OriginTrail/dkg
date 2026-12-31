@@ -1,9 +1,11 @@
 import { afterConfirmedGraphScopedVmPublishV1 } from './internal/confirmed-publish-tail.js';
 import { runQueuedPublish } from './late-publish-record.js';
+import { assertShareIsStored } from './internal/open-publish-wait.js';
+import { clearSharesOfGraph } from './internal/clear-shares-beside-publish.js';
 import { beforeFirstPublish, contextGraphNotRegisteredError, isNameWithSeveralNumbers } from './internal/registration-for-publish.js';
 import type { QueuedKnowledgeAssetVmPublishExecutionOptions } from './internal/knowledge-asset-vm-publish-request.js';
 import type { DKGAgent } from './dkg-agent.js';
-import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment } from './vm-publish-workflow.js';
+import { executeSealedKnowledgeAssetVmUpdate, validateVmPublishDeployment, vmPublishAssetId } from './vm-publish-workflow.js';
 import { admitQueuedCatalogPublicationV1 } from './internal/queued-catalog-publication-admission.js';
 import { finalizeQueuedKnowledgeAssetVmPublish } from './queued-publish-finalization.js';
 import { planKnowledgeAssetVmPublication, assertionSealFromQueuedKnowledgeAssetVmPublishRequest } from './internal/knowledge-asset-vm-publish-request.js';
@@ -23,7 +25,8 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     opts?: QueuedKnowledgeAssetVmPublishExecutionOptions,
   ): Promise<AsyncKnowledgeAssetVmPublishExecutionResult & { assertionUri: string; seal: AssertionSeal }> {
     return runQueuedPublish(this, request.kaUal, () =>
-      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts), request.sealMerkleRoot);
+      QueuedVmPublishMethods.prototype.executeQueuedKnowledgeAssetVmPublish.call(this, request, publishOptions, opts),
+    { graph: { contextGraphId: request.contextGraphId, subGraphName: request.subGraphName }, merkleRoot: request.sealMerkleRoot });
   }
 
   protected async executeQueuedKnowledgeAssetVmPublish(
@@ -66,6 +69,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     if (!request) {
       throw new Error('Queued graph-scoped VM publish has an incomplete KA content envelope');
     }
+    await assertShareIsStored(this, request, publishOptions.quads);
     const graphScope = createGraphKnowledgeAssetScope(
       request.kaUal,
       request.assertionVersion,
@@ -138,28 +142,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
     });
     const stampedNumberStr = request.kaNumber ?? stripLit(pointerRow?.['kaNum']);
 
-    if (graphScope.agentAddress.toLowerCase() !== seal.authorAddress.toLowerCase()) {
-      throw new Error(
-        `Queued graph-scoped seal author ${seal.authorAddress} does not match UAL author ${graphScope.agentAddress}`,
-      );
-    }
-    if (
-      stampedNumberStr !== undefined
-      && stampedNumberStr !== ''
-      && BigInt(stampedNumberStr) !== BigInt(graphScope.kaNumber)
-    ) {
-      throw new Error(
-        `Queued lifecycle kaId number ${stampedNumberStr} does not match UAL number ${graphScope.kaNumber}`,
-      );
-    }
-    const packedKaId =
-      (BigInt(graphScope.agentAddress) << 96n)
-      | BigInt(graphScope.kaNumber);
-    if (seal.reservedKaId !== undefined && seal.reservedKaId !== packedKaId) {
-      throw new Error(
-        `Queued seal reservedKaId ${seal.reservedKaId} does not match UAL-derived kaId ${packedKaId}`,
-      );
-    }
+    const packedKaId = vmPublishAssetId(operationPlan.kind, graphScope, seal, stampedNumberStr);
     let result: PublishResult;
     const onChainCapable =
       typeof this.chain.getEvmChainId === 'function' &&
@@ -299,6 +282,7 @@ export class QueuedVmPublishMethods extends DKGAgentBase {
       agent: this, publisher, log: this.log,
       underLifecycleLock: run => withKeyedLocks(this.writeLocks,
         [assertionLifecycleWriteLockKey(request.contextGraphId, request.name, agentAddress, request.subGraphName)], run),
+      clearSharesOfGraph: () => clearSharesOfGraph(this, publisher, request, graphScope.ual, ctx),
       observeConfirmedCatalog: input => afterConfirmedGraphScopedVmPublishV1(this, input),
       onPostConfirmationStep: opts?.onPostConfirmationStep,
     });

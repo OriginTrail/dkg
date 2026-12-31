@@ -489,8 +489,9 @@ export class TemporaryNode {
           res.writeHead(upstream.status, { 'content-type': 'application/json' });
           res.end(JSON.stringify(Array.isArray(answer) ? answer.map(reword) : reword(answer)));
         } catch (error) {
+          console.error('the relay got no answer from the chain:', error);
           res.writeHead(502);
-          res.end(String(error));
+          res.end('no answer from the chain');
         }
       });
     });

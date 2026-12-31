@@ -15,7 +15,7 @@
  * fetch of the agent phonebook, and the acceptance of stored settings, which
  * is apart from their storage.
  */
-import type { ContextGraphIdV1, EvmAddressV1, NetworkIdV1 } from '@origintrail-official/dkg-core';
+import { PeerResolver, StubNetworkStateRegistry, type ContextGraphIdV1, type EvmAddressV1, type Network, type NetworkIdV1 } from '@origintrail-official/dkg-core';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
 import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
@@ -77,6 +77,8 @@ interface NodeOptions {
   readonly offline?: readonly string[];
   /** How long a dial to a peer takes, and whether it then fails. */
   readonly dials?: Readonly<Record<string, { readonly ms: number; readonly fails?: boolean }>>;
+  /** How a dial goes, in the place of `dials`; it resolves when the peer is connected. */
+  readonly connect?: (peerId: string, signal?: AbortSignal) => Promise<unknown>;
   /** Wallets of this node. */
   readonly ownWallets?: readonly string[];
   /** How long a peer takes to answer when it is asked for the settings. */
@@ -128,9 +130,10 @@ async function subscribingNode(options: NodeOptions = {}) {
     graphOwnerConnectionPortsV1: PublishMethods.prototype.graphOwnerConnectionPortsV1,
     ensureAgentsInOnDemandPhonebook: phonebookFetch,
     hasLocalAgent: (wallet: string) => options.ownWallets?.includes(wallet) === true,
-    ensurePeerConnected: async (peerId: string) => {
+    ensurePeerConnected: async (peerId: string, { signal }: { signal?: AbortSignal } = {}) => {
       dialled.push(peerId);
       if (options.offline?.includes(peerId) === true) await new Promise(() => undefined);
+      await options.connect?.(peerId, signal);
       const dial = options.dials?.[peerId];
       if (dial !== undefined) await new Promise((resolve) => { setTimeout(resolve, dial.ms); });
       if (dial?.fails === true) throw new Error('no address answers');
@@ -275,6 +278,32 @@ describe('subscribing to a public graph that is not registered on chain', () => 
     await expect(node.subscribe()).resolves.toMatchObject({ outcome: 'unavailable', ownerSearch: 'owner-node-without-settings' });
     expect(node.asked).toEqual([OWNER_NODE]);
     expect(node.dialled).toEqual([]);
+  });
+
+  it('still tries the second owner node after a first one that is gone and that nobody knows any more', async () => {
+    useFakeTime();
+    const address = (peerId: string) => `/dns4/${peerId}/tcp/9090`;
+    const network: Partial<Network> & { connectPeer(peerId: string): Promise<void> } = {
+      getConnections: () => [],
+      addKnownAddresses: async () => undefined,
+      // The kept address of either node is there at once. A fresh look-up waits for a node that does not answer.
+      findPeer: (peerId, opts) => opts?.useCache === false ? new Promise(() => undefined) : Promise.resolve([address(peerId)]),
+      connectPeer: async (peerId) => { if (peerId === OWNER_NODE) throw new Error('connection refused'); },
+    };
+    const resolver = new PeerResolver({
+      network: network as Network, registry: new StubNetworkStateRegistry(), agentDirectory: { findRelayForPeer: async () => null },
+    });
+    const node = await subscribingNode({
+      registry: [ownerEntry(OWNER_NODE, 1), ownerEntry(SECOND_OWNER_NODE, 60)],
+      holders: [SECOND_OWNER_NODE],
+      connect: (peerId, signal) => resolver.connect(peerId, { signal }),
+    });
+
+    const answer = node.subscribe();
+    await vi.waitFor(() => expect(node.dialled).toEqual([OWNER_NODE]), { timeout: 5_000 });
+    await vi.advanceTimersByTimeAsync(OWNER_SEARCH_CONNECT_TIMEOUT_MS);
+    await expect(answer).resolves.toMatchObject({ outcome: 'allowed', source: 'rfc64-public' });
+    expect(node.dialled).toEqual([OWNER_NODE, SECOND_OWNER_NODE]);
   });
 
   it('starts the next call with the node that a slow first one left no time for', async () => {
