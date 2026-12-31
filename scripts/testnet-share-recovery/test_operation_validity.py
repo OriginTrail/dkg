@@ -6,13 +6,13 @@ from metadata_evidence import operation_pair, preserves_original_operation
 from verify import valid_operation_pairs
 
 
-def record(operation='op1'):
+def record(operation='op1', timestamp=1):
     def row(name, text):
         return {'g': {'type': 'uri', 'value': 'urn:g'}, 's': {'type': 'uri', 'value': 'urn:s'},
                 'p': {'type': 'uri', 'value': 'http://dkg.io/ontology/' + name},
                 'o': {'type': 'literal', 'value': text}}
     return [row('shareOperationId', operation), row('promoteOperationIntent', json.dumps({
-        'version': 1, 'operationId': operation, 'timestampMs': 1, 'accessPolicy': 'public',
+        'version': 1, 'operationId': operation, 'timestampMs': timestamp, 'accessPolicy': 'public',
         'allowedPeers': [], 'confirmationRequired': False,
     }))]
 
@@ -30,6 +30,15 @@ class OperationEvidence(unittest.TestCase):
         self.assertTrue(preserves_original_operation(old, old[::-1], valid))
         self.assertFalse(preserves_original_operation(old, new, valid))
         self.assertFalse(preserves_original_operation(malformed, malformed, valid))
+
+    def test_publisher_accepts_json_integers_written_with_a_decimal_point(self):
+        whole, fractional = record(timestamp=1.0), record(timestamp=1.5)
+        self.assertIn('"timestampMs": 1.0', whole[1]['o']['value'])
+        self.assertEqual(valid_operation_pairs({'a': whole, 'b': fractional}), {operation_pair(whole)})
+
+    def test_id_size_boundary(self):
+        limit, large = record('x' * 256), record('x' * 257)
+        self.assertEqual(valid_operation_pairs({'a': limit, 'b': large}), {operation_pair(limit)})
 
     def test_matching_but_malformed_ids_do_not_prove_recovery(self):
         for operation in ('/invalid', 'bad id', '', 'x' * 257):

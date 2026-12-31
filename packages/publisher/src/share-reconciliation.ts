@@ -1,3 +1,4 @@
+import { isRecoveryOperationId } from './promote-operation-intent.js';
 import { assertCanonicalDigest, assertCanonicalEvmAddress, parseCanonicalDecimalU64, parseDeterministicKnowledgeAssetUal, validateAssertionName } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 import { normalizePromoteAgentLane } from './async-promote-queue-utils.js';
@@ -42,8 +43,7 @@ export function validateShareReconciliationInput(value: unknown): ShareReconcili
   assertCanonicalDigest(merkleRoot, 'reconciliation merkleRoot');
   if (parseCanonicalDecimalU64(v.assertionVersion, 'reconciliation assertionVersion') === 0n)
     throw new Error('Reconciliation assertionVersion must be positive');
-  if (v.shareOperationId !== undefined && (typeof v.shareOperationId !== 'string'
-    || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(v.shareOperationId)))
+  if (v.shareOperationId !== undefined && !isRecoveryOperationId(v.shareOperationId))
     throw new Error('Invalid reconciliation operation');
   if (v.entities !== 'all' && (!Array.isArray(v.entities) || !v.entities.length || v.entities.length > 1000
     || !v.entities.every(e => typeof e === 'string' && e.length > 0 && e.length <= 2048)))
