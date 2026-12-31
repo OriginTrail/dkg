@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { inspectCiRoutes, routeReport } from '../../ci/inspect-ci-routes.mjs';
+import { prepareCiRoutes, routeReport } from '../../ci/inspect-ci-routes.mjs';
 import { GitHubApiError, runCiPolicyInspector } from '../../ci/inspect-ci-policy.mjs';
 import { CONTROLLER_POLICY_FILES } from '../../ci/trusted-controller-pins.mjs';
 import { REPO_ROOT, TRUSTED_CI_CONTROLLER_SHA as pin } from './ci-plan-fixtures.mjs';
@@ -18,47 +18,89 @@ const snapshot = {
   controller: { pin },
   checks: { provenance: { status: 'pass', details: { protectedHistory: branch } } },
 };
-const files = [
-  'packages/cli/src/config-saves.ts',
-  'packages/cli/src/publisher-wallet-index.ts',
-  'docs/use-dkg/backpressure-observability.md',
-  'packages/chain/test/fixtures/multicall3-runtime-code.txt',
-  'examples/README.md',
-  'examples/demo/agent-a.mjs',
-];
+const config = 'packages/cli/src/config-saves.ts';
+const wallet = 'packages/cli/src/publisher-wallet-index.ts';
+const observability = 'docs/use-dkg/backpressure-observability.md';
+const multicall = 'packages/chain/test/fixtures/multicall3-runtime-code.txt';
+const readme = 'examples/README.md';
+const demo = 'examples/demo/agent-a.mjs';
+const solidity = 'packages/evm-module/contracts/Ask.sol';
+const abi = 'packages/evm-module/abi/Ask.json';
+const buildOnly = 'tools/observability/lib/w1.mjs';
+const files = [config, wallet, observability, multicall, readme, demo];
 
-function fixture(endpoint, stale = true) {
+// The fixture describes an older policy explicitly. Only the comparison
+// revision and the no-drift control depend on today's routing rules.
+const cli = ['tornado_blazegraph', 'bura_cli', 'kosava_node_ui', 'kosava_node_ui_e2e', 'kosava_supporting', 'kosava_hardhat_plugins'];
+const chain = ['chain_rpc_node26', 'tornado_core', 'tornado_blazegraph', 'tornado_publisher', 'tornado_agent',
+  'bura_cli', 'kosava_supporting', 'kosava_hardhat_plugins'];
+const nodeLanes = [...new Set([...cli, ...chain, 'bura_blazegraph_arm64', 'bura_query'])];
+const scopes = ['chain', 'publisher', 'agent'];
+const staleRoutes = {
+  [config]: { lanes: cli }, // No chain scope yet.
+  [wallet]: { lanes: cli }, // No agent tests yet.
+  [observability]: {},
+  [multicall]: { lanes: chain, evmScopes: scopes },
+  [readme]: {},
+  [demo]: { lanes: nodeLanes, evmScopes: scopes }, // Broader than today's selection.
+  [solidity]: { lanes: nodeLanes, evmScopes: scopes, abiFreshnessRelevant: true },
+  [abi]: { lanes: nodeLanes, evmScopes: scopes },
+  [buildOnly]: {},
+};
+
+function plannerFixture(routes) {
+  const laneNames = [...nodeLanes, 'contracts'];
+  const plans = Object.fromEntries(Object.entries(routes).map(([file, { lanes = [], ...flags }]) => [file, {
+    lanes: Object.fromEntries(laneNames.map((lane) => [lane, lanes.includes(lane)])),
+    evmScopes: [], abiFreshnessRelevant: false, buildChecks: false, ...flags,
+  }]));
+  return `
+    export const CI_LANES = ${JSON.stringify(laneNames)};
+    export const EVM_SCOPES = ${JSON.stringify(scopes)};
+    const plans = ${JSON.stringify(plans)};
+    export function planCi({ changeEntries }) {
+      return plans[changeEntries[0].paths[0]];
+    }
+    export function needsSharedBuild(plan) {
+      return plan.buildChecks === true || Object.values(plan.lanes).some(Boolean);
+    }
+  `;
+}
+
+function blob(file, source) {
+  const bytes = Buffer.from(source);
+  const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+  return { sha, path: file, size: bytes.length, type: 'file', encoding: 'base64', content: bytes.toString('base64') };
+}
+
+function fixture(endpoint, { stale = true, paths = files } = {}) {
   if (endpoint === `branches/${branch}`) {
     return { name: branch, protected: true, commit: { sha: commit, commit: { tree: { sha: tree } } } };
   }
   if (endpoint === `compare/${pin}...${commit}?per_page=1`) return { status: 'ahead', merge_base_commit: { sha: pin } };
   if (endpoint === `git/trees/${tree}?recursive=1`) {
-    return { sha: tree, truncated: false, tree: files.map((file) => ({ type: 'blob', path: file })) };
+    return { sha: tree, truncated: false, tree: paths.map((file) => ({ type: 'blob', path: file })) };
   }
   if (endpoint.startsWith('contents/')) {
     const [file, ref] = endpoint.slice('contents/'.length).split('?ref=');
     assert.ok(CONTROLLER_POLICY_FILES.includes(file));
     assert.ok([pin, commit].includes(ref), endpoint);
-    // Simulate the stale policy with the real planner. A broader demo route
-    // is harmless, while the other four files each lose an obligation.
-    let source = read(file);
-    if (stale && ref === pin) {
-      source = source.replaceAll('config-saves', 'config-was-saved')
-        .replaceAll('wallet-index', 'old-wallet-index')
-        .replaceAll('backpressure-observability', 'old-backpressure')
-        .replaceAll('multicall3-runtime-code', 'old-runtime')
-        .replaceAll('examples/demo', 'demo');
-    }
-    const bytes = Buffer.from(source);
-    const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-    return { sha, path: file, size: bytes.length, type: 'file', encoding: 'base64', content: bytes.toString('base64') };
+    const historical = stale && ref === pin && file === 'scripts/lib/ci-delta.mjs';
+    return blob(file, historical ? plannerFixture(staleRoutes) : read(file));
   }
   throw new Error(`unexpected endpoint ${endpoint}`);
 }
 
+async function replay(inspection, get) {
+  const prepared = await prepareCiRoutes(inspection, get);
+  const result = await prepared.inspect();
+  assert.equal(result.revision, prepared.revision);
+  return result;
+}
+
 test('protected replay reports only lost checks, including non-source files and EVM scopes', async () => {
   const requested = [];
-  const result = await inspectCiRoutes(snapshot, (endpoint) => {
+  const result = await replay(snapshot, (endpoint) => {
     requested.push(endpoint);
     return fixture(endpoint);
   });
@@ -73,21 +115,40 @@ test('protected replay reports only lost checks, including non-source files and 
   assert.deepEqual(result, {
     revision: commit, tested: 6,
     omissions: [
-      { file: files[0], missing: ['evm:chain'] },
-      { file: files[1], missing: ['tornado_agent'] },
-      { file: files[2], missing: ['bura_cli', 'build'] },
-      { file: files[3], missing: ['kosava_node_ui_e2e'] },
+      { file: config, missing: ['evm:chain'] },
+      { file: wallet, missing: ['tornado_agent'] },
+      { file: observability, missing: ['bura_cli', 'build'] },
+      { file: multicall, missing: ['kosava_node_ui_e2e'] },
     ],
   });
-  const fixed = await inspectCiRoutes(snapshot, (endpoint) => fixture(endpoint, false));
+  const fixed = await replay(snapshot, (endpoint) => fixture(endpoint, { stale: false }));
   assert.deepEqual(fixed.omissions, []);
   assert.equal(routeReport({ status: 'pass', details: fixed }, pin).warning, undefined);
 });
 
-test('ci:full cannot recover a missing Solidity or ABI trigger', () => {
-  for (const lane of ['contracts', 'abi-freshness']) {
-    const omissions = [{ file: 'fixture.txt', missing: [lane] }];
-    const report = routeReport({ status: 'fail', details: { revision: commit, tested: 1, omissions } }, pin);
+test('a current pin reuses the protected planner and downloads its modules once', async () => {
+  const downloaded = [];
+  const result = await replay({ ...snapshot, controller: { pin: commit } }, (endpoint) => {
+    if (endpoint === `compare/${commit}...${commit}?per_page=1`) return { status: 'identical', merge_base_commit: { sha: commit } };
+    if (endpoint.startsWith('contents/')) downloaded.push(endpoint);
+    return fixture(endpoint);
+  });
+  assert.deepEqual(downloaded.sort(), [
+    `contents/scripts/lib/ci-delta.mjs?ref=${commit}`, `contents/scripts/lib/ci-routing.mjs?ref=${commit}`,
+  ]);
+  assert.deepEqual(result, { revision: commit, tested: files.length, omissions: [] });
+});
+
+test('replay detects a build-only loss when neither planner selects any lane', async () => {
+  const result = await replay(snapshot, (endpoint) => fixture(endpoint, { paths: [buildOnly] }));
+  assert.deepEqual(result.omissions, [{ file: buildOnly, missing: ['build'] }]);
+});
+
+test('replay identifies losses ci:full cannot recover, including an isolated ABI check', async () => {
+  for (const [file, lane] of [[solidity, 'contracts'], [abi, 'abi-freshness']]) {
+    const details = await replay(snapshot, (endpoint) => fixture(endpoint, { paths: [file] }));
+    assert.deepEqual(details.omissions, [{ file, missing: [lane] }]);
+    const report = routeReport({ status: 'fail', details }, pin);
     for (const text of [report.lines.join('\n'), report.warning]) {
       assert.match(text, /ci:full for Node\/EVM checks only/);
       assert.match(text, /full CI manually on the affected commit for Solidity coverage and ABI freshness/);
@@ -96,8 +157,36 @@ test('ci:full cannot recover a missing Solidity or ABI trigger', () => {
   }
 });
 
+test('a pin from main verifies separate protected ancestry and replays the canary tree', async () => {
+  const main = 'a'.repeat(40);
+  const mainTree = 'b'.repeat(40);
+  const inspection = {
+    controller: { pin },
+    checks: { provenance: { status: 'pass', details: { protectedHistory: 'main' } } },
+  };
+  const requested = [];
+  const result = await replay(inspection, (endpoint) => {
+    requested.push(endpoint);
+    if (endpoint === 'branches/main') {
+      return { name: 'main', protected: true, commit: { sha: main, commit: { tree: { sha: mainTree } } } };
+    }
+    if (endpoint.startsWith('compare/')) {
+      assert.equal(endpoint, `compare/${pin}...${main}?per_page=1`);
+      return { status: 'ahead', merge_base_commit: { sha: pin } };
+    }
+    return fixture(endpoint);
+  });
+  assert.deepEqual(requested.slice(0, 4), [
+    `branches/${branch}`, 'branches/main', `compare/${pin}...${main}?per_page=1`, `git/trees/${tree}?recursive=1`,
+  ]);
+  assert.equal(result.revision, commit);
+  await assert.rejects(replay(inspection, (endpoint) => endpoint === 'branches/main'
+    ? { name: 'main', protected: false }
+    : fixture(endpoint)), /cannot verify protected main/);
+});
+
 test('unverified revisions and incomplete trees cannot reach a planner import', async () => {
-  await assert.rejects(inspectCiRoutes({ ...snapshot, checks: { provenance: { status: 'error' } } },
+  await assert.rejects(replay({ ...snapshot, checks: { provenance: { status: 'error' } } },
     () => assert.fail('no requests permitted')), /unverified controller pin/);
   for (const [prefix, override, message] of [
     ['branches/', { protected: false }, /protected testnet-canary tip/],
@@ -108,27 +197,22 @@ test('unverified revisions and incomplete trees cannot reach a planner import', 
     ['git/trees/', { sha: pin }, /incomplete/],
     ['git/trees/', { tree: [] }, /invalid/],
   ]) {
-    await assert.rejects(inspectCiRoutes(snapshot, (endpoint) => {
+    await assert.rejects(replay(snapshot, (endpoint) => {
       assert.ok(!endpoint.startsWith('contents/'), 'no controller should be loaded');
       return { ...fixture(endpoint), ...(endpoint.startsWith(prefix) ? override : {}) };
     }), message);
   }
-  await assert.rejects(inspectCiRoutes({
-    ...snapshot, checks: { ...snapshot.checks, freshness: { details: { revision: pin } } },
-  }, fixture), /revisions differ/);
-  await assert.rejects(inspectCiRoutes(snapshot, (endpoint) => {
+  await assert.rejects(replay(snapshot, (endpoint) => {
     const reply = fixture(endpoint);
     if (endpoint === `contents/scripts/lib/ci-delta.mjs?ref=${pin}`) {
       // Even a valid first module must wait for validation of the second pair.
-      const bytes = Buffer.from('throw new Error("imported before validating both planners");');
-      const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-      return { ...reply, content: bytes.toString('base64'), size: bytes.length, sha };
+      return blob(reply.path, 'throw new Error("imported before validating both planners");');
     }
     return endpoint === `contents/scripts/lib/ci-routing.mjs?ref=${commit}` ? { ...reply, sha: pin } : reply;
   }), /invalid Git blob/);
 });
 
-test('the inspector warns on omissions and fails the replay step on incomplete evidence', async (t) => {
+async function audit(t, get = fixture) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'policy-test-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const summary = path.join(directory, 'summary.md');
@@ -137,7 +221,7 @@ test('the inspector warns on omissions and fails the replay step on incomplete e
     '--workflow', path.join(REPO_ROOT, '.github/workflows/ci.yml'),
     '--workflow', path.join(REPO_ROOT, '.github/workflows/evm-integration.yml')];
   const requested = [];
-  const run = (fault) => runCiPolicyInspector(args, {
+  const status = await runCiPolicyInspector(args, {
     token: 'fixture',
     requestJson: async (endpoint) => {
       const request = endpoint.replace(/^repos\/OriginTrail\/dkg\//, '');
@@ -146,54 +230,92 @@ test('the inspector warns on omissions and fails the replay step on incomplete e
       if (request === `compare/${pin}...main`) return { status: 'diverged' };
       if (request === `compare/${pin}...${branch}`) return { status: 'ahead' };
       if (request.startsWith('rules/branches/')) return [];
-      if (fault === 'truncated' && request.startsWith('git/trees/')) return { ...fixture(request), truncated: true };
-      if (fault === 'unavailable' && request === `contents/scripts/ci/plan-ci.mjs?ref=${commit}`) {
-        throw new GitHubApiError(request, 503);
-      }
-      if (fault === 'missing' && request === `contents/scripts/lib/ci-routing.mjs?ref=${pin}`) {
-        throw new GitHubApiError(request, 404);
-      }
-      if (fault === 'invalid' && request === `contents/scripts/lib/ci-routing.mjs?ref=${commit}`) {
-        return { ...fixture(request), sha: pin };
-      }
-      return fixture(request);
+      return get(request);
     },
   });
-  const checks = () => JSON.parse(fs.readFileSync(output, 'utf8')).checks;
-  const assertReads = () => {
-    assert.equal(requested.filter((request) => request === `branches/${branch}`).length, 1);
-    const expected = [pin, commit].flatMap((ref) => CONTROLLER_POLICY_FILES.map((file) => `contents/${file}?ref=${ref}`));
-    assert.deepEqual(requested.filter((request) => request.startsWith('contents/')).sort(), expected.sort());
-    requested.length = 0;
-  };
-  assert.equal(await run(), 0);
-  assertReads();
-  assert.equal(checks().freshness.details.revision, commit);
-  assert.equal(checks().routes.details.revision, commit);
-  assert.equal(checks().routes.status, 'fail');
-  const report = fs.readFileSync(summary, 'utf8');
-  assert.match(report, /4 paths would miss checks/);
-  assert.match(report, /config-saves.ts.*evm:chain/);
-  assert.match(report, /rotate all four pins/);
+  const { checks } = JSON.parse(fs.readFileSync(output, 'utf8'));
+  return { status, checks, requested, summary: fs.readFileSync(summary, 'utf8') };
+}
+
+function assertReads(requested) {
+  assert.equal(requested.filter((request) => request === `branches/${branch}`).length, 1);
+  const expected = [pin, commit].flatMap((ref) => CONTROLLER_POLICY_FILES.map((file) => `contents/${file}?ref=${ref}`));
+  assert.deepEqual(requested.filter((request) => request.startsWith('contents/')).sort(), expected.sort());
+}
+
+test('the inspector uses one protected revision and one read per file for freshness and replay', async (t) => {
+  const { status, checks, requested, summary } = await audit(t);
+  assert.equal(status, 0);
+  assertReads(requested);
+  assert.equal(checks.freshness.details.revision, commit);
+  assert.equal(checks.routes.details.revision, commit);
+  assert.equal(checks.routes.status, 'fail');
+  assert.match(summary, /4 paths would miss checks/);
+  assert.match(summary, /config-saves.ts.*evm:chain/);
+  assert.match(summary, /rotate all four pins/);
+});
+
+test('the inspector fails on a missing or string-valued buildChecks flag in either planner', async (t) => {
+  for (const revision of [commit, pin]) {
+    for (const buildChecks of [undefined, 'true']) {
+      const { status, checks, summary } = await audit(t, (endpoint) => {
+        const file = 'scripts/lib/ci-delta.mjs';
+        if (endpoint === `contents/${file}?ref=${revision}`) {
+          return blob(file, plannerFixture({ [buildOnly]: { buildChecks } }));
+        }
+        return fixture(endpoint, { paths: [buildOnly] });
+      });
+      assert.equal(status, 1, `buildChecks=${buildChecks} at ${revision}`);
+      assert.equal(checks.routes.status, 'error');
+      assert.match(checks.routes.error, /invalid CI routing plan/);
+      assert.match(summary, /Incomplete/);
+      assert.doesNotMatch(summary, /0 paths would miss checks/);
+    }
+  }
+});
+
+test('the inspector rejects duplicate EVM scopes and Solidity plans without ABI freshness', async () => {
+  for (const invalid of [{ evmScopes: ['chain', 'chain'] }, { lanes: ['contracts'], abiFreshnessRelevant: false }]) {
+    await assert.rejects(replay(snapshot, (endpoint) => {
+      const file = 'scripts/lib/ci-delta.mjs';
+      if (endpoint === `contents/${file}?ref=${commit}`) return blob(file, plannerFixture({ [solidity]: invalid }));
+      return fixture(endpoint, { paths: [solidity] });
+    }), /invalid CI routing plan/);
+  }
+});
+
+test('the inspector reports missing controllers as drift and fails on incomplete evidence', async (t) => {
   // A failed read outside the two planner modules still makes the shared
   // inspection incomplete. Stop before staging either planner.
-  assert.equal(await run('unavailable'), 1);
-  assert.equal(checks().freshness.status, 'error');
-  assert.match(checks().routes.error, /503/);
-  assert.ok(!requested.some((endpoint) => endpoint.startsWith('git/trees/')));
-  assertReads();
-  assert.equal(await run('missing'), 1);
-  assertReads();
-  assert.equal(checks().freshness.status, 'fail');
-  assert.ok(checks().freshness.details.driftedFiles.includes('scripts/lib/ci-routing.mjs'));
-  assert.match(checks().routes.error, /404/);
-  assert.equal(await run('invalid'), 1);
-  assertReads();
-  assert.match(checks().routes.error, /invalid Git blob/);
-  assert.equal(await run('truncated'), 1);
-  assertReads();
-  assert.equal(checks().routes.status, 'error');
-  assert.match(fs.readFileSync(summary, 'utf8'), /Incomplete/);
+  const unavailable = await audit(t, (request) => {
+    if (request === `contents/scripts/ci/plan-ci.mjs?ref=${commit}`) throw new GitHubApiError(request, 503);
+    return fixture(request);
+  });
+  assert.equal(unavailable.status, 1);
+  assert.equal(unavailable.checks.freshness.status, 'error');
+  assert.match(unavailable.checks.routes.error, /503/);
+  assert.ok(!unavailable.requested.some((endpoint) => endpoint.startsWith('git/trees/')));
+  assertReads(unavailable.requested);
+  const missing = await audit(t, (request) => {
+    if (request === `contents/scripts/lib/ci-routing.mjs?ref=${pin}`) throw new GitHubApiError(request, 404);
+    return fixture(request);
+  });
+  assert.equal(missing.status, 1);
+  assertReads(missing.requested);
+  assert.equal(missing.checks.freshness.status, 'fail');
+  assert.ok(missing.checks.freshness.details.driftedFiles.includes('scripts/lib/ci-routing.mjs'));
+  assert.match(missing.checks.routes.error, /404/);
+  for (const [endpoint, override, message] of [
+    [`contents/scripts/lib/ci-routing.mjs?ref=${commit}`, { sha: pin }, /invalid Git blob/],
+    [`git/trees/${tree}?recursive=1`, { truncated: true }, /incomplete/],
+  ]) {
+    const invalid = await audit(t, (request) => request === endpoint ? { ...fixture(request), ...override } : fixture(request));
+    assert.equal(invalid.status, 1);
+    assertReads(invalid.requested);
+    assert.equal(invalid.checks.routes.status, 'error');
+    assert.match(invalid.checks.routes.error, message);
+    assert.match(invalid.summary, /Incomplete/);
+  }
 });
 
 test('replay is advisory on protected branches and runs for each controller-policy change', () => {

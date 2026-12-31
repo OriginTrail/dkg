@@ -10,7 +10,7 @@ import { TESTNET_CANARY_ROLLOUT_POLICY as policy } from './validate-delta-rollou
 
 const sha = /^[0-9a-f]{40}$/;
 
-export async function protectedTip(branch, get) {
+async function protectedTip(branch, get) {
   if (!policy.controllerBranches.includes(branch)) throw new Error('unexpected controller branch');
   const tip = await get(`branches/${branch}`);
   if (tip?.name !== branch || tip.protected !== true || !sha.test(tip.commit?.sha)
@@ -45,9 +45,11 @@ function selection(controller, file) {
     eventName: 'pull_request', changeEntries: [{ status: 'M', paths: [file] }],
   });
   if (!controller.CI_LANES?.length || !controller.CI_LANES.every((lane) => typeof plan.lanes?.[lane] === 'boolean')
-      || typeof plan.abiFreshnessRelevant !== 'boolean' || !Array.isArray(plan.evmScopes)
+      || typeof plan.buildChecks !== 'boolean' || typeof plan.abiFreshnessRelevant !== 'boolean'
+      || (plan.lanes.contracts && !plan.abiFreshnessRelevant)
+      || !Array.isArray(plan.evmScopes) || new Set(plan.evmScopes).size !== plan.evmScopes.length
       || !plan.evmScopes.every((scope) => controller.EVM_SCOPES.includes(scope))) {
-    throw new Error('invalid CI routing plan');
+    throw new Error(`invalid CI routing plan for ${file}`);
   }
   return [
     ...controller.CI_LANES.filter((lane) => plan.lanes[lane]),
@@ -57,16 +59,19 @@ function selection(controller, file) {
   ];
 }
 
-export async function inspectCiRoutes(snapshot, get) {
+// Keep the verified commit/tree pair private. Freshness sees its commit,
+// and replay always receives the same protected tip, even if the branch moves.
+export async function prepareCiRoutes(snapshot, get) {
   const { pin } = snapshot.controller;
   const { provenance } = snapshot.checks;
   if (!sha.test(pin) || provenance.status !== 'pass') throw new Error('unverified controller pin');
-  const branch = policy.controllerFreshnessBranch;
-  const head = await protectedTip(branch, get);
-  const revision = snapshot.checks.freshness?.details?.revision;
-  if (revision && head.commit !== revision) throw new Error('freshness and replay revisions differ');
   const source = provenance.details.protectedHistory;
-  const history = source === branch ? head : await protectedTip(source, get);
+  const head = await protectedTip(policy.controllerFreshnessBranch, get);
+  return { revision: head.commit, inspect: () => inspectCiRoutes(pin, source, head, get) };
+}
+
+async function inspectCiRoutes(pin, source, head, get) {
+  const history = source === policy.controllerFreshnessBranch ? head : await protectedTip(source, get);
   // Freshness may have fetched the bytes to inspect their IDs. Verify
   // ancestry and both planners before importing anything from those bytes.
   const compare = await get(`compare/${pin}...${history.commit}?per_page=1`);

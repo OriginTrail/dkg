@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { inspectCiRoutes, protectedTip, routeReport } from './inspect-ci-routes.mjs';
+import { prepareCiRoutes, routeReport } from './inspect-ci-routes.mjs';
 import {
   CONTROLLER_POLICY_FILES,
   isProtectedHistoryComparison,
@@ -338,22 +338,22 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
       snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, token, requestJson });
     } else {
       try {
-        if (snapshot.checks.provenance.status !== 'pass') throw new Error('unverified controller pin');
-        // Freeze the branch response for this run. Share controller bytes by
-        // path and revision, including rejected reads such as a 404 at the pin.
+        // Share controller bytes by path and immutable revision, including
+        // rejected reads such as a 404 at the pin.
         const responses = new Map();
         const request = async (endpoint) => (requestJson ?? githubRequest)(endpoint, token);
+        const repository = `repos/${snapshot.policy.repository}/`;
         const load = (endpoint) => {
+          if (!endpoint.startsWith(`${repository}contents/`)) return request(endpoint);
           if (!responses.has(endpoint)) responses.set(endpoint, request(endpoint));
           return responses.get(endpoint);
         };
-        const get = (endpoint) => load(`repos/${snapshot.policy.repository}/${endpoint}`);
-        const head = await protectedTip(snapshot.controller.freshnessBranch, get);
-        snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: head.commit, requestJson: load });
+        const replay = await prepareCiRoutes(snapshot, (endpoint) => load(repository + endpoint));
+        snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: replay.revision, requestJson: load });
         if (snapshot.checks.freshness.status === 'error') {
           throw new Error(`incomplete controller evidence: ${snapshot.checks.freshness.error}`);
         }
-        const details = await inspectCiRoutes(snapshot, get);
+        const details = await replay.inspect();
         snapshot.checks.routes = checkResult(details.omissions.length ? 'fail' : 'pass', details);
       } catch (error) {
         snapshot.checks.routes = checkResult('error', null, error.message);
