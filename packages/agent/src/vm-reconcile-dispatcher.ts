@@ -10,7 +10,7 @@ import {
   VmReconcileAbsentTargetBackoff,
   type VmReconcileAbsentTargetBackoffOptions,
 } from './internal/vm-reconcile-absent-target-backoff.js';
-import { VmReconcileLocalRpcRefusalWindow } from './internal/vm-reconcile-local-rpc-refusal.js';
+import { VmReconcileRetryWindow } from './internal/vm-reconcile-retry-window.js';
 import type { VmReconcileSweepAdmission } from './internal/vm-reconcile-sweep-admission.js';
 import { VmReconcileSweepPlanner } from './internal/vm-reconcile-sweep.js';
 import { VmReconcileLiveCounts } from './internal/vm-reconcile-pass-head.js';
@@ -566,7 +566,7 @@ export class VmReconcileSchedulingRuntime<T> {
   private readonly planner: VmReconcileSweepPlanner;
   private readonly sweepAdmission: VmReconcileSweepAdmission<T>;
   private readonly localAdmissionWait: VmReconcileLocalAdmissionWait;
-  private readonly localRpcRefusals: VmReconcileLocalRpcRefusalWindow;
+  private readonly retryWindow: VmReconcileRetryWindow;
   private readonly deferredSweeps = new DeferredVmSweeps();
   private readonly absentTargets: VmReconcileAbsentTargetBackoff;
 
@@ -591,7 +591,7 @@ export class VmReconcileSchedulingRuntime<T> {
           if (error instanceof ContextGraphNameAbsentError) this.absentTargets.noteAbsent(key);
           throw error;
         } finally {
-          this.localRpcRefusals.passEnded(key, succeeded);
+          this.retryWindow.passEnded(key, succeeded);
           this.localAdmissionWait.passEnded(pass);
         }
       },
@@ -616,7 +616,7 @@ export class VmReconcileSchedulingRuntime<T> {
       },
       maxWaiters: options.maxPending ?? 256,
     });
-    this.localRpcRefusals = new VmReconcileLocalRpcRefusalWindow(options.maxPending ?? 256);
+    this.retryWindow = new VmReconcileRetryWindow(options.maxPending ?? 256);
     this.absentTargets = new VmReconcileAbsentTargetBackoff(options.absentTargetBackoff);
     this.planner = new VmReconcileSweepPlanner({
       discoveryBatchSize: options.discoveryBatchSize ?? 8,
@@ -678,47 +678,22 @@ export class VmReconcileSchedulingRuntime<T> {
     return this.localAdmissionWait.defer(key, options);
   }
 
-  /**
-   * The graph's running pass met a chain read whose attempt the node's own
-   * RPC admission refused, so that attempt was never sent. The graph waits
-   * like one whose read-authority check got no answer, and is asked again
-   * from there, while it is inside its window (see
-   * `internal/vm-reconcile-local-rpc-refusal.ts`). Undefined when the window
-   * has run out or the wait did not take the graph: the periodic sweep then
-   * retries it, as after any pass that ended this way before.
-   */
-  deferForLocalRpcRefusal(
-    key: string,
-    options: LocalAdmissionWaitOptions,
-  ): 'parked' | 'again' | undefined {
-    if (!this.localRpcRefusals.refused(key)) return undefined;
+  /** A refused RPC and an overtaken target share one bounded retry window.
+   * When it expires, leave the graph for the next periodic sweep. */
+  deferInterruptedPass(key: string, options: LocalAdmissionWaitOptions): 'parked' | 'again' | undefined {
+    if (!this.retryWindow.interrupted(key)) return undefined;
     return this.localAdmissionWait.defer(key, options);
   }
 
   /**
-   * The graph's running pass met such a read and is not asked again for it.
+   * The graph's running pass met a refused read and is not asked again for it.
    * Its window stays as it is all the same: only a pass that succeeds
    * without meeting one shows the node's RPC admission open again.
    */
   noteLocalRpcRefusal(key: string): void {
-    this.localRpcRefusals.refused(key);
+    this.retryWindow.interrupted(key);
   }
 
-  /**
-   * The graph's running pass was overtaken: its target changed under it on a
-   * node that is not shutting down (see
-   * `internal/vm-reconcile-overtaken-pass.ts`). The graph waits like one whose
-   * read was refused and is asked again from there. One window bounds both:
-   * a graph whose passes keep ending either way is left to the periodic sweep
-   * once it has run out. Undefined when it has, or when the wait did not take
-   * the graph.
-   */
-  deferForOvertakenPass(
-    key: string,
-    options: LocalAdmissionWaitOptions,
-  ): 'parked' | 'again' | undefined {
-    return this.deferForLocalRpcRefusal(key, options);
-  }
   /** Fresh evidence for the graph, such as a new binding: no earlier failure holds it back. */
   releaseLiveHold(key: string): void {
     this.absentTargets.clear(key);
