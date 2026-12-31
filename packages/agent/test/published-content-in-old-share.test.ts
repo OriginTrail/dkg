@@ -195,8 +195,16 @@ describe('a published asset held only as an old share', () => {
     chain.root = computeFlatKCRootV10(rows, []);
     // The only bound is on distinct outcomes after testing membership,
     // never on which subjects the store happens to return first.
+    const roots = await store.query(`SELECT ?root WHERE {
+      GRAPH <${graph}> { <${UAL}> <${DKG}rootEntity> ?root }
+    }`);
+    if (roots.type !== 'bindings') throw new Error('missing root enumeration');
+    expect(roots.bindings).toHaveLength(rows.length);
+    const omitted = roots.bindings[1_024]!.root;
+    const held = complete ? rows : rows.filter(row => row.subject !== omitted);
+    expect(held).toHaveLength(complete ? 1_025 : 1_024);
     const read = vi.spyOn(store, 'query');
-    await insert(contextGraphDataUri(CG), complete ? rows : rows.slice(0, -1));
+    await insert(contextGraphDataUri(CG), held);
     const target = handler();
     if (complete) {
       await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });

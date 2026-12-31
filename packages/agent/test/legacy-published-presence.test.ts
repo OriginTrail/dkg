@@ -215,7 +215,13 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
     ]);
     await insert(contextGraphDataUri(CG), rows);
+    const reads = vi.spyOn(store, 'query');
     await expectLegacyCopy(handler());
+    const snapshots = reads.mock.calls.filter(([, opts]) => opts?.source === 'agent.finalization.legacyPrivateMembers');
+    expect(snapshots.some(([text]) => text.includes('CONTAINS(STR(?root)'))).toBe(layout !== 'nested');
+    if (layout === 'nested') {
+      expect(snapshots.some(([text]) => text.includes(`<${prefix}a> <${prefix}b>`))).toBe(true);
+    }
   });
 
   it('retains a full page of public data beside private metadata and detects a lost row', async () => {

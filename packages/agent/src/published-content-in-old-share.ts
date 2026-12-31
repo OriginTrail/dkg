@@ -11,7 +11,8 @@
  * many thousands and are never searched.
  */
 
-import { legacyLayerGraphs, publishedContentFilter, type OldSharePolicy } from './legacy-published-presence.js';
+import { legacyLayerGraphs, publishedContentFilter, type AssetInNamespace } from './legacy-asset-graphs.js';
+import type { OldSharePolicy } from './legacy-published-presence.js';
 import {
   BoundedLruCache,
   MemoryLayer,
@@ -31,12 +32,6 @@ import {
 } from './exact-graph-content-verifier.js';
 
 const DKG = 'http://dkg.io/ontology/';
-
-interface AssetInNamespace {
-  readonly contextGraphId: string;
-  readonly ual: string;
-  readonly subGraphName?: string;
-}
 
 function shareGraphs(asset: AssetInNamespace): string[] {
   return legacyLayerGraphs(asset, MemoryLayer.SharedWorkingMemory);

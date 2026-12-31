@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import {
   assertSafeIri, isSafeIri, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, contextGraphDataUri, contextGraphMetaUri, contextGraphSubGraphUri,
-  sparqlString, validateSubGraphName, MemoryLayer, contextGraphLayerUriCandidates, createGraphKnowledgeAssetScope,
-  LEGACY_TRUST_LEVEL_PREDICATE, TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PREDICATE,
+  sparqlString, validateSubGraphName, MemoryLayer,
 } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
+import { legacyLayerGraphs, publishedContentFilter, type AssetInNamespace } from './legacy-asset-graphs.js';
 import { stripLiteral } from './dkg-agent-utils.js';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import {
@@ -15,14 +15,7 @@ const DKG = 'http://dkg.io/ontology/';
 // The snapshot also includes commitments, member links and the stored anchor.
 // Allow another bounded set of rows for those, with the same byte ceiling.
 const MEMBER_SNAPSHOT_MAX_ROWS = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
-/** A statement added by the local node is not evidence of an asset payload. */
-export function publishedContentFilter(predicate: `?${string}`): string {
-  return `FILTER(${predicate} NOT IN (<${TRUST_LEVEL_PREDICATE}>,
-    <${LEGACY_TRUST_LEVEL_PREDICATE}>, <${WORKSPACE_OWNER_PREDICATE}>))`;
-}
-type Asset = {
-  contextGraphId: string; onChainCgId: string; ual: string; subGraphName?: string; merkleRoot?: Uint8Array;
-};
+type Asset = AssetInNamespace & { onChainCgId: string; merkleRoot?: Uint8Array };
 const ENTITY_PREDICATES = [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY];
 const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(' ');
 const routeFacts = ['marked', 'held', 'missing', 'detail', 'private', 'shared'] as const;
@@ -62,24 +55,7 @@ function union(graphs: string[], pattern: string): string {
   return graphs.map(graph => `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
 }
 
-/** UALs without an author and number have no per-asset layer graph. */
-export function legacyLayerGraphs({ contextGraphId, ual, subGraphName }: {
-  contextGraphId: string; ual: string; subGraphName?: string;
-}, layer: MemoryLayer.SharedWorkingMemory | MemoryLayer.VerifiableMemory): string[] {
-  let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
-  try {
-    scope = createGraphKnowledgeAssetScope(ual, 1);
-  } catch {
-    return [];
-  }
-  return contextGraphLayerUriCandidates(
-    contextGraphId, layer, ethers.getAddress(scope.agentAddress), scope.kaNumber, subGraphName,
-  );
-}
-
-function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: {
-  contextGraphId: string; onChainCgId: string; subGraphName?: string; ual: string;
-}): Pick<Route, 'data' | 'replicas'> {
+function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, ual }: Asset): Pick<Route, 'data' | 'replicas'> {
   const replicas = subGraphName ? [contextGraphSubGraphUri(id, subGraphName)]
     : [contextGraphDataUri(id), ...(onChainCgId ? [contextGraphDataUri(id, onChainCgId)] : [])];
   // A per-asset VM can still hold payload when its finalization metadata is
@@ -208,6 +184,9 @@ type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 type PublicEvidence = Members | { status: 'present' | 'missing' } | { status: 'unknown'; reason: string };
 
 const MAX_CHILD_HINT_BYTES = 16_384;
+const MAX_LINKED_READS = 4;
+const SKOLEM = '/.well-known/genid/';
+type ChildScope = 'roots' | 'descendants' | ReadonlySet<string>;
 
 // A root-only match already proves the requested payload. Only pay for
 // descendants on a mismatch. Hints never supply evidence: every retry
@@ -222,16 +201,23 @@ async function verifyMemberSnapshot(
   if (status !== 'missing' || direct.kind !== 'complete' || !direct.quads.length) return status;
   const children = new Set<string>();
   let bytes = 0;
-  for (const { subject, object } of direct.quads) {
-    if (!object.startsWith(subject + '/.well-known/genid/') || !isSafeIri(object) || children.has(object)) continue;
-    children.add(object);
-    bytes += Buffer.byteLength(object) + 3;
-    if (bytes > MAX_CHILD_HINT_BYTES) break;
-  }
-  if (children.size && bytes <= MAX_CHILD_HINT_BYTES) {
+  let current = direct;
+  // Bound both work and query size. Follow only the asset's own links,
+  // accumulating the exact subjects so each read can verify the whole copy.
+  for (let pass = 0; pass < MAX_LINKED_READS; pass++) {
+    const before = children.size;
+    for (const { object } of current.quads) {
+      const boundary = object.lastIndexOf(SKOLEM);
+      if (boundary < 0 || children.has(object) || !current.members.has(object.slice(0, boundary)) || !isSafeIri(object)) continue;
+      bytes += Buffer.byteLength(object) + 3;
+      if (bytes > MAX_CHILD_HINT_BYTES) break;
+      children.add(object);
+    }
+    if (children.size === before || bytes > MAX_CHILD_HINT_BYTES) break;
     const linked = await reader.readSnapshot(requirement, children);
     const linkedStatus = verify(linked);
     if (linkedStatus !== 'missing' || linked.kind !== 'complete') return linkedStatus;
+    current = linked;
   }
   // Older layouts can include disconnected or deeper skolem subjects.
   return verify(await reader.readSnapshot(requirement, 'descendants'));
@@ -297,18 +283,21 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }
     return requirement ? { status: 'check-members', requirement } : { status: row.complete === undefined ? 'missing' : 'present' };
   }
 
-  async function readSnapshot(requirement: MemberCheck, scope: 'roots' | 'descendants' | Set<string>): Promise<SnapshotResult> {
-    const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
-    // The publisher includes skolemized blank nodes in a root's public
-    // statements. Select descendants by a full boundary, and project the
-    // actual subject once even when metadata or replicas are duplicated.
-    const children = scope === 'roots' ? '' : `UNION {
-      ${scope === 'descendants' ? '' : `VALUES ?root { ${graphs([...scope])} }`}
-      { ${scope === 'descendants' ? replica(`${rootPayload} FILTER(CONTAINS(STR(?root), "/.well-known/genid/"))`) : payload} }
+  function childPattern(scope: ChildScope): string {
+    if (scope === 'roots') return '';
+    const candidates = scope === 'descendants'
+      ? replica(`${rootPayload} FILTER(CONTAINS(STR(?root), "${SKOLEM}"))`)
+      : `VALUES ?root { ${graphs([...scope])} } { ${payload} }`;
+    return `UNION {
+      { ${candidates} }
       { ${memberLinks('?parent')} }
-      FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "/.well-known/genid/")))
+      FILTER(STRSTARTS(STR(?root), CONCAT(STR(?parent), "${SKOLEM}")))
       BIND("child" AS ?kind)
     }`;
+  }
+
+  async function readSnapshot(requirement: MemberCheck, scope: ChildScope): Promise<SnapshotResult> {
+    const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
     // Older collections collapsed all commitments onto the UAL. Detect
     // token metadata independently so that losing a token's commitment
     // cannot silently switch the collection to the collapsed policy.
@@ -317,7 +306,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }
       FILTER EXISTS { ${marker} }
       ${namespaceGuard}
       { { ${links} } OPTIONAL { ${payload} } BIND("member" AS ?kind) }
-      ${children}
+      ${childPattern(scope)}
       UNION { { ${commitments} } BIND("commitment" AS ?kind) }
       UNION { { ${anchor} } BIND("anchor" AS ?kind) }
       ${requirement === 'shared' ? `UNION {
