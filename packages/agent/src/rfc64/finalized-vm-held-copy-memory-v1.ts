@@ -30,10 +30,12 @@ import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 /** Enough for ten lanes of 1,024 such assets; the one not asked for longest goes first. */
 export const FINALIZED_VM_HELD_COPY_MEMORY_MAX_ENTRIES_V1 = 10_240;
-/** Assets in one request. */
+/** Assets whose records are read in one request. */
 const ASSETS_PER_REQUEST_V1 = 100;
 /** Triples counted in one request: a store may read each of them, and a request has a time limit. A larger asset is counted alone. */
 const TRIPLES_PER_COUNT_V1 = 2_000_000;
+/** Assets counted in one request. On Blazegraph the time grows with the square of the counts: a hundred take two seconds, five times twenty a quarter of one. */
+const COUNTS_PER_REQUEST_V1 = 20;
 
 export interface FinalizedVmHeldCopyV1 {
   readonly contextGraphId: string;
@@ -126,14 +128,15 @@ async function readConfirmedRecords(
   return records;
 }
 
-/** In groups that one request can count, by the size that each record names. */
+/** In groups that one request can count, by their number and by the size that each record names. */
 function* withinCountLimit<Item extends { readonly envelope: Readonly<ConfirmedGraphKnowledgeAssetMetadataEnvelope> }>(
   items: readonly Item[],
 ): Generator<readonly Item[]> {
   let group: Item[] = [];
   let triples = 0;
   for (const item of items) {
-    if (group.length > 0 && triples + item.envelope.publicTripleCount > TRIPLES_PER_COUNT_V1) {
+    if (group.length === COUNTS_PER_REQUEST_V1
+      || (group.length > 0 && triples + item.envelope.publicTripleCount > TRIPLES_PER_COUNT_V1)) {
       yield group;
       group = [];
       triples = 0;
