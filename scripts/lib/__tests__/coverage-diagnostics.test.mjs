@@ -10,7 +10,7 @@ import { changedCoverage, CoverageShortfall } from '../../ci/check-coverage.mjs'
 import { describeCoverageFailure, presentCoverageFailure } from '../../ci/coverage-diagnostics.mjs';
 import { buildVitestJunitInvocation } from '../../ci/run-vitest-junit.mjs';
 import { preflight } from '../../ci/coverage-preflight.mjs';
-import { COVERAGE_JOBS } from '../ci-lanes.mjs';
+import { COVERAGE_JOBS, coverageReceipt } from '../coverage-artifacts.mjs';
 
 const sha = 'a'.repeat(40);
 
@@ -57,28 +57,30 @@ test('successful retries refresh the verified report, blocked lanes and missing 
   execFileSync('git', ['init', '-q', root]);
   execFileSync('git', ['-C', root, '-c', 'maintenance.auto=false', '-c', 'user.name=Fixture',
     '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-qm', 'fixture']);
-  fs.mkdirSync(path.join(root, 'scripts/ci'), { recursive: true });
-  fs.symlinkSync(path.join(repo, 'scripts/lib'), path.join(root, 'scripts/lib'), 'dir');
-  for (const script of ['coverage-diagnostics.mjs', 'check-coverage.mjs']) {
-    fs.symlinkSync(path.join(repo, 'scripts/ci', script), path.join(root, 'scripts/ci', script));
-  }
-  fs.copyFileSync(path.join(repo, 'scripts/ci/merge-coverage.mjs'), path.join(root, 'scripts/ci/merge-coverage.mjs'));
+  const directory = path.join(root, 'receipts');
+  fs.mkdirSync(directory);
   const target = path.join(root, 'coverage-results.json');
   const runId = '1234567';
+  const skipped = Object.fromEntries(Object.keys(COVERAGE_JOBS).map(job => [job, { result: 'skipped' }]));
+  const run = (job, result, attempt) => {
+    const needs = { ...skipped, [job]: { result } };
+    const report = path.join(root, 'attempt-' + attempt + '.md');
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+      "import { mergeCoverage } from './scripts/ci/merge-coverage.mjs'; process.exitCode = mergeCoverage(...process.argv.slice(1));",
+      root, directory], {
+      cwd: repo, encoding: 'utf8',
+      env: {
+        ...process.env, GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: report, NEEDS_JSON: JSON.stringify(needs),
+        GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: String(attempt), COVERAGE_BASE: '',
+      },
+    });
+    return { child, report };
+  };
   // An empty plan requires no receipts. A selected package with no
   // receipt, even on a retry of a verified run, must fail verification.
   for (const [index, result] of ['skipped', 'skipped', 'failure', 'cancelled', 'success'].entries()) {
     const attempt = index + 1;
-    const needs = Object.fromEntries(Object.keys(COVERAGE_JOBS).map(job => [job, { result: 'skipped' }]));
-    needs['tornado-core'] = { result };
-    const report = path.join(root, result + '.md');
-    const child = spawnSync(process.execPath, [path.join(root, 'scripts/ci/merge-coverage.mjs'), path.join(root, 'scripts/ci')], {
-      cwd: repo, encoding: 'utf8',
-      env: {
-        ...process.env, GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: report, NEEDS_JSON: JSON.stringify(needs),
-        GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: String(attempt),
-      },
-    });
+    const { child, report } = run('tornado-core', result, attempt);
     if (result === 'skipped') {
       assert.equal(child.status, 0, child.stderr);
       const verified = JSON.parse(fs.readFileSync(target, 'utf8'));
@@ -94,6 +96,37 @@ test('successful retries refresh the verified report, blocked lanes and missing 
     if (result === 'success') assert.match(summary, /missing coverage shards/);
     else assert.ok(summary.includes('tornado-core (' + result + ')'));
   }
+  // A real single-package lane with one executable statement. Keep revision,
+  // fingerprint and job status identical while changing only the hit count.
+  const pkg = path.join(root, 'packages/query');
+  const file = path.join(pkg, 'src/decision.ts');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.mkdirSync(path.join(pkg, 'coverage'));
+  fs.mkdirSync(path.join(root, 'test-policy'));
+  fs.writeFileSync(file, 'export const decision = 42;\n');
+  fs.writeFileSync(path.join(root, 'test-policy/coverage-baselines.json'), JSON.stringify({
+    packages: { query: { thresholds: { lines: 90, statements: 90, branches: 90, functions: 90 } } },
+  }));
+  const measure = (hits, attempt) => {
+    fs.writeFileSync(path.join(pkg, 'coverage/coverage-final.json'), JSON.stringify({
+      [file]: { path: file, s: { 0: hits }, f: {}, b: {}, fnMap: {}, branchMap: {},
+        statementMap: { 0: { start: { line: 1, column: 0 }, end: { line: 1, column: 27 } } } },
+    }));
+    const receipt = coverageReceipt(root, 'query', '0', { executedTests: 1 });
+    fs.writeFileSync(path.join(directory, 'query.coverage.json'), JSON.stringify(receipt));
+    return run('bura-supporting', 'success', attempt);
+  };
+  const good = measure(1, 6);
+  assert.equal(good.child.status, 0, good.child.stdout + good.child.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(target, 'utf8')).packages.map(p => p.package), ['query']);
+  const bad = measure(0, 7);
+  assert.equal(bad.child.status, 1, bad.child.stderr);
+  assert.match(bad.child.stdout, /::error title=Coverage below threshold for query::query: lines coverage 0%25 is below 90%25/);
+  const summary = fs.readFileSync(bad.report, 'utf8');
+  assert.match(summary, /Coverage below threshold for query/);
+  assert.match(summary, /query: lines coverage 0% is below 90%/);
+  assert.ok(summary.includes('node scripts/ci/coverage-preflight.mjs query'));
+  assert.equal(fs.existsSync(target), false);
   const workflow = parse(fs.readFileSync(path.join(repo, '.github/workflows/ci.yml'), 'utf8'));
   const job = workflow.jobs['coverage-results'];
   assert.equal(job.if, 'always()');
