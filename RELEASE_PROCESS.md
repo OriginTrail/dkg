@@ -20,6 +20,8 @@ The release order is:
 
 If any gate fails, fix it through a reviewed PR into `main` and restart from the relevant gate. Do not tag or publish from a feature branch.
 
+For intermediate branch commits, use a draft PR or the [integration rehearsal](docs/ci-integration-rehearsal.md). The rehearsal is ineligible for release CI and nightly evidence.
+
 ## 2) Versioning and tag naming (SemVer)
 
 Use `v`-prefixed tags:

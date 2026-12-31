@@ -1,0 +1,166 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { parse } from 'yaml';
+import { rehearsalSummary } from '../../ci/integration-rehearsal.mjs';
+import { planJobs, readSuites } from '../qa/devnet-suites.mjs';
+import { REPO_ROOT, node26Evidence } from './ci-plan-fixtures.mjs';
+import { fixture } from './release-evidence-fixture.mjs';
+
+const path = '.github/workflows/integration-rehearsal.yml';
+const workflow = file => parse(readFileSync(join(REPO_ROOT, file), 'utf8'));
+const { on, permissions, jobs } = workflow(path);
+const commit = 'a'.repeat(40);
+const runner = 'packages/evm-module/scripts/run-ci-shard.sh';
+const suites = ['greenfield-10min', 'node-store-persistence', 'agent-restart-gossip'];
+const report = { stats: { tests: 1, passes: 1, pending: 0, failures: 0 }, tests: [{}], passes: [{}], pending: [], failures: [] };
+
+function temporary(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dkg-rehearsal-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+test('only an explicit branch dispatch at the requested workflow commit can start the checks', t => {
+  assert.deepEqual(Object.keys(on), ['workflow_dispatch']);
+  assert.equal(on.workflow_dispatch.inputs.commit.required, true);
+  assert.deepEqual(permissions, { contents: 'read' });
+  const step = jobs.identity.steps[0];
+  assert.equal(step.env.EXPECTED, '${{ inputs.commit }}');
+  const run = env => spawnSync('bash', ['-c', step.run], { env: {
+    PATH: process.env.PATH, GITHUB_REF_TYPE: 'branch', GITHUB_SHA: commit, GITHUB_WORKFLOW_SHA: commit,
+    EXPECTED: commit, GITHUB_RUN_ATTEMPT: '1', GITHUB_OUTPUT: join(temporary(t), 'out'), ...env,
+  } });
+  assert.equal(run({}).status, 0);
+  for (const bad of [{ GITHUB_REF_TYPE: 'tag' }, { EXPECTED: 'b'.repeat(40) }, { GITHUB_WORKFLOW_SHA: 'b'.repeat(40) },
+    { GITHUB_SHA: 'b'.repeat(40) }, { EXPECTED: 'abc', GITHUB_SHA: 'abc', GITHUB_WORKFLOW_SHA: 'abc' }]) {
+    assert.equal(run(bad).status, 1);
+  }
+  for (const name of ['solidity', 'transport', 'network']) assert.equal(jobs[name].needs, 'identity');
+  assert.deepEqual(jobs.summary.needs, ['identity', 'solidity', 'network', 'transport']);
+  assert.equal(jobs.summary.if, "always() && needs.identity.result == 'success'");
+  assert.match(jobs.summary.steps.at(-1).run, /node scripts\/ci\/integration-rehearsal\.mjs/);
+  for (const job of [jobs.solidity, jobs.summary]) {
+    assert.equal(job.steps[0].with.ref, '${{ github.sha }}');
+    assert.equal(job.steps[0].with['persist-credentials'], false);
+  }
+});
+
+test('the rehearsal reuses the PR shards, RPC assertions and three required devnet jobs', () => {
+  const ci = workflow('.github/workflows/ci.yml');
+  for (const job of [ci.jobs.solidity, jobs.solidity]) {
+    assert.deepEqual(job.strategy.matrix.shard, [1, 2, 3, 4]);
+    const step = job.steps.find(s => s.run === `bash ${runner} "$SHARD"`);
+    assert.equal(step.env.SHARD, '${{ matrix.shard }}');
+    assert.equal(step['continue-on-error'], undefined);
+  }
+  assert.equal(jobs['solidity-coverage'], undefined);
+  assert.ok(ci.jobs['ci-gate'].needs.includes('solidity-coverage'));
+  assert.equal(jobs.transport.uses, './.github/workflows/chain-rpc-node26.yml');
+  assert.equal(jobs.network.uses, './.github/workflows/network-tests.yml');
+  const plan = planJobs(readSuites(), { selection: jobs.network.with.suites });
+  assert.deepEqual(plan.flatMap(job => job.suites), suites);
+  assert.ok(plan.every(job => !job.advisory));
+});
+
+test('the shared Hardhat runner compiles, rebuilds bindings, partitions files once and rejects stale reports', t => {
+  const root = temporary(t);
+  const pkg = join(root, 'packages/evm-module');
+  for (const dir of ['scripts/ci', 'packages/evm-module/scripts', 'packages/evm-module/test/nested']) {
+    mkdirSync(join(root, dir), { recursive: true });
+  }
+  for (const file of [runner, 'scripts/ci/check-mocha-report.mjs']) copyFileSync(join(REPO_ROOT, file), join(root, file));
+  const files = ['a', 'b', 'c', 'd', 'nested/e f', 'nested/g'].map(file => `test/${file}.test.ts`);
+  for (const file of files) writeFileSync(join(pkg, file), '');
+  writeFileSync(join(root, 'npx'), `#!/bin/bash
+set -eu
+if [[ "$*" == 'hardhat compile --config hardhat.node.config.ts' ]]; then touch compiled; exit 0; fi
+test -f compiled
+rm compiled
+test "$*" = 'hardhat typechain --show-stack-traces'
+test ! -d typechain
+mkdir -p typechain/contracts
+echo 'createContextGraph: TypedContractMethod' > typechain/contracts/ContextGraphs.ts
+`, { mode: 0o755 });
+  writeFileSync(join(root, 'pnpm'), `#!/bin/bash
+set -eu
+test "\${*:1:7}" = 'exec hardhat test --network hardhat --config hardhat.node.config.ts'
+shift 7
+printf '%s\\n' "$@" > selected
+if [[ -z "$OMIT" ]]; then
+  mkdir -p test-results
+  echo '${JSON.stringify(report)}' > "$DKG_MOCHA_REPORT"
+fi
+`, { mode: 0o755 });
+  const run = (i, omit = '') => spawnSync('bash', [runner, String(i)], {
+    cwd: root, env: { PATH: root + ':' + process.env.PATH, OMIT: omit }, encoding: 'utf8',
+  });
+  for (let i = 1; i <= 4; i++) {
+    const result = run(i);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readFileSync(join(pkg, 'selected'), 'utf8').trim().split('\n'), files.filter((_, n) => n % 4 === i - 1));
+  }
+  assert.notEqual(run(1, 'yes').status, 0);
+  assert.notEqual(run(5).status, 0);
+});
+
+test('only complete evidence from the same attempt and checkout can pass the summary', t => {
+  const reports = temporary(t);
+  const needs = {
+    identity: { result: 'success', outputs: { started: '100', attempt: '2' } },
+    network: { result: 'success' }, solidity: { result: 'success' },
+    transport: { result: 'success', outputs: { evidence: JSON.stringify(node26Evidence()) } },
+  };
+  const table = { commit, passed: true, networkResult: 'success', rows: suites.map(id => ({
+    id, result: 'PASS', commit, attempt: 2, passed: true, notRun: 0, advisory: false, problem: null,
+  })) };
+  const check = (changes = {}, network = table) => {
+    writeFileSync(join(reports, 'network-tests.json'), JSON.stringify(network));
+    return rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160, ...changes });
+  };
+  for (let i = 1; i <= 4; i++) {
+    const dir = join(reports, 'rehearsal-2-' + i);
+    mkdirSync(dir);
+    const file = join(dir, `solidity-${i}.json`);
+    writeFileSync(file, JSON.stringify(report));
+    if (i < 4) assert.equal(check().passed, false);
+  }
+  assert.equal(check().passed, true);
+  assert.match(check().summary, /60s since the identity check/);
+  for (const job of Object.keys(needs)) for (const result of ['failure', 'skipped', 'cancelled', undefined]) {
+    assert.equal(check({ needs: { ...needs, [job]: { ...needs[job], result } } }).passed, false, job);
+  }
+  assert.equal(check({ head: 'b'.repeat(40) }).passed, false);
+  assert.equal(check({ attempt: 3 }).passed, false);
+  assert.equal(check({ needs: { ...needs, transport: { result: 'success' } } }).passed, false);
+  for (const change of [{ commit: 'other' }, { attempt: 1 }, { id: suites[1] }, { notRun: 1 },
+    { advisory: true }, { result: 'SKIPPED' }, { passed: false }, { problem: 'missing store' }]) {
+    const altered = structuredClone(table);
+    Object.assign(altered.rows[0], change);
+    assert.equal(check({}, altered).passed, false);
+  }
+  for (const shard of [1, 2, 3, 4]) {
+    const file = join(reports, `rehearsal-2-${shard}/solidity-${shard}.json`);
+    rmSync(file);
+    assert.equal(check().passed, false);
+    writeFileSync(file, JSON.stringify({ ...report, stats: { ...report.stats, failures: 1, passes: 0 }, failures: [{}], passes: [] }));
+    assert.equal(check().passed, false);
+    writeFileSync(file, JSON.stringify(report));
+  }
+});
+
+for (const selected of ['ci', 'nightly']) {
+  test(`a green rehearsal at the exact candidate SHA cannot supply ${selected} evidence`, t => {
+    const f = fixture(t), read = f.options.readRun;
+    assert.equal(f.verify().outcome, 'PASS');
+    for (const name of [path, path + '@testnet-canary']) {
+      f.options.readRun = (id, attempt) => ({
+        ...read(id, attempt), ...(String(id) === f.decision[selected].runId ? { path: name } : {}),
+      });
+      assert.throws(f.verify, /wrong workflow/);
+    }
+  });
+}

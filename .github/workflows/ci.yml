@@ -1658,7 +1658,7 @@ jobs:
           # `RandomSampling-curated`) hit `Error: no matching fragment`
           # on `createContextGraph` despite local runs being green on
           # the same commit. Always regenerating from scratch (~10s
-          # overhead per shard, see Generate TypeChain step below)
+          # overhead per shard, see run-ci-shard.sh below)
           # makes the binding-vs-ABI invariant non-cacheable and kills
           # the entire failure class.
           path: |
@@ -1676,68 +1676,10 @@ jobs:
           # right tradeoff over hours debugging cross-branch ghost failures.
           key: hardhat-${{ runner.os }}-${{ hashFiles('packages/evm-module/contracts/**/*.sol', 'packages/evm-module/hardhat.node.config.ts') }}
 
-      - name: Compile contracts
-        run: npx hardhat compile --config hardhat.node.config.ts
-        working-directory: packages/evm-module
-
-      - name: Generate TypeChain bindings (always fresh)
-        # Typechain is never cached (see Cache Hardhat artifacts step),
-        # so the output dir is always empty here on a cache hit and
-        # we generate from scratch against the artifacts that were
-        # either restored from cache or freshly compiled above.
-        #
-        # `hardhat.node.config.ts` deliberately doesn't load
-        # `@typechain/hardhat` (the test runner uses it for faster
-        # boot). The default `hardhat.config.ts` does load it, which
-        # is why `npx hardhat typechain` here uses the default config.
-        # The `--show-stack-traces` flag is for debugging visibility
-        # if the silent-no-op recurrence ever happens again.
-        run: |
-          set -euo pipefail
-          rm -rf typechain
-          npx hardhat typechain --show-stack-traces
-          # Sanity check: bindings must include the `createContextGraph`
-          # function fragment from `ContextGraphs.sol`. If this grep
-          # fails, the typechain output is wrong and we want a loud
-          # failure here, not 20 lines down in mocha output.
-          if [ ! -f typechain/contracts/ContextGraphs.ts ]; then
-            echo "::error::typechain/contracts/ContextGraphs.ts missing after \`hardhat typechain\`"
-            exit 1
-          fi
-          if ! grep -q "createContextGraph: TypedContractMethod" typechain/contracts/ContextGraphs.ts; then
-            echo "::error::typechain ContextGraphs bindings missing createContextGraph method"
-            sed -n '1,40p' typechain/contracts/ContextGraphs.ts
-            exit 1
-          fi
-        working-directory: packages/evm-module
-
       - name: "Hardhat tests (shard ${{ matrix.shard }}/4)"
-        # Round-robin distribute the 48 .test.ts files across 4
-        # shards. `sort` gives deterministic ordering so the same file
-        # always lands in the same shard across runs — makes failure
-        # reproduction trivial. Hardhat accepts multiple positional
-        # file paths as `hardhat test FILE1 FILE2 ...`.
-        run: |
-          set -euo pipefail
-          cd packages/evm-module
-          mapfile -t FILES < <(find test -type f -name '*.test.ts' | sort)
-          SHARD_FILES=()
-          SHARD_ID=${{ matrix.shard }}
-          for i in "${!FILES[@]}"; do
-            if (( (i % 4) + 1 == SHARD_ID )); then
-              SHARD_FILES+=("${FILES[$i]}")
-            fi
-          done
-          echo "::group::Shard ${SHARD_ID}/4 — ${#SHARD_FILES[@]} files"
-          printf '  %s\n' "${SHARD_FILES[@]}"
-          echo "::endgroup::"
-          test "${#SHARD_FILES[@]}" -gt 0
-          export DKG_MOCHA_REPORT="test-results/solidity-${SHARD_ID}.json"
-          rm -f "$DKG_MOCHA_REPORT"
-          pnpm exec hardhat test --network hardhat --config hardhat.node.config.ts "${SHARD_FILES[@]}"
-          node ../../scripts/ci/check-mocha-report.mjs "$DKG_MOCHA_REPORT"
         env:
-          NODE_OPTIONS: --max-old-space-size=8192
+          SHARD: ${{ matrix.shard }}
+        run: bash packages/evm-module/scripts/run-ci-shard.sh "$SHARD"
       - name: Upload Solidity test results
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
