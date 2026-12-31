@@ -1087,11 +1087,8 @@ export class TripleStoreAsyncLiftPublisher
       recordBeforeSend: record => this.recordBroadcastProgressBeforeSend(session, {
         ...record, txHash: record.txHash as LiftJobHex, publicByteSize,
       }),
-      execute: async onBeforeBroadcast => ({
-        kind: 'published' as const,
-        publishResult: await this.publishExecutor!({
-          walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
-        }),
+      execute: onBeforeBroadcast => this.publishExecutor!({
+        walletId, publishOptions: { ...prepared.publishOptions, onBeforeBroadcast },
       }),
     });
     if (publishAttempt.kind === 'failed') {
@@ -1101,7 +1098,7 @@ export class TripleStoreAsyncLiftPublisher
         publishAttempt.evidence,
       );
     }
-    return await this.recordWorkerPublishResult(session, publishAttempt.value.publishResult, { publicByteSize });
+    return await this.recordWorkerPublishResult(session, publishAttempt.value, { publicByteSize });
   }
 
   private async processKnowledgeAssetVmPublish(session: WorkerLiftJobClaimSession): Promise<LiftJob> {

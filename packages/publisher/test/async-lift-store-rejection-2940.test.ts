@@ -28,7 +28,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Logger } from '@origintrail-official/dkg-core';
 import { StoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import type { ActiveLiftJobClaim } from '../src/index.js';
-import { executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
+import { executeKnowledgeAssetVmPublishWithWriteAhead, executePublishWithWriteAhead } from '../src/async-lift-write-ahead.js';
 import { TX_HASH, confirmedPublishResult, createAsyncLift2270Harness, expectFailed, scheduledDelay } from './_helpers/async-lift-2270-harness.js';
 import { seedLegacyRawLiftTestJob } from './_helpers/legacy-raw-lift.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
@@ -551,7 +551,7 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
           execute: async before => {
             const confirmed = confirmedPublishResult();
             write = before({ txHash: confirmed.onChainResult.txHash });
-            return { kind: 'published' as const, publishResult: confirmed };
+            return confirmed;
           },
         });
         if (result.kind !== 'succeeded') throw result.error;
@@ -570,11 +570,10 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
         const confirmed = confirmedPublishResult();
         const emptyHash = { ...confirmed, onChainResult: { ...confirmed.onChainResult, txHash: '' } };
         for (const value of [
-          { kind: 'published', publishResult: { ...confirmed, status: 'tentative' } },
-          { kind: 'published', publishResult: { status: 'confirmed' } },
-          { kind: 'published', publishResult: emptyHash },
-          { kind: 'detached' },
-          { kind: 'published', get publishResult(): never { throw new Error('diagnostic unavailable'); } },
+          { ...confirmed, status: 'tentative' },
+          { status: 'confirmed' },
+          emptyHash,
+          { ...confirmed, get onChainResult(): never { throw new Error('diagnostic unavailable'); } },
         ] as const) {
           const result = await executePublishWithWriteAhead({
             recordBeforeSend: async () => {}, execute: async () => value,
@@ -582,6 +581,10 @@ describe('GH#2940 store-scheduler rejection vs transaction-submission timeout: c
           expect(result.kind).toBe('succeeded');
           if (result.kind === 'succeeded') expect(result.value).toBe(value);
         }
+        const detached = await executeKnowledgeAssetVmPublishWithWriteAhead({
+          recordBeforeSend: async () => {}, execute: async () => ({ kind: 'detached' as const }),
+        });
+        expect(detached).toEqual({ kind: 'succeeded', value: { kind: 'detached' } });
         expect(warn).not.toHaveBeenCalled();
       } finally { warn.mockRestore(); }
     });
