@@ -13,7 +13,7 @@ import type { ContextGraphSub } from '../../src/dkg-agent-types.js';
 import { SYNC_PAGE_SIZE } from '../../src/dkg-agent-constants.js';
 import type { MemorySyncCheckpointStore } from '../../src/sync/checkpoint/state.js';
 import type { DurableSyncContext } from '../../src/sync/requester/durable-sync.js';
-import { authenticateVerifiedGraphScopedAsset, materializeVerifiedGraphScopedAsset } from '../../src/sync/requester/graph-scoped-materialization.js';
+import { authenticateVerifiedGraphScopedAsset, materializeVerifiedGraphScopedAsset, recoverVerifiedGraphScopedAsset } from '../../src/sync/requester/graph-scoped-materialization.js';
 import { deleteSyncPageCheckpoint, fetchSyncPages } from '../../src/sync/requester/page-fetch.js';
 import { processDurableBatchForWire } from '../../src/sync-verify-worker-impl.js';
 import type { DurableBatchVerificationMode } from '../../src/sync-verify-worker.js';
@@ -181,7 +181,7 @@ export function createRecoveryFixture(serving: RecoveryPeers, options: RecoveryF
     bindingGeneration: () => options.lifecycle?.bindingGeneration?.() ?? 0, isBindingGenerationCurrent: (_id, captured) => captured === (options.lifecycle?.bindingGeneration?.() ?? 0),
     track: () => {}, verifyBinding: async () => true,
     persistSubscription: async () => { throw new Error('already bound'); },
-    bindSubscription: () => { throw new Error('already bound'); }, recordDrops: () => {}, reconcile: async () => {},
+    bindSubscription: () => { throw new Error('already bound'); }, recordDrops: () => {}, reconcile: async () => {}, assetStored: () => {},
   }).forOperation({ ctx, contextGraphId: CG, authority: {
     coalescing: 'owner-only', admitVerifiedPage() {}, isRegisteredPublic: () => true,
     authenticate: () => { throw new Error('materialization supplied below'); },
@@ -240,8 +240,8 @@ export function createRecoveryFixture(serving: RecoveryPeers, options: RecoveryF
           confirmation: { kind: 'finalized-materialization' },
         },
       );
-      const result = await materializeVerifiedGraphScopedAsset({ store, asset: { ...verified, metadataQuads },
-        keepHeldCopy: options.keepHeldCopy });
+      const request = { store, asset: { ...verified, metadataQuads } };
+      const result = options.keepHeldCopy ? (await recoverVerifiedGraphScopedAsset(request)).outcome : await materializeVerifiedGraphScopedAsset(request);
       await options.mutations?.afterAssetStore?.();
       return result;
     },

@@ -1,4 +1,4 @@
-import { deleteSwmOperationMetadata } from '../swm-operation-published-at.js';
+import { deleteReplacedOperation } from '../swm-operation-published-at.js';
 /**
  * The store adapter behind public SWM catch-up snapshot materialization.
  *
@@ -16,7 +16,7 @@ import { deleteSwmOperationMetadata } from '../swm-operation-published-at.js';
  */
 import { assertSafeIri, isSafeIri } from '@origintrail-official/dkg-core';
 import {
-  swmKaWriteLockKey,
+  isDecodableWorkspaceOperationRows, swmKaWriteLockKey,
   tryReplaceGraphWithDurableRootCompanionAtomically,
   withKeyedLocks,
   workspacePublicQuadsDigest,
@@ -32,8 +32,10 @@ import {
 import type { GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { operationIdentityKey } from '../graph-scoped-swm-recovery.js';
 import { createSwmMaterializationMemo } from './swm-materialization-memo.js';
-import { newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
-import { isDecodableWorkspaceOperationRows } from '@origintrail-official/dkg-publisher';
+import { contentIsPublished, newerStoredHeadIsMaterialized } from './swm-stored-head-proof.js';
+import { holdsWorkspaceHeadRows, readStoredWorkspaceHead, type StoredWorkspaceHeadState } from './swm-stored-head-read.js';
+export type { StoredWorkspaceHeadState } from './swm-stored-head-read.js';
+import { takeOverDigestOfDescriptor } from './swm-earlier-digest.js';
 
 const DKG = 'http://dkg.io/ontology/';
 const RDF_TYPE_IRI = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -84,36 +86,6 @@ function storedWinnerHasResponderType(storedRows: readonly Quad[]): boolean {
 }
 
 
-/** What the local store currently records on one KA's SWM head subject. */
-export interface StoredWorkspaceHeadState {
-  /**
-   * The NEWEST assertionVersion on the head subject (MAX, not an arbitrary
-   * binding), or null when no version/operation row pair exists. MAX matters
-   * because the append-style meta insert can leave several version rows on one
-   * subject; reading an arbitrary one would let an older row veto — or worse,
-   * authorize — a replace decision.
-   */
-  version: string | null;
-  /**
-   * True when the head subject carries rows from more than one assertion
-   * version or share operation — the residue a union-style meta insert leaves
-   * behind. Such a head is ambiguous for LIMIT-1 readers
-   * (`resolveKnowledgeAssetWorkspaceHead`) and must be collapsed back to
-   * exactly one version's rows via `replaceHeadMetadata`.
-   */
-  needsRepair: boolean;
-  /**
-   * GH#2273 — the head's single shareOperationId, or null when the head is
-   * absent OR carries more than one distinct id. Non-null ONLY in the
-   * unambiguous case, because its consumer is the prefer-local decision: a
-   * queued VM-publish job froze this id at admission, and catch-up must not
-   * replace it with a peer's equivalent id. SAMPLE over a multi-valued head
-   * would be an arbitrary pick — exactly the failure this field exists to
-   * prevent — so ambiguity reads as null and routes through repair instead.
-   */
-  shareOperationId: string | null;
-}
-
 /**
  * Everything `runSharedMemorySync` needs to MATERIALIZE verified public SWM
  * snapshots into the triple store, as ONE cohesive dependency.
@@ -140,12 +112,20 @@ export interface SharedMemorySnapshotMaterializer {
     fn: () => Promise<T>,
   ): Promise<T>;
   /**
-   * Read the KA's stored head state (newest version + ambiguity flag). Read
+   * Read the KA's stored head state (newest version + ambiguity flag), and the
+   * version of it that is published here (`swm-stored-head-read.ts`). Read
    * INSIDE the lock: a lock prevents interleaving but not overwriting-with-
    * older, and gossip may have committed a newer version while catch-up
    * waited.
    */
   readStoredHead(descriptor: GraphScopedSwmRecoveryDescriptor): Promise<StoredWorkspaceHeadState>;
+  /** `holdsWorkspaceHeadRows`: writing these rows once more would change nothing. */
+  holdsHeadRows(descriptor: GraphScopedSwmRecoveryDescriptor, rows: readonly Quad[]): Promise<boolean>;
+  /**
+   * Whether these quads are the published version (`contentIsPublished`); without them, whether the descriptor's content is.
+   * Asks the store only when a version with this number is published here.
+   */
+  isPublishedContent(stored: StoredWorkspaceHeadState, descriptor: GraphScopedSwmRecoveryDescriptor, publicQuads?: readonly Quad[]): Promise<boolean>;
   /**
    * True only when the KA's assertion graph CONTENT equals the descriptor's:
    * same quad count AND same public-quads digest. A marker-only predicate
@@ -251,11 +231,10 @@ export interface SharedMemorySnapshotMaterializer {
     | { outcome: 'preserved'; withholdRows: readonly Quad[] }
     | { outcome: 'replace' }
   >;
-  /**
-   * True only when the stored head is newer than the descriptor and its own
-   * committed content is in the store. Keeping a newer head is not holding it.
-   */
+  /** Under the asset's write lock: newer than the descriptor, with its own committed content in the store. Keeping a newer head is not holding it. */
   isNewerStoredHeadMaterialized(contextGraphId: string, descriptor: GraphScopedSwmRecoveryDescriptor): Promise<boolean>;
+  /** The node publishes what it stores of the asset, so other content waits for the result. Missing where a node never publishes. */
+  isPublishOpen?(contextGraphId: string, kaUal: string): Promise<boolean>;
   /**
    * Canonical graph-asset meta replacement (delete head + kaUal-owned linked
    * operation subjects) over THIS materializer's store — the one cleanup
@@ -376,7 +355,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       predicate: row['p'] ?? '',
       object: row['o'] ?? '',
       graph: '',
-    })));
+    })), descriptor.publicQuadsDigest);
     return digest === descriptor.publicQuadsDigest;
   };
 
@@ -415,40 +394,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
     return subjects;
   };
 
-  const readStoredHead: SharedMemorySnapshotMaterializer['readStoredHead'] = async (descriptor) => {
-    // Aggregates over ONE bound subject in the KA's meta graph: bounded by
-    // that subject's row count. COUNT(DISTINCT …) doubles as the duplicate
-    // detector — more than one version or operation value on the head is the
-    // union-insert residue that must be repaired.
-    const result = await deps.store.query(
-      `SELECT (MAX(?v) AS ?maxVersion) (COUNT(DISTINCT ?v) AS ?versions) `
-      + `(COUNT(DISTINCT ?op) AS ?operations) (SAMPLE(?op) AS ?anyOp) WHERE { `
-      + `GRAPH <${assertSafeIri(descriptor.metaGraph)}> { `
-      + `<${assertSafeIri(descriptor.headSubject)}> `
-      + `<${DKG}assertionVersion> ?v ; `
-      + `<${DKG}shareOperationId> ?op } }`,
-      { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.readStoredHead' },
-    );
-    if (result.type !== 'bindings' || result.bindings.length === 0) {
-      return { version: null, needsRepair: false, shareOperationId: null };
-    }
-    const row = result.bindings[0];
-    const version = literalValue(row?.['maxVersion']);
-    const versions = parseCount(row?.['versions']);
-    const operations = parseCount(row?.['operations']);
-    // SAMPLE is deterministic only when there is exactly one distinct id;
-    // with more, ANY pick would be arbitrary, so the id reads as null and
-    // `needsRepair` routes the decision through repair instead.
-    const sampledOperationId = literalValue(row?.['anyOp']);
-    return {
-      version: version && version.length > 0 ? version : null,
-      needsRepair: versions > 1 || operations > 1,
-      shareOperationId:
-        operations === 1 && sampledOperationId && sampledOperationId.length > 0
-          ? sampledOperationId
-          : null,
-    };
-  };
+  const readStoredHead: SharedMemorySnapshotMaterializer['readStoredHead'] = descriptor => readStoredWorkspaceHead(deps.store, descriptor);
 
   /** One bounded head join acquires the complete candidate model for both consumers. */
   const loadStoredOperationCandidates = async (
@@ -635,6 +581,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       withKeyedLocks(deps.writeLocks, [swmKaWriteLockKey(contextGraphId, subGraphName, kaUal)], fn),
 
     readStoredHead,
+    holdsHeadRows: (descriptor, rows) => holdsWorkspaceHeadRows(deps.store, descriptor, rows),
+    isPublishedContent: (stored, descriptor, publicQuads) => contentIsPublished(deps.store, stored, descriptor, publicQuads),
 
     isNewerStoredHeadMaterialized: (contextGraphId, descriptor) => newerStoredHeadIsMaterialized(deps.store, contextGraphId, descriptor),
 
@@ -703,8 +651,9 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       // Fail closed if an adapter violates that contract.
       if (contentResult.type !== 'quads') return false;
       const stored = contentResult.quads.map((quad) => ({ ...quad, graph: '' }));
-      const matches = workspacePublicQuadsDigest(stored) === descriptor.publicQuadsDigest;
+      const matches = workspacePublicQuadsDigest(stored, descriptor.publicQuadsDigest) === descriptor.publicQuadsDigest;
       const currentRevision = materializationMemo.readRevision(descriptor.assertionGraph);
+      if (matches) await takeOverDigestOfDescriptor(deps.store, descriptor, stored);
       if (matches && witnessUsable) {
         // Written HERE — from the branch that just computed the digest over
         // this node's own store content and matched it — and nowhere else.
@@ -719,7 +668,6 @@ export function createSharedMemorySnapshotMaterializer(deps: {
           deps.store,
           descriptor.assertionGraph,
           descriptor.publicQuadsDigest,
-
           { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.witnessWrite' },
         ).catch(() => false);
       }
@@ -746,7 +694,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       );
       if (contentResult.type !== 'quads') return null;
       const neutral = contentResult.quads.map((quad) => ({ ...quad, graph: '' }));
-      if (workspacePublicQuadsDigest(neutral) !== descriptor.publicQuadsDigest) return null;
+      if (workspacePublicQuadsDigest(neutral, descriptor.publicQuadsDigest) !== descriptor.publicQuadsDigest) return null;
       return neutral.map((quad) => ({ ...quad, graph: descriptor.assertionGraph }));
     },
 
@@ -828,9 +776,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
         { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.deleteHead' },
       );
       for (const operationSubject of operationSubjects) {
-        await deleteSwmOperationMetadata(
-          deps.store, descriptor.metaGraph, operationSubject,
-          descriptor.equivalentOperationSubjects.includes(operationSubject),
+        await deleteReplacedOperation(
+          deps.store, descriptor, operationSubject,
           { priority: 'background', source: 'agent.sharedMemorySync.snapshotMaterializer.deleteOperation' },
         );
       }
@@ -840,7 +787,7 @@ export function createSharedMemorySnapshotMaterializer(deps: {
       for (const asset of assets) {
         // ONE deletion-set rule with the preserving repair: the kaUal-owned
         // operation subjects linked through the head's current id rows (no
-        // exclusion), retaining clocks only for incoming operation identities.
+        // exclusion), retaining clocks and statements only for incoming operation identities.
         const operationSubjects = await collectOwnedHeadOperationSubjects(
           asset,
           { seed: [asset.operationSubject] },
@@ -851,9 +798,8 @@ export function createSharedMemorySnapshotMaterializer(deps: {
           { priority: 'background', source: 'agent.swmRecovery.replaceMetaForGraphAssets.deleteHead' },
         );
         for (const operationSubject of operationSubjects) {
-          await deleteSwmOperationMetadata(
-            deps.store, asset.metaGraph, operationSubject,
-            asset.equivalentOperationSubjects.includes(operationSubject),
+          await deleteReplacedOperation(
+            deps.store, asset, operationSubject,
             { priority: 'background', source: 'agent.swmRecovery.replaceMetaForGraphAssets.deleteOperation' },
           );
         }
@@ -920,9 +866,4 @@ function literalValue(binding: string | undefined): string | undefined {
   if (binding === undefined) return undefined;
   const literal = /^"([^"]*)"/.exec(binding);
   return literal ? literal[1] : binding;
-}
-
-function parseCount(binding: string | undefined): number {
-  const parsed = Number.parseInt(literalValue(binding) ?? '0', 10);
-  return Number.isFinite(parsed) ? parsed : 0;
 }

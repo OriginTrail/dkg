@@ -85,7 +85,8 @@ export function createRequesterHarness(serving: RecoveryPeers, options: Requeste
       isPrivateContextGraph: async () => false,
       orderPeerIds: (peerIds) => [...peerIds],
       isSyncCapable: async () => true,
-      executeSlice: async (peerId, recovery) => {
+      executeSlice: async (peerId, recovery, admission) => {
+        admission.startWork();
         chainAnswersLeft = chainAnswersPerRound;
         const detailed = await round(checkpointStore, peerId, {
           recovery,
@@ -96,10 +97,11 @@ export function createRequesterHarness(serving: RecoveryPeers, options: Requeste
         return detailed;
       },
       ...(startOptions.exactRequests === false ? {} : {
-        executeExactSlice: async (peerId: string, assetUals: readonly string[]) => {
+        executeExactSlice: async (peerId, assetUals, admission) => {
+          admission.startWork();
           const selection = createUalOnlyExactAssetSelection(assetUals);
           const { result } = await round(checkpointStore, peerId, { exactAssetSelectionFor: () => selection });
-          return exactRecoveryActionOutcome(result, true, 'work-started');
+          return exactRecoveryActionOutcome(result, true);
         },
       }),
       logDebug: () => {},

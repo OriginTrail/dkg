@@ -52,6 +52,7 @@ export interface SyncPageFetchOptions {
    * Soft owner boundary after a page made forward progress, given the rows and
    * estimated heap retained so far and the page's own rows. True yields an
    * incomplete prefix without a timeout; callers still verify and checkpoint.
+   * `complete`: the caller knows that nothing is left to ask for.
    */
-  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean;
+  readonly shouldStopAfterPage?: (progress: SyncPageProgress) => boolean | 'complete';
 }

@@ -229,7 +229,7 @@ describe('rootless graph-scoped private access', () => {
     };
 
     const response = await request(new AccessHandler(store, new TypedEventBus()));
-    const pageQueries = queries.filter((sparql) => sparql.includes('ORDER BY ?s ?p ?o'));
+    const pageQueries = queries.filter((sparql) => sparql.includes('ORDER BY ?s ?p '));
 
     expect(response.granted).toBe(true);
     expect(pageQueries).toHaveLength(2);

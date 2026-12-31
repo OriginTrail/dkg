@@ -35,6 +35,7 @@ import {
   serializeResponderRows,
   SyncRowSnapshotLimitError,
 } from './graph-plan.js';
+import { observeChangedPlans } from './changed-plan.js';
 import { exactAssetFilterKey } from '../exact-assets.js';
 import { observeExactBatch } from '../exact-batch-observation.js';
 import {
@@ -441,13 +442,12 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
     parseSyncRequest,
     authorizeSyncRequest,
     keepsContextGraphId, keptIdsInside,
-    shouldWithholdDurableMeta,
-    servingWithheld,
-    logWarn,
-    logDebug,
+    shouldWithholdDurableMeta, servingWithheld,
+    logWarn, logDebug,
     snapshotBudget,
     contextGraphPriorities,
   } = params;
+  observeChangedPlans(store, (message) => (params.logInfo ?? logDebug)(createOperationContext('sync'), message));
   const graphListMemo = createResponderGraphListMemo(store);
   const responderSnapshotBudget = createSyncResponderSnapshotBudget(snapshotBudget ?? {
     maxRows: SYNC_RESPONDER_GLOBAL_SNAPSHOT_ROW_LIMIT,
@@ -815,7 +815,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
             contextGraphId,
             cutoffIso: cutoff,
             offset,
-            limit: pageFraming.limit,
+            limit: pageFraming.limit, maxPageBytes: usesByteBudgetPage ? pageFraming.maxPageBytes : undefined,
             signal,
             rowListMemo: session ? swmRowsMemo : undefined,
             rowListCacheKey: session?.rowListCacheKey,
@@ -950,7 +950,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
           exactGraphPlanCacheKey: durableDataPolicy.cacheMode === 'page-only'
             ? session?.refreshGeneration
             : undefined,
-          maxPageBytes: durableDataPolicy.cacheMode === 'page-only'
+          maxPageBytes: durableDataPolicy.usesByteBudgetPage
             ? durableDataPolicy.maxPageBytes
             : undefined,
           // A byte-bounded response may contain only a prefix of the row slice
@@ -976,7 +976,7 @@ export function registerSyncHandler(params: RegisterSyncHandlerParams): { closeA
       if (totalDurationMs > 100) {
         logDebug(createOperationContext('sync'), `Sync responder total for "${contextGraphId}" (phase=${phase}, workspace=${isWorkspace}): ${totalDurationMs}ms`);
       }
-      const bytes = await encodeResolvedExactSyncResponse(new TextEncoder().encode(nquads.join('\n')), { profile: requestProfile.compression, signal });
+      const bytes = await encodeResolvedExactSyncResponse(new TextEncoder().encode(nquads.join('\n')), { profile: requestProfile.pageCompression, signal });
       for (const lease of exactExportLeases) await lease.assertCurrent();
       throwIfAborted(signal);
       return bytes;

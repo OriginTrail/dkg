@@ -1376,6 +1376,7 @@ describe('RFC-64 public catalog service v1 lifecycle ownership', () => {
       'resolveTrustedCatalogScope',
       'verifyIssuerSignature',
       'transportTimeoutMs',
+      'duringReceiverLease',
     ]);
     expect(clients!.transportTimeoutMs).toBe(4_321);
     expect(Object.keys(clients!.headTransport)).toEqual(['fetchCatalogHead']);
@@ -2641,8 +2642,9 @@ describe('RFC-64 public catalog service v1 already-satisfied announcements', () 
       ['peer-b', successor.catalogHeadObjectDigest],
       ['peer-c', conflicting.catalogHeadObjectDigest],
     ]);
+    // The successor's own fetch applies it while its pull is held back, so peer-b isn't asked once more.
     expect(f.discovery.mock.calls.map(([{ remotePeerId }]) => remotePeerId))
-      .toEqual(['peer-a', 'peer-b', 'peer-c']);
+      .toEqual(['peer-a', 'peer-c']);
     const checked = f.isHeadSatisfied.mock.calls.map(([head]) => head.catalogHeadObjectDigest);
     expect(checked).toContain(successor.catalogHeadObjectDigest);
     expect(checked).toContain(conflicting.catalogHeadObjectDigest);

@@ -211,7 +211,7 @@ export const PUBLISHER_TAGGING_ROWS: readonly TaggingRow[] = [
     sources: [
       'getStatus', 'lookupVmPublishIntent', 'readJournalEntries', 'retryList',
       'findActiveVmPublish', 'claimCandidates', 'nextAccepted',
-      'writeJob', 'writeJobRequest', 'deleteJob', 'deleteJobRequest',
+      'writeJob', 'writeJobRequest', 'verifyJob', 'deleteJob', 'deleteJobRequest',
       'walletLock.write', 'walletLock.delete', 'walletLock.read', 'walletLock.ownership', 'walletLock.sweep',
       'appendJournalEntry', 'allocateJournalSeq',
       // P11: bulk clear's sibling and stored-key reads (under the claim lock and the job lock) and retention's verify, wallet-lock and sibling reads (inside the claim transaction).
@@ -233,6 +233,13 @@ export const PUBLISHER_TAGGING_ROWS: readonly TaggingRow[] = [
     row: 'Bounded page and COUNT reads (P9a): listPage(), getStats(), startup included probe. Decided: normal, the caller\'s lane',
     lane: 'normal',
     sources: ['listPage', 'stats', 'hasIncludedJobs'].map((name) => `${LIFT}${name}`),
+  },
+  {
+    // It holds no lock of the queue, and the clean-up that asks it waits for nothing: it keeps the lane of its caller.
+    id: 'unfinished-shares',
+    row: 'The shares that queued publishes still need, asked before expired shares are removed: the caller\'s lane',
+    lane: 'normal',
+    sources: [`${LIFT}unfinishedShares`],
   },
   {
     // P11: the retention candidate scan runs outside the claim lock and is not queue control work, so it is the one background row of the sweep.
@@ -343,9 +350,10 @@ export const LABEL_TO_BASE: Readonly<Record<string, string | undefined>> = Objec
 
 /**
  * Labels of calls the base SHA never made at all: P11's bulk clear reads the lifecycle siblings of each job it removes, and (#3562) the lifecycle-key triples stored
- * for it. They are additions to the workload, not relabelled base calls, so the AC2 traces leave them out (the boundary oracle still audits their lane and tag).
+ * for it. A write that names the record it replaces is read back (`verifyJob`). They are additions to the workload, not relabelled base calls, so the AC2 traces leave
+ * them out (the boundary oracle still audits their lane and tag).
  */
-export const ADDED_LABELS: ReadonlySet<string> = new Set(['publisher.asyncLift.clear.siblings', 'publisher.asyncLift.clear.keys']);
+export const ADDED_LABELS: ReadonlySet<string> = new Set(['publisher.asyncLift.clear.siblings', 'publisher.asyncLift.clear.keys', 'publisher.asyncLift.verifyJob']);
 
 /** A call's source label with the labels this PR adds mapped back to the base label of the same operation. */
 const baseSourceOf = (call: Pick<RecordedStoreCall, 'source'>): string | undefined =>

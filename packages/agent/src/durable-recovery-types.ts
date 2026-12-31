@@ -9,20 +9,31 @@ import { type ExactAssetResponderCapability, type VerifiedFullSnapshot } from '.
 import {
   type ExactAssetFetchSessionPolicy, type ExactDurableFetchDisposition, type ExactExchangeInterruption,
 } from './sync/requester/exact-durable-fetch.js';
+import { type VmMemberBatchExchange } from './vm-recovery-member-batch.js';
 import { type SyncAdmissionSource } from './sync/policy.js';
 import { type DurableSyncResult } from './dkg-agent-types.js';
 
-export type ExactRecoveryOptions = {
+/**
+ * For callers of the agent's sync methods, which turn it into the admission boundary of the internal
+ * request (`callerAdmissionBoundary`).
+ */
+export type WorkStartedOptions = {
+  /** Called synchronously when local capacity admits physical work. */
   onWorkStarted?: () => void;
+};
+
+export type ExactRecoveryOptions = {
   signal?: AbortSignal;
   isCurrent?: () => boolean;
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
   /** Further requests to a peer that answers BUSY, inside this fetch. */
   maxBusyRetries?: number;
+  /** Set for several assets of a private graph in one exchange. */
+  memberBatch?: VmMemberBatchExchange;
   totalTimeoutMs?: number;
 };
 
-export type ExactKnowledgeAssetSyncOptions = DurableRecoveryInput & ExactRecoveryOptions & {
+export type ExactKnowledgeAssetSyncOptions = DurableRecoveryInput & ExactRecoveryOptions & WorkStartedOptions & {
   forceFreshExactSession?: boolean;
 };
 
@@ -51,8 +62,6 @@ export type DurableRecoverySchedulingOptions = {
    * materialization check it before any subsequent commit boundary.
    */
   signal?: AbortSignal;
-  /** Called synchronously when local capacity admits physical work. */
-  onWorkStarted?: () => void;
   /** Internal lifecycle fence for exact VM recovery. */
   isCurrent?: () => boolean;
   /**
@@ -85,6 +94,7 @@ export type DurableRecoveryOptions = DurableRecoverySchedulingOptions & {
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
   /** Further requests to a peer that answers BUSY, inside this fetch. */
   maxBusyRetries?: number;
+  memberBatch?: VmMemberBatchExchange;
 };
 
 type LegacyExactAssetFetchOptions = {
@@ -94,7 +104,7 @@ type LegacyExactAssetFetchOptions = {
   forceFreshExactSession?: boolean;
 };
 
-export type DurableSyncOptions = DurableRecoveryInput & DurableRecoveryOptions & LegacyExactAssetFetchOptions;
+export type DurableSyncOptions = DurableRecoveryInput & DurableRecoveryOptions & WorkStartedOptions & LegacyExactAssetFetchOptions;
 
 export interface ExactKnowledgeAssetSyncResult {
   readonly admission: DurableSyncAdmissionOutcome;
@@ -148,6 +158,7 @@ export interface DurableGraphOptions extends DurableGraphCommonOptions {
   exactRecoveryTransportMode?: ExactRecoveryTransportMode;
   /** Further requests to a peer that answers BUSY, inside this fetch. */
   maxBusyRetries?: number;
+  memberBatch?: VmMemberBatchExchange;
 }
 
 export type LegacyDurableContextGraphOptions = DurableRecoveryInput & DurableGraphOptions & LegacyExactAssetFetchOptions;

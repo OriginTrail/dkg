@@ -24,11 +24,9 @@ export async function materializeVerifiedGraphScopedGroup(params: {
     if (!store.replaceAssetGroup) throw new UnsupportedTripleStoreCapabilityError('replaceAssetGroup', 'snapshot');
     await store.replaceAssetGroup(replacements, commitOptions);
   };
-  return executeGraphScopedPublication({ store, assets, options, assertCurrent, shouldQuarantineCommitted,
-    requireCurrentMetadata: true,
-    stale: () => { throw new Error('Materialization group has a newer local assertion'); },
-    // Report confirmed publication before the caller performs its final lifecycle check.
-    complete: () => 'applied' as const,
-    publish, quarantine: publish,
-  });
+  const { outcome } = await executeGraphScopedPublication({ store, assets, options, assertCurrent, shouldQuarantineCommitted,
+    requireCurrentMetadata: true, heldCopies: 'replace', publish, quarantine: publish });
+  if (outcome === 'stale') throw new Error('Materialization group has a newer local assertion');
+  // Report confirmed publication before the caller performs its final lifecycle check.
+  return outcome === 'quarantined' ? outcome : 'applied';
 }

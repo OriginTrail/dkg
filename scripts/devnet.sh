@@ -52,6 +52,11 @@
 #   DEVNET_SNAPSHOT_GC_INTERVAL_MS
 #                 How often the snapshot collector runs (only written when set;
 #                 the node default is 5 minutes).
+#   DEVNET_MULTICALL3=0
+#                 Start without Multicall3 on the chain. By default it is there, as
+#                 on the chains of our networks, and nodes send their chain reads
+#                 in bundles through it. A devnet that runs with the contract has to
+#                 be stopped first.
 #   DEVNET_RPC_BUDGET=shipped
 #                 Keep each node's shipped chain RPC request budget. By default
 #                 (`local`) nodes get a budget sized for the one local chain
@@ -106,6 +111,7 @@ DEVNET_SNAPSHOT_GC_HARD_RESERVE_BYTES="${DEVNET_SNAPSHOT_GC_HARD_RESERVE_BYTES:-
 DEVNET_SNAPSHOT_GC_TRIGGER_FREE_BYTES="${DEVNET_SNAPSHOT_GC_TRIGGER_FREE_BYTES:-536870912}"
 DEVNET_SNAPSHOT_GC_TARGET_FREE_BYTES="${DEVNET_SNAPSHOT_GC_TARGET_FREE_BYTES:-1073741824}"
 DEVNET_RPC_BUDGET="${DEVNET_RPC_BUDGET:-local}"
+DEVNET_MULTICALL3="${DEVNET_MULTICALL3:-1}"
 BLAZEGRAPH_PORT="${DEVNET_BLAZEGRAPH_PORT:-9999}"
 BLAZEGRAPH_CONTAINER="${DEVNET_DOCKER_NAME_PREFIX}-blazegraph"
 BLAZEGRAPH_LOG_MAX_SIZE="200m"
@@ -1654,7 +1660,24 @@ cmd_ui() {
   esac
 }
 
+# Nodes look for Multicall3 at their start and then only every ten minutes, so it
+# has to be on the chain before the first one starts.
+place_multicall3() {
+  local result want=place
+  if [ "$DEVNET_MULTICALL3" = "0" ]; then want=without; fi
+  if ! result=$(HARDHAT_PORT="$HARDHAT_PORT" node "$REPO_ROOT/scripts/lib/devnet-multicall3.mjs" "$want" 2>&1); then
+    log "ERROR: $result"
+    return 1
+  fi
+  log "$result"
+}
+
 cmd_start() {
+  # No leading zeros: bash would read them as octal.
+  if ! [[ "$NUM_NODES" =~ ^[1-9][0-9]?$ ]] || [ "$NUM_NODES" -gt "${#HARDHAT_KEYS[@]}" ]; then
+    log "ERROR: a devnet has 1 to ${#HARDHAT_KEYS[@]} nodes, not $NUM_NODES. Each node needs an account of its own (HARDHAT_KEYS)."
+    return 1
+  fi
   log "Starting devnet with $NUM_NODES nodes..."
   if [ -n "$DEVNET_VERSION_LAYOUT" ]; then
     log "Mixed-version layout: $DEVNET_VERSION_LAYOUT"
@@ -1669,6 +1692,7 @@ cmd_start() {
   claim_hardhat_start
   start_hardhat
   deploy_contracts
+  place_multicall3
   release_hardhat_start
   start_blazegraph
   start_oxigraph_servers
@@ -2533,6 +2557,21 @@ cmd_addnode() {
   log "Node $node_num up. On-chain wiring (createConviction/updateAsk) is the caller's responsibility."
 }
 
+# Ends the script unless <num> is one of this network's nodes.
+#
+# Usage: require_existing_node <command> <num>
+require_existing_node() {
+  local command="$1" node_num="$2"
+  if [ -z "$node_num" ]; then
+    echo "Usage: $0 $command <num>"
+    exit 1
+  fi
+  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
+    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
+    exit 1
+  fi
+}
+
 # Restart a single already-existing devnet node. Preserves on-chain
 # state, wallets, store backends, and CG metadata — just bounces the
 # daemon process so it picks up newly-built code.
@@ -2540,18 +2579,20 @@ cmd_addnode() {
 # Usage: devnet.sh restart-node <num>
 cmd_restart_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 restart-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node restart-node "$node_num"
   stop_devnet_node_processes "$node_num"
   cd "$REPO_ROOT" || exit 1
   start_node "$node_num"
   log "Node $node_num restarted."
+}
+
+# Start a single already-existing devnet node that is stopped.
+#
+# Usage: devnet.sh start-node <num>
+cmd_start_node() {
+  local node_num="${2:-}"
+  require_existing_node start-node "$node_num"
+  start_node "$node_num"
 }
 
 # Stop a single already-existing devnet node. Preserves on-chain state,
@@ -2562,14 +2603,7 @@ cmd_restart_node() {
 # Usage: devnet.sh stop-node <num>
 cmd_stop_node() {
   local node_num="${2:-}"
-  if [ -z "$node_num" ]; then
-    echo "Usage: $0 stop-node <num>"
-    exit 1
-  fi
-  if [ ! -d "$DEVNET_DIR/node${node_num}" ]; then
-    echo "[devnet] node${node_num} does not exist at $DEVNET_DIR/node${node_num} — start the devnet first."
-    exit 1
-  fi
+  require_existing_node stop-node "$node_num"
   stop_devnet_node_processes "$node_num"
   log "Node $node_num stopped."
 }
@@ -2583,7 +2617,7 @@ case "${1:-}" in
   addnode)          cmd_addnode "$@" ;;
   stop-node)        cmd_stop_node "$@" ;;
   restart-node)     cmd_restart_node "$@" ;;
-  start-node)       start_node "${2:?node number required}" ;;
+  start-node)       cmd_start_node "$@" ;;
   prepare-version)  cmd_prepare_version "$@" ;;
   stop)         cmd_stop ;;
   status)       cmd_status ;;

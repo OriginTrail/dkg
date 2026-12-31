@@ -1,5 +1,5 @@
 import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
-import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError } from '@origintrail-official/dkg-publisher';
+import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError, isWorkspaceAgentEncryptionKeyMissingError, WORKSPACE_RECIPIENT_KEY_MISSING_CODE } from '@origintrail-official/dkg-publisher';
 import { CATALOG_PUBLICATION_ADMISSION_CODE, isRetryableContextGraphAuthorityUnavailableError } from '@origintrail-official/dkg-agent';
 import { classifyPromoteAdmissionError } from './promote-admission-response.js';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
@@ -187,8 +187,14 @@ export function respondAmbiguousAssertionAuthor(res: RequestContext["res"], e: a
  *    which the node cannot re-sign without that author's custodial key.
  *  - `ASYNC_PUBLISH_FOREIGN_AUTHOR` (GH#3294): the queued lane cannot take
  *    another node's KA; the synchronous `vm/publish` can.
+ *  - `KA_UPDATE_AUTHOR_NOT_OWNER`: the author no longer owns the asset on chain.
+ *    Refused before a transaction is sent, with the 403 of `/api/update`.
  */
 export function respondAuthorSelectionError(res: RequestContext["res"], e: any): boolean {
+  if (e?.code === 'KA_UPDATE_AUTHOR_NOT_OWNER') {
+    jsonResponse(res, 403, { code: e.code, error: e.message ?? String(e) });
+    return true;
+  }
   if (
     e?.code !== ASSERTION_AUTHOR_NOT_RESIDENT_CODE
     && e?.code !== PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE
@@ -218,6 +224,8 @@ const ASSERTION_CODE_STATUS: ReadonlyMap<string, number> = new Map([
   ['FINALIZE_PRECONDITION_FAILED', 409],
   ['KA_PROMOTE_ACK_REQUIREMENT_CONFLICT', 409],
   ['KA_SHARE_AUTHOR_MISMATCH', 409],
+  // Members of a private graph have no node on its list of node ids: the owner invites those first.
+  ['CONTEXT_GRAPH_NODE_LIST_INCOMPLETE', 409],
   ['KA_SHARE_INVENTORY_SIGNER_UNAVAILABLE', 422],
   ['KA_SLOT_ALREADY_CLAIMED', 409],
   ['KA_RESERVED_ID_MISMATCH', 409],
@@ -279,6 +287,11 @@ export function respondSubGraphRefusal(res: RequestContext["res"], e: any): bool
   return (e?.code === SUB_GRAPH_NOT_FOUND_CODE || e?.code === SUB_GRAPH_LOOKUP_UNAVAILABLE_CODE) && respondAssertionCodeError(res, e);
 }
 
+/** Only the share or publish that waits for the nodes of members on the graph's list. A publish raises it before anything is sent. */
+export function respondNodeListIncomplete(res: RequestContext["res"], e: any): boolean {
+  return e?.code === 'CONTEXT_GRAPH_NODE_LIST_INCOMPLETE' && respondAssertionCodeError(res, e);
+}
+
 /**
  * Map typed WM/SWM preconditions and integrity failures before message fallbacks.
  * VM publishing keeps its own mapping so chain failures remain server errors.
@@ -318,6 +331,9 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   const transport = classifyChainRpcTransportStatus(e);
   if (transport) return { ...transport, ...(transport.body.code === 'RPC_REQUEST_GOVERNOR_QUEUE_FULL'
     ? { headers: { 'Retry-After': '1' } } : {}) };
+  if (isWorkspaceAgentEncryptionKeyMissingError(e)) {
+    return { status: 500, body: { error: e.message, code: WORKSPACE_RECIPIENT_KEY_MISSING_CODE, agentAddresses: [...e.agentAddresses] } };
+  }
   const msg = e?.message ?? String(e);
   const invalid = e?.name === "ReservedNamespaceError" || msg.includes("not found")
     || msg.includes("Invalid") || msg.includes("Unsafe") || msg.includes("reserved namespace");

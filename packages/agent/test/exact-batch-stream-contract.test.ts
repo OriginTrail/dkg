@@ -146,6 +146,13 @@ describe('exact batch receiver ownership and commit credit', () => {
     expect(window.refusal).toBe('ASSET_MISSING'); expect(window.complete).toBe(false); expect(window.takeReady()).toBeUndefined();
     expect(() => window.accept(meta())).toThrow('closed'); await window.close(); expect(window.retainedAssets).toBe(0);
   });
+  it('hands out what arrived in full before a refusal, and nothing of an asset that did not', async () => {
+    const window = new ExactBatchReceiveWindow({ assetUals: UALS.slice(0, 3), windowSize: 2 });
+    receiveAsset(window); window.accept(meta(1)); window.accept(data(1)); window.accept(refuse('BUSY'));
+    await expect(window.commitAsset(window.takeReady()!, async () => {})).resolves.toMatchObject({ kind: K.ACK, assetIndex: 0 });
+    expect(window.committedCount).toBe(1); expect(window.takeReady()).toBeUndefined(); expect(window.complete).toBe(false);
+    await window.close(); expect(window.retainedAssets).toBe(0);
+  });
   it('uses existing bounded gzip decoding and preserves unchanged per-KA bytes', async () => {
     const plain = encoder.encode(`<urn:s> <urn:p> "${'same value '.repeat(10_000)}" .\n`);
     const encoded = await encodeNegotiatedExactSyncResponse(plain, { request: { responseEncoding: EXACT_SYNC_GZIP_ENCODING, phase: 'data', assetUals: [UALS[0]!] } });

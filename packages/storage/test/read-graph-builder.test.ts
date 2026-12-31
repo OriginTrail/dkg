@@ -1250,7 +1250,7 @@ describe('installing the working-memory identity rule', () => {
     const paused = new Promise<void>((resolve) => { reached = resolve; });
     const gate = new Promise<void>((resolve) => { release = resolve; });
     adapter.onUpdate = async (sparql) => {
-      if (!sparql.includes('http://dkg.io/ontology/readGraphRegistry')) return;
+      if (!sparql.includes('<http://dkg.io/ontology/readGraphRegistry>')) return;
       adapter.onUpdate = undefined;
       reached();
       await gate;

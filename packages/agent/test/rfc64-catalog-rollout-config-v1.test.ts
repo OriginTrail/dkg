@@ -206,12 +206,12 @@ describe('RFC-64 catalog rollout and compatibility merging', () => {
       selectedContextGraphs: [],
       selectedPublicContextGraphs: [],
       selectedPrivateContextGraphs: [],
-      rollout: {
-        killSwitch: false,
-        defaultMode: 'catalog',
-        contextGraphModes: {},
-      },
     });
+    expect(rollback.catalog?.rollout).toEqual(expect.objectContaining({
+      killSwitch: false,
+      defaultMode: 'catalog',
+      contextGraphModes: {},
+    }));
     expect(rollback.publicCatalog).toMatchObject({
       enabled: false,
       selectedContextGraphs: [],
