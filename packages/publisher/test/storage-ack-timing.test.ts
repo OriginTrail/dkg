@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from 'vitest';
-import { readResolvedStorageAckTiming, resolveStorageAckTiming, STORAGE_ACK_TIMING_SAFETY_MARGIN_MS } from '../src/storage-ack-timing.js';
+import { resolveStorageAckTiming, STORAGE_ACK_TIMING_SAFETY_MARGIN_MS } from '../src/storage-ack-timing.js';
 
 describe('storage ACK timer resolution', () => {
   it('uses the environment, configured handler and legacy fallback in order, preserving zero', () => {
@@ -15,18 +15,17 @@ describe('storage ACK timer resolution', () => {
 
   it('retains a resolved in-process copy and treats persisted configuration as raw input', () => {
     const timing = resolveStorageAckTiming({ handlerDeadlineMs: 400 });
-    expect(readResolvedStorageAckTiming({ ...timing })).toEqual(timing);
+    expect(resolveStorageAckTiming({ ...timing }, 'ack', { environmentDeadline: '0' })).toEqual(timing);
     const persisted = JSON.parse(JSON.stringify(timing));
-    expect(readResolvedStorageAckTiming(persisted)).toBeUndefined();
     expect(resolveStorageAckTiming(persisted, 'ack', { fallbackHandlerDeadlineMs: 700, environmentDeadline: '0' }).handlerDeadlineMs).toBe(0);
-    expect(() => readResolvedStorageAckTiming({ ...timing, sendTimeoutMs: 1 })).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming({ ...timing, sendTimeoutMs: 1 })).toThrow(/sendTimeoutMs/);
   });
 
   it.each(['handlerDeadlineMs', 'sendTimeoutMs', 'maxConcurrentCollections'] as const)(
     'rejects an incomplete resolved handoff missing %s before applying the environment', (field) => {
       const timing = { ...resolveStorageAckTiming() };
       Reflect.deleteProperty(timing, field);
-      expect(() => readResolvedStorageAckTiming(timing))
+      expect(() => resolveStorageAckTiming(timing, 'ack', { environmentDeadline: '0' }))
         .toThrow(/requires all resolved timing values/);
     },
   );

@@ -1,4 +1,4 @@
-import { DEFAULT_SEND_TIMEOUT_MS } from '@origintrail-official/dkg-core';
+import { DEFAULT_SEND_TIMEOUT_MS, MAX_NODE_TIMER_DELAY_MS } from '@origintrail-official/dkg-core';
 import {
   ACK_HANDLER_DEADLINE_SAFETY_MARGIN_MS,
   DEFAULT_ACK_HANDLER_DEADLINE_MS,
@@ -19,18 +19,15 @@ export interface ResolvedStorageAckTiming extends StorageAckTiming {
   readonly [resolvedTiming]: true;
 }
 
-// Raw input falls through to configuration resolution. Never expose a
-// partially copied handoff as a validated timing value.
-export function readResolvedStorageAckTiming(
-  timing: StorageAckTimingInput | ResolvedStorageAckTiming | null | undefined,
-  label = 'storageAck',
-): ResolvedStorageAckTiming | undefined {
-  if (!timing || typeof timing !== 'object' || !(resolvedTiming in timing) || timing[resolvedTiming] !== true) return;
+// JSON configuration has no marker. A daemon handoff must already have
+// every field and is checked again without applying a second environment.
+function hasResolvedTiming(timing: StorageAckTimingInput | ResolvedStorageAckTiming | null | undefined, label: string): boolean {
+  if (!timing || !(resolvedTiming in timing) || timing[resolvedTiming] !== true) return false;
   if (timing.handlerDeadlineMs === undefined || timing.sendTimeoutMs === undefined ||
       timing.maxConcurrentCollections === undefined) {
     throw new Error(`${label} requires all resolved timing values`);
   }
-  return resolveStorageAckTiming(timing, label);
+  return true;
 }
 
 export interface StorageAckTimingInput {
@@ -60,10 +57,8 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
   return value as number;
 }
 
-const MAX_TIMER_MS = 2_147_483_647;
-
 export function resolveStorageAckTiming(
-  storageAck?: StorageAckTimingInput | null,
+  storageAck?: StorageAckTimingInput | ResolvedStorageAckTiming | null,
   label = 'storageAck',
   { fallbackHandlerDeadlineMs, environmentDeadline }: {
     fallbackHandlerDeadlineMs?: number;
@@ -78,7 +73,7 @@ export function resolveStorageAckTiming(
   }
   // Normalize the handler before deriving or validating the sender budget.
   // In particular, an explicit zero disables the deadline.
-  const raw = environmentDeadline?.trim();
+  const raw = hasResolvedTiming(storageAck, label) ? undefined : environmentDeadline?.trim();
   const handlerOverride = raw ? requireNonNegativeSafeIntegerMs(
     Number(raw), 'DKG_STORAGE_ACK_HANDLER_DEADLINE_MS',
   ) : requireNonNegativeSafeIntegerMs(
@@ -98,8 +93,8 @@ export function resolveStorageAckTiming(
     STORAGE_ACK_SEND_TIMEOUT_DEFAULT_MS,
     handlerDeadlineMs + STORAGE_ACK_TIMING_SAFETY_MARGIN_MS,
   );
-  if (handlerDeadlineMs > MAX_TIMER_MS) throw new Error(`${label}.handlerDeadlineMs exceeds the timer limit of ${MAX_TIMER_MS}ms`);
-  if (sendTimeoutMs > MAX_TIMER_MS) throw new Error(`${label}.sendTimeoutMs exceeds the timer limit of ${MAX_TIMER_MS}ms`);
+  if (handlerDeadlineMs > MAX_NODE_TIMER_DELAY_MS) throw new Error(`${label}.handlerDeadlineMs exceeds the timer limit of ${MAX_NODE_TIMER_DELAY_MS}ms`);
+  if (sendTimeoutMs > MAX_NODE_TIMER_DELAY_MS) throw new Error(`${label}.sendTimeoutMs exceeds the timer limit of ${MAX_NODE_TIMER_DELAY_MS}ms`);
   if (
     handlerDeadlineMs > 0 &&
     sendTimeoutMs - handlerDeadlineMs < STORAGE_ACK_TIMING_SAFETY_MARGIN_MS

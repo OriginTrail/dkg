@@ -158,7 +158,6 @@ import {
   type PromoteRetentionOwner, type PromoteJobRetirer, type PromoteTerminalJobClearer, type PromoteShareReconciler, type TerminalJobClearOutcome,
   type PromoteJob, type PromoteJobCaller, type PromoteListFilter,
   wrapAsRpcPreconditionIfApplicable,
-  readResolvedStorageAckTiming,
   resolveStorageAckTiming,
   type PublishOptions, type PublishResult, type PhaseCallback, type KAMetadata, type CASCondition,
   // OT-RFC-43 A2/B3 — per-layer pointers + derived status helper.
@@ -722,13 +721,15 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
     }
   }
 
-  const label = 'DKGAgentConfig.storageAckTiming';
-  const timing = readResolvedStorageAckTiming(config.storageAckTiming, label)
-    ?? resolveStorageAckTiming(config.storageAckTiming ?? { sendTimeoutMs: config.ackSendTimeoutMs }, label, {
+  const timing = resolveStorageAckTiming(
+    config.storageAckTiming ?? { sendTimeoutMs: config.ackSendTimeoutMs },
+    'DKGAgentConfig.storageAckTiming',
+    {
       fallbackHandlerDeadlineMs: config.ackHandlerDeadlineMs === undefined
         ? config.storageAckHandlerDeadlineMs : config.ackHandlerDeadlineMs,
       environmentDeadline: process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
-    });
+    },
+  );
 
   if (hasStorageAckTiming && config.ackSendTimeoutMs !== undefined) {
     assertLegacyStorageAckAlias(
