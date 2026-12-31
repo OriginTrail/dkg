@@ -89,7 +89,7 @@ describe('receipt-hint lane: core and evidence', () => {
             txHash: KA_VM_EXECUTOR_TX_HASH,
             operationKind: 'create',
           });
-          input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           await new Promise((resolve) => setTimeout(resolve, 20));
           input.publishOptions.onPublishConfirmed?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           await tailParked;
@@ -262,7 +262,7 @@ describe('receipt-hint lane: core and evidence', () => {
             txHash: KA_VM_EXECUTOR_TX_HASH,
             operationKind: 'create',
           });
-          input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
+          await input.publishOptions.onBroadcastAccepted?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           await new Promise((resolve) => setTimeout(resolve, 10));
           input.publishOptions.onPublishConfirmed?.({ txHash: KA_VM_EXECUTOR_TX_HASH });
           hinted = true;
