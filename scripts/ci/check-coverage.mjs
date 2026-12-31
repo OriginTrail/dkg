@@ -99,11 +99,14 @@ export function changedCoverage(coverage, changes, root, minimum) {
       if (!executable.has(line)) continue;
       total++;
       if (executable.get(line) > 0) covered++;
-      else uncovered.push(`${file}:${line}`);
+      else uncovered.push({ file, line });
     }
   }
   const percent = total ? covered * 100 / total : 100;
-  if (percent + 1e-9 < minimum) throw new CoverageShortfall(`changed executable lines ${covered}/${total} (${percent.toFixed(2)}%) < ${minimum}%: ${uncovered.join(', ')}`, uncovered);
+  if (percent + 1e-9 < minimum) {
+    const locations = uncovered.map(({ file, line }) => `${file}:${line}`).join(', ');
+    throw new CoverageShortfall(`changed executable lines ${covered}/${total} (${percent.toFixed(2)}%) < ${minimum}%: ${locations}`, uncovered);
+  }
   return { total, covered, percent, minimum };
 }
 

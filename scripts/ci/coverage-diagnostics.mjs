@@ -36,10 +36,10 @@ export function presentCoverageFailure(failure) {
   const { title, details, action, command, uncovered = [] } = failure;
   const detail = details.slice(0, 1600);
   const annotations = [`::error title=${title}::${annotationData(detail)}`];
-  for (const location of uncovered.slice(0, 8)) {
-    const match = /^(packages\/[a-z0-9-]+\/[a-zA-Z0-9._/-]+):([1-9]\d*)$/.exec(location);
-    if (!match || match[1].split('/').includes('..')) continue;
-    annotations.push(`::error file=${match[1]},line=${match[2]}::Changed executable line has no test coverage`);
+  for (const { file, line } of uncovered.slice(0, 8)) {
+    if (typeof file !== 'string' || !/^packages\/[a-z0-9-]+\/[a-zA-Z0-9._/-]+$/.test(file)
+      || file.split('/').includes('..') || !Number.isSafeInteger(line) || line < 1) continue;
+    annotations.push(`::error file=${file},line=${line}::Changed executable line has no test coverage`);
   }
   const lines = [`### ${title}`, '', `<pre>${summaryText(detail)}</pre>`, '', action, ''];
   if (command) lines.push('~~~sh', command, '~~~', '');

@@ -135,6 +135,7 @@ test('every shared JUnit runner job uploads convention-derived reports', () => {
   assert.equal(failures.uses, upload.uses);
   assert.equal(failures.with.name, 'failure-${{ github.run_attempt }}-${{ inputs.artifact-name }}');
   assert.equal(failures.with.path, 'packages/*/test-results/*.failure.json');
+  assert.equal(failures.if, `always() && hashFiles('${failures.with.path}') != ''`);
   assert.equal(failures.with.overwrite, undefined);
   assert.match(upload.uses, /^actions\/upload-artifact@[0-9a-f]{40}$/);
   assert.deepEqual(upload.with, {

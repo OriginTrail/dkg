@@ -26,6 +26,14 @@ test('a measured changed-line shortfall gives an accurate local command and line
     assert.ok(summary.includes('node scripts/ci/coverage-preflight.mjs agent ' + sha));
     assert.ok(annotations[1].includes('file=' + file + ',line=124::'));
     assert.equal(annotations.length, 9);
+    assert.deepEqual(failure.uncovered[0], { file, line: 124 });
+    assert.ok(error.message.includes(file + ':124'));
+    const unsafe = [
+      { file: 'packages/agent/../outside.ts', line: 1 },
+      { file: file + ',title=bad', line: 1 },
+      { file, line: 0 }, { file, line: '1::bad' },
+    ];
+    assert.deepEqual(presentCoverageFailure({ ...failure, uncovered: unsafe }).annotations, [annotations[0]]);
     return true;
   });
 });
