@@ -1,13 +1,11 @@
-import { MemoryLayer, compareCodePoint, parseReadGraphIri } from '@origintrail-official/dkg-core';
+import { MemoryLayer, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import {
   READ_GRAPH_STATES,
   markReadGraphDirty,
-  parseReadGraphStateRows,
-  readGraphLayerOf,
-  readGraphStateRowsQuery,
+  readGraphMaintenanceInventory,
   removeReadGraph,
   type ReadGraphJobContext,
-  type ReadGraphStore,
+  type ReadGraphInventoryRow as ReadGraphRow,
 } from '@origintrail-official/dkg-storage';
 import { dkgDir } from '../../config.js';
 import {
@@ -68,12 +66,6 @@ export class ReadGraphRequests {
 export const daemonReadGraphRequests = new ReadGraphRequests();
 
 const SHUTTING_DOWN = { code: 'NODE_SHUTTING_DOWN', error: 'The node is shutting down; try again once it is back.', retryable: true } as const;
-
-interface ReadGraphRow {
-  readonly readGraph: string;
-  readonly state: string;
-  readonly generation: number;
-}
 
 /**
  * Node-admin read-graph commands (`dkg store read-graphs`):
@@ -146,11 +138,14 @@ async function answer(ctx: RequestContext, action: ReadGraphsAction, signal: Abo
     });
   }
   const store = ctx.agent.store;
-  const layer = readGraphLayerOf(store);
-  const stored = layer ? await storedRows(layer, signal) : [];
+  let status: ReturnType<typeof ctx.agent.readGraphStatusV1> | undefined;
+  const rows = selected(await readGraphMaintenanceInventory(store, {
+    priority: 'background', signal, source: 'api.readGraphs.rows',
+  }, action === 'status' ? () => {
+    status = ctx.agent.readGraphStatusV1();
+    return status?.readGraphs;
+  } : undefined), parsed.request);
   if (action === 'status') {
-    const status = ctx.agent.readGraphStatusV1();
-    const rows = selected(withStored(status?.readGraphs ?? layer?.runtime.mirror.rows() ?? [], stored), parsed.request);
     return jsonResponse(res, 200, {
       readGraphs: rows.map(view),
       states: Object.fromEntries(READ_GRAPH_STATES.map((state) => [state, rows.filter((row) => row.state === state).length])),
@@ -163,7 +158,7 @@ async function answer(ctx: RequestContext, action: ReadGraphsAction, signal: Abo
   const job: ReadGraphJobContext = { store, dataDir: dataDir ?? dkgDir(), signal, source: `api.readGraphs.${action}` };
   const marked: ReadGraphsAnswer<'rebuild'>['marked'][number][] = [];
   const removed: ReadGraphsAnswer<'drop'>['removed'][number][] = [];
-  for (const { readGraph } of selected(withStored(layer?.runtime.mirror.rows() ?? [], stored), parsed.request)) {
+  for (const { readGraph } of rows) {
     if (signal.aborted) break;
     try {
       if (action === 'rebuild') {
@@ -194,19 +189,6 @@ function jsonOf(body: string): unknown {
   }
 }
 
-/** The state rows the store holds, read below the read-graph layer. */
-async function storedRows(layer: ReadGraphStore, signal: AbortSignal): Promise<ReadGraphRow[]> {
-  const result = await layer.innerStore.query(readGraphStateRowsQuery(), { priority: 'background', signal, source: 'api.readGraphs.rows' });
-  return parseReadGraphStateRows(result.type === 'bindings' ? result.bindings : []).rows;
-}
-
-/** The rows of the mirror, and the stored rows of read graphs the mirror does not hold. */
-function withStored(mirrored: readonly ReadGraphRow[], stored: readonly ReadGraphRow[]): ReadGraphRow[] {
-  const rows = new Map(stored.map((row) => [row.readGraph, row]));
-  for (const row of mirrored) rows.set(row.readGraph, row);
-  return [...rows.values()];
-}
-
 /** The rows of the read graphs a request names, in IRI order. */
 function selected<Row extends ReadGraphRow>(rows: readonly Row[], request: ReadGraphsRequest): Row[] {
   return rows.filter((row) => {
@@ -214,7 +196,7 @@ function selected<Row extends ReadGraphRow>(rows: readonly Row[], request: ReadG
     if (!key) return false;
     if (request.contextGraphId !== undefined && key.scope.contextGraphId !== request.contextGraphId) return false;
     return request.layer === undefined || LAYER_LABELS[key.layer] === request.layer;
-  }).sort((left, right) => compareCodePoint(left.readGraph, right.readGraph));
+  });
 }
 
 function view(row: ReadGraphRow): ReadGraphView {
