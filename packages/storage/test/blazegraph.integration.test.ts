@@ -278,6 +278,21 @@ describe.skipIf(!BLAZEGRAPH_URL)('BlazegraphStore integration (live server)', ()
     }
   });
 
+  it('stores blank nodes whatever label they have, and joins the rows of one node', async () => {
+    const graph = `${GRAPH}:labels`;
+    const labels = ['b0', '0abc', 'dkg-md-section-6fd9ca20ac79-1-set-up', 'my_node', 'my-node', 'my.node', 'caf\u00E9', '\u{1F600}'];
+    await store.insert(labels.flatMap((label, i) => [
+      { subject: `urn:bg-int:${RUN}:document`, predicate: `${PRED}:section`, object: `_:${label}`, graph },
+      { subject: `_:${label}`, predicate: PRED, object: `"${i}"`, graph },
+      { subject: `_:${label}`, predicate: `${PRED}:heading`, object: `"heading ${i}"`, graph },
+    ]));
+    const sections = await store.query(`SELECT ?value ?heading WHERE { GRAPH <${graph}> {
+      ?document <${PRED}:section> ?section . ?section <${PRED}> ?value ; <${PRED}:heading> ?heading } }`);
+    expect(sections.type === 'bindings' && sections.bindings.map(({ value, heading }) => `${value} ${heading}`).sort())
+      .toEqual(labels.map((_, i) => `"${i}" "heading ${i}"`));
+    await store.dropGraph(graph);
+  });
+
   it('reads a graph back page by page when some of its numbers count as equal', async () => {
     const graph = `${GRAPH}:equal-numbers`;
     const equal = [['1', 'integer'], ['1', 'int'], ['1', 'long'], ['1.0', 'decimal'], ['1.0E0', 'double'], ['1.0E0', 'float']]
