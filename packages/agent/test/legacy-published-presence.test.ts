@@ -481,6 +481,28 @@ describe('legacy published presence', () => {
     await expectMissing(handler());
   });
 
+  it('isolates a public neighbor while retaining the target private commitment', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    const row = ROWS[0]!;
+    const secret = new Uint8Array(32).fill(43);
+    chain.root = computeFlatKCRootV10([row], [secret]);
+    const neighbor = computeFlatKCRootV10([EXTRA], []);
+    const commitment = { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(secret)}"`, graph };
+    await store.insert([commitment, ...[UAL, UAL + '0'].flatMap(subject => [
+      { subject, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject, predicate: DKG + 'entity', object: row.subject, graph },
+      { subject, predicate: DKG + 'merkleRoot', object: `"${ethers.hexlify(subject === UAL ? chain.root : neighbor)}"`, graph },
+    ])]);
+    await insert(data, [row, EXTRA]);
+    await expectLegacyCopy(handler());
+    await store.delete([{ ...row, graph: data }]);
+    await expectMissing(handler());
+    await insert(data, [row]);
+    await store.delete([commitment]);
+    await expectMissing(handler());
+  });
+
   it('retains a statement used by both the target and a neighboring publication', async () => {
     const graph = contextGraphMetaUri(CG);
     const data = contextGraphDataUri(CG);

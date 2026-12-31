@@ -39,9 +39,9 @@ function published(status: 'present' | 'missing', graphs: readonly string[], nam
   return { status, oldShare: namespaceEstablished ? { mode: 'compare', publishedGraphs: graphs } : { mode: 'skip' } };
 }
 
-type MemberCheck = 'private' | 'shared';
+type MemberCheck = { hasPrivate: boolean; shared: boolean };
 function memberCheck(hasPrivate: boolean, shared: boolean): MemberCheck | undefined {
-  return hasPrivate ? 'private' : shared ? 'shared' : undefined;
+  return hasPrivate || shared ? { hasPrivate, shared } : undefined;
 }
 
 type Route = {
@@ -314,7 +314,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }
       ${childPattern(scope)}
       UNION { { ${commitments} } BIND("commitment" AS ?kind) }
       UNION { { ${anchor} } BIND("anchor" AS ?kind) }
-      ${requirement === 'shared' ? `UNION {
+      ${requirement.shared ? `UNION {
         { ${links} }
         ${otherAsset(meta, ual)}
         OPTIONAL {
@@ -414,7 +414,7 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
 // Only a candidate payload mismatch warrants a wider read.
 function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status | 'mismatch' {
   const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
-  if (!members.size || (requirement === 'private' && !privateRoots.size)) return 'missing';
+  if (!members.size || (requirement.hasPrivate && !privateRoots.size)) return 'missing';
   if (!expected && snapshot.invalidAnchor) return 'unknown';
   if (!expected && !privateRoots.size && !anchors.size) return 'missing';
   if (!expected && anchors.size !== 1) return 'unknown';
@@ -454,11 +454,14 @@ function* replicaCandidates({ quads, privateRoots, members, neighbors }: Private
   // In a shared replica, independently anchored single-statement publications
   // can be separated in a linear pass. Never search arbitrary row subsets or
   // accept the remainder without checking the requested publication's root.
-  if (!privateRoots.size && combined.size > 1 && (neighbors.size || members.size === 1)) {
+  // A neighbor's public hash can identify its own row even when the
+  // target is mixed. Never reuse that hash for a private commitment.
+  const singlePublic = !privateRoots.size && members.size === 1;
+  if (combined.size > 1 && (neighbors.size || singlePublic)) {
     const remaining: Quad[] = [], shared: Quad[] = [];
     for (const quad of combined.values()) {
       const owner = ethers.hexlify(computeFlatKCRootV10([quad], []));
-      if (members.size === 1) yield { rows: [quad], root: owner };
+      if (singlePublic) yield { rows: [quad], root: owner };
       if (neighbors.has(owner)) shared.push(quad);
       else remaining.push(quad);
     }
