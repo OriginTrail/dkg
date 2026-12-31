@@ -458,6 +458,12 @@ export const PATH_TRIGGERS = Object.freeze([
   // Files other packages load by relative path, outside their declared
   // dependencies.
   {
+    patterns: [/^packages\/chain\/abi\/DKGPublishingConvictionNFT\.json$/],
+    lanes: ['kosava_node_ui'],
+    evmScopes: [],
+    reason: 'the PCA wallet tests compare primary-node failures with the deployed contract ABI',
+  },
+  {
     patterns: [/^packages\/publisher\/src\/(?:metadata|metadata-iri|graph-metadata-reader|graph-metadata-envelope|graph-knowledge-asset-controls|materialization-assertion-version|assertion-lifecycle-events|entity-share-metadata|graph-knowledge-asset-metadata|workspace-metadata-subjects)\.ts$/],
     lanes: ['kosava_node_ui'],
     evmScopes: [],
