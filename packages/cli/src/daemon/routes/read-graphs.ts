@@ -138,13 +138,11 @@ async function answer(ctx: RequestContext, action: ReadGraphsAction, signal: Abo
     });
   }
   const store = ctx.agent.store;
-  let status: ReturnType<typeof ctx.agent.readGraphStatusV1> | undefined;
-  const rows = selected(await readGraphMaintenanceInventory(store, {
+  const inventory = await readGraphMaintenanceInventory(store, {
     priority: 'background', signal, source: 'api.readGraphs.rows',
-  }, action === 'status' ? () => {
-    status = ctx.agent.readGraphStatusV1();
-    return status?.readGraphs;
-  } : undefined), parsed.request);
+  });
+  const status = action === 'status' ? ctx.agent.readGraphStatusV1() : undefined;
+  const rows = selected(inventory(status?.readGraphs), parsed.request);
   if (action === 'status') {
     return jsonResponse(res, 200, {
       readGraphs: rows.map(view),
