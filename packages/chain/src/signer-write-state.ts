@@ -53,6 +53,12 @@ export class SignerWriteBinding {
     return use(await this.pending);
   }
 
+  /** Acquire the lane and its pending-spend scope as one write. */
+  run<T>(address: string, label: string, write: (state: BoundSignerWrites, markProgress: () => void) => Promise<T>): Promise<T> {
+    return this.withState(state => state.serializer.run(address, markProgress =>
+      state.spends.inLane(address, () => write(state, markProgress)), label));
+  }
+
   private bind(state: SignerWriteState) {
     return { serializer: state.lanes.create(this.options), sent: state.sent, spends: state.spends };
   }

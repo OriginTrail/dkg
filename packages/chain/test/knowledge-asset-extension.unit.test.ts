@@ -183,7 +183,8 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
     delete (adapter as unknown as { marketplaceSend?: unknown }).marketplaceSend;
     const tokenAmount = (10n ** 15n * 2_048n * 12n) / 1024n;
     const steps: unknown[] = [];
-    other.readContractWith = async () => tokenAmount;
+    let allowance = tokenAmount;
+    other.readContractWith = async () => allowance;
     const checkAllowance = () => other.ensureV10ApproveTrac(signer, LIFECYCLE, tokenAmount, 'extend', false, approve);
     await checkAllowance();
     expect(approve).not.toHaveBeenCalled();
@@ -207,6 +208,10 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
       { kaId: '42', endEpoch: 13, tokenAmount: String(tokenAmount), signedTx: '0xsigned', txHashes: ['0x01'] }, ['sent', '0xsigned'], '0x02',
     ]);
     expect(prepare).toHaveBeenCalledOnce();
+    allowance = 2n * tokenAmount;
+    await checkAllowance();
+    expect(approve).not.toHaveBeenCalled();
+    allowance -= 1n;
     await checkAllowance();
     expect(approve).toHaveBeenCalledOnce();
     // It is sent only once the record is kept, and a record that cannot be kept sends nothing.

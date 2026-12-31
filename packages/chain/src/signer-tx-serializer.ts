@@ -33,7 +33,6 @@ export interface SignerTxSerializerOptions {
 interface Waiter {
   label: string;
   queuedAt: number;
-  policy: SignerTxSerializerOptions;
 }
 
 export class SignerTxLanes {
@@ -48,6 +47,7 @@ export class SignerTxLanes {
 }
 
 interface Lane {
+  timerPolicy?: Pick<SignerTxSerializerOptions, 'observeAfterMs' | 'observeIntervalMs'>;
   lastObservationAt?: number;
   /** Authoritative FIFO tail for this lane. It never rejects. */
   tail: Promise<void>;
@@ -96,13 +96,13 @@ export class SignerTxSerializer {
     }
     const currentLane = lane;
     currentLane.depth += 1;
-    const waiter: Waiter = { label, queuedAt: this.now(), policy: this.options };
+    const waiter: Waiter = { label, queuedAt: this.now() };
     currentLane.waiters.add(waiter);
 
     const execute = async (): Promise<T> => {
       currentLane.waiters.delete(waiter);
       const startedAt = this.now();
-      const holder = { label, startedAt, lastProgressAt: startedAt, policy: waiter.policy, observe: this.onObserve };
+      const holder = { label, startedAt, lastProgressAt: startedAt, policy: this.options, observe: this.onObserve };
       currentLane.holder = holder;
       this.ensureObserver(displayKey, currentLane);
       const markProgress = () => {
@@ -113,10 +113,6 @@ export class SignerTxSerializer {
       try {
         return await fn(markProgress);
       } finally {
-        // Keep a lane timer across holders only while the cadence matches.
-        const next = currentLane.waiters.values().next().value?.policy;
-        if (next?.observeAfterMs !== holder.policy.observeAfterMs ||
-            next.observeIntervalMs !== holder.policy.observeIntervalMs) this.clearObserver(currentLane);
         currentLane.holder = undefined;
         currentLane.depth -= 1;
       }
@@ -164,9 +160,12 @@ export class SignerTxSerializer {
   }
 
   private ensureObserver(key: string, lane: Lane): void {
-    if (lane.firstTimer !== undefined || lane.repeatTimer !== undefined) return;
     const policy = lane.holder?.policy;
     if (!policy) return;
+    const previous = lane.timerPolicy;
+    if (previous?.observeAfterMs === policy.observeAfterMs && previous.observeIntervalMs === policy.observeIntervalMs) return;
+    this.clearObserver(lane);
+    lane.timerPolicy = { observeAfterMs: policy.observeAfterMs, observeIntervalMs: policy.observeIntervalMs };
     // A succession of short holders must not restart the oldest waiter's
     // delay. Also respect the new observer's repeat interval across handoff.
     const oldest = lane.waiters.values().next().value as Waiter | undefined;
@@ -188,6 +187,7 @@ export class SignerTxSerializer {
   }
 
   private clearObserver(lane: Lane): void {
+    lane.timerPolicy = undefined;
     if (lane.firstTimer !== undefined) {
       clearTimeout(lane.firstTimer);
       lane.firstTimer = undefined;

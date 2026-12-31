@@ -2198,34 +2198,31 @@ export class EVMChainAdapterBase {
      */
     writeLabel: string,
   ): Promise<T> {
-    return this.signerWrites.withState(state => state.serializer.run(signer.address, (markProgress) =>
-      state.spends.inLane(signer.address, () => fn({
-        state,
-        markProgress,
-        prepare: (contract, method, args, label, opts) =>
-          this.prepareWithState(contract, method, args, signer, label, opts, state),
-        sendContractTransaction: async (contract, method, args, innerSigner, label, opts) => {
-          if (ethers.getAddress(innerSigner.address) !== ethers.getAddress(signer.address)) {
-            throw new Error(
-              `chain: scoped signer write for ${signer.address} cannot send with ${innerSigner.address}`,
-            );
-          }
-          const receipt = await this.sendContractTransactionUnlocked(
-            contract,
-            method,
-            args,
-            innerSigner,
-            label,
-            opts,
-            markProgress,
-            state,
+    return this.signerWrites.run(signer.address, writeLabel, (state, markProgress) => fn({
+      state,
+      markProgress,
+      prepare: (contract, method, args, label, opts) =>
+        this.prepareWithState(contract, method, args, signer, label, opts, state),
+      sendContractTransaction: async (contract, method, args, innerSigner, label, opts) => {
+        if (ethers.getAddress(innerSigner.address) !== ethers.getAddress(signer.address)) {
+          throw new Error(
+            `chain: scoped signer write for ${signer.address} cannot send with ${innerSigner.address}`,
           );
-          markProgress();
-          return receipt;
-        },
-      })),
-      writeLabel,
-    ));
+        }
+        const receipt = await this.sendContractTransactionUnlocked(
+          contract,
+          method,
+          args,
+          innerSigner,
+          label,
+          opts,
+          markProgress,
+          state,
+        );
+        markProgress();
+        return receipt;
+      },
+    }));
   }
 
   private async sendContractTransactionUnlocked(
