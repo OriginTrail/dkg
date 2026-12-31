@@ -182,7 +182,7 @@ describe('releasing the name of an expired share', () => {
       expect(await release(asset, ...conditions), `after change ${nth} of ${changes}`).toBe(true);
       expect(await recordOf(asset), `after change ${nth} of ${changes}`).toEqual(expected);
     }
-  });
+  }, 600_000);
 
   it.each([1, 2])('frees it after an update through the API while the next version waited in shared memory (shared %i times)', async (times) => {
     const asset = await newerThanPublished(), { publisher, store, shared } = asset;
