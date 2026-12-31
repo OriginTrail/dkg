@@ -959,6 +959,29 @@ describe('reconcileContextGraph — sweep', () => {
     expect(state.ahead.size).toBe(5);
   });
 
+  it('does not dispatch a late positive check after a sibling invalidates the target', async () => {
+    let checks = 0;
+    const { deps, attempted } = makeDeps({
+      getKCCount: async () => 4,
+      maxOrdinalsPerPass: 4,
+      maxOrdinalConcurrency: 2,
+      isTargetCurrent: async () => {
+        // The second worker invalidates the target while the first awaits its check.
+        if (++checks === 1) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return true;
+        }
+        return false;
+      },
+    });
+    const state = createCursorState(0);
+    const result = await reconcileContextGraph(deps, state, 'cg', 66n);
+    expect(checks).toBe(2);
+    expect(attempted).toEqual([]);
+    expect(result).toMatchObject({ processed: 0, staleTarget: true });
+    expect(state.watermark).toBe(0);
+  });
+
   it('stops a slice when its captured context-graph binding becomes stale', async () => {
     let current = true;
     const { deps, attempted } = makeDeps({

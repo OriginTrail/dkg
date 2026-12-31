@@ -313,6 +313,8 @@ describe('which reads leave in a batch', () => {
   });
 
   it.each([
+    ['an inherited policy', Object.create({ policy: 'watchdogPointRead' })],
+    ['a non-enumerable policy', Object.defineProperty({}, 'policy', { value: 'watchdogPointRead' })],
     ['an unfamiliar option', { futurePolicy: true }],
     ['a named timeout policy', { policy: 'watchdogPointRead' }],
     ['its own retry classifier', { isRetryable: () => false }],
