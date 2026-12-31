@@ -43,6 +43,8 @@ export function answerRfc64CatalogHeadReplayRequestV1<
   readonly queue: () => Admission;
   /** The peer was not among the graph's followers before this request. */
   readonly onNewFollower?: (contextGraphId: string, peerId: string) => void;
+  /** Every request under the policy this node holds, also of a peer it already counted. */
+  readonly onAsked?: (contextGraphId: string, peerId: string) => void;
   readonly log: Readonly<{ info(message: string): void; warn(message: string): void }>;
 }): Admission {
   const { contextGraphId } = input.request;
@@ -54,6 +56,7 @@ export function answerRfc64CatalogHeadReplayRequestV1<
     input.remotePeerId,
   );
   if (recorded && !known) input.onNewFollower?.(contextGraphId, input.remotePeerId);
+  if (recorded) input.onAsked?.(contextGraphId, input.remotePeerId);
   const admission = input.queue();
   if (admission.status === 'busy' || !admission.newlyQueued) return admission;
   const peer = input.remotePeerId.slice(-8);

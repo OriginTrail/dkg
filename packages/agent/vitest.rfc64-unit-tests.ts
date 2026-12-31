@@ -3,17 +3,28 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-repair-backoff.test.ts",
   "test/finalized-private-repair-retry.test.ts",
   "test/finalized-private-placement-owner-lanes.test.ts",
+  "test/finalized-private-placement-authority.test.ts",
+  "test/finalized-private-placement-lifecycle.test.ts",
   "test/rfc64-catalog-repair-pressure.test.ts",
   "test/rfc64-catalog-repair-diagnostics.test.ts",
+  "test/rfc64-catalog-repair-persisted-revision.integration.test.ts",
+  "test/rfc64-catalog-repair-resolver-diagnostics.test.ts",
+  "test/rfc64-catalog-repair-cancellation.integration.test.ts",
   // #3134 — a full author catalog refuses a new asset once, visibly, and is not retried on a timer.
   "test/rfc64-author-catalog-capacity.test.ts",
   "test/rfc64-full-catalog-parking.test.ts",
   // #3134 — a pass over thousands of parked markers does no per-marker work and yields to timers.
+  "test/finalized-private-marker-listing-pages.test.ts",
   "test/finalized-private-placement-parked-backlog.test.ts",
   "test/finalized-private-placement-warm-work.test.ts",
   "test/rfc64-full-author-catalog.test.ts",
   // #3134 — an author's row leaves its SWM inventory when the node retires the asset's finalized twin.
   "test/rfc64-finalized-twin-inventory-row.integration.test.ts",
+  // #3134 — an author with more shares than the signed list has rows.
+  "test/rfc64-full-author-list.integration.test.ts",
+  "test/rfc64-unlistable-share.integration.test.ts",
+  "test/unlistable-shares.test.ts",
+  "test/listable-catalog-target.test.ts",
   "test/rfc64-finalized-row-heal.test.ts",
   "test/rfc64-inventory-v1-scalars.test.ts",
   "test/rfc64-legacy-swm-boundary-v1.test.ts",
@@ -22,15 +33,29 @@ export const RFC64_UNIT_TESTS = [
   // #3052 — a promote waits for the legacy SWM fence in front of it to drop, within two bounds.
   "test/rfc64-legacy-swm-promote-admission.test.ts",
   "test/rfc64-legacy-swm-promote-admission-schedules.test.ts",
+  // The staging of a publish waits for the same fence, for as long as a request can.
+  "test/publish-staging-admission.test.ts",
+  "test/publish-gives-way-to-share.test.ts",
   "test/rfc64-inventory-v1-lifecycle.test.ts",
   // A pre-migration copy and the down-migration let `dkg rollback` return a node to an older release.
   "test/rfc64-inventory-v1-rollback.test.ts",
   "test/rfc64-inventory-v1-candidates.test.ts",
   "test/rfc64-inventory-v1-applied-head.test.ts",
+  "test/paged-inventory.test.ts",
+  "test/paged-inventory-authority.test.ts",
+  // The flat and paged inventory writers share one mutation coordinator.
+  "test/swm-author-inventory-coordinator.test.ts",
+  // A registered private graph's catalog keeps projecting once its share inventory moves to pages.
+  "test/rfc64-paged-private-catalog-projection.test.ts",
+  "test/paged-inventory-scale.test.ts",
   "test/rfc64-swm-author-inventory-persistence-v1.test.ts",
   "test/rfc64-swm-author-inventory-stored-rows.test.ts",
   "test/rfc64-owed-share-inventory-store-v1.test.ts",
   "test/rfc64-swm-author-inventory-producer-v1.test.ts",
+  // The 8 MiB and 64 MiB size-limit cases, split out so the shard plan can weigh them.
+  "test/rfc64-swm-author-inventory-capacity-v1.test.ts",
+  // How full each share inventory is, read from the signed heads alone.
+  "test/rfc64-swm-inventory-size-v1.test.ts",
   "test/rfc64-swm-catalog-durable-asset-resolver-v1.test.ts",
   "test/rfc64-swm-inventory-catalog-reconciler-v1.test.ts",
   "test/rfc64-swm-inventory-settlement-outlook-v1.test.ts",
@@ -40,6 +65,18 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-shadow-observability-v1.test.ts",
   "test/rfc64-catalog-upsert-planner-v1.test.ts",
   "test/rfc64-unpublished-catalog-revision.test.ts",
+  // A list from before the share that a node holds: the receiver keeps the share.
+  "test/rfc64-later-share-than-listed.test.ts",
+  // A list that brings an expired share back: the author's node removes it with the row.
+  "test/rfc64-returned-expired-share.test.ts",
+  // A list beside a share that the node publishes: everything else of it arrives.
+  "test/list-beside-open-publish.test.ts",
+  // A listed share without an operation: each node applies its own time limit to it.
+  "test/rfc64-listed-copy-expiry.test.ts",
+  "test/rfc64-listed-copy-orders.test.ts",
+  "test/rfc64-listed-copy-registration.test.ts",
+  "test/rfc64-applied-catalog-reading-v1.test.ts",
+  "test/rfc64-listed-arrival-store-v1.test.ts",
   "test/catalog-asset-vm-boundary.test.ts",
   "test/rfc64-inventory-v1-candidate-plans.test.ts",
   "test/rfc64-inventory-v1-candidate-latency.test.ts",
@@ -51,6 +88,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-finalized-vm-runtime-v1.test.ts",
   "test/rfc64-finalized-policy-agent-precommit-v1.test.ts",
   "test/rfc64-finalized-vm-agent-precommit-v1.test.ts",
+  "test/rfc64-finalized-vm-held-copy-v1.test.ts",
+  "test/rfc64-superseded-catalog-row-v1.integration.test.ts",
   "test/rfc64-finalized-vm-precommit-shipped-pool.test.ts",
   "test/rfc64-catalog-applied-head-coordinator-v1.test.ts",
   "test/rfc64-catalog-synchronization-evidence-v1.test.ts",
@@ -72,6 +111,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-receiver-task-lifecycle-scoped-idle-v1.test.ts",
   // A lease turn applies the newest delivered head of its scope.
   "test/rfc64-receiver-lease-coalescing.test.ts",
+  "test/rfc64-catalog-apply-pace.test.ts",
   // An announced head no provider serves is re-pulled with a doubling delay, then left quiet.
   "test/rfc64-announced-current-head-retry-v1.test.ts",
   "test/rfc64-public-catalog-reconciliation-outcome-v1.test.ts",
@@ -92,6 +132,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-native-scoped-read-provider-v1.test.ts",
   "test/rfc64-public-catalog-native-reconciler-v1.test.ts",
   "test/rfc64-public-catalog-native-gate1.integration.test.ts",
+  // A row that ends because its asset was published leaves the copy this node signed for.
+  "test/rfc64-keep-signed-copy.test.ts",
   "test/rfc64-public-catalog-durability.integration.test.ts",
   // #3198: a store that returns a typed literal in its own lexical form still holds the projection.
   "test/rfc64-projection-store-read-back-v1.test.ts",
@@ -111,6 +153,7 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-placement-memory-rules.test.ts",
   "test/rfc64-dkg-agent-successor-publication.integration.test.ts",
   "test/rfc64-catalog-access-policy-v1.test.ts",
+  "test/rfc64-private-graph-join-reads.integration.test.ts",
   "test/rfc64-catalog-authority-refresh-loop-v1.test.ts",
   "test/rfc64-catalog-authority-refresh-binding-v1.test.ts",
   "test/rfc64-catalog-authority-revision-projection-v1.test.ts",
@@ -122,10 +165,15 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-rollout-config-v1.test.ts",
   "test/rfc64-private-catalog-activation-config-v1.test.ts",
   "test/accepted-private-swm-precedence.test.ts",
+  "test/recipient-gossip-reconcile.test.ts",
   "test/recipient-authority-stability.test.ts",
   "test/rfc64-private-sender-key-roster.test.ts",
   "test/rfc64-rollout-authority.integration.test.ts",
+  // What becomes of the shares from before a registration when they cannot simply go on the new list.
+  "test/owner-list-carry-over.test.ts",
   "test/rfc64-unregistered-replica-authority.integration.test.ts",
+  "test/catchup-lane-lease-kept.test.ts",
+  "test/responsibility-batch-timing.test.ts",
   "test/rfc64-replay-worklist.integration.test.ts",
   "test/rfc64-catalog-replay-connection-runtime-v1.test.ts",
   "test/rfc64-catalog-replay-connection-retry-v1.test.ts",
@@ -133,6 +181,8 @@ export const RFC64_UNIT_TESTS = [
   "test/rfc64-catalog-replay-run-reporter.test.ts",
   "test/rfc64-catalog-head-replay-peers.test.ts",
   "test/rfc64-unregistered-seed-fetch-agent.test.ts",
+  "test/rfc64-seed-owner-search.test.ts",
+  "test/rfc64-seed-search.test.ts",
   "test/rfc64-catalog-replay-recovery-runtime-v1.test.ts",
   "test/rfc64-catalog-replay-staged-corroboration.test.ts",
   "test/rfc64-catalog-replay-physical-bounds.test.ts",

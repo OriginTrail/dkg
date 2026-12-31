@@ -101,7 +101,7 @@ export function ConvictionOverview() {
       accounts.map((account) => {
         const access = resolvePcaOwnerAccess({
           owner: account.snapshot?.owner,
-          primaryWallet,
+          walletRead: overview.walletsInconclusive ? { state: 'unreadable' } : { state: 'ready', primaryWallet },
           connectedWallet,
           walletWrongNetwork: wrongNetwork,
         });
@@ -111,7 +111,7 @@ export function ConvictionOverview() {
           walletWrongNetwork: access.mode === 'wallet' && access.wrongNetwork,
         };
       }),
-    [accounts, connectedWallet, primaryWallet, wrongNetwork],
+    [accounts, connectedWallet, primaryWallet, wrongNetwork, overview.walletsInconclusive],
   );
 
   const onManage = (id: string) => openTab({ id: `conviction:${id}`, label: `PCA #${id}`, closable: true });

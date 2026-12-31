@@ -141,7 +141,6 @@ describe('getBlockTimestamp: a null (unimported) receipt block fails over instea
     const a: any = new EVMChainAdapter(minimalConfig());
     a.initialized = true;
     a.init = async () => { a.initialized = true; };
-    a.ensureConfiguredStaticChainIdValidated = async () => {};
     a.providers = [p0, p1];
     a.rpcUrls = ['https://primary.example', 'https://backup.example'];
     return a;
@@ -247,7 +246,6 @@ describe('PCA proxy nullable lookups fail over on null instead of returning a la
     const a: any = new EVMChainAdapter(minimalConfig());
     a.initialized = true;
     a.init = async () => { a.initialized = true; };
-    a.ensureConfiguredStaticChainIdValidated = async () => {};
     a.providers = [p0, p1];
     a.rpcUrls = ['https://primary.example', 'https://backup.example'];
     return a;

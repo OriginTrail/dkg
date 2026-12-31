@@ -5,9 +5,12 @@ import {
   createResolveCurrentWorkspaceGossipPayload,
   DKGPublisher,
   getPromoteFailureDisposition,
+  type ShareStatementTerms,
 } from '@origintrail-official/dkg-publisher';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
-import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
+import {
+  TypedEventBus, generateEd25519Keypair, generateWorkspaceRecipientEncryptionKey,
+} from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { finalizeRootlessAssertionForTest } from '../../publisher/test/_helpers/rootless-lifecycle.js';
 import {
@@ -84,6 +87,8 @@ describe('DKGAgent assertion promote boundary', () => {
       agent.getContextGraphOnChainPolicy = vi.fn(async () => ({ accessPolicy: chainPolicy }));
       agent.readLocalAccessPolicyEnum = vi.fn(async () => localPolicy);
       agent.afterDurableSwmPromotionV1 = vi.fn(async () => undefined);
+      const statement = new Uint8Array(64);
+      agent.signShareStatement = vi.fn(async () => statement);
       const assertionPromote = vi.fn(async (..._args: Parameters<DKGPublisher['assertionPromote']>) => ({
         promotedCount: 1, promotedAllRoots: true, shareOperationId: 'share-operation-1',
       }));
@@ -109,7 +114,11 @@ describe('DKGAgent assertion promote boundary', () => {
           senderAgentAddress: signer.agentAddress,
           confirmBeforeCommit: expect.any(Function),
           resolveWorkspaceRecipients: expect.any(Function),
-          ...(expectedPolicy === undefined ? {} : { accessPolicy: expectedPolicy }),
+          encryptWorkspacePayload: expect.any(Function),
+          signShareStatement: expect.any(Function),
+          ...(expectedPolicy === undefined ? {} : {
+            accessPolicy: expectedPolicy, accessPolicyNamed: options.accessPolicy !== undefined,
+          }),
           ...(options.allowedPeers === undefined ? {} : { allowedPeers: ['peer-a'] }),
         },
       );
@@ -117,6 +126,10 @@ describe('DKGAgent assertion promote boundary', () => {
       await expect(assertionPromote.mock.calls[0]?.[3]?.confirmBeforeCommit?.(payload.message, payload))
         .resolves.toEqual({ applied: true });
       expect(confirmer).toHaveBeenCalledExactlyOnceWith(payload.message, payload);
+      expect(agent.signShareStatement).not.toHaveBeenCalled();
+      const terms = { shareOperationId: 'share-operation-1' } as ShareStatementTerms;
+      await expect(assertionPromote.mock.calls[0]?.[3]?.signShareStatement?.(terms)).resolves.toBe(statement);
+      expect(agent.signShareStatement).toHaveBeenCalledExactlyOnceWith(terms);
       if (options.allowedPeers !== undefined) {
         expect(assertionPromote.mock.calls[0]?.[3]?.allowedPeers).not.toBe(options.allowedPeers);
       }
@@ -359,6 +372,7 @@ describe('concrete promote authority callbacks with the real publisher', () => {
   it.each([
     ['recipient', 'transient'], ['recipient', 'terminal'], ['recipient', 'ordinary'],
     ['curator', 'transient'], ['curator', 'terminal'], ['curator', 'ordinary'],
+    ['encryptor', 'transient'], ['encryptor', 'terminal'], ['encryptor', 'ordinary'],
   ] as const)('preserves the %s callback %s disposition before SWM mutation', async (stage, kind) => {
     const store = new OxigraphStore();
     const publisher = new DKGPublisher({
@@ -378,7 +392,17 @@ describe('concrete promote authority callbacks with the real publisher', () => {
       });
     const prerequisite = vi.fn(async () => { throw failure; });
     if (stage === 'recipient') agent.resolveWorkspaceRecipientsGated = prerequisite;
-    else agent.buildCuratorAckConfirmer = async () => prerequisite;
+    else if (stage === 'curator') agent.buildCuratorAckConfirmer = async () => prerequisite;
+    else {
+      // Sender Key setup runs only for a graph whose recipients need encryption.
+      const sender = agent.defaultAgentAddress;
+      const key = generateWorkspaceRecipientEncryptionKey(`did:dkg:agent:${sender}`, `did:dkg:agent:${sender}#x25519`);
+      agent.resolveWorkspaceGossipSigningAgent = async () => ({ agentAddress: sender });
+      agent.resolveWorkspaceRecipientsGated = async () => ({
+        requiresEncryption: true, recipients: [{ ...key, agentAddress: sender }],
+      });
+      agent.encryptWorkspacePayloadWithSenderKey = prerequisite;
+    }
 
     await publisher.assertionCreate('cg-1', 'asset-1', agent.defaultAgentAddress);
     await publisher.assertionWrite('cg-1', 'asset-1', agent.defaultAgentAddress, [{
@@ -396,6 +420,11 @@ describe('concrete promote authority callbacks with the real publisher', () => {
     expect(prerequisite).toHaveBeenCalledTimes(
       stage === 'recipient' && kind === 'transient' ? RECIPIENT_READS_UNTIL_REPORTED : 1,
     );
+    if (stage === 'encryptor') {
+      expect(prerequisite).toHaveBeenCalledWith(expect.objectContaining({
+        contextGraphId: 'cg-1', senderAgentAddress: agent.defaultAgentAddress,
+      }));
+    }
     if (kind === 'transient') {
       expect(caught).toMatchObject({ cause: failure });
       expect(getPromoteFailureDisposition(caught)).toMatchObject({

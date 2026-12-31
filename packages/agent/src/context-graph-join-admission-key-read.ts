@@ -59,6 +59,9 @@ export function isStoreUnavailableForKeyRead(error: unknown): boolean {
   return false;
 }
 
+/** The join request handler rethrows an error of this name, so the requester's messenger sends the request again. */
+export const RETRYABLE_JOIN_ADMISSION_ERROR_NAME = 'RetryableJoinAdmissionError';
+
 export type JoinAdmissionKeyCheck =
   | { readonly kind: 'active' }
   | { readonly kind: 'invalid' }
@@ -66,8 +69,7 @@ export type JoinAdmissionKeyCheck =
 
 /**
  * An automatic admission deferred because the store could not read the
- * requester's key. Its name is the one the join request handler rethrows, so
- * the requester's messenger keeps the request in its outbox and sends it again.
+ * requester's key.
  */
 export class JoinAdmissionDeferredError extends Error {
   constructor(contextGraphId: string, agentAddress: string, cause: unknown) {
@@ -75,7 +77,7 @@ export class JoinAdmissionDeferredError extends Error {
       `Automatic join admission for "${contextGraphId}" deferred: the store could not read the encryption key of `
         + `${agentAddress} (${cause instanceof Error ? cause.message : String(cause)})`,
     );
-    this.name = 'RetryableJoinAdmissionError';
+    this.name = RETRYABLE_JOIN_ADMISSION_ERROR_NAME;
   }
 }
 

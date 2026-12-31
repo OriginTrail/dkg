@@ -55,6 +55,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import type { DKGAgent } from '../src/index.js';
 import { holdsAuthoritativePublicDefinitionV1 } from '../src/context-graph-meta-confirmation.js';
+import { ownerTieOfferGraph } from '../src/swm/owner-tie-offer.js';
 import {
   CORE_HOSTED_DEFINITION_RETRY_DELAYS_MS,
   coreHostedOwnerPeerTie,
@@ -197,7 +198,10 @@ async function expectCoreHoldsDefinitionSoonAfter(core: DKGAgent, contextGraphId
 }
 
 describe('E2E: a member that reaches a registered public graph only through a Core (#3264)', () => {
-  it('obtains the graph\'s definition with no connection to the owner, and its write into the graph is accepted', async () => {
+  it.each([
+    { form: "the owner's address and a name", idOf: (ownerAddress: string) => `${ownerAddress}/core-only-member-${RUN}` },
+    { form: 'a plain name', idOf: () => `core-only-member-${RUN}` },
+  ])('obtains the graph\'s definition with no connection to the owner, and its write into the graph is accepted (the id is $form)', async ({ idOf }) => {
     const core = await pool.create({
       name: 'CoreOnlyCore',
       operationalKey: HARDHAT_KEYS.CORE_OP,
@@ -211,7 +215,7 @@ describe('E2E: a member that reaches a registered public graph only through a Co
     const memberAddress = member.getDefaultAgentAddress()!.toLowerCase();
 
     // POST /api/context-graph/create with accessPolicy 0, publishPolicy 0 and register: true.
-    const contextGraphId = `${ownerAddress}/core-only-member-${RUN}`;
+    const contextGraphId = idOf(ownerAddress);
     await owner.createContextGraph({
       id: contextGraphId,
       name: 'Core-only member E2E',
@@ -298,7 +302,8 @@ describe('E2E: a Core that comes to host a registered public graph asks the owne
     });
 
     // The owner's only write before its publish: an assertion shared into the
-    // root, which the catalog owns. The share goes to no follower and no Core.
+    // root, which the catalog owns. The share goes to no follower, and to the
+    // Core only if that follows the graph's topic by then; it refuses it.
     const name = `root-manifest-${RUN}`;
     await owner.assertion.create(contextGraphId, name);
     await owner.assertion.write(
@@ -309,7 +314,11 @@ describe('E2E: a Core that comes to host a registered public graph asks the owne
     await owner.assertion.promote(contextGraphId, name);
     const tied = await pollUntil(() => coreHostedOwnerPeerTie(core, contextGraphId), (peerId) => peerId === owner.peerId, 30_000, 100);
     expect(tied, 'the owner\'s node offered the Core the tie when it shared').toBe(owner.peerId);
-    expect(swmUpdates.mock.calls.filter(([, from]) => from === owner.peerId).length, 'only the offer reached the Core').toBeLessThanOrEqual(1);
+    // The root share, should it get there, is signed by the owner's wallet too and may tie the node before the offer does.
+    const offered = () => swmUpdates.mock.calls.some(([data, from]) => from === owner.peerId && ownerTieOfferGraph(data, from, Date.now()) === contextGraphId);
+    expect(await pollUntil(async () => offered(), Boolean, 30_000, 100), 'the offer reached the Core').toBe(true);
+    const answers = await Promise.all(swmUpdates.mock.calls.flatMap(([, from], i) => (from === owner.peerId ? [swmUpdates.mock.results[i]!.value as Promise<Uint8Array>] : [])));
+    expect(answers.every((answer) => answer.length > 0), 'the Core takes in nothing the owner\'s node sent').toBe(true);
     expect(await holdsCoreHostedOwnerDefinition(core.store, contextGraphId, ownerAddress), 'the Core holds no definition yet').toBe(false);
 
     // POST /api/knowledge-assets/:name/vm/publish: the owner asks the Core for its StorageACK.

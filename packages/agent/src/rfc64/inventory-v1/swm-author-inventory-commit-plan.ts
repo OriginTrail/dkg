@@ -1,10 +1,10 @@
 import {
   assertCanonicalDigest,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
+  encodeSignedLocalSwmInventoryHead,
   computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
   type EvmAddressV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 
 import {
@@ -28,7 +28,7 @@ export interface EncodedSwmAuthorInventoryKeyV1 {
 /** Immutable plan observed once at the caller boundary and reused through recovery. */
 export interface PreparedSwmAuthorInventoryCommitV1
   extends EncodedSwmAuthorInventoryKeyV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly mutation: SwmAuthorInventoryMutationV1;
   readonly mutationKind: SwmAuthorInventoryMutationV1['kind'];
   readonly mutationKaUal: string;
@@ -44,8 +44,8 @@ export interface PreparedSwmAuthorInventoryCommitV1
  */
 export interface PreparedMergeSwmAuthorInventoryCommitV1
   extends EncodedSwmAuthorInventoryKeyV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
-  readonly mergeRows: SwmAuthorInventorySnapshotV1['rows'];
+  readonly snapshot: LocalSwmInventorySnapshot;
+  readonly mergeRows: LocalSwmInventorySnapshot['rows'];
   readonly mutationKind: 'remove';
   readonly mutationKaUal: string;
   readonly expectedHead: Uint8Array | null;
@@ -92,7 +92,7 @@ export function prepareSwmAuthorInventoryCommitV1(
       mutationKind: mutation.kind,
       mutationKaUal: mutation.kind === 'upsert' ? mutation.row.kaUal : mutation.kaUal,
       expectedHead,
-      signedHeadEnvelope: canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(head),
+      signedHeadEnvelope: encodeSignedLocalSwmInventoryHead(head),
     });
   } catch (cause) {
     throw error(
@@ -131,7 +131,7 @@ export function prepareMergeSwmAuthorInventoryCommitV1(
       mutationKind: 'remove' as const,
       mutationKaUal: markerRow.kaUal,
       expectedHead,
-      signedHeadEnvelope: canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(head),
+      signedHeadEnvelope: encodeSignedLocalSwmInventoryHead(head),
     });
   } catch (cause) {
     throw error(

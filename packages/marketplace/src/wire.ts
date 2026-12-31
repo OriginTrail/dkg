@@ -10,6 +10,8 @@
  *   - `serve`: in, a `ServiceRequest` signed by the subscription's session key
  *     and the call's body; out, the result and the seller's signed receipt, or
  *     an error code that says whether to retry.
+ *   - `serve-large`: as `serve`, for calls past its size or messages, to a seller
+ *     whose offer states `large`, once it has said it is ready (large-calls.ts).
  *
  * A call may carry OpenAI tools: `tools`, `tool_choice` and
  * `parallel_tool_calls`, an assistant's `tool_calls` and a tool's results
@@ -43,6 +45,10 @@ export const PEER_LIMITS = Object.freeze({
   /** At most this many services in one quote. */
   quoteServices: 32,
 });
+
+/** Messages in one call, and in a large one (large-calls.ts). */
+export const CALL_MESSAGES = 256;
+export const LARGE_CALL_MESSAGES = 4_096;
 
 export type ChatRole = 'system' | 'user' | 'assistant' | 'tool';
 
@@ -119,9 +125,40 @@ export interface ServeUsage {
   completionTokens: number;
 }
 
+/** A buyer's question before a large call to the quote's one service, signed by its session key (`askText`). */
+export interface LargeAsk {
+  subscriptionId: string;
+  /** The call's size, its signed request included and the envelope not, and its messages. */
+  bytes: number;
+  messages: number;
+  /** The most units its request will allow. */
+  maxUnits: string;
+  /** The digest of its request, for a call signed already that is sent once more; absent before a call is signed. */
+  call?: string;
+  /** Chain seconds. */
+  askedAt: number;
+  signature: string;
+}
+
 export interface QuoteRequest {
   services: string[];
+  /** Asked before a large call; a seller that does not know the question answers the quote alone. */
+  large?: LargeAsk;
 }
+
+/** What a seller that takes large calls states of a service (large-calls.ts). */
+export interface LargeTerms {
+  /** The model's context, as the seller's operator set it. */
+  contextTokens: number;
+  /** The largest call, the messenger's envelope included. */
+  maxBytes: number;
+  /** The most units a call's input may count. */
+  maxInputUnits: number;
+}
+
+/** Why a seller is not ready for a large call: past its terms, more than the budget has left, or anything for now. */
+export const NOT_READY = ['too_large', 'no_budget', 'busy'] as const;
+export type NotReady = (typeof NOT_READY)[number];
 
 export interface QuotedOffer {
   serviceId: string;
@@ -132,6 +169,8 @@ export interface QuotedOffer {
   capacity: number | null;
   /** Whether the seller takes tool calls for the service; absent, as from a 10.1.0 seller, it takes text alone. */
   tools?: true;
+  /** Set when it takes large calls for the service; `ready` answers the quote's question (`LargeAsk`). */
+  large?: LargeTerms & { ready?: boolean; why?: NotReady };
 }
 
 export interface QuoteResponse {
@@ -188,6 +227,11 @@ export interface ServeRefusal {
   /** Whether the same call may succeed later: after a new quote, at the next epoch, or once the seller is free. */
   retry: boolean;
   message?: string;
+  /**
+   * On a `BadRequest`: the call has more tokens than the model takes. A field, not a code of its own: a buyer before
+   * 10.2.9 leaves it unread, while a code it does not know is no answer to it.
+   */
+  tooLong?: true;
 }
 
 export type ServeResponse = ServeAnswer | ServeRefusal;
@@ -225,6 +269,8 @@ export const SERVE_ERRORS = {
   UpstreamError: true,
   /** The seller could not check or serve the call now: a chain read or its ledger failed. */
   Unavailable: true,
+  /** A call service's output is over the limits its offer states: nothing was served. Sent only for a call service's calls. */
+  ResultTooLarge: false,
 } as const satisfies Record<string, boolean>;
 
 export type ServeErrorCode = keyof typeof SERVE_ERRORS;
@@ -457,15 +503,15 @@ function messageFromWire(m: unknown, i: number, called: Set<string>): ChatMessag
 }
 
 /**
- * The call body: 1 to 256 messages, a positive `max_tokens`, and, when it has
+ * The call body: 1 to 256 messages (`maxMessages`, for a large call), a positive `max_tokens`, and, when it has
  * tools, `tool_choice` and `parallel_tool_calls` as it gives them. Without
  * tools those two mean nothing and are dropped, so a text call's body is
  * `{ messages, max_tokens }` with `{ role, content }` messages, as in 10.1.0.
  * A tool's result must answer a tool call of an assistant message before it.
  */
-export function inferenceBodyFromWire(raw: unknown): InferenceBody {
-  if (!isRecord(raw) || !Array.isArray(raw.messages) || raw.messages.length === 0 || raw.messages.length > 256) {
-    throw new WireError('messages must be a list of 1 to 256 messages');
+export function inferenceBodyFromWire(raw: unknown, maxMessages = CALL_MESSAGES): InferenceBody {
+  if (!isRecord(raw) || !Array.isArray(raw.messages) || raw.messages.length === 0 || raw.messages.length > maxMessages) {
+    throw new WireError(`messages must be a list of 1 to ${maxMessages} messages`);
   }
   const called = new Set<string>();
   const messages = raw.messages.map((m, i) => messageFromWire(m, i, called));
@@ -521,6 +567,23 @@ export function serveResultFromWire(raw: unknown): ServeResult {
   return { ...answer, ...(finish ? { finish_reason: finish } : {}) };
 }
 
+/**
+ * A seller's answer to `serve`, as far as every kind of call reads it: an object that says whether it is ok, and, when
+ * not, a refusal with a code of `SERVE_ERRORS`, returned. `undefined` for an answer that says it is ok.
+ */
+export function refusalFromWire(raw: unknown): ServeRefusal | undefined {
+  if (!isRecord(raw) || typeof raw.ok !== 'boolean') throw new WireError('an answer must be an object that says whether it is ok');
+  if (raw.ok) return undefined;
+  if (typeof raw.code !== 'string' || !Object.hasOwn(SERVE_ERRORS, raw.code) || typeof raw.retry !== 'boolean') {
+    throw new WireError('a refusal must have a known code and say whether to retry');
+  }
+  if (raw.message !== undefined && typeof raw.message !== 'string') throw new WireError('a refusal message must be text');
+  return {
+    ok: false, code: raw.code as ServeErrorCode, retry: raw.retry, ...(raw.message === undefined ? {} : { message: raw.message }),
+    ...(raw.code === 'BadRequest' && raw.tooLong === true ? { tooLong: true } : {}),
+  };
+}
+
 /** A served call's usage, or `undefined` when it has none that reads as one: it is not signed. */
 export function serveUsageFromWire(raw: unknown): ServeUsage | undefined {
   if (!isRecord(raw)) return undefined;
@@ -533,15 +596,44 @@ export function quoteRequestFromWire(raw: unknown): QuoteRequest {
   if (!isRecord(raw) || !Array.isArray(raw.services) || raw.services.length > PEER_LIMITS.quoteServices) {
     throw new WireError(`services must be a list of at most ${PEER_LIMITS.quoteServices} service ids`);
   }
-  return { services: raw.services.map((s, i) => bytes32(s, `services[${i}]`)) };
+  const large = largeAskFromWire(raw.large);
+  return { services: raw.services.map((s, i) => bytes32(s, `services[${i}]`)), ...(large ? { large } : {}) };
 }
 
-export function serveRequestFromWire(raw: unknown): { request: ServiceRequest; signature: string; body: InferenceBody } {
+const wholeAbove0 = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0;
+
+/** The question of a quote, or `undefined` for none that reads as one: the quote is answered all the same. */
+function largeAskFromWire(raw: unknown): LargeAsk | undefined {
+  if (!isRecord(raw)) return undefined;
+  const { subscriptionId, bytes, messages, maxUnits, call, askedAt, signature } = raw;
+  if (typeof subscriptionId !== 'string' || !ethers.isHexString(subscriptionId, 32) || !wholeAbove0(bytes) || !wholeAbove0(messages)
+    || typeof maxUnits !== 'string' || !/^[1-9]\d{0,18}$/.test(maxUnits) || !wholeAbove0(askedAt)
+    || (call !== undefined && (typeof call !== 'string' || !ethers.isHexString(call, 32)))
+    || typeof signature !== 'string' || !ethers.isHexString(signature, 65)) return undefined;
+  return { subscriptionId: subscriptionId.toLowerCase(), bytes, messages, maxUnits, ...(call ? { call: call.toLowerCase() } : {}), askedAt, signature };
+}
+
+/** What an offer states of large calls, or `undefined` for nothing that reads as terms: the seller is sent none. */
+function largeTermsFromWire(raw: unknown): QuotedOffer['large'] {
+  if (!isRecord(raw)) return undefined;
+  const { contextTokens, maxBytes, maxInputUnits } = raw;
+  if (!wholeAbove0(contextTokens) || !wholeAbove0(maxBytes) || !wholeAbove0(maxInputUnits)) return undefined;
+  const why = NOT_READY.find((w) => w === raw.why);
+  return { contextTokens, maxBytes, maxInputUnits, ...(typeof raw.ready === 'boolean' ? { ready: raw.ready } : {}), ...(why ? { why } : {}) };
+}
+
+/** A `serve` message's request and signature, decoded, and its body as it came: its service's kind reads it. */
+export function serveEnvelopeFromWire(raw: unknown): { request: ServiceRequest; signature: string; body: unknown } {
   if (!isRecord(raw)) throw new WireError('serve must be an object');
   if (typeof raw.signature !== 'string' || !ethers.isHexString(raw.signature, 64)) {
     throw new WireError('signature must be 64 bytes of hex (EIP-2098)');
   }
-  return { request: requestFromWire(raw.request), signature: raw.signature.toLowerCase(), body: inferenceBodyFromWire(raw.body) };
+  return { request: requestFromWire(raw.request), signature: raw.signature.toLowerCase(), body: raw.body };
+}
+
+export function serveRequestFromWire(raw: unknown): { request: ServiceRequest; signature: string; body: InferenceBody } {
+  const envelope = serveEnvelopeFromWire(raw);
+  return { ...envelope, body: inferenceBodyFromWire(envelope.body) };
 }
 
 /** A seller's answer to `quote`: its identity, the epoch, and at most `quoteServices` offers, each whole. */
@@ -554,6 +646,7 @@ export function quoteResponseFromWire(raw: unknown): QuoteResponse {
     epoch: count(raw.epoch, 'epoch'),
     offers: raw.offers.map((o, i): QuotedOffer => {
       if (!isRecord(o) || typeof o.available !== 'boolean') throw new WireError(`offers[${i}] must be an offer that says whether it is available`);
+      const large = largeTermsFromWire(o.large);
       return {
         serviceId: bytes32(o.serviceId, `offers[${i}].serviceId`),
         pricePerUnit: uint(o.pricePerUnit, `offers[${i}].pricePerUnit`, 96).toString(),
@@ -561,6 +654,7 @@ export function quoteResponseFromWire(raw: unknown): QuoteResponse {
         capacity: o.capacity === null ? null : count(o.capacity, `offers[${i}].capacity`),
         // Only `true` says the seller takes tool calls; anything else, or nothing, is text alone.
         ...(o.tools === true ? { tools: true as const } : {}),
+        ...(large ? { large } : {}),
       };
     }),
   };
@@ -573,19 +667,37 @@ export function quoteResponseFromWire(raw: unknown): QuoteResponse {
  * buyer's checks of it.
  */
 export function serveResponseFromWire(raw: unknown): ServeResponseReceived {
-  if (!isRecord(raw) || typeof raw.ok !== 'boolean') throw new WireError('an answer must be an object that says whether it is ok');
-  if (!raw.ok) {
-    if (typeof raw.code !== 'string' || !Object.hasOwn(SERVE_ERRORS, raw.code) || typeof raw.retry !== 'boolean') {
-      throw new WireError('a refusal must have a known code and say whether to retry');
-    }
-    if (raw.message !== undefined && typeof raw.message !== 'string') throw new WireError('a refusal message must be text');
-    return { ok: false, code: raw.code as ServeErrorCode, retry: raw.retry, ...(raw.message === undefined ? {} : { message: raw.message }) };
-  }
-  const result = serveResultFromWire(raw.result);
-  if (typeof raw.receiptSignature !== 'string') throw new WireError('receiptSignature must be text');
-  const usage = serveUsageFromWire(raw.usage);
+  const refused = refusalFromWire(raw);
+  if (refused) return refused;
+  const r = raw as Record<string, unknown>;
+  const result = serveResultFromWire(r.result);
+  if (typeof r.receiptSignature !== 'string') throw new WireError('receiptSignature must be text');
+  const usage = serveUsageFromWire(r.usage);
   return {
-    ok: true, result, receipt: raw.receipt, receiptSignature: raw.receiptSignature, budgetIndex: count(raw.budgetIndex, 'budgetIndex'),
+    ok: true, result, receipt: r.receipt, receiptSignature: r.receiptSignature, budgetIndex: count(r.budgetIndex, 'budgetIndex'),
     ...(usage ? { usage } : {}),
   };
+}
+
+/**
+ * A seller's answer to a call to a call service: a refusal (`refusalFromWire`), or its result, `{ kind: "call",
+ * output }`, a receipt signature and the budget's index, with the receipt left as it came, for the buyer's checks.
+ * The output's own checks are its kind's (calls.ts).
+ */
+export function callResponseFromWire(raw: unknown): ServeRefusal | (Omit<ServeAnswerReceived, 'result' | 'usage'> & { result: { kind: 'call'; output: unknown } }) {
+  const refused = refusalFromWire(raw);
+  if (refused) return refused;
+  const r = raw as Record<string, unknown>;
+  if (!isRecord(r.result) || r.result.kind !== 'call' || !Object.hasOwn(r.result, 'output')) throw new WireError('result must be a call\'s output');
+  if (typeof r.receiptSignature !== 'string') throw new WireError('receiptSignature must be text');
+  return {
+    ok: true, result: { kind: 'call', output: r.result.output }, receipt: r.receipt, receiptSignature: r.receiptSignature,
+    budgetIndex: count(r.budgetIndex, 'budgetIndex'),
+  };
+}
+
+/** A call to a call service, as its `serve` body carries it: its inputs, which its kind checks (calls.ts). */
+export function callBodyFromWire(raw: unknown): { inputs: unknown } {
+  if (!isRecord(raw)) throw new WireError('a call\'s body must be an object with its inputs');
+  return { inputs: raw.inputs };
 }

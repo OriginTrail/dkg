@@ -133,7 +133,7 @@ describe('AttachmentChip rendering', () => {
     await unmount();
   });
 
-  it('renders completed state with "Ready · N triples" when tripleCount is known', async () => {
+  it('renders completed state with "Ready, N triples" when tripleCount is known', async () => {
     const { container, unmount } = await renderWithAttachments([
       draft({
         status: 'completed',
@@ -147,7 +147,7 @@ describe('AttachmentChip rendering', () => {
     ]);
     const chip = container.querySelector('.v10-attachment-chip') as HTMLElement;
     expect(chip.getAttribute('data-status')).toBe('completed');
-    expect(chip.querySelector('.v10-attachment-chip-status')?.textContent).toBe('Ready · 7 triples');
+    expect(chip.querySelector('.v10-attachment-chip-status')?.textContent).toBe('Ready, 7 triples');
     await unmount();
   });
 

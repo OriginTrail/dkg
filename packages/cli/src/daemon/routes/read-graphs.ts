@@ -17,6 +17,7 @@ import {
   type ReadGraphLayerLabel,
   type ReadGraphView,
   type ReadGraphsAction,
+  type ReadGraphsAnswer,
   type ReadGraphsRequest,
 } from '../../read-graphs-wire.js';
 import { jsonResponse, readBody, SMALL_BODY_BYTES } from '../http-utils.js';
@@ -135,7 +136,8 @@ async function answer(ctx: RequestContext, action: ReadGraphsAction, signal: Abo
   if ('error' in parsed) return jsonResponse(res, 400, { error: parsed.error });
 
   if (action === 'check') {
-    return jsonResponse(res, 200, await ctx.agent.checkReadGraphsV1({ mode: parsed.request.mode ?? 'full', signal }));
+    const result: ReadGraphsAnswer<'check'> = await ctx.agent.checkReadGraphsV1({ mode: parsed.request.mode ?? 'full', signal });
+    return jsonResponse(res, 200, result);
   }
   if (action === 'rebuild' && ctx.agent.readGraphStatusV1()?.builder === undefined) {
     return jsonResponse(res, 409, {
@@ -155,27 +157,32 @@ async function answer(ctx: RequestContext, action: ReadGraphsAction, signal: Abo
       ...(status?.builder ? { builder: status.builder } : {}),
       checking: status?.checking ?? false,
       ...(status?.lastCheck ? { lastCheck: status.lastCheck } : {}),
-    });
+    } satisfies ReadGraphsAnswer<'status'>);
   }
 
   const job: ReadGraphJobContext = { store, dataDir: dataDir ?? dkgDir(), signal, source: `api.readGraphs.${action}` };
-  const answers: Record<string, unknown>[] = [];
+  const marked: ReadGraphsAnswer<'rebuild'>['marked'][number][] = [];
+  const removed: ReadGraphsAnswer<'drop'>['removed'][number][] = [];
   for (const { readGraph } of selected(withStored(layer?.runtime.mirror.rows() ?? [], stored), parsed.request)) {
     if (signal.aborted) break;
     try {
       if (action === 'rebuild') {
         const after = await markReadGraphDirty(job, readGraph);
-        answers.push({ readGraph, ...(after ? { state: after.state } : {}) });
+        marked.push({ readGraph, ...(after ? { state: after.state } : {}) });
       } else {
         // A removal takes the backend's background slot itself.
         const result = await removeReadGraph(job, readGraph);
-        answers.push({ readGraph, outcome: result.outcome });
+        removed.push({ readGraph, outcome: result.outcome });
       }
     } catch (error) {
-      answers.push({ readGraph, ...(action === 'drop' ? { outcome: 'error' } : {}), error: error instanceof Error ? error.message : String(error) });
+      const detail = { readGraph, error: error instanceof Error ? error.message : String(error) };
+      if (action === 'drop') removed.push({ ...detail, outcome: 'error' });
+      else marked.push(detail);
     }
   }
-  jsonResponse(res, 200, action === 'rebuild' ? { marked: answers } : { removed: answers });
+  jsonResponse(res, 200, action === 'rebuild'
+    ? { marked } satisfies ReadGraphsAnswer<'rebuild'>
+    : { removed } satisfies ReadGraphsAnswer<'drop'>);
 }
 
 /** A body that is no JSON at all becomes `undefined`, which the parser refuses as it refuses any non-object. */

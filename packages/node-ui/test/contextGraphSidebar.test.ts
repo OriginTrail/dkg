@@ -4,6 +4,7 @@ import {
   belongsInMyProjectsSidebar,
   canonicalAgentDid,
   classifyPublicEntry,
+  isPassiveCatalogueGraph,
   computeSelectableProjects,
 } from '../src/ui/lib/contextGraphSidebar.js';
 import type { ContextGraph } from '../src/ui/stores/projects.js';
@@ -106,7 +107,20 @@ describe('contextGraphSidebar', () => {
     expect(classifyPublicEntry(cg)).toBe('catalogue');
   });
 
-  it('classifies an explicitly subscribed or synced Oracle entry as a project', () => {
+  it.each([false, undefined])('keeps historical sync passive with subscribed=%s', (subscribed) => {
+    const graph = {
+      id: 'previous', name: 'Previous', accessPolicy: 'public', subscribed,
+      synced: true, callerInvolved: false,
+    };
+    expect(belongsInMyProjectsSidebar(graph, null)).toBe(false);
+    expect(belongsInPublicSidebar(graph, null)).toBe(true);
+    expect(classifyPublicEntry(graph)).toBe('catalogue');
+    expect(isPassiveCatalogueGraph(graph)).toBe(true);
+    expect(isPassiveCatalogueGraph({ ...graph, callerInvolved: true })).toBe(false);
+    expect(isPassiveCatalogueGraph({ ...graph, subscribed: true })).toBe(false);
+  });
+
+  it('requires a current subscription for public project actions', () => {
     expect(classifyPublicEntry({
       id: 'subscribed',
       name: 'Subscribed',
@@ -116,7 +130,7 @@ describe('contextGraphSidebar', () => {
       id: 'synced',
       name: 'Synced',
       synced: true,
-    })).toBe('project');
+    })).toBe('catalogue');
   });
 
   it('neither oracle: private unsolicited', () => {

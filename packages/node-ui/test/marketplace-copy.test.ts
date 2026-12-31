@@ -33,6 +33,11 @@ describe('marketplace string table', () => {
     expect(unused).toEqual([]);
   });
 
+  it('never says a model\'s weights are verified, since the node can\'t check which weights a seller runs', () => {
+    // Every string the section shows comes from this table, so this covers every page.
+    expect(Object.values(COPY).filter((s) => /weights/i.test(s) && /verif/i.test(s))).toEqual([]);
+  });
+
   it('says what a missing key is, so a test can catch it', () => {
     // Only a key from outside the type system can be missing.
     expect(copy('no.such.key' as CopyKey)).toBe('⟦missing copy: no.such.key⟧');

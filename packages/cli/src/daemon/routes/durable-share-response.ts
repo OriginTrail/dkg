@@ -1,6 +1,8 @@
+import { isShareInventorySizeFailure, SHARE_INVENTORY_SIZE_DIAGNOSTIC } from '../share-inventory-limit.js';
 import { PromoteStaleAdmissionError, PromoteJobConflictError, PromoteAdmissionUncertainError } from '@origintrail-official/dkg-publisher';
 import { classifyAssertionError } from './knowledge-assets-error-mapping.js';
 import { sanitizeRpcMessage } from '../http-utils.js';
+import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import type { AssertionFailureResponse } from './assertion-failure-response.js';
 import type { PromoteRecoveryContext } from './promote-recovery-response.js';
 import { DurableShareFailure, shareJobStatusUrl } from './durable-share-failure.js';
@@ -30,7 +32,12 @@ export function classifySynchronousShareFailure(error: unknown, context: Promote
 export function synchronousShareFailureDecision(error: unknown, context: PromoteRecoveryContext): SynchronousShareFailureDecision {
   const cause: any = error instanceof DurableShareFailure ? error.cause : error;
   let failure: AssertionFailureResponse;
-  if (cause instanceof PromoteStaleAdmissionError) {
+  if (isShareInventorySizeFailure(cause)) {
+    failure = { status: 500, body: {
+      code: SHARE_INVENTORY_SIZE_DIAGNOSTIC.code,
+      error: 'The node exceeded its signed share inventory size limit', retryable: false,
+    } };
+  } else if (cause instanceof PromoteStaleAdmissionError) {
     failure = { status: 409, body: { code: 'SHARE_ADMISSION_STALE', error: cause.message, retryable: false } };
   } else if (cause?.code === 'UNSEALED_SHARE_BLOCKED') {
     failure = { status: 409, body: { code: cause.code, error: cause.message, recovery: cause.recovery } };
@@ -61,7 +68,7 @@ export function synchronousShareFailureDecision(error: unknown, context: Promote
   }
   const recovery = durableRecoveryDetails(error);
   return { response: { ...failure, body: { ...failure.body, ...recovery } }, recovery, partialDisposition,
-    message: sanitizeRpcMessage(error instanceof Error ? error.message : String(error)) };
+    message: formatPromoteMessage(cause, sanitizeRpcMessage(error instanceof Error ? error.message : String(error))) };
 }
 
 export function partialDurableShareFailure(result: Record<string, unknown>, recovery: Record<string, unknown>, name: string) {

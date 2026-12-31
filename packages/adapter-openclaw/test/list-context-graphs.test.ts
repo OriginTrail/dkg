@@ -126,33 +126,11 @@ describe('dkg_status tool', () => {
   beforeEach(() => { ft = setupFetchOverride(); });
   afterEach(() => { ft.restore(); });
 
-  it('merges daemon status and wallet addresses', async () => {
-    ft.addResponses(
-      new Response(JSON.stringify({ peerId: '12D3KooW...', uptime: 42 }), { status: 200 }),
-      new Response(JSON.stringify({ wallets: ['0xABC', '0xDEF'] }), { status: 200 }),
-    );
+  it('answers with the daemon status, and asks for no wallet', async () => {
+    ft.addResponses(new Response(JSON.stringify({ peerId: '12D3KooW...', uptime: 42 }), { status: 200 }));
 
-    const tool = findTool('dkg_status');
-    const result = await tool.execute('call-1', {});
-    const parsed = JSON.parse(result.content[0].text);
-
-    expect(parsed.peerId).toBe('12D3KooW...');
-    expect(parsed.uptime).toBe(42);
-    expect(parsed.walletAddresses).toEqual(['0xABC', '0xDEF']);
-  });
-
-  it('returns empty wallets when wallet endpoint fails', async () => {
-    ft.addResponses(
-      new Response(JSON.stringify({ peerId: '12D3KooW...' }), { status: 200 }),
-      new Error('wallets endpoint down'),
-    );
-
-    const tool = findTool('dkg_status');
-    const result = await tool.execute('call-2', {});
-    const parsed = JSON.parse(result.content[0].text);
-
-    expect(parsed.peerId).toBe('12D3KooW...');
-    expect(parsed.walletAddresses).toEqual([]);
+    const result = await findTool('dkg_status').execute('call-1', {});
+    expect(JSON.parse(result.content[0].text)).toEqual({ peerId: '12D3KooW...', uptime: 42 });
   });
 
   it('returns daemon error when status endpoint fails', async () => {
@@ -163,6 +141,31 @@ describe('dkg_status tool', () => {
     const parsed = JSON.parse(result.content[0].text);
 
     expect(parsed.error).toContain('daemon is not reachable');
+  });
+});
+
+describe('dkg_wallet_balances tool', () => {
+  let ft: ReturnType<typeof setupFetchOverride>;
+
+  beforeEach(() => { ft = setupFetchOverride(); });
+  afterEach(() => { ft.restore(); });
+
+  const answer = { wallets: ['0xABC'], balances: [{ address: '0xABC', eth: '1', trac: '2', symbol: 'TRAC' }], chainId: 'evm:1' };
+  const ask = async (body: object) => {
+    ft.addResponses(new Response(JSON.stringify(body), { status: 200 }));
+    return JSON.parse((await findTool('dkg_wallet_balances').execute('call-1', {})).content[0].text);
+  };
+
+  it('names the wallets as the node does, and no RPC endpoint', async () => {
+    const endpoints = { rpcUrl: 'https://rpc.example/v2/example', rpcUrls: ['https://backup.example'] };
+    expect(await ask({ ...answer, ...endpoints })).toEqual(answer);
+    const unnamed = { ...answer, wallets: [], balances: [{ ...answer.balances[0], address: null }] };
+    expect(await ask({ ...unnamed, rpcUrl: null, rpcUrls: [] })).toEqual(unnamed);
+  });
+
+  it('leaves the RPC endpoint out of an error', async () => {
+    expect(await ask({ ...answer, balances: [], rpcUrl: null, error: 'call failed (https://rpc.example/v2/example)' }))
+      .toEqual({ ...answer, balances: [], error: 'call failed ([rpc])' });
   });
 });
 
@@ -651,7 +654,8 @@ describe('dkg_subscribe tool', () => {
     ft.addResponses(
       new Response(JSON.stringify({
         subscribed: 'my-contextGraph',
-        catchup: { jobId: 'job-1', status: 'queued', includeSharedMemory: true },
+        syncMode: 'always-on',
+        catchup: { jobId: 'job-1', status: 'queued', includeWorkspace: true, includeSharedMemory: true },
       }), { status: 200 }),
     );
 
@@ -673,7 +677,7 @@ describe('dkg_subscribe tool', () => {
 
   it('passes includeSharedMemory false when specified', async () => {
     ft.addResponses(
-      new Response(JSON.stringify({ subscribed: 'p1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: false } }), { status: 200 }),
+      new Response(JSON.stringify({ subscribed: 'p1', syncMode: 'always-on', catchup: { jobId: 'j', status: 'queued', includeWorkspace: false, includeSharedMemory: false } }), { status: 200 }),
     );
 
     const tool = findTool('dkg_subscribe');

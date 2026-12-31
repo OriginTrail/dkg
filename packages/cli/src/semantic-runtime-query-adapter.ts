@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
-import { canonicalizeJson, type CanonicalJsonValue } from '@origintrail-official/dkg-core';
+import { canonicalizeJson, type CanonicalJsonValue, type ViewQuerySemantics } from '@origintrail-official/dkg-core';
 import {
   decodeQueryCatalogBindings,
   prepareQueryCatalogExecution,
@@ -29,14 +29,18 @@ export function createDkgQueryAdapter(
   callerAgentAddress?: string,
   queryPins?: SemanticQueryPin[],
   assertAuthorized?: () => Promise<void>,
+  /** How its saved queries join, when its caller pins it; the node's own setting for the graph otherwise. */
+  semantics?: ViewQuerySemantics,
 ): RuntimeAdapterOperation<DkgQueryInput, string> {
   if (queryPins !== undefined) validateSemanticQueryPins(queryPins);
   const pins = queryPins === undefined ? undefined : structuredClone(queryPins);
-  const implementationHash = createHash('sha256')
+  const hash = createHash('sha256')
     .update(readFileSync(fileURLToPath(import.meta.url)))
     .update(readFileSync(new URL(`./semantic-runtime-query-pins.${import.meta.url.endsWith('.ts') ? 'ts' : 'js'}`, import.meta.url)))
-    .update(pins === undefined ? 'direct-query' : canonicalizeJson(pins as unknown as CanonicalJsonValue))
-    .digest('hex');
+    .update(pins === undefined ? 'direct-query' : canonicalizeJson(pins as unknown as CanonicalJsonValue));
+  // Pinned, how it joins is part of what it is; unpinned, it is as before.
+  if (semantics !== undefined) hash.update(`semantics:${semantics}`);
+  const implementationHash = hash.digest('hex');
   return {
     id: 'dkg/query',
     version: '1',
@@ -87,6 +91,7 @@ export function createDkgQueryAdapter(
           ...(execution.subGraphName ? { subGraphName: execution.subGraphName } : {}),
           ...(execution.view ? { view: execution.view } : {}),
           ...(callerAgentAddress ? { callerAgentAddress } : {}),
+          ...(semantics ? { semantics } : {}),
         });
         await assertAuthorized?.();
         assertBoundedResult(result);

@@ -177,7 +177,8 @@ describe('TripleStoreAsyncPromoteQueue', () => {
       const result = await originalQuery(...args);
       if (args[1]?.source === 'publisher.asyncPromote.claimNext.candidates') {
         if (result.type !== 'bindings') throw new Error('expected bindings');
-        candidateCounts.push(result.bindings.length);
+        expect(result.bindings).toHaveLength(4); // One state and one payload per active subject.
+        candidateCounts.push(new Set(result.bindings.map(row => row.job)).size);
       }
       return result;
     };

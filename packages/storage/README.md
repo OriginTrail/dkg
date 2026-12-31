@@ -42,12 +42,22 @@ are in-memory stores and provide no restart durability.
 
 ### Mutation and flush semantics
 
-- Mutations update the in-memory store immediately and schedule a full N-Quads
-  snapshot after a 50 ms debounce. A successful mutation does not by itself
-  mean the snapshot has reached disk.
+- Mutations update the in-memory store immediately. Background N-Quads snapshots
+  wait four times the duration of the previous snapshot, clamped to 50–5,000 ms
+  (the first waits 50 ms). A burst shares one timer; later writes do not postpone
+  it. This targets a 20% snapshot duty cycle until the five-second cap takes
+  precedence. A snapshot still costs work proportional to the whole store.
+- When idle, the first dirty write waits at most five seconds **before a save
+  starts**, plus event-loop delay. A write after an in-flight snapshot's capture
+  waits for that save to finish, then at most five seconds for the next save to
+  start. Durability also requires that next snapshot's capture, serialization,
+  disk writes and sync to finish. There is no wall-clock durability guarantee
+  if the worker or disk cannot make progress. A successful mutation alone does
+  not mean its snapshot has reached disk; a crash can lose that pending window.
+  `flushDelayMs` explicitly overrides the adaptive delay with a fixed interval.
 - Callers that require an operation to survive an immediate restart must await
-  `flush()`. It cancels a pending debounce, waits for an in-flight snapshot,
-  and then writes the current state.
+  `flush()`. It cancels a pending timer, waits for an in-flight snapshot,
+  and then writes the current state unless the file already holds it.
 - A snapshot is written to a sibling temporary file, the file is synced, and
   then atomically renamed over the persistence file. The containing directory
   is synced when the platform supports it. A crash before the rename retains
@@ -55,14 +65,25 @@ are in-memory stores and provide no restart durability.
 - Background flush failures are logged. Explicit `flush()` and `close()` calls
   reject on write, sync, or rename failures so their callers can report that
   recent in-memory changes may not be durable.
-- Serialization writes N-Quads in chunks, and hydration feeds file chunks into
-  one parser. A snapshot can exceed V8's approximately 512 MiB single-string
-  limit. Existing `store.nq` files keep the same format, including blank-node
-  links across chunks. Individual RDF terms must still fit in memory.
-- This remains an in-memory backend with full snapshots. Capturing a consistent
-  snapshot allocates a native quad array proportional to the number of quads;
-  streaming its text does not bound total memory or eliminate full-store disk
-  writes. For large continuously growing graphs, use `oxigraph-server` or
+- A save has all rows of one moment and no later ones. Up to 750,000 rows are
+  read into JavaScript at once, and their text is written while the store
+  answers other calls. In a larger store the engine writes the text of one
+  graph after the other, straight to the temporary file. Between two graphs the
+  store answers waiting reads; writes wait until the last graph is written. The
+  number of rows written must match the store, otherwise the file is written
+  again from a list of all rows. Both ways write the same rows, byte for byte.
+- No text holds the whole store, so a snapshot can exceed V8's approximately
+  512 MiB single-string limit. A single graph whose text exceeds it, or the
+  engine's memory, is written row by row from then on. Hydration feeds file
+  chunks into one parser. Existing `store.nq` files keep the same format,
+  including blank-node links across chunks. Individual RDF terms must still fit
+  in memory.
+- `flush()` and `close()` leave the file alone after a save with no change since,
+  and after opening a file and only reading. A file that somebody else changed,
+  replaced or removed meanwhile is written again.
+- This remains an in-memory backend with full snapshots. A save still takes
+  time in proportion to everything the store holds and rewrites the whole
+  file. For large continuously growing graphs, use `oxigraph-server` or
   Blazegraph and provision memory and disk for the workload.
 
 ### Hydration and corruption
@@ -76,7 +97,7 @@ are in-memory stores and provide no restart durability.
 
 ### Graceful shutdown
 
-- `close()` cancels the debounce, waits for any in-flight snapshot, and runs a
+- `close()` cancels the timer, waits for any in-flight snapshot, and runs a
   final flush. For `oxigraph-worker`, the close request delegates to that same
   final flush and is not subject to the read-operation timeout; the worker is
   terminated only after the request settles.

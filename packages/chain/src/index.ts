@@ -3,6 +3,10 @@ export * from './public-graph-snapshot.js';
 export type { CoreChainCacheRegistry } from './core-chain-cache-registry.js';
 export { createEvmCoreChainCacheRegistry, CORE_CHAIN_CACHE_MAX_RPC_ENDPOINTS } from './evm-core-chain-cache.js';
 export * from './chain-adapter.js';
+export {
+  ContextGraphNameHashAmbiguousError, contextGraphNameHashOvertakenError, isContextGraphNameHashAmbiguous, isContextGraphNameHashOvertaken,
+} from './context-graph-name-hash-resolver.js';
+export { RpcEndpointBehindError } from './created-challenge-read.js';
 export { RpcUsageScope } from './rpc-usage-scope.js';
 export {
   CONTEXT_GRAPH_AUTHORITY_INDEX_SNAPSHOT_MAX_BYTES,
@@ -46,6 +50,11 @@ export {
   type PublicFinalizedMaterializationAuthorityUnavailableReason,
   type PublicFinalizedMaterializationVersionSnapshot,
 } from './public-finalized-materialization-authority.js';
+export {
+  resolveKnowledgeAssetVersionCurrency,
+  type KnowledgeAssetVersionCurrency,
+  type KnowledgeAssetVersionCurrencyRequest,
+} from './knowledge-asset-version-currency.js';
 export {
   CONTROL_EIP1271_ATTEMPT_TIMEOUT_MS_V1,
   CONTROL_EIP1271_CALL_FROM_V1,
@@ -105,6 +114,7 @@ export {
   FINALIZED_VM_CHAIN_SCAN_MAX_ROWS_V1,
   FinalizedVmChainInventoryLimitErrorV1,
   createFinalizedVmChainScannerV1,
+  readFinalizedKnowledgeAssetOwnersInSnapshotV1,
   scanFinalizedVmChainInventoryInSnapshotV1,
   type FinalizedVmChainScanRequestV1,
   type FinalizedVmChainScannerConfigV1,
@@ -225,6 +235,7 @@ export {
   boundedRetryFetchRequest,
   createBatchedRpcRequestProvider,
   createRpcRequestProvider,
+  withGroupedContractReads,
   withOwnedRpcRequestContext,
   withRpcRequestContext,
   withRpcRequestTimeout,
@@ -246,6 +257,7 @@ export {
   type RpcRequestGovernorClock,
   type RpcRequestGovernorWindow,
 } from './rpc-request-governor.js';
+export type { KnowledgeAssetChainViews, KnowledgeAssetChainViewsReader } from './evm-knowledge-asset-chain-views.js';
 export {
   drainRpcReadBatchingWindow,
   type RpcReadBatchingWindow,
@@ -280,6 +292,7 @@ export {
   isHubBindingNotFoundError,
 } from './hub-contract-not-found-error.js';
 export * from './marketplace.js';
+export type { EventScanFile } from './incremental-event-scan.js';
 export {
   OperationalKeyUnavailableError,
   isExternalEvmSigner,
@@ -343,6 +356,7 @@ export {
   type RpcEndpointExhaustionKind,
   type RpcEndpointsExhaustedErrorLike,
 } from './chain-rpc-transport-error.js';
+export { isSurelyNotSent } from './unmined-spends.js';
 export {
   CHAIN_WRITE_AHEAD_HOOK_FAILED_CODE,
   ChainWriteAheadHookError,
@@ -355,6 +369,11 @@ export {
   markContextGraphRegistrationNotSubmitted,
   type ContextGraphRegistrationFailureDisposition,
 } from './context-graph-registration-error.js';
+export type {
+  ContextGraphNameLookupOptions,
+  BeforeRegistrationBroadcast, SentContextGraphRegistrationCall,
+  SentContextGraphRegistration,
+} from './context-graph-registration-transaction.js';
 export {
   // Surfaced for the daemon /api/status counter + the CLI failover loop.
   // Test-only hook exported so cross-package route tests can reset the exact
@@ -370,7 +389,9 @@ export {
   // GH#2942 — the publisher persists a transport failure's message and must reduce any URL in
   // it (a configured RPC URL can carry an API key) to its host first.
   hostOnlyRpcText,
+  shortRpcText,
 } from './rpc-failover-log.js';
+export { sanitizeRpcMessage } from './web-addresses-in-text.js';
 export {
   // Why a KA version snapshot could not be established: which endpoint gave no view (host
   // only) and a closed class. The agent names it; `/api/status` reads the process-wide record.
@@ -423,6 +444,7 @@ export type { ChainEventLogStore } from './chain-index/chain-event-log.js';
 export type {
   ChainEventLogBinding,
   ChainEventLogBindingSource,
+  ChainEventLogEventScanFreshness,
   ChainEventLogEventScanIdentity,
   ChainEventLogEventScanLease,
   ChainEventLogIndexedEventType,
@@ -441,3 +463,13 @@ export {
 export { normalizeKnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateIdentity, type KnowledgeAssetUpdateMetadata } from './knowledge-asset-update-identity.js';
 
 export { isPublicGraphSnapshotScope } from './public-graph-snapshot-scope.js';
+
+export { captureRpcActivityObserver, withRpcActivityObserver, notifyRpcActivity, type RpcActivityObserver } from './rpc-activity-observer.js';
+
+export {
+  normalizeContextGraphRegistryDiscoveryScan,
+  normalizeContextGraphRegistryPageBudget,
+  legacyChainListScanOptions,
+  type ContextGraphRegistryDiscoveryOptions,
+  type ContextGraphRegistryDiscoveryScan,
+} from './context-graph-registry-scan-policy.js';

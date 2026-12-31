@@ -43,20 +43,26 @@ const MEMBER_ENTITY = 'urn:dkg:e2e-2827:member-after-join';
 // reaches the #2827 failure.
 
 /**
- * Count the live name-hash registry lookups an adapter makes. For a graph that
- * was never registered, each one scans the chain's whole ContextGraphCreated
- * history: minutes and thousands of eth_getLogs on a public chain. A member's
- * join and shares must never make one (#2827 follow-up).
+ * Count the live name-hash registry lookups an adapter makes, for one name or for
+ * several at once. For a graph that was never registered, each one scans the
+ * chain's whole ContextGraphCreated history: minutes and thousands of
+ * eth_getLogs on a public chain. A member's join and shares must never make one
+ * (#2827 follow-up).
  */
 function countLiveNameHashLookups(adapter: EVMChainAdapter): { readonly calls: number } {
   const counter = { calls: 0 };
-  const lookup = adapter.resolveContextGraphIdByNameHash;
-  if (typeof lookup === 'function') {
-    adapter.resolveContextGraphIdByNameHash = (...args: Parameters<typeof lookup>) => {
-      counter.calls += 1;
-      return lookup.apply(adapter, args);
-    };
-  }
+  const one = adapter.resolveContextGraphIdByNameHash;
+  const several = adapter.resolveContextGraphIdsByNameHashes;
+  // Without both, "0 lookups" could mean that the counter missed them.
+  expect([typeof one, typeof several]).toEqual(['function', 'function']);
+  adapter.resolveContextGraphIdByNameHash = (...args: Parameters<typeof one>) => {
+    counter.calls += 1;
+    return one.apply(adapter, args);
+  };
+  adapter.resolveContextGraphIdsByNameHashes = (...args: Parameters<typeof several>) => {
+    counter.calls += 1;
+    return several.apply(adapter, args);
+  };
   return counter;
 }
 

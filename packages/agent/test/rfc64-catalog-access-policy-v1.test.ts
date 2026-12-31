@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   CONTEXT_GRAPH_POLICY_OBJECT_TYPE_V1,
   CONTEXT_GRAPH_SHARED_PROJECTION_ID_V1,
@@ -24,6 +24,7 @@ import {
   type Rfc64CatalogLocalAuthorizationScopeV1,
   type Rfc64CatalogAccessOperationV1,
 } from '../src/rfc64/catalog-access-policy-v1.js';
+import { withCatalogExchange } from '../src/internal/catalog-exchange.js';
 import { withCurrentRfc64CatalogPolicyV1 } from
   '../src/rfc64/catalog-transport-authorization-v1.js';
 
@@ -374,7 +375,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
       policyVersion: '0',
       administrativeDelegationDigest: null,
       rosterVersion: '0',
-      memberAddresses: [LOCAL, REMOTE],
+      memberAddresses: [LOCAL],
     });
     expect(Object.isFrozen(scopes[1])).toBe(true);
     expect(Object.isFrozen(scopes[1]!.memberAddresses)).toBe(true);
@@ -410,7 +411,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
 
     expect(scopes).toHaveLength(2);
     expect(scopes[0]).toBeUndefined();
-    expect(scopes[1]?.memberAddresses).toEqual([LOCAL, REMOTE]);
+    expect(scopes[1]?.memberAddresses).toEqual([LOCAL]);
   });
 
   it('rechecks local and remote identity bindings on a scoped post-await check', async () => {
@@ -531,7 +532,7 @@ describe('RFC-64 D26 catalog access authorization', () => {
     });
 
     const authorization = subject.authorize(authInput('fetch-inbound', initialDigest));
-    expect(finishLocalResolution).toBeTypeOf('function');
+    await vi.waitFor(() => expect(finishLocalResolution).toBeTypeOf('function'));
     const successorPolicy = {
       ...policy(1, 1),
       version: '1',
@@ -612,6 +613,325 @@ describe('RFC-64 D26 catalog access authorization', () => {
     unresolved.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
     await expect(unresolved.authorize(authInput('fetch-inbound', policyDigest)))
       .resolves.toBeNull();
+  });
+
+  describe('within one exchange', () => {
+    const NEW_MEMBER = '0x6666666666666666666666666666666666666666' as EvmAddressV1;
+
+    /** A node of `LOCAL`; its agents, what the chain says about it, who a peer is and the clock can be changed. */
+    function node() {
+      const acceptedPolicy = policy(1, 1);
+      const policyDigest = digestFor(acceptedPolicy);
+      const state = {
+        ownAgents: [LOCAL],
+        chain: LOCAL as EvmAddressV1 | null,
+        peers: new Map<string, EvmAddressV1>([['member', REMOTE], ['outsider', OUTSIDER], ['newcomer', NEW_MEMBER]]),
+        nowMs: 1_000,
+        chainAnswers: Promise.resolve(),
+        peerAnswers: Promise.resolve(),
+        /** Reads of the chain: questions that couldn't be answered from the accepted list. */
+        reads: 0,
+        lookups: [] as string[],
+      };
+      vi.spyOn(performance, 'now').mockImplementation(() => state.nowMs);
+      const registry = new Rfc64CatalogAccessPolicyRegistryV1({
+        resolveLocalAgentAddress: async (_contextGraphId, scope) => {
+          if (scope !== undefined) {
+            // Like the node: when more than one of its agents is on the list, none stands for it.
+            const own = scope.memberAddresses.filter((member) => state.ownAgents.includes(member));
+            return own.length === 1 ? own[0]! : null;
+          }
+          state.reads += 1;
+          await state.chainAnswers;
+          return state.chain !== null && state.ownAgents.includes(state.chain) ? state.chain : null;
+        },
+        resolveRemoteAgentAddress: async (peerId) => {
+          state.lookups.push(peerId);
+          await state.peerAnswers;
+          return state.peers.get(peerId) ?? null;
+        },
+      });
+      const accept = (version: string, ...members: EvmAddressV1[]) => registry.acceptAuthoritativeCurrent({
+        policy: acceptedPolicy,
+        policyDigest,
+        roster: {
+          ...roster(policyDigest),
+          version,
+          previousRosterDigest: version === '0' ? null : `0x${'61'.repeat(32)}` as Digest32V1,
+          members: members.map((agentAddress) => ({ agentAddress, roles: ['holder', 'provider'] })),
+        },
+      });
+      accept('0', LOCAL, REMOTE);
+      const allowed = async (operation: Rfc64CatalogAccessOperationV1, remotePeerId = 'member') =>
+        await registry.authorize({ ...authInput(operation, policyDigest), remotePeerId }) !== null;
+      return { state, accept, allowed };
+    }
+
+    afterEach(() => { vi.restoreAllMocks(); });
+
+    it('reads the chain once for all its transfers and looks up the peer for each', async () => {
+      const { state, allowed } = node();
+      state.peers.set('second-member', REMOTE);
+      const operations = ['fetch-outbound', 'catalog-object-fetch-outbound', 'ka-bundle-fetch-outbound', 'ka-bundle-fetch-outbound'] as const;
+
+      for (const operation of operations) expect(await allowed(operation)).toBe(true);
+      expect(state.reads).toBe(operations.length); // On its own every transfer reads.
+
+      state.reads = 0;
+      state.lookups.length = 0;
+      await withCatalogExchange(async () => {
+        for (const operation of operations) expect(await allowed(operation)).toBe(true);
+        expect(await allowed('announce-outbound', 'outsider')).toBe(false);
+        // An exchange inside of it is part of it.
+        expect(await withCatalogExchange(() => allowed('announce-outbound', 'second-member'))).toBe(true);
+        expect(await allowed('head-replay-outbound')).toBe(true);
+      });
+      expect(state.reads).toBe(1);
+      expect(state.lookups).toEqual([...operations.map(() => 'member'), 'outsider', 'second-member', 'member']);
+    });
+
+    it('goes by who the peer is at each transfer', async () => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        state.peers.set('member', OUTSIDER); // The peer now acts for somebody who isn't in the graph.
+        expect(await allowed('fetch-outbound')).toBe(false);
+        state.peers.set('member', REMOTE);
+        expect(await allowed('fetch-outbound')).toBe(true);
+      });
+      expect(state.reads).toBe(1);
+    });
+
+    it('goes by the agent that the chain named, also when another one of this node is on the accepted list', async () => {
+      const { state, accept, allowed } = node();
+      state.ownAgents = [LOCAL, NEW_MEMBER];
+      accept('1', LOCAL, REMOTE, NEW_MEMBER);
+      await withCatalogExchange(async () => {
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(1);
+
+        state.ownAgents = [NEW_MEMBER]; // The node doesn't have the named agent any more.
+        expect(await allowed('fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(2);
+
+        state.chain = NEW_MEMBER;
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(3);
+      });
+    });
+
+    it.each([['within an exchange', true], ['on its own', false]])(
+      'goes by the named agent also when a transfer %s is checked after its work', async (_when, inExchange) => {
+        const { state, accept, allowed } = node();
+        state.ownAgents = [LOCAL, NEW_MEMBER];
+        accept('1', LOCAL, REMOTE, NEW_MEMBER);
+        const transfer = async (operation: Rfc64CatalogAccessOperationV1) => withCurrentRfc64CatalogPolicyV1(
+          async () => { if (!await allowed(operation)) throw new Error('refused'); },
+          async () => 'transferred',
+        ).catch((error: Error) => error.message);
+        const all = async () => [await transfer('fetch-outbound'), await transfer('ka-bundle-fetch-outbound'), await transfer('fetch-inbound')];
+        expect(await (inExchange ? withCatalogExchange(all) : all())).toEqual(['transferred', 'transferred', 'transferred']);
+        expect(state.reads).toBe(inExchange ? 2 : 3);
+      },
+    );
+
+    it('asks the chain afresh for everything that a peer wants', async () => {
+      const { state, allowed } = node();
+      // Asking for the current catalog reaches this as a fetch.
+      const requests = ['announce-inbound', 'head-replay-inbound', 'fetch-inbound', 'catalog-object-fetch-inbound', 'ka-bundle-fetch-inbound'] as const;
+      // A request can come in over a connection that was made within an exchange.
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        for (const operation of requests) expect(await allowed(operation)).toBe(true);
+        expect(state.reads).toBe(1 + requests.length);
+        state.chain = null;
+        for (const operation of requests) expect(await allowed(operation)).toBe(false);
+      });
+    });
+
+    it('goes by another member list as soon as it is accepted', async () => {
+      const { state, accept, allowed } = node();
+      await withCatalogExchange(async () => {
+        expect(await allowed('announce-outbound')).toBe(true);
+        expect(await allowed('announce-outbound', 'newcomer')).toBe(false);
+
+        accept('1', LOCAL, NEW_MEMBER); // One member is removed, another one is added.
+        expect(await allowed('announce-outbound')).toBe(false);
+        expect(await allowed('announce-outbound', 'newcomer')).toBe(true);
+        expect(state.reads).toBe(2);
+
+        accept('2', REMOTE, NEW_MEMBER); // This node's own agent is removed.
+        state.chain = null;
+        expect(await allowed('announce-outbound', 'newcomer')).toBe(false);
+        expect(state.reads).toBe(3);
+      });
+    });
+
+    it('lets a new member in as soon as the chain names it', async () => {
+      const { state, allowed } = node();
+      state.chain = null; // The own agent is on the accepted list, the chain's answer is older.
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(false);
+        state.chain = LOCAL;
+        expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(2);
+      });
+    });
+
+    it('reads the chain again after five seconds', async () => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        expect(await allowed('ka-bundle-fetch-outbound')).toBe(true);
+        state.nowMs += 4_999;
+        expect(await allowed('ka-bundle-fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(1);
+        state.nowMs += 1;
+        state.chain = null;
+        expect(await allowed('ka-bundle-fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(2);
+        expect(await allowed('ka-bundle-fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(3); // A refusal isn't kept.
+      });
+    });
+
+    it('counts the time that it takes to look up the peer', async () => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        state.nowMs += 4_000;
+        let answer!: () => void;
+        state.peerAnswers = new Promise<void>((resolve) => { answer = resolve; });
+        const next = allowed('fetch-outbound');
+        state.nowMs += 1_000;
+        answer();
+        expect(await next).toBe(true);
+        expect(state.reads).toBe(2);
+      });
+    });
+
+    it('counts the five seconds from the question, not from the answer', async () => {
+      const { state, allowed } = node();
+      let answer!: () => void;
+      state.chainAnswers = new Promise<void>((resolve) => { answer = resolve; });
+      await withCatalogExchange(async () => {
+        const first = allowed('fetch-outbound');
+        await vi.waitFor(() => expect(state.reads).toBe(1));
+        state.nowMs += 2_000;
+        answer();
+        expect(await first).toBe(true);
+        state.nowMs += 3_000;
+        expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(2);
+      });
+    });
+
+    it.each([
+      ['no agent of the node', null],
+      ['one that is not on the accepted list', OUTSIDER],
+    ])('asks again once a later answer has named %s', async (_name, named) => {
+      const { state, allowed } = node();
+      state.ownAgents = [LOCAL, OUTSIDER];
+      await withCatalogExchange(async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        state.chain = named;
+        expect(await allowed('announce-inbound')).toBe(false);
+        expect(await allowed('fetch-outbound')).toBe(false);
+        expect(state.reads).toBe(3);
+        state.chain = LOCAL;
+        for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(4);
+      });
+    });
+
+    it.each([
+      ['a yes', LOCAL, null],
+      ['a no', null, LOCAL],
+    ])('goes by the later one of two questions when %s to the earlier one comes in last', async (_name, earlier, later) => {
+      const { state, allowed } = node();
+      await withCatalogExchange(async () => {
+        let answer!: () => void;
+        state.chainAnswers = new Promise<void>((resolve) => { answer = resolve; });
+        const first = allowed('fetch-outbound');
+        await vi.waitFor(() => expect(state.reads).toBe(1));
+        state.nowMs += 1;
+        state.chainAnswers = Promise.resolve();
+        state.chain = later;
+        expect(await allowed('fetch-inbound')).toBe(later !== null);
+        state.chain = earlier;
+        answer();
+        expect(await first).toBe(earlier !== null);
+        state.chain = LOCAL;
+        expect(await allowed('fetch-outbound')).toBe(true);
+        expect(state.reads).toBe(later === null ? 3 : 2);
+      });
+    });
+
+    it('keeps no answer for what goes on after its end, nor for another exchange', async () => {
+      const { state, allowed } = node();
+      const twoTransfers = async () => {
+        expect(await allowed('fetch-outbound')).toBe(true);
+        expect(await allowed('fetch-outbound')).toBe(true);
+      };
+      let goOn!: () => void;
+      const ended = new Promise<void>((resolve) => { goOn = resolve; });
+      let afterwards!: Promise<void>;
+      await withCatalogExchange(async () => {
+        await twoTransfers();
+        afterwards = ended.then(async () => {
+          await twoTransfers();
+          await withCatalogExchange(twoTransfers); // From there a new one can begin.
+        });
+      });
+      expect(state.reads).toBe(1);
+      goOn();
+      await afterwards;
+      expect(state.reads).toBe(1 + 2 + 1);
+
+      state.reads = 0;
+      await Promise.all([1, 2].map(() => withCatalogExchange(twoTransfers)));
+      expect(state.reads).toBe(2);
+    });
+
+    it('is still one for what was begun inside of another that ends first', async () => {
+      const { state, allowed } = node();
+      let goOn!: () => void;
+      const ended = new Promise<void>((resolve) => { goOn = resolve; });
+      let inner!: Promise<void>;
+      await withCatalogExchange(async () => {
+        inner = withCatalogExchange(async () => {
+          await ended;
+          for (let transfer = 0; transfer < 3; transfer += 1) expect(await allowed('fetch-outbound')).toBe(true);
+        });
+      });
+      goOn();
+      await inner;
+      expect(state.reads).toBe(1);
+    });
+  });
+
+  it('asks which of its own agents is a member only for a peer that is one', async () => {
+    const acceptedPolicy = policy(1, 1);
+    const policyDigest = digestFor(acceptedPolicy);
+    const resolveLocalAgentAddress = vi.fn(async () => LOCAL);
+    let peer: EvmAddressV1 | null = null;
+    const subject = new Rfc64CatalogAccessPolicyRegistryV1({
+      resolveLocalAgentAddress,
+      resolveRemoteAgentAddress: async () => peer,
+    });
+    subject.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
+
+    for (const noMember of [null, OUTSIDER]) {
+      peer = noMember;
+      for (const operation of ['announce-outbound', 'announce-inbound', 'head-replay-outbound', 'fetch-inbound'] as const) {
+        await expect(subject.authorize(authInput(operation, policyDigest))).resolves.toBeNull();
+      }
+    }
+    expect(resolveLocalAgentAddress).not.toHaveBeenCalled();
+
+    peer = REMOTE;
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest)))
+      .resolves.toEqual({ accessPolicy: 1, policyDigest });
+    expect(resolveLocalAgentAddress).toHaveBeenCalledTimes(1);
   });
 
   it('fails closed for malformed runtime operations and peer identifiers', async () => {
@@ -874,20 +1194,6 @@ describe('RFC-64 D26 catalog access authorization', () => {
       policyDigest: changedPolicyDigest,
       roster: { ...rederivedRoster, policyDigest: changedPolicyDigest },
     })).toThrow(/does not advance its high-water/u);
-    const changedRosterPolicy = {
-      ...rederived,
-      source: { ...rederived.source, blockHash: `0x${'aa'.repeat(32)}` as Digest32V1 },
-    };
-    const changedRosterDigest = digestFor(changedRosterPolicy);
-    expect(() => subject.acceptAuthoritativeCurrent({
-      policy: changedRosterPolicy,
-      policyDigest: changedRosterDigest,
-      roster: {
-        ...rederivedRoster,
-        policyDigest: changedRosterDigest,
-        members: rederivedRoster.members.filter(({ agentAddress }) => agentAddress !== REMOTE),
-      },
-    })).toThrow(/does not advance its high-water/u);
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(rederivedDigest);
   });
 
@@ -959,11 +1265,13 @@ describe('RFC-64 D26 catalog access authorization', () => {
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(finalizedDigest);
   });
 
-  it('recovers when the event block is re-mined while the roster legitimately advances', async () => {
-    // Without this path the node wedges: the byte-identical roster check
-    // rejects the advance, `policyAdvanced` sees no era/version bump, and
-    // `rosterAdvanced` requires the unchanged digest the new block already
-    // invalidated.
+  it.each([
+    ['advances', '1'],
+    ['changes at the version it holds', '0'],
+  ])('recovers when the event block is re-mined while the roster %s', async (_case, version) => {
+    // Without this path the node wedges: `policyAdvanced` sees no era/version
+    // bump, and `rosterCurrent` requires the unchanged digest the new block
+    // already invalidated.
     const finalized = {
       ...policy(1, 1),
       // A finalized-chain policy must carry the matching governance tuple.
@@ -986,20 +1294,22 @@ describe('RFC-64 D26 catalog access authorization', () => {
     const subject = registry();
 
     subject.acceptAuthoritativeCurrent({
-      policy: finalized, policyDigest: finalizedDigest, roster: roster(finalizedDigest),
+      policy: finalized, policyDigest: finalizedDigest,
+      roster: { ...roster(finalizedDigest), members: roster(finalizedDigest).members.filter(({ agentAddress }) => agentAddress !== REMOTE) },
     });
+    await expect(subject.authorize(authInput('fetch-inbound', finalizedDigest))).resolves.toBeNull();
     expect(subject.acceptAuthoritativeCurrent({
       policy: rederived,
       policyDigest: rederivedDigest,
-      roster: { ...roster(rederivedDigest), version: '1' },
+      roster: { ...roster(rederivedDigest), version },
     }).policyDigest).toBe(rederivedDigest);
     await expect(subject.authorize(authInput('fetch-inbound', rederivedDigest)))
       .resolves.toEqual({ accessPolicy: 1, policyDigest: rederivedDigest });
   });
 
   it('still refuses a roster rollback carried on a re-mined event block', () => {
-    // The widened path admits a STRICT advance only; a lower roster version
-    // under new provenance must keep failing closed.
+    // The widened path never goes back: a lower roster version under new
+    // provenance must keep failing closed.
     const finalized = {
       ...policy(1, 1),
       // A finalized-chain policy must carry the matching governance tuple.
@@ -1032,6 +1342,23 @@ describe('RFC-64 D26 catalog access authorization', () => {
       roster: { ...roster(rederivedDigest), version: '4' },
     })).toThrow(/does not advance its high-water/u);
     expect(subject.lookup(NETWORK, CG)?.policyDigest).toBe(finalizedDigest);
+  });
+
+  it('takes a roster that changes at the version it holds', async () => {
+    const privatePolicy = policy(1, 0);
+    const policyDigest = digestFor(privatePolicy);
+    const held: MemberRosterV1 = { ...roster(policyDigest), version: '2' };
+    const withoutRemote = held.members.filter(({ agentAddress }) => agentAddress !== REMOTE);
+    const subject = registry();
+    const accept = (next: MemberRosterV1) => subject.acceptAuthoritativeCurrent({ policy: privatePolicy, policyDigest, roster: next });
+
+    accept(held);
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest))).resolves.not.toBeNull();
+    expect(accept({ ...held, members: withoutRemote }).roster?.members).toEqual(withoutRemote);
+    await expect(subject.authorize(authInput('fetch-inbound', policyDigest))).resolves.toBeNull();
+    expect(accept(held).roster).toEqual(held);
+    expect(() => accept({ ...held, version: '1', members: withoutRemote })).toThrow(/does not advance its high-water/u);
+    expect(subject.lookup(NETWORK, CG)?.roster).toEqual(held);
   });
 
   it('rejects a stale unregistered roster after a newer curator generation', () => {

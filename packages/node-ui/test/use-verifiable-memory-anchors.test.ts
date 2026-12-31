@@ -15,6 +15,8 @@ import {
 } from '../src/ui/hooks/useVerifiableMemoryAnchors.js';
 import { parseVmReceiptRows, useVmReceiptsResource, VmReceiptsProvider, type VmReceiptsResource } from '../src/ui/hooks/useVmReceipts.js';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const anchorsFromReceiptRows = (rows: Array<Record<string, unknown>>, cg: string) => newestFirst(parseVmReceiptRows(rows, cg));
 /** Render `child` under the graph's receipt owner, as ProjectView does. */
 const owned = (id: string, child: React.ReactElement) => React.createElement(function Owner() {
@@ -210,8 +212,8 @@ describe('receipts without a finalize time', () => {
     const anchors = anchorsFromReceiptRows(rows, 'cg-1');
     const triples = buildDecorationTriples(anchors, new Set(['urn:x:a', 'urn:x:b', 'urn:x:c']));
     const desc = (op: string) => triples.find(t => t.subject === `urn:dkg:viz:anchor:${op}` && t.predicate === 'http://schema.org/description')?.object;
-    expect(desc('0x1111')).toBe('"Published 1 KA · finalize time unknown"');
-    expect(desc('0x3333')).toBe('"Published 1 KA · finalized 2026-10-31T10:00:00.000Z"');
+    expect(desc('0x1111')).toBe('"Published 1 KA, finalize time unknown"');
+    expect(desc('0x3333')).toBe('"Published 1 KA, finalized 2026-10-31T10:00:00.000Z"');
     const name = triples.find(t => t.subject === 'urn:dkg:viz:anchor:0x1111' && t.predicate === 'http://schema.org/name')?.object;
     expect(name).toBe('"anchor 0x1111"');
   });
@@ -228,7 +230,7 @@ describe('receipts without a finalize time', () => {
     const anchors = anchorsFromReceiptRows([{ asrt: A, tx: '0x1', sealRoot: '"aa"', member: 'urn:x:t' }, { asrt: A, tx: '0x2', sealRoot: '"aa"', member: 'urn:x:t' }], 'cg-1');
     expect(anchors[0].tx).toBeNull();
     const desc = buildDecorationTriples(anchors, null).find(t => t.predicate === 'http://schema.org/description')?.object;
-    expect(desc).toContain('published more than once; the current transaction is not recorded');
+    expect(desc).toContain('Published more than once; the current transaction is not recorded');
     expect(desc).not.toContain('finalized materialization');
   });
 });

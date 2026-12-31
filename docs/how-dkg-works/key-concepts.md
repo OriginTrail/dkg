@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "Understand the main DKG ideas in one place: nodes, agents, Context Graphs, Knowledge Assets, memory layers and how they fit together."
 ---
 
 # Key Concepts

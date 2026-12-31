@@ -44,7 +44,6 @@ const GRAPH_REFERENCE_FILES: Readonly<Record<string, string>> = {
   [`${SRC}async-promote-queue-utils.ts`]: 'defines the graph constant',
   [`${SRC}async-promote-queue-impl.ts`]: 'queue store sites (the mutex)',
   [`${SRC}async-promote-ownership.ts`]: 'the conflict read, and the lock-free reader',
-  [`${SRC}share-reconciliation.ts`]: 'the retained-share reconcile read (in the mutex)',
   [`${SRC}async-queue-depth.ts`]: 'the monitoring COUNT (background)',
   [`${SRC}async-promote-retention.ts`]: 'the retention sweep: verify and delete in the mutex (control), the graph its holds lock',
 };
@@ -55,12 +54,13 @@ const GRAPH_REFERENCE_FILES: Readonly<Record<string, string>> = {
  */
 const SITE_FILES: Readonly<Record<string, readonly OptionsClass[]>> = {
   [`${SRC}async-promote-queue-impl.ts`]: ['control'],
+  [`${SRC}promote-worker-snapshot.ts`]: ['control'],
   [`${SRC}bound-promote-job.ts`]: ['control'],
-  [`${SRC}share-reconciliation.ts`]: ['control'],
+  [`${SRC}share-reconciliation-inventory.ts`]: ['control'],
   [`${SRC}promote-job-retirement.ts`]: ['control'],
   [`${SRC}promote-job-page.ts`]: ['control'],
   [`${SRC}promote-job-listing.ts`]: ['control'],
-  [`${SRC}promote-post-commit-sweep.ts`]: [],
+  [`${SRC}promote-replay-reader.ts`]: ['control'],
   [`${SRC}async-promote-ownership.ts`]: ['parameter', 'reader'],
   [`${SRC}async-queue-depth.ts`]: ['parameter', 'monitoring'],
   [`${SRC}promote-admission-persistence.ts`]: [],
@@ -234,7 +234,7 @@ describe('the scanners report what they must', () => {
       "await this.store.query(sql);",
       "await this.store.query(sql, controlStoreOptions('publisher', 'publisher.asyncLift.e'));",
       "await deleteByPatternWithoutCount(this.store, pattern, { source: 'publisher.asyncPromote.f' });",
-      "await replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, 'publisher.asyncPromote.g');",
+      "await replaceSubjectAtomicallyOrFallback(store, graph, subject, quads, { source: 'publisher.asyncPromote.g' });",
       "await this.store.createGraph(graph); await this.store.flush?.();",
     ].join('\n');
     expect(storeSites(fixture('fixture.ts', text)).map((s) => [s.callee, s.options])).toEqual([

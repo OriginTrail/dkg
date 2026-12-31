@@ -26,14 +26,32 @@
  *    — skip the period and retry on the next tick.
  */
 
-import { contextGraphCatalogUri, catalogCommittedLeaves } from '@origintrail-official/dkg-core';
+import { contextGraphCatalogUri, catalogCommittedLeaves, computeCatalogRoot } from '@origintrail-official/dkg-core';
 import type { CatalogTriple } from '@origintrail-official/dkg-core';
 import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { uint8ArrayEquals } from './local-challenge-material.js';
 
 export interface ExtractCatalogLeavesInput {
   store: TripleStore;
   /** Numeric on-chain context graph id; keys the `<cgId>/_catalog` named graph. */
   contextGraphId: bigint;
+  /** The asset's catalog root on the chain; the leaves with this root are returned if the graph holds them. */
+  expectedRoot?: Uint8Array;
+}
+
+/**
+ * The leaves whose root is `root`, or undefined. A publish commits a catalog
+ * with one subject, but `<cg>/_catalog` can hold several side by side: one for
+ * each name the graph was published under (its own name, its on-chain id).
+ */
+export function fittingCatalogLeaves(leaves: readonly CatalogTriple[], root: Uint8Array): CatalogTriple[] | undefined {
+  const bySubject = new Map<string, CatalogTriple[]>();
+  for (const leaf of leaves) {
+    const group = bySubject.get(leaf.subject);
+    if (group) group.push(leaf);
+    else bySubject.set(leaf.subject, [leaf]);
+  }
+  return [...bySubject.values()].find((group) => uint8ArrayEquals(computeCatalogRoot(group).root, root));
 }
 
 /**
@@ -106,5 +124,6 @@ export async function extractCatalogLeavesFromStore(
     throw new CatalogLeavesMissingError(input.contextGraphId, catalogGraph);
   }
 
-  return triples;
+  // Without a fitting set the caller's root check reports the mismatch.
+  return (input.expectedRoot && fittingCatalogLeaves(triples, input.expectedRoot)) ?? triples;
 }

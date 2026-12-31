@@ -211,7 +211,7 @@ export async function phaseClaim(ctx: PoolCtx): Promise<void> {
     row.walletFunding === ours.wallet && row.accountFunding === ours.account ? 'ours alone' : 'others funded subscriptions too',
   );
   report.check('value counted, so the pool is the whole money, the unused share included', row.totalServed > 0n && row.pool === row.money + rolledIn);
-  const lambda = requireParameter('QueryInferenceStorage', ['lambdaBps']);
+  const lambda = requireParameter('ParametersStorage', ['lambdaBps']);
   report.check(`epoch ${E} took λ ${lambda.value} bps when its first value counted`, row.lambdaBps === lambda.value);
   const gross = await c.qs.queryInferenceGross(E, s.sellerId);
   report.set('sellerGross', gross);

@@ -111,7 +111,7 @@ describe('simulator operations through the request handler', () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => new URL(url).pathname === '/api/knowledge-assets'
       ? (json ? Response.json({ error: 'seal failed' }, { status: 409 }) : new Response('invalid JSON', { status: 503 })) : fallback(url, init));
     await start('publish');
-    expect((await finish())[0]).toMatchObject({ success: false, detail: `assertion create+finalize failed: ${json ? 'seal failed' : 'HTTP 503'}`, phases: {} });
+    expect((await finish())[0]).toEqual(expect.objectContaining({ success: false, detail: `assertion create+finalize failed: ${json ? 'seal failed' : 'HTTP 503'}`, phases: {} }));
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith('/vm/publish'))).toBe(false);
   });
   it.each([
@@ -122,7 +122,7 @@ describe('simulator operations through the request handler', () => {
     const fallback = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => url.endsWith('/vm/publish') ? Response.json(body, { status }) : fallback(url, init));
     await start('publish');
-    expect((await finish())[0]).toMatchObject({ success: status === 200, detail, phases: {} });
+    expect((await finish())[0]).toEqual(expect.objectContaining({ success: status === 200, detail, phases: {} }));
   });
   it.each(['publish', 'query', 'workspace', 'chat'])('records transport timeouts for %s without rejecting the run', async op => {
     const fallback = fetchMock.getMockImplementation()!;
@@ -132,14 +132,14 @@ describe('simulator operations through the request handler', () => {
     });
     await start(op);
     const [event] = await finish();
-    expect(event).toMatchObject({ opType: op, success: false, detail: `timeout (${op === 'chat' ? 10 : op === 'query' ? 30 : 60}s)`, phases: {} });
+    expect(event).toEqual(expect.objectContaining({ opType: op, success: false, detail: `timeout (${op === 'chat' ? 10 : op === 'query' ? 30 : 60}s)`, phases: {} }));
     expect((await request('/sim/status')).body.byOp[op]).toMatchObject({ ok: 0, fail: 1, timeouts: 1, totalMs: 0 });
   });
   it.each([{ delivered: false, error: 'peer rejected' }, { delivered: false }])('reports chat delivery result %j', async body => {
     const fallback = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => url.endsWith('/chat') ? Response.json(body) : fallback(url, init));
     await start('chat');
-    expect((await finish())[0]).toMatchObject({ success: body.delivered !== false, detail: 'error' in body ? body.error : 'not delivered', phases: {} });
+    expect((await finish())[0]).toEqual(expect.objectContaining({ success: body.delivered !== false, detail: 'error' in body ? body.error : 'not delivered', phases: {} }));
   });
   it('handles offline and unidentifiable peers without sending chat', async () => {
     const fallback = fetchMock.getMockImplementation()!;
@@ -158,10 +158,10 @@ describe('simulator operations through the request handler', () => {
     const fallback = fetchMock.getMockImplementation()!;
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => !url.includes('/context-graph/') ? Response.json({}) : fallback(url, init));
     await start('query');
-    expect((await finish())[0]).toMatchObject({ detail: '0 bindings (LIMIT 10)', phases: {} });
+    expect((await finish())[0]).toEqual(expect.objectContaining({ detail: '0 bindings (LIMIT 10)', phases: {} }));
     events.length = 0;
     await start('workspace');
-    expect((await finish())[0]).toMatchObject({ success: true, phases: {} });
+    expect((await finish())[0]).toEqual(expect.objectContaining({ success: true, phases: {} }));
   });
 });
 
@@ -312,7 +312,8 @@ describe('executor rejection recovery', () => {
     await start('publish', { kasPerPublish: 2 ** 32, opCount: 2 });
     const failed = await finish(); expect(failed).toHaveLength(2);
     expect(failed.every(event => !event.success && event.detail === 'Unexpected executor error')).toBe(true);
-    expect(events.at(-1)).toMatchObject({ type: 'done', completed: 2, errors: 2, byOp: { publish: { ok: 0, fail: 2, allMs: 0, totalMs: 0, phaseTotals: {}, phaseCounts: {} } } });
+    expect(events.at(-1)).toMatchObject({ type: 'done', completed: 2, errors: 2 });
+    expect(events.at(-1)?.byOp.publish).toEqual(expect.objectContaining({ ok: 0, fail: 2, allMs: 0, totalMs: 0, phaseTotals: {}, phaseCounts: {} }));
     expect((await request('/sim/status')).body.running).toBe(false);
   });
 });

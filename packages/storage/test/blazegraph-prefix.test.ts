@@ -53,7 +53,7 @@ describe('experimental fresh Blazegraph graph-prefix reads', () => {
     expect(run).toHaveBeenCalledWith('ack', 'test.prefix', expect.any(Function), expect.any(AbortSignal), { storeOperation: 'query' });
     const wire = fetch.mock.calls[0] as unknown as [string, RequestInit];
     expect(wire[1].signal).toBeInstanceOf(AbortSignal);
-    expect(wire[1].headers).toMatchObject({ 'X-BIGDATA-MAX-QUERY-MILLIS': '400' });
+    expect(wire[1].headers).toMatchObject({ 'X-BIGDATA-MAX-QUERY-MILLIS': '5100' });
   });
 
   it('bounds a stalled response and releases admission after the abort settles', async () => {

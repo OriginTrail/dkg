@@ -95,7 +95,7 @@ async function startBalancesServer(
       network: null,
       config: { name: 'wallet-balances-route-rpc-test', nodeRole: 'edge', chain },
       opWallets: { wallets: WALLETS.map((address) => ({ address })) },
-      authentication: requestAuthentication({ kind: 'anonymous' }),
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
     } as unknown as RequestContext);
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));

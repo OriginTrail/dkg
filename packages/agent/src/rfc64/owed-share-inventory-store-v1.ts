@@ -57,9 +57,10 @@ const MARKER_KEYS = [
   'shareOperationId', 'subGraphName', 'version',
 ].join('\n');
 
-/** One committed share whose signed inventory row has not been written yet. */
+/** One locally owned share whose signed inventory observation is unfinished. */
 export interface Rfc64OwedShareInventoryV1 {
-  readonly version: 1;
+  /** v1 follows commit; v2 precedes commit and retains an exact unfinished promote intent. */
+  readonly version: 1 | 2;
   readonly contextGraphId: ContextGraphIdV1;
   readonly subGraphName: SubGraphNameV1 | null;
   /** Lowercase share author: its lifecycle agent and its seal's author. */
@@ -93,7 +94,7 @@ export function snapshotRfc64OwedShareInventoryV1(
     throw new TypeError('RFC-64 owed share inventory marker is malformed');
   }
   const input = raw as Record<string, unknown>;
-  if (input.version !== 1) throw new TypeError('RFC-64 owed share inventory version is invalid');
+  if (input.version !== 1 && input.version !== 2) throw new TypeError('RFC-64 owed share inventory version is invalid');
   assertContextGraphIdV1(input.contextGraphId, 'owed share inventory contextGraphId');
   if (input.subGraphName !== null) {
     assertSubGraphNameV1(input.subGraphName, 'owed share inventory subGraphName');
@@ -103,7 +104,7 @@ export function snapshotRfc64OwedShareInventoryV1(
   assertCanonicalDigest(input.sealDigest, 'owed share inventory sealDigest');
   assertSwmAuthorInventoryShareOperationIdV1(input.shareOperationId);
   return Object.freeze({
-    version: 1,
+    version: input.version,
     contextGraphId: input.contextGraphId,
     subGraphName: input.subGraphName,
     authorAddress: input.authorAddress,

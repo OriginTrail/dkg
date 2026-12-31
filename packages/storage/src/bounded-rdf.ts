@@ -9,7 +9,8 @@ import type {
   TripleStore,
 } from './triple-store.js';
 import { asBoundedQueryResponseCapability } from './triple-store.js';
-import { StoreResponseTooLargeError } from './http-response-limit.js';
+import { isStoreResponseTooLargeError } from './http-response-limit.js';
+import { ROW_ORDER } from './row-order.js';
 
 const DEFAULT_EXACT_GRAPH_PAGE_SIZE = 256;
 const DEFAULT_EXACT_GRAPH_MAX_QUADS = 100_000;
@@ -32,6 +33,8 @@ export interface ReadExactGraphPagedOptions {
 export interface ReadExactGraphOptions extends ReadExactGraphPagedOptions {
   /** Unsupported or over-profile single results restart through the paged reader. */
   profile?: 'paged' | 'bounded-single-result';
+  /** Ask a store that cannot limit its answers how large the graph is, and read it in one answer, or in large pages, when it fits. */
+  askSizeFirst?: boolean;
 }
 
 /** Limits for one materialized payload; callers may shrink the strategy ceilings. */
@@ -84,6 +87,16 @@ export async function readBoundedGraphPayload(
   graphIri: string,
   options: ReadBoundedGraphPayloadOptions,
 ): Promise<BoundedGraphPayloadResult> {
+  return readGraphPayload(store, graphIri, options, supportsBoundedExactGraphExport(store));
+}
+
+/** `mayAsk`: the store limits its answers itself, or its answer is known to be small enough. */
+async function readGraphPayload(
+  store: TripleStore,
+  graphIri: string,
+  options: ReadBoundedGraphPayloadOptions,
+  mayAsk: boolean,
+): Promise<BoundedGraphPayloadResult> {
   const graph = assertSafeIri(graphIri);
   const expected = nonNegativeSafeInteger(options.expectedQuadCount, 'expectedQuadCount');
   const profile = options.profile;
@@ -100,7 +113,7 @@ export async function readBoundedGraphPayload(
   }
   const refuse = (reason: BoundedGraphPayloadRefusalReason): BoundedGraphPayloadResult => ({ status: 'refused', reason });
   throwIfPayloadAborted(options.queryOptions?.signal);
-  if (!supportsBoundedExactGraphExport(store)) return refuse('store-capability');
+  if (!mayAsk) return refuse('store-capability');
   if (expected > maxRows) return refuse('row-profile');
   let result: QueryResult;
   try {
@@ -113,7 +126,7 @@ export async function readBoundedGraphPayload(
     );
   } catch (error) {
     throwIfPayloadAborted(options.queryOptions?.signal);
-    if (error instanceof StoreResponseTooLargeError) return refuse('store-byte-profile');
+    if (isStoreResponseTooLargeError(error)) return refuse('store-byte-profile');
     throw error;
   }
   // Observations must never change validation or cancellation ownership.
@@ -154,6 +167,9 @@ type ReadExactGraphPagedWithDiscoveredCountOptions = Omit<
   ReadExactGraphPagedOptions,
   'expectedQuadCount'
 >;
+
+type ReadExactGraphWithDiscoveredCountOptions = ReadExactGraphPagedWithDiscoveredCountOptions
+  & Pick<ReadExactGraphOptions, 'askSizeFirst'>;
 
 export type ExactGraphReadErrorKind = 'limit' | 'integrity';
 
@@ -209,30 +225,45 @@ export async function readExactGraph(
   graphIri: string,
   options: ReadExactGraphOptions,
 ): Promise<Quad[]> {
-  if (options.profile === 'bounded-single-result') {
-    const quads = await readExactGraphSingleResult(store, graphIri, options);
-    if (quads !== null) return quads;
-  }
-  return readExactGraphPagedInternal(store, graphIri, options);
+  if (options.profile !== 'bounded-single-result') return readExactGraphPagedInternal(store, graphIri, options);
+  const { graph } = exactGraphReadLimits(graphIri, options);
+  const size = !supportsBoundedExactGraphExport(store) && options.askSizeFirst
+    ? await askGraphSize(store, graph, options) : undefined;
+  const largeAnswers = mayHoldLargeAnswers(store, size);
+  const quads = largeAnswers ? await readExactGraphInOneAnswer(store, graph, options) : null;
+  return quads ?? readExactGraphPagedInternal(store, graph, options, largeAnswers);
 }
 
-async function readExactGraphSingleResult(
+/**
+ * Whether one answer may hold as many rows as the single result does: the store
+ * limits its answers itself, or the whole graph is known to be small enough.
+ */
+function mayHoldLargeAnswers(store: TripleStore, size?: GraphSize): boolean {
+  return supportsBoundedExactGraphExport(store)
+    || (size !== undefined && size.rows < Infinity && size.characters <= EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES);
+}
+
+/** The same for a caller that reads the graph in pages of its own. Only a store that cannot limit its answers is asked. */
+export async function mayReadExactGraphInLargeAnswers(
+  store: TripleStore,
+  graphIri: string,
+  queryOptions?: QueryOptions,
+): Promise<boolean> {
+  return mayHoldLargeAnswers(store, supportsBoundedExactGraphExport(store)
+    ? undefined : await askGraphSize(store, assertSafeIri(graphIri), { queryOptions }));
+}
+
+/** For a graph that fits, as far as the store or its caller knows. */
+async function readExactGraphInOneAnswer(
   store: TripleStore,
   graphIri: string,
   options: ReadExactGraphPagedOptions,
 ): Promise<Quad[] | null> {
-  if (!Number.isSafeInteger(options.expectedQuadCount) || options.expectedQuadCount < 0
-    || options.expectedQuadCount > EXACT_GRAPH_EXPORT_MAX_ROWS
-    || !supportsBoundedExactGraphExport(store)) return null;
   const { graph, expectedQuadCount, maxQuadCount, maxNQuadsBytes } = exactGraphReadLimits(graphIri, options);
-  const countOptions = {
-    ...options.queryOptions,
-    maxResponseBytes: Math.min(options.queryOptions?.maxResponseBytes ?? 64 * 1024, 64 * 1024),
-  };
   // The bounded SELECT validates the exact row count with an overflow sentinel.
   // A separate preflight COUNT would repeat that check. Keep the postflight count
   // to detect changes after the payload; fallback restarts with its own fences.
-  const payload = await readBoundedGraphPayload(store, graph, {
+  const payload = await readGraphPayload(store, graph, {
     expectedQuadCount: expectedQuadCount!, outputGraph: options.outputGraph,
     queryOptions: options.queryOptions,
     profile: {
@@ -240,9 +271,9 @@ async function readExactGraphSingleResult(
       maxNQuadsBytes, maxHeapBytes: EXACT_GRAPH_EXPORT_MAX_HEAP_BYTES,
       rowOverheadBytes: 256, heapAccounting: 'canonical-lines',
     },
-  });
+  }, true);
   if (payload.status === 'refused') return null;
-  await verifyExactGraphCount(store, graph, expectedQuadCount, maxQuadCount, countOptions);
+  await verifyExactGraphCount(store, graph, expectedQuadCount, maxQuadCount, exactGraphCountOptions(options));
   return payload.quads;
 }
 
@@ -269,20 +300,76 @@ export async function readExactGraphPagedWithDiscoveredCount(
   return readExactGraphPagedInternal(store, graphIri, options);
 }
 
+/**
+ * The same for a caller that wants the graph in one unsorted answer. The rows
+ * have no order. A graph beyond the limits of one answer is read in pages. So
+ * is every graph of a store that cannot limit its answers before it builds
+ * them, and in small ones, unless `askSizeFirst` finds that the graph fits.
+ */
+export async function readExactGraphWithDiscoveredCount(
+  store: TripleStore,
+  graphIri: string,
+  options: ReadExactGraphWithDiscoveredCountOptions = {},
+): Promise<Quad[]> {
+  const { graph, maxQuadCount } = exactGraphReadLimits(graphIri, options);
+  if (supportsBoundedExactGraphExport(store)) {
+    const expectedQuadCount = await verifyExactGraphCount(store, graph, undefined, maxQuadCount, exactGraphCountOptions(options));
+    return readExactGraph(store, graph, { ...options, expectedQuadCount, profile: 'bounded-single-result' });
+  }
+  const size = options.askSizeFirst ? await askGraphSize(store, graph, options) : undefined;
+  const largeAnswers = mayHoldLargeAnswers(store, size);
+  const quads = largeAnswers && size!.rows <= Math.min(maxQuadCount, EXACT_GRAPH_EXPORT_MAX_ROWS)
+    ? await readExactGraphInOneAnswer(store, graph, { ...options, expectedQuadCount: size!.rows }) : null;
+  // The pages find the count themselves.
+  return quads ?? readExactGraphPagedInternal(store, graph, options, largeAnswers);
+}
+
+/** A number that the store did not give is infinite. */
+interface GraphSize { readonly rows: number; readonly characters: number }
+
+/**
+ * The store goes through the graph once and hands out two numbers. A blank
+ * node has no text, so the sum has no value then, and the graph is read in
+ * small pages.
+ */
+async function askGraphSize(
+  store: TripleStore,
+  graph: string,
+  options: Pick<ReadExactGraphPagedOptions, 'queryOptions'>,
+): Promise<GraphSize> {
+  const result = await store.query(
+    `SELECT (COUNT(*) AS ?rows) (SUM(STRLEN(STR(?s)) + STRLEN(STR(?p)) + STRLEN(STR(?o))
+      + IF(isLITERAL(?o), STRLEN(STR(DATATYPE(?o))), 0)) AS ?characters) WHERE {
+      GRAPH <${graph}> { ?s ?p ?o }
+    }`,
+    exactGraphCountOptions(options),
+  );
+  const row = result.type === 'bindings' ? result.bindings[0] : undefined;
+  const [rows, characters] = [row?.['rows'], row?.['characters']].map(value => {
+    const digits = /^"?([0-9]{1,15})(?:"|$)/.exec(value ?? '')?.[1];
+    return digits === undefined ? Infinity : Number(digits);
+  }) as [number, number];
+  return { rows, characters };
+}
+
+function exactGraphCountOptions({ queryOptions }: Pick<ReadExactGraphPagedOptions, 'queryOptions'>): QueryOptions {
+  return { ...queryOptions, maxResponseBytes: Math.min(queryOptions?.maxResponseBytes ?? 64 * 1024, 64 * 1024) };
+}
+
 async function readExactGraphPagedInternal(
   store: TripleStore,
   graphIri: string,
   options: ReadExactGraphPagedOptions | ReadExactGraphPagedWithDiscoveredCountOptions,
+  largeAnswers = supportsBoundedExactGraphExport(store),
 ): Promise<Quad[]> {
   const { graph, expectedQuadCount: configuredExpectedQuadCount, maxQuadCount, maxNQuadsBytes }
     = exactGraphReadLimits(graphIri, options);
-  const requestedPageSize = positiveSafeInteger(
-    options.pageSize ?? DEFAULT_EXACT_GRAPH_PAGE_SIZE,
-    'pageSize',
-  );
-  // The adapter materializes one whole SELECT result before this function can
-  // inspect its byte size. Keep that unavoidable transient page hard-bounded.
-  const pageSize = Math.min(requestedPageSize, DEFAULT_EXACT_GRAPH_PAGE_SIZE);
+  // The store sorts the whole graph again for every page, so a page holds as
+  // many rows as one answer may. A store that cannot limit its answers
+  // materializes the whole page before this function can inspect its byte size:
+  // its pages stay small, unless the whole graph is known to be small enough.
+  const largestPage = largeAnswers ? EXACT_GRAPH_EXPORT_MAX_ROWS : DEFAULT_EXACT_GRAPH_PAGE_SIZE;
+  let pageSize = Math.min(positiveSafeInteger(options.pageSize ?? largestPage, 'pageSize'), largestPage);
   const maxPageResponseBytes = Math.min(
     options.queryOptions?.maxResponseBytes ?? DEFAULT_MAX_READ_BYTES,
     DEFAULT_MAX_READ_BYTES,
@@ -363,15 +450,27 @@ async function readExactGraphPagedInternal(
   for (;;) {
     const remainingWithOverflowSentinel = expectedQuadCount - quads.length + 1;
     const pageLimit = Math.min(pageSize, remainingWithOverflowSentinel);
-    const result = await store.query(
-      `SELECT ?s ?p ?o WHERE {
+    let result: QueryResult;
+    try {
+      // sparql-scan-allow: R3 -- one exact graph whose size is known and within maxQuadCount; pages are as large as one answer, so most assets need a single one
+      result = await store.query(
+        `SELECT ?s ?p ?o WHERE {
         GRAPH <${graph}> { ?s ?p ?o }
       }
-      ORDER BY ?s ?p ?o
+      ORDER BY ${ROW_ORDER}
       LIMIT ${pageLimit}
       OFFSET ${offset}`,
-      boundedQueryOptions,
-    );
+        pageLimit <= DEFAULT_EXACT_GRAPH_PAGE_SIZE ? boundedQueryOptions : {
+          ...boundedQueryOptions,
+          maxResponseBytes: Math.min(maxPageResponseBytes, EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES),
+        },
+      );
+    } catch (error) {
+      // Long rows: ask at the same place again, for half as many of them.
+      if (pageLimit <= DEFAULT_EXACT_GRAPH_PAGE_SIZE || !isStoreResponseTooLargeError(error)) throw error;
+      pageSize = Math.max(DEFAULT_EXACT_GRAPH_PAGE_SIZE, Math.floor(pageLimit / 2));
+      continue;
+    }
     const bindings = exactGraphBindings(graph, result, pageLimit);
     for (const rawRow of bindings) {
       const { subject, predicate, object } = exactGraphBinding(graph, rawRow);

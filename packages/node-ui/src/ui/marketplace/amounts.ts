@@ -138,3 +138,15 @@ export const fmtHex = (h: string | null | undefined): string => (h ? truncateAdd
 
 /** A model's name from its URN: the part after the last colon. */
 export const modelName = (label: string): string => label.slice(label.lastIndexOf(':') + 1) || label;
+
+/** What a price is per: a model's token, or one call of a call service. */
+export type PriceUnit = 'token' | 'call';
+
+/** A price as the section writes it: `0.6` (µTRAC per token) or `0.02` (TRAC per call), for display. */
+export const fmtPrice = (weiPerUnit: string | bigint, unit: PriceUnit): string => (unit === 'call' ? fmtTrac(weiPerUnit) : fmtMicro(weiPerUnit));
+
+/** A price typed in its unit's own figure (µTRAC per token, TRAC per call), as wei per unit; null when it is not above zero. */
+export const weiOfPrice = (input: string, unit: PriceUnit): bigint | null => (unit === 'call' ? weiOfTrac(input) : weiOfMicro(input));
+
+/** A price as an exact figure in its unit, to edit; `weiOfPrice` reads it back unchanged. */
+export const editOfPrice = (weiPerUnit: string | bigint, unit: PriceUnit): string => (unit === 'call' ? tracOfWei(weiPerUnit) : microOfWei(weiPerUnit));

@@ -91,8 +91,8 @@ describe('stored context graph candidates for query admission', () => {
     const result = await listStoredContextGraphQueryCandidates(store);
     expect(result).toEqual(expect.arrayContaining(['private', 'private/_shared_memory']));
     expect(result).not.toContain('urn:unrelated:graph');
-    // The complete list behind the fallback is node work under the internal catalog ceiling.
-    expect(listGraphs).toHaveBeenCalledWith({ source: 'storage.contextGraphOwnerCandidates',
+    // Admission needs a current complete catalog, still under the internal ceiling.
+    expect(listGraphs).toHaveBeenCalledWith({ source: 'storage.contextGraphOwnerCandidates', currentCatalog: true,
       maxResponseBytes: DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES, maxLiteralHydrationBytes: DEFAULT_STORE_GRAPH_CATALOG_MAX_BYTES });
     expect(query).not.toHaveBeenCalled();
   });

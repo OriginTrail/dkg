@@ -18,7 +18,8 @@ export interface Offer {
   /** The seller's identity id. */
   seller: number;
   epoch: number;
-  unit: 'token';
+  /** A model's offer is per token; a call service's (a saved query or a program) per call. */
+  unit: 'token' | 'call';
   pricePerUnit: string;
   pricePerUnitTrac: string;
   /** The same seller's price for the next epoch, once it has one. */
@@ -44,6 +45,14 @@ export interface Service {
   priceMaxTrac: string;
   /** Present when this epoch's subscription funds the service: its budget's value left, less what the node holds. */
   covered?: { left: string; leftTrac: string };
+  /**
+   * Not in the node's answer yet (pending-routes.ts): per token or per call, whether it takes tool calls, and what a
+   * call service sells. Tool support appears only in a seller's quote, so it is null, not known, until one is quoted;
+   * a node that does not answer it leaves it unknown too.
+   */
+  unit?: 'token' | 'call';
+  tools?: boolean | null;
+  call?: import('./pending-types.js').CallFacts;
 }
 
 export interface CatalogAnswer { epoch: number; fx: Fx; services: Service[] }
@@ -69,6 +78,9 @@ export interface SellerEpoch {
 /** One seller's storefront. */
 export interface Storefront {
   identityId: number;
+  /** Not in the node's answer yet (pending-routes.ts): the seller's own name and its operator fee. */
+  name?: string | null;
+  operatorFeeBps?: number;
   gate: Gate;
   stakeFactor18: string;
   available: boolean | null;
@@ -166,8 +178,36 @@ export interface Plan {
   source: Source;
   renew: boolean;
   renewUntilEpoch?: number;
-  next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string };
+  /** The next renewal; `refusalArgs` are its refusal's arguments, from the node versions that send them. */
+  next?: { epoch: number; at: number; cost: string; costTrac: string; refusal?: string; refusalArgs?: string[] };
+  /**
+   * The most automatic top-ups add to each budget in an epoch, as a multiple of what the budget held before them; 0
+   * turns them off. The node sends the one in force, its default for a plan saved without one.
+   */
+  topUpLimit?: number;
+  /** The running epoch's automatic top-ups; none before the node reads its calls, or without a subscription. */
+  topUps?: PlanTopUps;
 }
+
+/**
+ * A budget's automatic top-ups in the running epoch: what it held of its own (before the first), what they added,
+ * the most they may add (`limit`), and when it is expected to run out and to be topped up at its rate; a time is
+ * null when the budget lasts the epoch, or when no top-up would come.
+ */
+export interface BudgetTopUps {
+  serviceId: string;
+  own: string;
+  ownTrac: string;
+  toppedUp: string;
+  toppedUpTrac: string;
+  limit: string;
+  limitTrac: string;
+  runsOutAt: number | null;
+  topUpAt: number | null;
+}
+
+/** The running epoch's automatic top-ups, budget by budget, and the last one's refusal, if it had one. */
+export interface PlanTopUps { epoch: number; refusal?: string; refusalArgs?: string[]; services: BudgetTopUps[] }
 
 export interface Grant {
   buyer: string;
@@ -176,13 +216,27 @@ export interface Grant {
   expiresAt: number;
   revokedAt: number;
   live: boolean;
+  /**
+   * Not in the node's answer yet (pending-routes.ts): what the buyer's subscription took from the account this
+   * epoch, and the buyer node's own name, for which the node has no source yet.
+   */
+  usedThisEpoch?: string;
+  usedThisEpochTrac?: string;
+  buyerName?: string | null;
 }
 
 export interface Account {
   accountId: string;
   ownedByNode: boolean;
   serviceCapable: boolean;
+  /** The node could not read whether the account can pay for services; a later read may tell. No refusal then. */
+  capabilityUnknown?: boolean;
   refusal?: string;
+  /**
+   * Whether the owner's service spending is on, read apart from the refusal: the owner can turn it off under any
+   * refusal, a treasury wired or expiry among them. Absent when the node could not read it.
+   */
+  serviceSpending?: boolean;
   discountBps: number;
   window: {
     index: number;
@@ -191,6 +245,8 @@ export interface Account {
     topUpBuffer: string;
     topUpBufferTrac: string;
     expired: boolean;
+    /** An account scheduled in full: its base pays for services only up to a cap per window, so `baseRemaining` is what the cap leaves. */
+    baseCapped?: boolean;
   };
   /** The grant to this node's buyer wallet. */
   grant?: Grant;
@@ -199,14 +255,35 @@ export interface Account {
 }
 
 /**
- * `accountsPending`: the node was still reading the account list, and `accounts` is the list it read last.
- * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
+ * A consent this node signed for another owner's account: waiting for the owner, added once the account's grant
+ * carries its nonce, or stale once the account's grant nonce moved past it without it, so the owner can no longer add it.
  */
-export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string }
+export interface ConsentSigned {
+  accountId: string;
+  at: number;
+  maxCostPerEpoch: string;
+  maxCostPerEpochTrac: string;
+  expiresAt: number;
+  state: 'waiting' | 'added' | 'stale';
+  consent: Consent;
+}
 
-export interface Funding {
+/** An answer that lists the node's accounts. */
+export interface AccountListAnswer {
+  accounts: Account[];
+  /** The node was still reading the account list, or its read failed: `accounts` is the list it read last, and may be empty. */
+  accountsPending?: boolean;
+  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
+  accountsError?: string;
+}
+
+/** `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today. */
+export interface AccountsAnswer extends AccountListAnswer { consents?: ConsentSigned[] }
+
+export interface Funding extends AccountListAnswer {
   buyerWallet: {
-    address: string;
+    /** Null for a caller other than the node operator. */
+    address: string | null;
     eth: string;
     ethEther: string;
     trac: string;
@@ -214,18 +291,13 @@ export interface Funding {
     walletContractAllowance: string;
     walletContractAllowanceTrac: string;
   };
-  accounts: Account[];
-  /** The node was still reading the account list: `accounts` is the list it read last, and may be empty. */
-  accountsPending?: boolean;
-  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
-  accountsError?: string;
   epoch: number;
   epochEndsAt: number;
 }
 
 export interface Contracts {
   chainId: number;
-  buyerWallet: string;
+  buyerWallet: string | null;
   addresses: Record<
     'ServiceSubscriptions' | 'ServiceSubscriptionsWallet' | 'ServiceSubscriptionsStorage'
     | 'QueryInferenceSettlement' | 'QueryInferenceStorage' | 'DKGPublishingConvictionNFT' | 'Token',
@@ -254,7 +326,8 @@ export interface Call {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  /** `refused`: its seller refused it, and another call took its place and landed. */
+  state: 'held' | 'landed' | 'missed' | 'refused';
 }
 
 export interface ActivityAnswer { calls: Call[] }
@@ -289,6 +362,9 @@ export interface Key {
   expiresAt: number | null;
   revoked: boolean;
   lastUsedAt: number | null;
+  /** Not in the node's answer yet (pending-routes.ts): the agent it is for, and whether its budget renews with the plan. */
+  agent?: KeyAgent | null;
+  renewsWithPlan?: boolean;
 }
 
 export interface KeysAnswer { keys: Key[] }
@@ -300,7 +376,7 @@ export interface MadeKey extends Key { secret: string }
 
 /** Why a seller's offer is not listed, or why its last publish or extension failed. */
 export type ListingProblem =
-  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
+  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-gas' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
 /**
  * Whether a service's offer is in the catalog: published to Verifiable
@@ -329,7 +405,15 @@ export interface Offering {
   nextPriceTrac: string;
   /** Null when the node runs without the module that publishes offers. */
   listing: Listing | null;
+  /**
+   * Not in the node's answer yet (pending-routes.ts): whether the next price stands for every later epoch. A node
+   * without it keeps a new price for the next epoch only, whatever was asked.
+   */
+  standing?: boolean;
 }
+
+/** `PUT /seller/offerings/:serviceId/price`: the next epoch's price; with `standing`, the price for every epoch after it too, until changed. */
+export interface NextPriceRequest { price: string; standing?: boolean }
 
 export interface Batch {
   tx: string;
@@ -361,8 +445,13 @@ export interface SellerStatus {
   identityId: number;
   gate: Gate;
   scoredThisEpoch: boolean;
-  wallets: Array<{ address: string; eth: string; ethEther: string }>;
+  wallets: Array<{ address: string | null; eth: string; ethEther: string }>;
   offerings: Offering[];
+  /**
+   * This epoch's receipts by the state each is in now, as the seller's ledger counts them: served and not sent yet,
+   * sent in a batch that has not landed, landed, refused on chain, or missed. A receipt is in one state at a time, so
+   * these are not running totals; `heldValue` is what the served and sent ones are worth.
+   */
   ledger: {
     served: number;
     sent: number;
@@ -414,13 +503,14 @@ export interface Served {
 }
 
 export interface ChatCompletion {
+  /** Not in the gateway's answer yet (pending-routes.ts): why each seller was picked or skipped, in `marketplace.route`. */
   id: string;
   object: 'chat.completion';
   created: number;
   model: string;
   choices: Array<{ index: number; message: { role: string; content: string }; finish_reason: string }>;
   usage: { total_tokens: number };
-  marketplace: Served;
+  marketplace: Served & { route?: import('./pending-types.js').RouteStep[] };
 }
 
 /** The gateway's refusal body. */
@@ -463,8 +553,18 @@ export interface FundingRequest { epoch: 'current' | 'next' | number; source: So
  */
 export interface TopUpRequest { services: ServiceRequest[]; idempotencyKey: string }
 
-export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number }
+export interface PlanRequest { services: ServiceRequest[]; source: SourceRequest; renew: boolean; renewUntilEpoch?: number; topUpLimit?: number }
 
-export interface KeyRequest { label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null }
+export interface KeyRequest {
+  label: string; budget: string; services?: string[] | null; rps?: number; expiresAt?: number | null;
+  /**
+   * Not taken by the node yet (PENDING_FIELDS): the agent the key is for, and whether its budget renews with the
+   * plan. The secret is answered either way, to paste into the agent's settings.
+   */
+  agentId?: string; renewsWithPlan?: boolean;
+}
+
+/** An agent a key can be made for: one of the node's local agent integrations (`GET /api/local-agent-integrations`). */
+export interface KeyAgent { id: string; name: string }
 
 export interface BuyerLimits { maxCostPerEpoch: string; expiresAt: number }

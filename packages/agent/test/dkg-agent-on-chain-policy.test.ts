@@ -102,6 +102,8 @@ async function callPolicy(stub: AgentStub, contextGraphId: string) {
 
 interface AckCurationStub {
   onChainAccessPolicyCache: Map<string, number>;
+  /** Rows by local id: the local shortcut answers only for a row bound to its own slot. */
+  subscribedContextGraphs: Map<string, { onChainId?: string }>;
   isPrivateContextGraph: (id: string) => Promise<boolean>;
   chain: ChainStub;
   log: { warn: (ctx: unknown, msg: string) => void };
@@ -110,6 +112,7 @@ interface AckCurationStub {
 function makeAckCurationStub(overrides: Partial<AckCurationStub> = {}): AckCurationStub {
   return {
     onChainAccessPolicyCache: new Map(),
+    subscribedContextGraphs: new Map(),
     isPrivateContextGraph: recorder(async () => false),
     chain: {},
     log: { warn: recorder(() => undefined) },
@@ -119,6 +122,11 @@ function makeAckCurationStub(overrides: Partial<AckCurationStub> = {}): AckCurat
 
 async function callAckCuration(stub: AckCurationStub, contextGraphId: string) {
   return (DKGAgent.prototype as any).resolveCgCurationForAck.call(stub, contextGraphId);
+}
+
+/** Rows keyed by the slot number each is bound to: local projections of those slots. */
+function rowsBoundToThemselves(...slots: string[]): Map<string, { onChainId?: string }> {
+  return new Map(slots.map((slot) => [slot, { onChainId: slot }]));
 }
 
 describe('DKGAgent.resolveCgCurationForAck', () => {
@@ -139,10 +147,11 @@ describe('DKGAgent.resolveCgCurationForAck', () => {
     expect(chainRead.calls).toEqual([]);
   });
 
-  it('uses a curated local projection as the cache-miss shortcut', async () => {
+  it('uses a curated local projection of that slot as the cache-miss shortcut', async () => {
     const localRead = recorder(async () => true);
     const chainRead = recorder(async () => 0);
     const stub = makeAckCurationStub({
+      subscribedContextGraphs: rowsBoundToThemselves('102'),
       isPrivateContextGraph: localRead,
       chain: { getContextGraphAccessPolicy: chainRead },
     });
@@ -160,6 +169,7 @@ describe('DKGAgent.resolveCgCurationForAck', () => {
     const localRead = recorder(async () => false);
     const chainRead = recorder(async () => policy);
     const stub = makeAckCurationStub({
+      subscribedContextGraphs: rowsBoundToThemselves('103'),
       isPrivateContextGraph: localRead,
       chain: { getContextGraphAccessPolicy: chainRead },
     });
@@ -174,11 +184,13 @@ describe('DKGAgent.resolveCgCurationForAck', () => {
     const localRead = recorder(async () => { throw new Error('store busy'); });
     const chainRead = recorder(async () => 1);
     const stub = makeAckCurationStub({
+      subscribedContextGraphs: rowsBoundToThemselves('104'),
       isPrivateContextGraph: localRead,
       chain: { getContextGraphAccessPolicy: chainRead },
     });
 
     await expect(callAckCuration(stub, '104')).resolves.toBe(true);
+    expect(localRead.calls).toEqual([['104']]);
     expect(chainRead.calls).toEqual([[104n]]);
   });
 

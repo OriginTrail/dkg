@@ -10,6 +10,7 @@ import {
   type SignedControlEnvelopeV1,
 } from '@origintrail-official/dkg-core';
 
+import { withCatalogExchange } from '../internal/catalog-exchange.js';
 import {
   rfc64CatalogMutationScopeKeyV1,
   type Rfc64CatalogMutationCoordinatorV1,
@@ -18,6 +19,7 @@ import type {
   AppliedCatalogHeadsSnapshotV1,
   AppliedCatalogHeadsTokenV1,
 } from './inventory-v1/index.js';
+import { Rfc64CatalogReplaySnapshotChangedErrorV1 } from './catalog-replay-provider-contract-v1.js';
 
 export interface Rfc64CatalogReplayHeadV1 {
   readonly head: SignedAuthorCatalogHeadEnvelopeV1;
@@ -139,14 +141,14 @@ export class Rfc64CatalogReplaySnapshotRuntimeV1 {
         rfc64CatalogReplayMutationScopesV1(entries),
         async () => {
           if (this.#readInventoryToken() !== inventoryToken) {
-            throw new Error('RFC-64 durable catalog inventory changed before replay snapshot');
+            throw new Rfc64CatalogReplaySnapshotChangedErrorV1('durable', 'before replay snapshot');
           }
           return input.prepare(entries);
         },
       );
-      const result = await input.deliver(prepared);
+      const result = await withCatalogExchange(() => input.deliver(prepared));
       if (this.#readInventoryToken() !== inventoryToken) {
-        throw new Error('RFC-64 durable catalog inventory changed during replay');
+        throw new Rfc64CatalogReplaySnapshotChangedErrorV1('durable', 'during replay');
       }
       return result;
     }
@@ -169,14 +171,14 @@ export class Rfc64CatalogReplaySnapshotRuntimeV1 {
           deriveAuthorCatalogScopeFromHeadV1(head.payload),
         ),
       ))) {
-        throw new Error('RFC-64 scoped catalog inventory changed before replay snapshot');
+        throw new Rfc64CatalogReplaySnapshotChangedErrorV1('scoped', 'before replay snapshot');
       }
       return {
         entriesFingerprint: rfc64CatalogReplayEntriesFingerprintV1(entries),
         prepared: await input.prepare(entries),
       };
     });
-    const result = await input.deliver(snapshot.prepared);
+    const result = await withCatalogExchange(() => input.deliver(snapshot.prepared));
     const currentEntries = (await this.#readIndex()).get(replayScopeKey) ?? [];
     if (
       rfc64CatalogReplayEntriesFingerprintV1(currentEntries) !== snapshot.entriesFingerprint
@@ -184,7 +186,7 @@ export class Rfc64CatalogReplaySnapshotRuntimeV1 {
       // that advanced while it was read is in the inventory and not yet in the index.
       || !this.#stillApplied(snapshot.entriesFingerprint)
     ) {
-      throw new Error('RFC-64 scoped catalog inventory changed during replay');
+      throw new Rfc64CatalogReplaySnapshotChangedErrorV1('scoped', 'during replay');
     }
     return result;
   }

@@ -288,7 +288,8 @@ export async function resolveProgramTools(context: ProgramToolContext) {
   }
   const programPin = config?.programPolicy?.programs.find((pin) => pin.programIri === programIri);
   registry.register(createDkgQueryAdapter(agent, contextGraphId, bound ? readPrincipal : config?.programPolicy ? originalCaller : callerAgentAddress,
-    bound ? bound.binding.query ? [bound.binding.query] : [] : config?.programPolicy ? programPin?.queries ?? [] : undefined, bound?.assertAuthorized));
+    bound ? bound.binding.query ? [bound.binding.query] : [] : config?.programPolicy ? programPin?.queries ?? [] : undefined, bound?.assertAuthorized,
+    bound?.querySemantics));
   if (bound?.binding.sparqlRead) {
     registry.register(createSparqlReadAdapter(agent, contextGraphId, operatorAddress, bound.binding.sparqlRead, bound.assertAuthorized));
   }

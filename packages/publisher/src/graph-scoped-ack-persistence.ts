@@ -9,7 +9,7 @@ import { generateKnowledgeAssetShareMetadata } from './metadata.js';
 import { assertWritableQuadTerms } from './validation.js';
 import { storageAckOperationId, storageAckOwedCopiesByScopeQuery, STORAGE_ACK_LEDGER_PREDICATES, STORAGE_ACK_LEDGER_GRAPH, xsdDateTimeLiteral, storageAckLedgerRecordUpdate, storageAckLedgerEntryQuads, type StorageAckLedgerEntry } from './storage-ack-ledger.js';
 import { planStorageAckHeadPersistence, type StorageAckRequestContext } from './storage-ack-head-policy.js';
-import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
+import { workspacePublicQuadsDigest, workspacePublicQuadsDigestAsStored } from './workspace-public-quads-digest.js';
 import { storeKnowledgeAssetWorkspaceHead, tryResolveKnowledgeAssetWorkspaceHead, type KnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
 
 /** The verified graph envelope stored by a core before it signs. */
@@ -25,7 +25,9 @@ export type GraphScopedAckCopy = {
 
 export type AckCopyHeadVerdict =
   | { readonly kind: 'decline'; readonly decline: Uint8Array }
-  | { readonly kind: 'replace-head' | 'preserve-head'; readonly supersede: readonly string[] };
+  | { readonly kind: 'replace-head' | 'preserve-head'; readonly supersede: readonly string[];
+    /** The digest as the kept head has it: the head may name this copy's operation as well. */
+    readonly keptDigest?: string };
 
 export interface GraphScopedACKPersistenceRequest {
   cgId: string;
@@ -54,6 +56,8 @@ export interface StorageAckPriorVersionRequest {
   readonly kaUal: string;
   readonly assertionVersion: string;
   readonly subGraphName?: string;
+  /** The peer that asked for the signature. The one that publishes the asset has the version this core waits for. */
+  readonly requestingPeerId?: string;
 }
 
 export interface GraphScopedACKPersistenceDependencies {
@@ -80,6 +84,8 @@ export interface GraphScopedACKPersistenceConfig {
   onPriorVersionAwaitingPromotion?: (request: StorageAckPriorVersionRequest) => void;
   readKnowledgeAssetRootCount?: (kaUal: string, signal?: AbortSignal) => Promise<bigint>;
   pendingAckTxWindowMs?: number;
+  /** Whether a publish of the asset runs on this node, or has sent a transaction whose result is not known. */
+  isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
 }
 
 function graphACKStoreOptions(source: string, signal?: AbortSignal): QueryOptions {
@@ -103,6 +109,8 @@ export function assertPersistQuadTermsSafe(quads: Quad[]): void {
     }
   }
 }
+
+const PUBLIC_QUADS_DIGEST = 'http://dkg.io/ontology/publicQuadsDigest';
 
 type PreparedGraphCopy = {
   request: GraphScopedACKPersistenceRequest;
@@ -202,7 +210,8 @@ export class GraphScopedACKPersistence {
       ...(graphPublish.accessPolicy === undefined
         ? {}
         : { accessPolicy: graphPublish.accessPolicy, allowedPeers: graphPublish.allowedPeers }),
-      agentAddress: graphPublish.scope.agentAddress,
+      // Another node's request only names the author.
+      [request.context.kind === 'local' ? 'agentAddress' : 'claimedAgentAddress']: graphPublish.scope.agentAddress,
       subGraphName: graphPublish.subGraphName,
       timestamp: new Date(),
     }, metaGraph);
@@ -210,7 +219,7 @@ export class GraphScopedACKPersistence {
     if (!operationSubject) throw new Error('StorageACK: graph-scoped workspace metadata is empty');
     metadata.push({
       subject: operationSubject,
-      predicate: 'http://dkg.io/ontology/publicQuadsDigest',
+      predicate: PUBLIC_QUADS_DIGEST,
       object: `"${publicDigest}"`,
       graph: metaGraph,
     });
@@ -234,6 +243,7 @@ export class GraphScopedACKPersistence {
         scope: request.graphPublish.scope,
         subGraphName: request.graphPublish.subGraphName,
         publicDigest: copy.publicDigest,
+        publicQuads: copy.normalized,
         publicTripleCount: copy.normalized.length,
         privateTripleCount: request.graphPublish.privateTripleCount,
         privateMerkleRoot: copy.incomingPrivateRoot,
@@ -294,7 +304,8 @@ export class GraphScopedACKPersistence {
       (options) => deleteByPatternWithoutCount(store,
         { graph: metaGraph, subject: operationSubject }, options));
     await commit.write('storage-ack.persistGraphScoped.insertOperationMeta',
-      (options) => store.insert(metadata, options));
+      (options) => store.insert(metadata.map((row) => (verdict.keptDigest && row.predicate === PUBLIC_QUADS_DIGEST
+        ? { ...row, object: `"${verdict.keptDigest}"` } : row)), options));
     if (verdict.kind === 'replace-head') {
       await commit.write('storage-ack.persistGraphScoped.workspaceHead',
         (options) => storeKnowledgeAssetWorkspaceHead({
@@ -432,8 +443,10 @@ export class GraphScopedACKPersistence {
    * rows the replacement supersedes. A head that already records exactly this
    * content is preserved only for an exact local queued operation.
    *
-   * Only a copy this core signed and still owes can hold the head: any other
-   * head (a gossip draft, a synced copy, a copy already released) is replaced.
+   * Only a copy this core signed and still owes can hold the head, or one that
+   * it publishes itself: another publisher's other content waits for that
+   * result. Any other head (a gossip draft, a synced copy, a copy already
+   * released) is replaced.
    * Against an owed copy:
    *   - an older version is refused (CONFLICTING_KA_ASSERTION, as gossip does);
    *   - the same version with different content is refused only once that
@@ -451,6 +464,7 @@ export class GraphScopedACKPersistence {
     scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
     subGraphName?: string;
     publicDigest: string;
+    publicQuads: readonly Quad[];
     publicTripleCount: number;
     privateTripleCount: number;
     privateMerkleRoot?: string;
@@ -480,26 +494,37 @@ export class GraphScopedACKPersistence {
       };
     }
     const head = resolution.status === 'resolved' ? resolution.head : undefined;
+    const publicDigest = workspacePublicQuadsDigestAsStored(input.publicQuads, input.publicDigest, head?.publicQuadsDigest);
     const policy = planStorageAckHeadPersistence({
       context: input.context,
       head,
       kaUal: input.scope.ual,
       assertionVersion: input.scope.assertionVersion,
       publisherPeerId: input.publisherPeerId,
-      publicDigest: input.publicDigest,
+      publicDigest,
       publicTripleCount: input.publicTripleCount,
       privateTripleCount: input.privateTripleCount,
       privateMerkleRoot: input.privateMerkleRoot,
     });
     if (policy.kind === 'decline-stale-local-head') return this.declineStaleLocalHead(input.cgId);
     if (policy.kind === 'preserve-head' || policy.kind === 'replace-head') {
-      return { kind: policy.kind, supersede: [] };
+      return { kind: policy.kind, supersede: [], ...(policy.kind === 'preserve-head' && { keptDigest: publicDigest }) };
     }
     if (!head) throw new Error('StorageACK head policy requested conflict check without a head');
     const incomingVersion = BigInt(input.scope.assertionVersion);
     const currentVersion = BigInt(head.assertionVersion);
     const owedRows = await this.owedHeadOperations(input.swmGraphId, head, input.subGraphName, input.signal);
-    if (owedRows.length === 0) return replace;
+    /** Only the content that a transaction carries can be recorded once it is mined. No answer counts as open. */
+    const declineWhilePublished = async (): Promise<AckCopyHeadVerdict | undefined> => {
+      if (input.context.kind !== 'remote' || !await this.runWhileLive(
+        async () => this.config.isPublishOpen?.(input.swmGraphId, input.scope.ual).catch(() => true), input.signal)) return undefined;
+      return {
+        kind: 'decline',
+        decline: this.encodeDecline(input.cgId, STORAGE_ACK_DECLINE_CODES.CORE_TEMPORARILY_UNAVAILABLE,
+          `this core publishes version ${currentVersion} of this Knowledge Asset itself, and the result is not known yet`),
+      };
+    };
+    if (owedRows.length === 0) return await declineWhilePublished() ?? replace;
     const owed = owedRows.map((row) => row.op);
     if (incomingVersion < currentVersion) {
       return {
@@ -539,7 +564,7 @@ export class GraphScopedACKPersistence {
           ),
         };
       }
-      return { kind: 'replace-head', supersede: owed };
+      return await declineWhilePublished() ?? { kind: 'replace-head', supersede: owed };
     }
     // An update replaces the per-KA SWM graph, which is not versioned. Only do
     // that once the older version is in this namespace's VM, so an update
@@ -558,13 +583,16 @@ export class GraphScopedACKPersistence {
     // root), so release it instead of waiting on a promotion that fails.
     const chain = await this.readRootCountOrDecline(input.cgId, input.scope.ual, input.signal);
     if ('decline' in chain) return { kind: 'decline', decline: chain.decline };
-    if (chain.count !== undefined && chain.count > currentVersion) return { kind: 'replace-head', supersede: owed };
+    if (chain.count !== undefined && chain.count > currentVersion) {
+      return await declineWhilePublished() ?? { kind: 'replace-head', supersede: owed };
+    }
     this.notifyPriorVersionAwaitingPromotion({
       contextGraphId: input.cgId,
       swmGraphId: input.swmGraphId,
       kaUal: input.scope.ual,
       assertionVersion: currentVersion.toString(),
       ...(input.subGraphName ? { subGraphName: input.subGraphName } : {}),
+      ...(input.context.kind === 'remote' ? { requestingPeerId: input.publisherPeerId } : {}),
     });
     return {
       kind: 'decline',

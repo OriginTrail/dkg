@@ -46,6 +46,7 @@ import {
   readNodeConfig,
   fetchStatus,
   postJson,
+  subscribeToGraph,
   queryNode,
   waitFor,
   type DevnetNode,
@@ -132,7 +133,7 @@ beforeAll(async () => {
 
 describe('A. a subscribed daemon edge keeps receiving SWM after a process restart (regression)', () => {
   it('receives a core share, is restarted, and receives the next one', async () => {
-    const subscribed = await postJson(edge, '/api/context-graph/subscribe', { contextGraphId: CG_ID });
+    const subscribed = await subscribeToGraph(edge, CG_ID);
     expect(subscribed.status, `subscribe node${EDGE}: ${JSON.stringify(subscribed.json)}`).toBeLessThan(300);
     await sleep(GOSSIP_GRACE_MS);
 
@@ -159,7 +160,7 @@ describe('A. a subscribed daemon edge keeps receiving SWM after a process restar
 });
 
 describe('B. an SDK agent on the devnet keeps receiving SWM after an in-place stop()/start()', () => {
-  let agent: InstanceType<typeof DKGAgent>;
+  let agent: Awaited<ReturnType<typeof DKGAgent.create>>;
   let swmTopic: string;
   let coreAddr: string;
   const gossipOnAgent: Array<{ topic: string; from: string }> = [];
@@ -196,7 +197,7 @@ describe('B. an SDK agent on the devnet keeps receiving SWM after an in-place st
       syncReconcilerEnabled: false,
     });
     await agent.start();
-    agent.eventBus.on(DKGEvent.GOSSIP_MESSAGE, (evt) => {
+    agent.eventBus.on(DKGEvent.GOSSIP_MESSAGE, (evt: unknown) => {
       const { topic, from } = evt as { topic: string; from: string };
       gossipOnAgent.push({ topic, from });
     });

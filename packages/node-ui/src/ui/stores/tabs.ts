@@ -1,23 +1,19 @@
 import { create } from 'zustand';
+import { DASHBOARD_TAB, RECENT_LIMIT, restoreWorkspace, saveWorkspace, type CenterTab } from './tabsWorkspace.js';
+
+export { DASHBOARD_TAB, type CenterTab };
 
 /**
- * Centre tabs — the things you're working on (DESIGN.md · Navigation).
+ * Centre tabs — the things you're working on (DESIGN.md, Navigation).
  *
  * Behaves like browser tabs:
  *  - persisted in this browser (open tabs, order, active, recently closed),
- *    so a refresh restores the workspace;
+ *    so a refresh restores the workspace (see tabsWorkspace);
  *  - every tab has a web address (see hooks/useShellRouting + lib/tab-routes);
  *  - reorderable (drag, Ctrl+Shift+←/→); Dashboard is pinned first;
  *  - close, close others, close to the right, and reopen from "recently closed".
  * New tabs open next to the active one.
  */
-export interface CenterTab {
-  id: string;
-  label: string;
-  closable: boolean;
-  icon?: string;
-}
-
 interface TabsState {
   tabs: CenterTab[];
   activeTabId: string;
@@ -33,86 +29,12 @@ interface TabsState {
   closeTabsToRight: (id: string) => void;
   reopenTab: (id?: string) => void;
   renameTab: (id: string, label: string) => void;
-}
-
-export const DASHBOARD_TAB: CenterTab = { id: 'dashboard', label: 'Dashboard', closable: false };
-export const TABS_STORAGE_KEY = 'dkg-tabs-v1';
-const RECENT_LIMIT = 10;
-
-interface Persisted { tabs: CenterTab[]; activeTabId: string; recentlyClosed: CenterTab[] }
-
-/** Saved tabs for places that no longer exist. */
-const RETIRED_TAB_IDS = new Set(['agent-hub']);
-
-/**
- * The one decoder for a saved tab record (open and recently closed alike).
- * Builds a complete `CenterTab` from what was stored: a non-empty string id
- * and a string label are required; `icon` is kept only when it is a string;
- * every restored tab is closable (the pinned Dashboard is never stored).
- * Anything else, including the Dashboard's id, is rejected.
- */
-export function decodePersistedTab(value: unknown): CenterTab | null {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
-  const { id, label, icon } = value as Record<string, unknown>;
-  if (typeof id !== 'string' || id === '' || id === DASHBOARD_TAB.id || RETIRED_TAB_IDS.has(id) || typeof label !== 'string') return null;
-  return { id, label, closable: true, ...(typeof icon === 'string' && icon !== '' ? { icon } : {}) };
-}
-
-/** Decode a saved list: valid records in order, each id once, ids in `seen` skipped (and added). */
-function decodeTabList(value: unknown, seen: Set<string>, limit = Infinity): CenterTab[] {
-  const out: CenterTab[] = [];
-  for (const item of Array.isArray(value) ? value : []) {
-    if (out.length >= limit) break;
-    const tab = decodePersistedTab(item);
-    if (!tab || seen.has(tab.id)) continue;
-    seen.add(tab.id);
-    out.push(tab);
-  }
-  return out;
-}
-
-/** Read the saved workspace; always returns a valid state with the dashboard first. */
-export function loadPersistedTabs(storage: Pick<Storage, 'getItem'> | null = safeStorage()): Persisted {
-  const fallback: Persisted = { tabs: [DASHBOARD_TAB], activeTabId: 'dashboard', recentlyClosed: [] };
-  if (!storage) return fallback;
-  try {
-    const raw = storage.getItem(TABS_STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed: unknown = JSON.parse(raw);
-    if (typeof parsed !== 'object' || parsed === null) return fallback;
-    const record = parsed as Record<string, unknown>;
-    const seen = new Set<string>([DASHBOARD_TAB.id]);
-    const tabs = [DASHBOARD_TAB, ...decodeTabList(record.tabs, seen)];
-    const active = record.activeTabId;
-    const activeTabId = typeof active === 'string' && tabs.some((t) => t.id === active) ? active : DASHBOARD_TAB.id;
-    // A recently closed tab that is open again (or listed twice) is dropped.
-    const recentlyClosed = decodeTabList(record.recentlyClosed, seen, RECENT_LIMIT);
-    return { tabs, activeTabId, recentlyClosed };
-  } catch {
-    return fallback;
-  }
-}
-
-function safeStorage(): Storage | null {
-  try {
-    return typeof localStorage !== 'undefined' ? localStorage : null;
-  } catch {
-    return null;
-  }
-}
-
-function persist(state: Persisted): void {
-  const storage = safeStorage();
-  if (!storage) return;
-  try {
-    storage.setItem(TABS_STORAGE_KEY, JSON.stringify({
-      tabs: state.tabs.filter((t) => t.id !== 'dashboard'),
-      activeTabId: state.activeTabId,
-      recentlyClosed: state.recentlyClosed,
-    }));
-  } catch {
-    // Storage full or blocked: the workspace just won't survive a refresh.
-  }
+  /**
+   * Tab id → where the tab was last (path and query string), the one record of it. Only the tabs
+   * whose address is saved (tabsWorkspace) keep theirs across a reload; the rest last while the app runs.
+   */
+  locations: Record<string, string>;
+  rememberLocation: (id: string, location: string) => void;
 }
 
 function remember(recent: CenterTab[], closed: CenterTab[]): CenterTab[] {
@@ -120,12 +42,18 @@ function remember(recent: CenterTab[], closed: CenterTab[]): CenterTab[] {
   return [...closed, ...recent.filter((t) => !ids.has(t.id))].slice(0, RECENT_LIMIT);
 }
 
-const initial = loadPersistedTabs();
+const initial = restoreWorkspace();
 
 export const useTabsStore = create<TabsState>((set, get) => ({
   tabs: initial.tabs,
   activeTabId: initial.activeTabId,
   recentlyClosed: initial.recentlyClosed,
+  locations: initial.locations,
+
+  rememberLocation: (id, location) => {
+    if (get().locations[id] === location) return;
+    set({ locations: { ...get().locations, [id]: location } });
+  },
 
   openTab: (tab) => {
     const { tabs, activeTabId, recentlyClosed } = get();
@@ -217,4 +145,4 @@ export const useTabsStore = create<TabsState>((set, get) => ({
   },
 }));
 
-useTabsStore.subscribe((s) => persist({ tabs: s.tabs, activeTabId: s.activeTabId, recentlyClosed: s.recentlyClosed }));
+useTabsStore.subscribe((s) => saveWorkspace({ tabs: s.tabs, activeTabId: s.activeTabId, recentlyClosed: s.recentlyClosed, locations: s.locations }));

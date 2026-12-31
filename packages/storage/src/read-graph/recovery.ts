@@ -24,6 +24,7 @@ import type { TripleStore } from '../triple-store.js';
 import { RECORDED_REGISTRIES } from './recorded-registries.js';
 import { endAllReadGraphFences } from './registry-fences.js';
 import type { ReadGraphBackendRuntime } from './runtime.js';
+import { logReadGraphsMarkedDirty } from './service-log.js';
 import { nextReadGraphState } from './state.js';
 
 const READERS = new WeakMap<ReadGraphBackendRuntime, StoreRecoveryGenerationReader>();
@@ -39,6 +40,7 @@ const INVALIDATIONS = new WeakMap<ReadGraphBackendRuntime, number>();
  */
 export function invalidateReadGraphRuntime(runtime: ReadGraphBackendRuntime): void {
   INVALIDATIONS.set(runtime, (INVALIDATIONS.get(runtime) ?? 0) + 1);
+  logReadGraphsMarkedDirty(runtime, runtime.mirror.rows().map((row) => row.readGraph), 'the store went back to an earlier state');
   endAllReadGraphFences(runtime);
   for (const row of runtime.mirror.rows()) {
     if (row.state !== 'dirty') runtime.mirror.set(nextReadGraphState(row, { kind: 'mark-dirty' })!);

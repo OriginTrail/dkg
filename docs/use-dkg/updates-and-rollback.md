@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Update a DKG node, go back to the previous version safely, and see what to check before you move from one release to the next."
 ---
 
 # Updates and Rollback
@@ -10,30 +11,65 @@ doc_type: how-to
 > **Tip:** point the node at a **reliable chain RPC** before updating — public
 > endpoints rate-limit and can silently stall publishing.
 
-Use the CLI update path for packaged installs:
+## Check before updating
 
-```bash
-dkg update --check
-dkg update
-dkg rollback
-```
-
-Before updating:
-
-- stop long-running imports or publisher jobs
-- check wallet and daemon status
-- record the current package version
-- keep a copy of local config and auth material outside the repo
-
-After updating:
-
-```bash
+```sh
+dkg --version
 dkg status
-dkg wallet
-dkg mcp setup --force
+dkg update --check
 ```
 
-Use `dkg rollback` when the latest installed version breaks daemon startup or a critical integration.
+1. Note the version you run now.
+2. Read "Before you update" in the [release notes](https://github.com/OriginTrail/dkg/releases) of the new version and of those in between.
+3. Let long imports and publisher jobs finish.
+4. Back up the node: its home folder (`~/.dkg` or `DKG_HOME`), and the store if it lives somewhere else. Stop the node while you copy.
+
+### Moving to 10.2
+
+- Check the [Node.js release](#nodejs-security-releases) on each host.
+- If a web page of your own changes data through the node's API, add its origin to `corsOrigins`. See [Browser access](../references/api.md#browser-access-and-authentication).
+- `"autoUpdate": false` in `config.json` turns automatic updates off from 10.2.1. Earlier releases ignored it.
+- If the node buys in the Marketplace, read [what to do before you go back](#marketplace-plans-when-you-go-back) to a release before 10.2.0.
+
+## Install and verify
+
+```sh
+dkg update
+dkg start
+dkg status
+```
+
+`dkg update` installs the new version and stops the node; `dkg start` starts it again. Check the version, network and store in `dkg status`, then repeat a query you know the answer to.
+
+### When `dkg update` can't update the node
+
+A node that was set up from source, for example by the old install script, can't use `dkg update`. It says so and prints the commands to run. Earlier releases answer that a manual git-based update is not supported. The commands for an Edge Node are:
+
+```sh
+npm install -g @origintrail-official/dkg@<version>
+dkg stop
+dkg start
+```
+
+A Core Node starts from its release slot, so it needs the new version there too:
+
+```sh
+npm install -g @origintrail-official/dkg@<version>
+dkg update <version>
+dkg start
+```
+
+The old install script also put a `dkg` launcher in `~/.local/bin`. If your shell finds that one first, set it aside before you install, and run `hash -r` after:
+
+```sh
+mv ~/.local/bin/dkg ~/.local/bin/dkg.old
+```
+
+If a service such as systemd or pm2 starts your node with that file, put the path that `which dkg` prints after the install into its start command. Otherwise the node doesn't come back after a reboot.
+
+In a source checkout, use `git pull && pnpm install && pnpm build` instead, then `dkg stop` and `dkg start`.
+
+If the node or an integration doesn't start, run `dkg doctor` and check [Troubleshooting](troubleshooting.md) before you roll back. If an MCP client lost its connection, `dkg mcp setup --force` writes the entries of all detected clients again. Add `--dry-run` to see the changes first.
 
 ## Rolling back
 
@@ -45,6 +81,9 @@ Use `dkg rollback` when the latest installed version breaks daemon startup or a 
 3. It readies the stores for the older version (see below).
 4. It switches versions: an Edge reinstalls the previous npm release, a Core
    flips to the other blue-green slot.
+
+If the node buys in the Marketplace and goes back to a release before
+10.2.0, [turn buying off](#marketplace-plans-when-you-go-back) before you start it.
 
 Then start the node with `dkg start`. If the reinstall fails, the daemon stays
 stopped on the current version; `dkg start` starts it again.
@@ -63,6 +102,13 @@ A release can move a local store to a newer schema that older releases refuse.
 - 10.0.26 moves the RFC-64 inventory database
   (`rfc64-sync/inventory-v1.sqlite3`) to schema v6. Releases from 10.0.17 to
   10.0.25 open schema v5 at most and stop at start-up on schema v6.
+- A local author inventory that grows beyond the v1 envelope limit persists a
+  signed V2 head. The current rollback targets, including 10.1.3, only read v1
+  heads. After the first V2 write, an attempted rollback refuses while that
+  head persists, even if the SQLite schema version matches or a pre-migration
+  copy exists. Keep the complete inventory with a qualified reader. Before a
+  V2 head exists, normal store rollback rules apply.
+
 - `dkg rollback` lowers the database from v6 to v5. Schema v6 adds only the
   retry history of private placement repairs, which 10.0.25 does not use, so
   every row 10.0.25 reads is kept, including those written after the update.
@@ -121,6 +167,26 @@ dkg publisher clear failed
 
 It keeps failed jobs that may still have a transaction on chain.
 
+### Marketplace plans when you go back
+
+Releases before 10.2.0 don't know two parts of a plan:
+
+- **Its first epoch.** When an older version starts, it can pay for the running
+  epoch at once, even if you saved the plan for the next one. To prevent that,
+  set `marketplace.enabled` to `false` in `config.json` while the node is
+  stopped, before you start the older version. If a service manager starts the
+  node by itself, change the setting after you stop the service and before you
+  run `dkg rollback`. Turn buying on again only when you want the node to pay
+  for the running epoch.
+- **Its limit for automatic top-ups, `topUpLimit`.** Older versions make no
+  automatic top-ups: each service gets its monthly amount, and a budget that
+  runs out waits for a top-up you send, or for the next epoch. A plan that an
+  older version saves has no limit, so after you update again it gets the
+  default, `1`. If you had turned automatic top-ups off with `topUpLimit: 0`,
+  save it again.
+
+See [Paying for Marketplace Services](marketplace-buying.md).
+
 ## Updating from 10.0.27
 
 10.1.0 needs no new setting. A node that does not opt in to the marketplace
@@ -137,15 +203,16 @@ is.
     A seller serves only while its node is a Core Node.
   - Sellers publish their offers to the Verifiable Memory of the
     Marketplace Context Graph, and buyers read them there. Publishing an
-    offer is a publish on chain and costs TRAC; until an offer is listed,
+    offer is a publish on chain and costs TRAC and gas; until an offer is listed,
     its offering's `listing` in `GET /api/marketplace/seller` says why. A
     testnet node uses the testnet Marketplace Context Graph,
     `testnet-marketplace`, by default; set `marketplace.contextGraphId`
     only to use another graph.
   - With both unset, the node starts no marketplace work, and the
     `/api/marketplace` routes answer that the marketplace is off.
-  - On mainnet the marketplace stays inactive until its contracts are
-    deployed there.
+  - 10.1.0 was a testnet release. The marketplace contracts have since been
+    deployed on Base and Gnosis mainnet: see
+    [where it's available](marketplace-buying.md#availability-by-network).
 - **What the marketplace does when it is busy or fails to start.**
   - A busy gateway answers with a `Retry-After` header: 429 `budget_busy`
     when too many calls wait on one service, or 503 `gateway_busy` when the
@@ -156,9 +223,19 @@ is.
     the first answer, also after a restart.
   - If buying or selling fails to start, that part stays off and the node
     keeps running. The log says why.
-- **The node UI has a new look.** Its Marketplace section stays hidden
-  until you open the node UI once with `?marketplace` in its address; that
-  browser then keeps showing it.
+- **The node UI has a new look,** with a Marketplace section in its
+  sidebar.
+- **Marketplace seller names and RPC diagnostics.**
+  Consumer vocabulary version 7 adds `profileStorage.getName`. Version 8 adds
+  `cgStorage.getContextGraph:cgAuth.listedJoin`,
+  `kas.getMerkleRootAuthorByIndex` and four reads that were counted as `other`:
+  `chronos.startTime`, `chronos.epochLength`,
+  `authorityProjection.absentNameHead` and
+  `authorityProjection.absentNameAnchor`. Refresh clients
+  that validate the exact vocabulary. Names are optional display text and
+  may be shared by different sellers. Keep using the numeric identity for
+  routing and accounting.
+
 - **RPC usage diagnostics report vocabulary version 4.**
   `GET /api/diagnostics/rpc-usage` reports `consumerVocabularyVersion` 4,
   which adds the marketplace's contract lookups and views to its consumer
@@ -213,9 +290,9 @@ you start 10.0.26 that you installed by hand, run
 
 ## Node.js security releases
 
-Run every node on Node.js 22.23.5, 24.22.3 or 26.13.1, or a later release on
+Run every node on Node.js 22.24.0, 24.24.0 or 26.15.0, or a later release on
 the same line. These are the
-[Node.js security releases of 11 November 2026](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases),
+[Node.js security releases of 9 December 2026](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases),
 and they include the fixes of the earlier security releases on their line.
 `dkg start` and `dkg doctor` warn when a node runs an older release. The 23
 and 25 lines get no fixes: move to 22, 24 or 26. A running node keeps the

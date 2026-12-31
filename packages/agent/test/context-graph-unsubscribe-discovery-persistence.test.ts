@@ -302,6 +302,25 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
     expect(f.remove).toHaveBeenCalledTimes(2);
     expect(f.save).toHaveBeenCalledTimes(2);
   });
+  it.each(windows.flatMap((window) => [false, true].map((hosted) => ({ window, hosted }))))(
+    'finishes an unsubscribe that an on-demand subscription follows $window savedHosting=$hosted', async ({ window, hosted }) => {
+      const f = await fixture(hosted); const gate = await hold(f, window);
+      f.agent.unsubscribeFromContextGraph(LOCAL);
+      try {
+        if (window === 'hosting-read') await gate.entered.promise;
+        // The row such a subscription installs; this fixture's dormant intent would make a native one always-on.
+        f.state.setContextGraphSubscription(LOCAL, {
+          ...f.state.subscribedContextGraphs.get(LOCAL)!, subscribed: true, syncMode: 'on-demand',
+        });
+      } finally { gate.release.resolve(); }
+      await f.drain();
+      // It stores nothing itself, so a row left behind would subscribe the graph for good at the next start.
+      expect(f.rows()).toEqual(hosted ? [expect.objectContaining({ subscribed: false, coreHosted: true, onChainId: ID })] : []);
+      expect(f.state.subscribedContextGraphs.get(LOCAL)).toMatchObject({
+        subscribed: true, syncMode: 'on-demand', coreHosted: false,
+      });
+    },
+  );
   it('lets a queued native resubscription win after the earlier unsubscribe', async () => {
     const f = await fixture(); const gate = await hold(f, 'before-lane');
     f.agent.unsubscribeFromContextGraph(LOCAL);
@@ -346,6 +365,22 @@ describe('passive discovery while explicit unsubscribe is queued', () => {
     expect(f.rows()).toEqual([expect.objectContaining({ subscribed: true, synced: true })]);
     expect(status).not.toHaveBeenCalled();
   });
+});
+
+it.each<{ name: string; queued?: Partial<ContextGraphSub>; follows?: Partial<ContextGraphSub>; written: boolean }>([
+  { name: 'an unsubscribe before an on-demand subscription', written: true },
+  { name: 'an unsubscribe before an always-on one', follows: { syncMode: 'always-on' }, written: false },
+  { name: 'an unsubscribe before an on-demand one on a Core that hosts the graph', follows: { coreHosted: true }, written: false },
+  { name: 'an always-on subscription before an on-demand one', queued: { subscribed: true }, written: false },
+])('decides whether a queued write still applies: $name', ({ queued, follows, written }) => {
+  const captured: ContextGraphSub = {
+    subscribed: false, coreHosted: false, synced: false, syncMode: 'always-on', onChainId: ID, onChainHash: HASH, ...queued,
+  };
+  expect(isContextGraphSubscriptionPersistenceTargetCurrent(
+    captured, { contextGraphId: LOCAL, subscription: { ...captured }, syncScoped: false },
+    { ...captured, subscribed: true, syncMode: 'on-demand', ...follows },
+    { revision: 1, pendingRevisions: new Set([1]), syncScoped: false },
+  )).toBe(written);
 });
 
 describe('canonical commitment ownership for queued subscription intent', () => {

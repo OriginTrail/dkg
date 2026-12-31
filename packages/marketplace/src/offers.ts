@@ -40,10 +40,20 @@ import {
   type MarketplaceChainAdapter,
   type MarketplaceDomain,
 } from '@origintrail-official/dkg-chain';
+import {
+  literalValue,
+  offerFieldsFrom,
+  offerFromWire,
+  offerQuadsOf,
+  offerToWire,
+  offerWith,
+  offersQueryOf,
+  signedOfferValues,
+  type OfferQuad,
+  type OfferWire,
+} from './offer-codec.js';
 
-export const MARKETPLACE_NS = 'https://dkg.network/marketplace#';
-const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
-const P = (name: string) => `${MARKETPLACE_NS}${name}`;
+export { MARKETPLACE_NS, serviceOfferSubject, type OfferQuad } from './offer-codec.js';
 
 /** A seller's signed offer of one service, as its Knowledge Asset holds it. */
 export interface ServiceOffer {
@@ -90,14 +100,6 @@ export interface Offer {
   signature: string;
 }
 
-/** A quad as the agent's memory takes it: IRIs bare, literals quoted. */
-export interface OfferQuad {
-  subject: string;
-  predicate: string;
-  object: string;
-  graph: string;
-}
-
 /**
  * The EIP-712 type an offer is signed as, in the request domain. A capacity
  * the seller states none of is 0, no tokenizer the empty string, and no next
@@ -130,12 +132,7 @@ export function serviceIdOf(modelUrn: string): string {
 
 /** The fields an offer's signature is over, as `SERVICE_OFFER_TYPES` takes them. */
 function signedFields(offer: Omit<ServiceOffer, 'signature'>): Record<string, unknown> {
-  return {
-    seller: offer.seller, serviceId: offer.serviceId, serviceClass: offer.serviceClass, unit: offer.unit, model: offer.model,
-    provenance: offer.provenance, tokenizerBundle: offer.tokenizerBundle ?? '', capacity: offer.capacity ?? 0, peerId: offer.peerId,
-    pricePerUnit: offer.pricePerUnit, priceEpoch: offer.priceEpoch, nextPricePerUnit: offer.nextPricePerUnit ?? 0n,
-    validUntilEpoch: offer.validUntilEpoch, withdrawn: offer.withdrawn, signedAt: offer.signedAt,
-  };
+  return signedOfferValues(offer, { model: offer.model, provenance: offer.provenance, tokenizerBundle: offer.tokenizerBundle ?? '' });
 }
 
 /** The digest an offer's signature is over. */
@@ -169,7 +166,10 @@ export function scheduledPrice(offer: Pick<ServiceOffer, 'pricePerUnit' | 'price
 }
 
 /** The offer's price in `epoch`; `null` once withdrawn, after its last epoch, or before its schedule starts. */
-export function offerPriceIn(offer: ServiceOffer, epoch: number): bigint | null {
+export function offerPriceIn(
+  offer: Pick<ServiceOffer, 'withdrawn' | 'validUntilEpoch' | 'pricePerUnit' | 'priceEpoch' | 'nextPricePerUnit'>,
+  epoch: number,
+): bigint | null {
   return offer.withdrawn || epoch > offer.validUntilEpoch ? null : scheduledPrice(offer, epoch);
 }
 
@@ -185,119 +185,63 @@ export function offerIn(offer: ServiceOffer, epoch: number): Offer | null {
   };
 }
 
-/** An offer's subject, named after its signature. */
-export function serviceOfferSubject(signature: string): string {
-  return `urn:dkg:marketplace:offer:${ethers.keccak256(signature)}`;
-}
-
-const literal = (value: string | number | bigint | boolean) => JSON.stringify(String(value));
+/** A model's own fields, as its offer's quads write them after the class and unit. */
+const MODEL_FIELDS = ['model', 'provenance', 'tokenizerBundle'] as const;
 
 export function serviceOfferQuads(offer: ServiceOffer): OfferQuad[] {
-  const subject = serviceOfferSubject(offer.signature);
-  const quad = (predicate: string, object: string): OfferQuad => ({ subject, predicate, object, graph: '' });
-  return [
-    quad(RDF_TYPE, P('ServiceOffer')),
-    quad(P('seller'), literal(offer.seller)),
-    quad(P('serviceId'), literal(offer.serviceId.toLowerCase())),
-    quad(P('serviceClass'), literal(offer.serviceClass === SERVICE_CLASS_INFERENCE ? 'inference' : 'query')),
-    quad(P('unit'), literal(offer.unit)),
-    quad(P('model'), literal(offer.model)),
-    quad(P('provenance'), literal(offer.provenance)),
-    quad(P('tokenizerBundle'), literal(offer.tokenizerBundle ?? '')),
-    quad(P('capacity'), literal(offer.capacity ?? 0)),
-    quad(P('peerId'), literal(offer.peerId)),
-    quad(P('pricePerUnit'), literal(offer.pricePerUnit)),
-    quad(P('priceEpoch'), literal(offer.priceEpoch)),
-    quad(P('nextPricePerUnit'), literal(offer.nextPricePerUnit ?? 0n)),
-    quad(P('validUntilEpoch'), literal(offer.validUntilEpoch)),
-    quad(P('withdrawn'), literal(offer.withdrawn)),
-    quad(P('signedAt'), literal(offer.signedAt)),
-    quad(P('signature'), literal(offer.signature)),
-  ];
+  return offerQuadsOf('ServiceOffer', offer, offer.serviceClass === SERVICE_CLASS_INFERENCE ? 'inference' : 'query', {
+    model: offer.model, provenance: offer.provenance, tokenizerBundle: offer.tokenizerBundle ?? '',
+  });
 }
-
-const FIELDS = [
-  'seller', 'serviceId', 'serviceClass', 'unit', 'model', 'provenance', 'tokenizerBundle', 'capacity', 'peerId', 'pricePerUnit', 'priceEpoch',
-  'nextPricePerUnit', 'validUntilEpoch', 'withdrawn', 'signedAt', 'signature',
-] as const;
 
 /** The query for every offer, over the Marketplace Context Graph's Verifiable Memory. */
 export function serviceOffersQuery(): string {
-  const patterns = FIELDS.map((f) => `?offer <${P(f)}> ?${f} .`);
-  return `SELECT ?offer ${FIELDS.map((f) => `?${f}`).join(' ')} WHERE { ?offer <${RDF_TYPE}> <${P('ServiceOffer')}> . ${patterns.join(' ')} }`;
+  return offersQueryOf('ServiceOffer', MODEL_FIELDS);
 }
 
-/** The value of a literal as a query returns it (`"5"`, `"5"^^<…>`). */
-function valueOf(term: unknown): string | undefined {
-  if (typeof term !== 'string') return undefined;
-  const match = /^"((?:[^"\\]|\\.)*)"(?:\^\^<[^>]*>|@[\w-]+)?$/s.exec(term);
-  return match ? (JSON.parse(`"${match[1]}"`) as string) : term;
+/**
+ * The offers `offerOf` reads from a query's rows. A row it drops, or one it cannot read at all (an escape JSON does
+ * not know, text that cannot be hashed), is left out: one row never keeps the others from being read.
+ */
+export function offersFromRows<O>(rows: ReadonlyArray<Record<string, unknown>>, offerOf: (row: Record<string, unknown>) => O | undefined): O[] {
+  const offers: O[] = [];
+  for (const row of rows) {
+    let offer: O | undefined;
+    try {
+      offer = offerOf(row);
+    } catch {
+      offer = undefined;
+    }
+    if (offer !== undefined) offers.push(offer);
+  }
+  return offers;
 }
-
-/** A decimal count that is a safe integer: 0, or no leading zero. */
-const isCount = (value: string | undefined): value is string =>
-  value !== undefined && /^(0|[1-9]\d*)$/.test(value) && Number.isSafeInteger(Number(value));
-const isWei = (value: string | undefined): value is string => value !== undefined && /^(0|[1-9]\d*)$/.test(value);
 
 /**
  * The well-formed offers among a query's rows, each field as it was written;
  * anything else is dropped. Their signatures are checked by the router.
  */
 export function serviceOffersFromBindings(rows: ReadonlyArray<Record<string, unknown>>): ServiceOffer[] {
-  const offers: ServiceOffer[] = [];
-  for (const row of rows) {
-    const v = (f: (typeof FIELDS)[number]) => valueOf(row[f]);
-    const [seller, serviceId, model, capacity, provenance, tokenizerBundle, peerId] =
-      [v('seller'), v('serviceId'), v('model'), v('capacity'), v('provenance'), v('tokenizerBundle'), v('peerId')];
-    const [price, priceEpoch, next, validUntil, withdrawn, signedAt, signature] =
-      [v('pricePerUnit'), v('priceEpoch'), v('nextPricePerUnit'), v('validUntilEpoch'), v('withdrawn'), v('signedAt'), v('signature')];
-    if (!seller || !/^[1-9]\d*$/.test(seller) || !serviceId || !ethers.isHexString(serviceId, 32)) continue;
-    if (!model || serviceIdOf(model) !== serviceId.toLowerCase() || v('serviceClass') !== 'inference' || v('unit') !== 'token') continue;
-    if (provenance !== 'weights-pinned' && provenance !== 'upstream-claimed') continue;
-    if (!isCount(capacity) || tokenizerBundle === undefined || !peerId || !isWei(price) || price === '0' || !isWei(next)) continue;
-    if (!isCount(priceEpoch) || !isCount(validUntil) || (withdrawn !== 'true' && withdrawn !== 'false') || !isCount(signedAt)) continue;
-    if (!signature || !ethers.isHexString(signature)) continue;
-    offers.push({
-      seller: BigInt(seller),
-      serviceId: serviceId.toLowerCase(),
-      serviceClass: SERVICE_CLASS_INFERENCE,
-      unit: 'token',
-      model,
-      provenance,
-      ...(tokenizerBundle ? { tokenizerBundle } : {}),
-      capacity: capacity === '0' ? null : Number(capacity),
-      peerId,
-      pricePerUnit: BigInt(price),
-      priceEpoch: Number(priceEpoch),
-      ...(next === '0' ? {} : { nextPricePerUnit: BigInt(next) }),
-      validUntilEpoch: Number(validUntil),
-      withdrawn: withdrawn === 'true',
-      signedAt: Number(signedAt),
-      signature,
-    });
-  }
-  return offers;
+  return offersFromRows(rows, serviceOfferOf);
+}
+
+const INFERENCE = { serviceClass: SERVICE_CLASS_INFERENCE, written: 'inference', unit: 'token' } as const;
+
+function serviceOfferOf(row: Record<string, unknown>): ServiceOffer | undefined {
+  const fields = offerFieldsFrom(row, INFERENCE);
+  const [model, provenance, tokenizerBundle] = MODEL_FIELDS.map((field) => literalValue(row[field]));
+  if (!fields || !model || serviceIdOf(model) !== fields.serviceId) return undefined;
+  if ((provenance !== 'weights-pinned' && provenance !== 'upstream-claimed') || tokenizerBundle === undefined) return undefined;
+  return offerWith<ServiceOffer>(fields, { model, provenance, ...(tokenizerBundle ? { tokenizerBundle } : {}) });
 }
 
 /** An offer as JSON keeps it: its amounts as decimal strings. */
-export type ServiceOfferWire = Omit<ServiceOffer, 'seller' | 'pricePerUnit' | 'nextPricePerUnit'> & {
-  seller: string;
-  pricePerUnit: string;
-  nextPricePerUnit?: string;
-};
+export type ServiceOfferWire = OfferWire<ServiceOffer>;
 
 export function serviceOfferToWire(offer: ServiceOffer): ServiceOfferWire {
-  const { nextPricePerUnit, ...rest } = offer;
-  return {
-    ...rest, seller: offer.seller.toString(), pricePerUnit: offer.pricePerUnit.toString(),
-    ...(nextPricePerUnit === undefined ? {} : { nextPricePerUnit: nextPricePerUnit.toString() }),
-  };
+  return offerToWire(offer);
 }
 
 export function serviceOfferFromWire(wire: ServiceOfferWire): ServiceOffer {
-  const { nextPricePerUnit, ...rest } = wire;
-  return {
-    ...rest, seller: BigInt(wire.seller), pricePerUnit: BigInt(wire.pricePerUnit),
-    ...(nextPricePerUnit === undefined ? {} : { nextPricePerUnit: BigInt(nextPricePerUnit) }),
-  };
+  return offerFromWire(wire);
 }

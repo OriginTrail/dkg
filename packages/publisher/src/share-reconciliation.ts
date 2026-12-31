@@ -1,7 +1,7 @@
 import { assertCanonicalDigest, assertCanonicalEvmAddress, parseCanonicalDecimalU64, parseDeterministicKnowledgeAssetUal, validateAssertionName } from '@origintrail-official/dkg-core';
-import { controlStoreOptions, type TripleStore } from '@origintrail-official/dkg-storage';
-import { DEFAULT_PROMOTE_CONTROL_GRAPH_URI, PROMOTE_CONTEXT_GRAPH_ID, PROMOTE_PAYLOAD,
-  jobSubject, parseLiteral, normalizePromoteAgentLane, parseJobPayload } from './async-promote-queue-utils.js';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { normalizePromoteAgentLane } from './async-promote-queue-utils.js';
+import { readReconciliationInventory, RECONCILIATION_BATCH_SIZE } from './share-reconciliation-inventory.js';
 import { readShareCompletionEvidence, shareEvidenceMatchesRequest, type ShareCompletionEvidence } from './share-completion-evidence.js';
 
 export interface ShareReconciliationInput {
@@ -64,62 +64,46 @@ function sameEntities(a: readonly string[] | 'all', b: readonly string[] | 'all'
   return JSON.stringify([...new Set(a)].sort()) === JSON.stringify([...new Set(b)].sort());
 }
 
-/** Internal reader: caller must hold the queue mutation lock. Discover all subjects before filtering canonical payloads. */
-export async function reconcileRetainedShareUnlocked(
-  store: TripleStore, input: ShareReconciliationInput, graphUri = DEFAULT_PROMOTE_CONTROL_GRAPH_URI,
+export async function reconcileRetainedShare(
+  store: TripleStore, input: ShareReconciliationInput, graphUri: string, locked: <T>(read: () => Promise<T>) => Promise<T>,
 ): Promise<ShareReconciliationResult> {
-  const expected = validateShareReconciliationInput(input), limit = 1000;
-  const inventory = { scope: 'retained_queue_jobs' as const, complete: true, limit };
+  const expected = validateShareReconciliationInput(input);
+  const inventory = { scope: 'retained_queue_jobs' as const, complete: true, limit: RECONCILIATION_BATCH_SIZE };
   const unproven = (reason: ShareReconciliationReason, complete = true): ShareReconciliationResult => ({
     outcome: 'unproven', reason, mutationRetryAllowed: false, inventory: { ...inventory, complete },
   });
-  let rows;
-  try {
-    const result = await store.query(`SELECT DISTINCT ?job ?payload ?indexedContext WHERE { GRAPH <${graphUri}> {
-      ?job ?predicate ?object .
-      OPTIONAL { ?job <${PROMOTE_PAYLOAD}> ?payload }
-      OPTIONAL { ?job <${PROMOTE_CONTEXT_GRAPH_ID}> ?indexedContext }
-    } } LIMIT ${limit + 1}`, { ...controlStoreOptions('share', 'publisher.asyncPromote.reconcile'), signal: AbortSignal.timeout(10_000) });
-    if (result.type !== 'bindings') return unproven('incomplete_inventory', false);
-    rows = result.bindings;
-  } catch { return unproven('unavailable', false); }
-  if (rows.length > limit) return unproven('incomplete_inventory', false);
-  const seen = new Set<string>(), matches: { jobId: string; evidence: ShareCompletionEvidence }[] = [];
-  let scoped = false, legacy = false, unfinished = false;
-  for (const row of rows) {
-    const job = parseJobPayload(row.payload);
-    if (!job || row.job !== jobSubject(job.jobId) || !row.indexedContext)
-      return unproven('incomplete_inventory', false);
-    try { if (parseLiteral(row.indexedContext) !== job.request.contextGraphId) return unproven('incomplete_inventory', false); }
-    catch { return unproven('incomplete_inventory', false); }
-    if (seen.has(job.jobId)) return unproven('conflicting_evidence', false);
-    seen.add(job.jobId);
+  let match: { jobId: string; evidence: ShareCompletionEvidence } | undefined;
+  let scoped = false, legacy = false, unfinished = false, ambiguous = false, conflict = false;
+  const failure = await readReconciliationInventory(store, graphUri, locked, job => {
     const request = job.request;
-    if (request.contextGraphId !== expected.contextGraphId) continue;
+    if (request.contextGraphId !== expected.contextGraphId) return;
     if (request.assertionName !== expected.assertionName || request.subGraphName !== expected.subGraphName
-      || !sameEntities(request.entities, expected.entities)) continue;
-    if (!request.agentAddress?.trim()) { legacy = true; continue; }
-    if (normalizePromoteAgentLane(request.agentAddress) !== expected.agentAddress) continue;
+      || !sameEntities(request.entities, expected.entities)) return;
+    if (!request.agentAddress?.trim()) { legacy = true; return; }
+    if (normalizePromoteAgentLane(request.agentAddress) !== expected.agentAddress) return;
     scoped = true;
     if (!job.result?.shareEvidence) {
       if (['queued', 'running', 'failed_retrying'].includes(job.state)) unfinished = true;
       else legacy = true;
-      continue;
+      return;
     }
     let evidence: ShareCompletionEvidence;
     try { evidence = readShareCompletionEvidence(job.result.shareEvidence); }
-    catch { return unproven('conflicting_evidence'); }
-    if (job.state !== 'succeeded' || !shareEvidenceMatchesRequest(evidence, request))
-      return unproven('conflicting_evidence');
+    catch { conflict = true; return; }
+    if (job.state !== 'succeeded' || !shareEvidenceMatchesRequest(evidence, request)) { conflict = true; return; }
     const seal = evidence.seal;
     if (seal.kaUal === expected.kaUal && seal.assertionVersion === expected.assertionVersion
       && seal.authorAddress === expected.authorAddress && seal.assertionMerkleRoot === expected.merkleRoot
-      && (!expected.shareOperationId || evidence.shareOperationId === expected.shareOperationId))
-      matches.push({ jobId: job.jobId, evidence });
-  }
-  if (matches.length > 1) return unproven('ambiguous');
+      && (!expected.shareOperationId || evidence.shareOperationId === expected.shareOperationId)) {
+      if (match) ambiguous = true;
+      else match = { jobId: job.jobId, evidence };
+    }
+  });
+  if (failure) return unproven(failure, false);
+  if (conflict) return unproven('conflicting_evidence');
+  if (ambiguous) return unproven('ambiguous');
   if (legacy) return unproven('unsupported_legacy_evidence');
   if (unfinished) return unproven('unfinished');
-  if (!matches.length) return unproven(scoped ? 'identity_mismatch' : 'absent_or_pruned');
-  return { outcome: 'proven', ...matches[0], state: 'succeeded', mutationRetryAllowed: false, inventory };
+  if (!match) return unproven(scoped ? 'identity_mismatch' : 'absent_or_pruned');
+  return { outcome: 'proven', ...match, state: 'succeeded', mutationRetryAllowed: false, inventory };
 }

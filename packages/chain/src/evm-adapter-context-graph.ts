@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-
 /**
  * Context-graph create / publish / read / policy methods.
  *
@@ -8,7 +7,9 @@
  * are a 1:1 move — no behaviour change. Mixed into the concrete EVMChainAdapter
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
-
+import { activeRpcRequestContext } from './rpc-request-transport.js';
+import { recoveryGraphId } from './sealed-recovery-storage.js';
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
 import {
   EVMChainAdapterBase,
   CG_REGISTRY_MAX_SCAN_PAGES,
@@ -39,7 +40,8 @@ import { readAdaptiveEvmLogRange } from './evm-log-range.js';
 import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 import { isRetryableRpcError, isRpcEndpointFailoverEligible } from './evm-adapter-rpc.js';
 import { isContextGraphAuthorityIndexRetryableError } from './context-graph-authority-index.js';
-import { markContextGraphRegistrationNotSubmitted } from
+import type { ContractWriteSender } from './unmined-spends.js'; import type { ContextGraphNameLookupOptions } from './context-graph-registration-transaction.js';
+import { markContextGraphRegistrationNotSubmitted, nameRefusedRegistrationWallet } from
   './context-graph-registration-error.js';
 import {
   contextGraphAuthorityAnchorUnavailableV1,
@@ -53,40 +55,11 @@ import type {
   ContextGraphStorageRange,
   ContextGraphStorageRangeOptions,
 } from './chain-adapter.js';
+import { buildPublicContextGraphRegistryScanPlan, buildCursorContextGraphRegistryScanPlan, CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY, type ContextGraphRegistryLiveScanPlan, type ContextGraphRegistryRepairScanPlan } from './context-graph-registry-scan-policy.js';
+import type { IndexedContextGraphCount } from './indexed-context-graph-count.js';
 import { readEvmContextGraphStorageRange } from './evm-context-graph-storage-range-read.js';
-
-/** Only the cursor-backed modes that stop at a page budget may carry one. */
-type ContextGraphRegistryLiveScanPlan =
-  | { mode: 'explicitFromBlock' | 'listAll' | 'seedFull'; pageBudget?: undefined }
-  | { mode: 'incremental' | 'seedFromCursor' | 'seedLiveTail'; pageBudget?: number };
-
-type ContextGraphRegistryLiveScanMode = ContextGraphRegistryLiveScanPlan['mode'];
-
-interface ContextGraphRegistryLiveScanPolicy {
-  /** Start from the durable watermark when one exists. */
-  readonly resumesFromWatermark: boolean;
-  /** Own the watermark for the scan and advance it as pages are acknowledged. */
-  readonly persistsWatermark: boolean;
-  /** Save the watermark at head + 1 when the scan starts beyond the head. */
-  readonly seedsWatermarkAtEnd: boolean;
-  /** Report a page that fails after earlier pages as a partial scan carrying that prefix. */
-  readonly allowsPartialFailure: boolean;
-}
-
-type ContextGraphRegistryRepairScanPlan = {
-  mode: 'repair';
-  pageBudget: number;
-  minimumIntervalMs: number;
-};
-
-type ContextGraphRegistryScanPlan =
-  | ContextGraphRegistryLiveScanPlan
-  | ContextGraphRegistryRepairScanPlan;
-
-const CONTEXT_GRAPH_REGISTRY_REPAIR_MINIMUM_INTERVAL_MS = 24 * 60 * 60 * 1_000;
-
+import { createdContextGraphId } from './evm-adapter-registration-transaction.js';
 type ContextGraphAuthorityMutation = 'addParticipantAgent' | 'removeParticipantAgent';
-
 /** Every authority writer invalidates projections, even when its receipt is lost. */
 function sendContextGraphAuthorityTransaction<T>(
   write: () => Promise<T>,
@@ -95,151 +68,6 @@ function sendContextGraphAuthorityTransaction<T>(
   // Also on failure: a submission whose receipt was lost may still have landed.
   return write().finally(dropProjections);
 }
-
-function normalizePageBudget(value: number | undefined): number | undefined {
-  return Number.isFinite(value) && (value ?? 0) >= 1
-    ? Math.floor(value ?? 0)
-    : undefined;
-}
-
-const STATELESS_LIVE_SCAN_POLICY: ContextGraphRegistryLiveScanPolicy = {
-  resumesFromWatermark: false,
-  persistsWatermark: false,
-  seedsWatermarkAtEnd: false,
-  allowsPartialFailure: false,
-};
-
-/**
- * The scan policy of every live mode, in one place, so the page loop reads
- * named decisions instead of comparing modes. `Record` over the mode union
- * makes a new mode a compile error until its policy is stated here: no mode
- * picks up watermark persistence or partial-failure tolerance by default.
- */
-const CONTEXT_GRAPH_REGISTRY_LIVE_SCAN_POLICY: Readonly<Record<
-  ContextGraphRegistryLiveScanMode,
-  ContextGraphRegistryLiveScanPolicy
->> = {
-  explicitFromBlock: STATELESS_LIVE_SCAN_POLICY,
-  listAll: STATELESS_LIVE_SCAN_POLICY,
-  incremental: {
-    resumesFromWatermark: true,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: false,
-    allowsPartialFailure: true,
-  },
-  seedFull: {
-    resumesFromWatermark: false,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: true,
-    allowsPartialFailure: true,
-  },
-  seedFromCursor: {
-    resumesFromWatermark: true,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: true,
-    allowsPartialFailure: true,
-  },
-  seedLiveTail: {
-    resumesFromWatermark: false,
-    persistsWatermark: true,
-    seedsWatermarkAtEnd: true,
-    allowsPartialFailure: true,
-  },
-};
-
-function buildPublicContextGraphRegistryScanPlan(
-  fromBlock: number | undefined,
-  options: ContextGraphChainScanOptions | undefined,
-): ContextGraphRegistryLiveScanPlan {
-  const runtimeOptions = options as
-    | (ContextGraphChainScanOptions & { mode?: string })
-    | undefined;
-  const mode = runtimeOptions?.mode;
-  const legacy = runtimeOptions as {
-    incremental?: boolean;
-    seedIncrementalWatermark?: boolean;
-    resumeFromCursor?: boolean;
-  } | undefined;
-  if (
-    mode !== undefined &&
-    [legacy?.incremental, legacy?.seedIncrementalWatermark, legacy?.resumeFromCursor]
-      .some((value) => value !== undefined)
-  ) {
-    throw new Error('Context graph list mode cannot be combined with legacy scan flags');
-  }
-  if (legacy?.incremental === true && legacy.seedIncrementalWatermark === true) {
-    throw new Error('Context graph list cannot be both incremental and a watermark seed');
-  }
-  if (legacy?.resumeFromCursor === true && legacy.seedIncrementalWatermark !== true) {
-    throw new Error('resumeFromCursor requires seedIncrementalWatermark');
-  }
-
-  if (fromBlock !== undefined) {
-    return { mode: 'explicitFromBlock' };
-  }
-
-  if (runtimeOptions && 'incremental' in runtimeOptions && runtimeOptions.incremental === true) {
-    return { mode: 'incremental', pageBudget: normalizePageBudget(runtimeOptions.pageBudget) };
-  }
-
-  if (
-    runtimeOptions &&
-    'seedIncrementalWatermark' in runtimeOptions &&
-    runtimeOptions.seedIncrementalWatermark === true
-  ) {
-    if (runtimeOptions.resumeFromCursor === true) {
-      return {
-        mode: 'seedFromCursor',
-        pageBudget: normalizePageBudget(runtimeOptions.pageBudget),
-      };
-    }
-    return { mode: 'seedFull' };
-  }
-
-  if (mode !== undefined && mode !== 'listAll') {
-    throw new Error(
-      'listContextGraphsFromChain accepts only listAll or legacy boolean scan options; ' +
-      'use scanContextGraphRegistryPages for cursor-backed daemon scans.',
-    );
-  }
-
-  return { mode: 'listAll' };
-}
-
-function buildCursorContextGraphRegistryScanPlan(
-  options: ContextGraphRegistryScanOptions,
-): ContextGraphRegistryScanPlan {
-  if (options.mode === 'incremental') {
-    return { mode: 'incremental', pageBudget: normalizePageBudget(options.pageBudget) };
-  }
-
-  if (options?.mode === 'seedFull') {
-    return { mode: 'seedFull' };
-  }
-
-  if (options?.mode === 'seedFromCursor') {
-    return { mode: 'seedFromCursor', pageBudget: normalizePageBudget(options.pageBudget) };
-  }
-
-  if (options?.mode === 'seedLiveTail') {
-    return { mode: 'seedLiveTail', pageBudget: normalizePageBudget(options.pageBudget) };
-  }
-
-  if (options?.mode === 'repair') {
-    return {
-      mode: 'repair',
-      pageBudget: normalizePageBudget(options.pageBudget) ?? 1,
-      minimumIntervalMs: Number.isFinite(options.minimumIntervalMs)
-        && (options.minimumIntervalMs ?? -1) >= 0
-        ? Math.floor(options.minimumIntervalMs ?? 0)
-        : CONTEXT_GRAPH_REGISTRY_REPAIR_MINIMUM_INTERVAL_MS,
-    };
-  }
-
-  const exhaustive: never = options;
-  throw new Error(`Unsupported ContextGraphNameRegistry scan mode: ${JSON.stringify(exhaustive)}`);
-}
-
 export class ContextGraphMethods extends EVMChainAdapterBase {
   /**
    * Legacy cost-independent authorized signer selection. New publish flows use
@@ -250,7 +78,6 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     await this.init();
     return (await this.nextAuthorizedSigner(contextGraphId)).address;
   }
-
   // =====================================================================
   // Context Graphs (name-hash commitment via ContextGraphNameRegistry)
   //
@@ -259,7 +86,6 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   // itself (publish policy, participant agents) lives in `ContextGraphs` /
   // `ContextGraphStorage` — see createOnChainContextGraph.
   // =====================================================================
-
   async createContextGraph(params: CreateContextGraphParams): Promise<TxResult> {
     await this.init();
     const registry = this.contracts.contextGraphNameRegistry;
@@ -290,13 +116,11 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         }
       } catch { /* not this contract */ }
     }
-
     // Optionally reveal cleartext metadata on-chain
     if (params.revealOnChain) {
       const description = params.description ?? params.metadata?.['description'] ?? '';
       await this.revealContextGraphMetadata(nameHash, name, description);
     }
-
     return {
       hash: receipt.hash,
       blockNumber: receipt.blockNumber,
@@ -305,7 +129,6 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       contextGraphId: contextGraphIdHex ?? nameHash,
     };
   }
-
   async submitToContextGraph(_kcId: string, _contextGraphId: string): Promise<TxResult> {
     throw new Error('submitToContextGraph: not yet implemented on EVM adapter (Milestone 5)');
   }
@@ -736,6 +559,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       this.deploymentId,
       (await cgs.getAddress()).toLowerCase(),
       contextGraphId.toString(10),
+      // A read with more time per endpoint is not shared with a gate that has no such time.
+      options.policy ?? '',
     ].join(':');
     return this.contextGraphLiveAuthorityCoalescer.run(
       flightKey,
@@ -754,7 +579,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
               // would pre-empt transport failover. This named policy lets a
               // stalled endpoint yield to a configured fallback while keeping
               // the outer security deadline unchanged.
-              policy: 'securityGatePointRead',
+              policy: options.policy ?? 'securityGatePointRead',
             },
           );
         } catch (err) {
@@ -799,6 +624,47 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       // chain-event-driven host-mode auto-subscribe path.
       params.nameHash ?? ethers.ZeroHash,
     ];
+    // #1340: read the deposit through the RPC-failover facade (`readContract`),
+    // NOT a bare call on the signer's primary-bound `parametersStorage` handle.
+    // A broken primary otherwise throws here → is swallowed to 0n → the TRAC
+    // approve + retry below never run, defeating failover for a new CG's first
+    // publish. `readContract` fails over on transport errors (429/5xx/timeout)
+    // and rethrows a decoded revert unchanged; the catch → 0n now fires only
+    // when ALL endpoints fail or the deposit is genuinely dormant.
+    const readDeposit = async (): Promise<bigint> => {
+      const ps = this.contracts.parametersStorage as Contract | undefined;
+      try {
+        return ps
+          ? await this.readContract<bigint>(
+              ps,
+              'parametersStorage.contextGraphRegistrationDeposit',
+              'contextGraphRegistrationDeposit',
+            )
+          : 0n;
+      } catch {
+        return 0n;
+      }
+    };
+    const approveDeposit = async (deposit: bigint, force: boolean, send?: ContractWriteSender): Promise<void> => {
+      try {
+        await this.ensureV10ApproveTrac(
+          this.signer, await contextGraphs.getAddress(), deposit, 'cg registration deposit', force, send,
+        );
+      } catch (approvalError) {
+        // The create has definitively reverted with TooLowAllowance, or was not
+        // submitted yet. Even if the approval receipt itself is ambiguous, it
+        // cannot have created the Context Graph. Preserve that distinction for
+        // the agent's durable registration state machine.
+        throw markContextGraphRegistrationNotSubmitted(approvalError);
+      }
+    };
+    // An earlier registration that is sent but not mined will still take its deposit, which the
+    // estimate can't see. How much it takes isn't known here, so any such one counts as all.
+    const approveIfOneIsUnmined = async (send: ContractWriteSender): Promise<void> => {
+      if (this.unminedSpends.total(this.signer.address, await contextGraphs.getAddress()) === 0n) return;
+      const deposit = await readDeposit();
+      if (deposit > 0n) await approveDeposit(deposit, false, send);
+    };
     const submitCreate = () =>
       this.sendContractTransaction(
         contextGraphs,
@@ -806,6 +672,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
         createArgs,
         this.signer,
         'create on-chain context graph',
+        { spendsTrac: ethers.MaxUint256, approveFirst: approveIfOneIsUnmined, beforeBroadcast: params.beforeBroadcast },
       );
 
     // OT-RFC-53: when the registration deposit is active, createContextGraph
@@ -825,66 +692,19 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
           // unrelated first-attempt revert (invalid access/publish policy, PCA
           // coherence failure, paused contract, insufficient balance, RPC error)
           // must NOT trigger a state-changing TRAC approval before re-failing.
-          if (!isTooLowAllowanceError(err)) {
+          if (rpcErrorCode(err) !== 'CALL_EXCEPTION' || !isTooLowAllowanceError(err)) { // a refused send may follow an accepted one
             throw err;
           }
-          // #1340: read the deposit through the RPC-failover facade (`readContract`),
-          // NOT a bare call on the signer's primary-bound `parametersStorage` handle.
-          // A broken primary otherwise throws here → is swallowed to 0n → the TRAC
-          // approve + retry below never run, defeating failover for a new CG's first
-          // publish. `readContract` fails over on transport errors (429/5xx/timeout)
-          // and rethrows a decoded revert unchanged; the catch → 0n now fires only
-          // when ALL endpoints fail or the deposit is genuinely dormant.
-          const ps = this.contracts.parametersStorage as Contract | undefined;
-          let deposit = 0n;
-          try {
-            deposit = ps
-              ? await this.readContract<bigint>(
-                  ps,
-                  'parametersStorage.contextGraphRegistrationDeposit',
-                  'contextGraphRegistrationDeposit',
-                )
-              : 0n;
-          } catch {
-            deposit = 0n;
-          }
+          const deposit = await readDeposit();
           if (deposit === 0n) throw err;
-          try {
-            await this.ensureV10ApproveTrac(
-              this.signer,
-              await contextGraphs.getAddress(),
-              deposit,
-              'cg registration deposit',
-              true,
-            );
-          } catch (approvalError) {
-            // The initial create attempt has definitively reverted with
-            // TooLowAllowance and the retry has not been submitted yet. Even if
-            // the approval receipt itself is ambiguous, it cannot have created
-            // the Context Graph. Preserve that distinction for the agent's
-            // durable registration state machine.
-            throw markContextGraphRegistrationNotSubmitted(approvalError);
-          }
+          await approveDeposit(deposit, true);
           return submitCreate();
         }
       },
       () => this.contextGraphAuthorityIndex?.dropProjections(),
-    );
+    ).catch((error: unknown) => { throw nameRefusedRegistrationWallet(error, this.signer.address); });
 
-    let contextGraphId: bigint | undefined;
-    for (const log of receipt.logs) {
-      try {
-        const parsed = this.contracts.contextGraphStorage!.interface.parseLog({
-          topics: [...log.topics],
-          data: log.data,
-        });
-        if (parsed?.name === 'ContextGraphCreated') {
-          contextGraphId = BigInt(parsed.args.contextGraphId);
-          break;
-        }
-      } catch { /* not this contract */ }
-    }
-
+    const contextGraphId = createdContextGraphId(this.contracts.contextGraphStorage, receipt);
     if (contextGraphId === undefined) {
       return {
         hash: receipt.hash,
@@ -1137,9 +957,10 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
    * node's own tick followed — and `verifyContextGraphBinding` still
    * cross-checks the local id on the admission path this reaches.
    *
-   * Negative bindings and counts never use the log: unlike a durable positive
-   * binding or already-known ordinal, they may change in the block immediately
-   * after the tick's head observation. Every other refusal — a cold log, a
+   * Negative bindings and the unpinned count never use the log: unlike a durable
+   * positive binding or already-known ordinal, they may change in the block right
+   * after the tick's head observation (`getIndexedContextGraphKCCount` answers
+   * with that block instead). Every other refusal — a cold log, a
    * stalled tick, a held fork suspicion, a backfill that has not reached the
    * graph's creation block, an ordinal past what the log holds — runs the
    * `eth_call` exactly as it did before the log existed.
@@ -1163,6 +984,13 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
   }
 
   async getKAContextGraphId(kaId: bigint, options: ChainReadOptions = {}): Promise<bigint> {
+    const lifecycle = activeRpcRequestContext().recoveryLifecycle;
+    if (lifecycle !== undefined) {
+      const id = await this.readProviderRetryingNull('sealed KA context graph',
+        provider => recoveryGraphId(provider, this.hubAddress, lifecycle, kaId), { signal: options.signal });
+      if (id === null) throw new Error('No coherent context graph binding for sealed recovery');
+      return id;
+    }
     await this.init();
     const cgs = this.requireContextGraphStorage();
     const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);
@@ -1175,10 +1003,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       && this.chainEventLogBindingIsCurrent(knowledgeAssetsFromLog.binding)) {
       return logged.contextGraphId;
     }
-    const cgId: bigint = await this.readContractWithOptions(
-      cgs,
-      'cgStorage.kaToContextGraph',
-      'kaToContextGraph',
+    const cgId: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
       [kaId],
       { signal: options.signal },
     );
@@ -1191,26 +1017,39 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     // observed head, while this unpinned call must include a registration that
     // lands immediately afterwards. Keep the live call for that distinction.
     const cgs = this.requireContextGraphStorage();
-    const count: bigint = await this.readContract(
-      cgs, 'cgStorage.getContextGraphKaCount', 'getContextGraphKaCount', contextGraphId,
+    const count: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaCount },
+      [contextGraphId],
     );
     return BigInt(count);
   }
 
-  async getContextGraphKCAt(contextGraphId: bigint, index: bigint): Promise<bigint> {
+  /** The list's end as of the index's last pass, with that pass's block. Never a chain request. */
+  async getIndexedContextGraphKCCount(
+    contextGraphId: bigint,
+  ): Promise<IndexedContextGraphCount | undefined> {
+    await this.init();
+    const fromLog = await this.knowledgeAssetsFromLogFor(this.requireContextGraphStorage());
+    const end = await fromLog?.readModel.readContextGraphKaListEnd(contextGraphId, { view: 'latest' });
+    return fromLog !== undefined && this.chainEventLogBindingIsCurrent(fromLog.binding) ? end : undefined;
+  }
+
+  async getContextGraphKCAt(
+    contextGraphId: bigint, index: bigint, listed?: IndexedContextGraphCount,
+  ): Promise<bigint> {
     await this.init();
     const cgs = this.requireContextGraphStorage();
-    const knowledgeAssetsFromLog = await this.knowledgeAssetsFromLogFor(cgs);
-    // One ordinal, not the list: the read model answers it from its per-graph
-    // ordinal cache, so a walk over a graph's ordinals costs one fold per log
-    // revision instead of one per ordinal (scalar read from PR #2784).
+    // A log that misses one registration has every later asset a position too
+    // early. So it answers only for a caller that found the end of its list on
+    // chain, and only while that end is still where it was.
+    const knowledgeAssetsFromLog = listed && await this.knowledgeAssetsFromLogFor(cgs);
+    // One ordinal, not the list: a walk costs one fold per log revision.
     const logged = await knowledgeAssetsFromLog?.readModel.readContextGraphKaAt(
       contextGraphId,
       index,
-      { view: 'latest' },
+      { view: 'latest', listed },
     );
-    // Position IS the ordinal — the on-chain list only ever appends. An index
-    // the log does not hold is NOT an out-of-range answer to invent: the chain
+    // An index past that end is NOT an out-of-range answer to invent: the chain
     // reverts on one, and callers read that revert, so the call below must be
     // the thing that produces it. The read model returns `undefined` for it.
     if (logged !== undefined
@@ -1218,8 +1057,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
       && this.chainEventLogBindingIsCurrent(knowledgeAssetsFromLog.binding)) {
       return logged.kaId;
     }
-    const kaId: bigint = await this.readContract(
-      cgs, 'cgStorage.getContextGraphKaAt', 'getContextGraphKaAt', contextGraphId, index,
+    const kaId: bigint = await this.readContractView(
+      { contract: cgs, ...BATCHABLE_CONTRACT_VIEWS.getContextGraphKaAt },
+      [contextGraphId, index],
     );
     return BigInt(kaId);
   }
@@ -1621,9 +1461,9 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
 
   async resolveContextGraphIdsByNameHashes(
     nameHashes: readonly string[],
-    options: ChainReadOptions = {},
+    options: ContextGraphNameLookupOptions = {},
   ): Promise<ReadonlyMap<string, bigint | null>> {
-    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal);
+    return this.getContextGraphNameHashResolver().resolveMany(nameHashes, options.signal, options.newestContextGraphId);
   }
 
   /** See ChainAdapter.hasContextGraphNameRegistry. */
@@ -1656,7 +1496,7 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
  * ethers may hand back without names. One map, so the two decoders that fall
  * back to positions cannot drift apart.
  */
-const CONTEXT_GRAPH_TUPLE_INDEX = { participantAgents: 1, active: 3, accessPolicy: 5 } as const;
+const CONTEXT_GRAPH_TUPLE_INDEX = { owner: 0, participantAgents: 1, active: 3, accessPolicy: 5 } as const;
 
 const ERC721_NONEXISTENT_TOKEN_INTERFACE = new ethers.Interface([
   'error ERC721NonexistentToken(uint256 tokenId)',
@@ -1723,8 +1563,9 @@ function decodeContextGraphLiveAuthority(
   raw: unknown,
   contextGraphId: bigint,
 ): ContextGraphLiveAuthority {
-  const named = (raw ?? {}) as { active?: unknown; accessPolicy?: unknown; participantAgents?: unknown };
+  const named = (raw ?? {}) as { owner_?: unknown; active?: unknown; accessPolicy?: unknown; participantAgents?: unknown };
   const positional = Array.isArray(raw) ? (raw as unknown[]) : [];
+  const owner = named.owner_ ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.owner];
   const active = named.active ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.active];
   const accessPolicy = named.accessPolicy ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.accessPolicy];
   const agents = named.participantAgents ?? positional[CONTEXT_GRAPH_TUPLE_INDEX.participantAgents];
@@ -1748,6 +1589,7 @@ function decodeContextGraphLiveAuthority(
   // validation and normalization, so a malformed entry keeps its terminal
   // `chain-participant-authority-invalid` disposition on this path too.
   return Object.freeze({
+    ...(owner === undefined ? {} : { owner: String(owner).toLowerCase() }),
     active,
     accessPolicy: policy,
     participantAgents: Object.freeze(agents.map((value) => String(value))),

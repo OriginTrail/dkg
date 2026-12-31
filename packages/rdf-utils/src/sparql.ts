@@ -1,5 +1,6 @@
 export {
   isSparqlKeyword,
+  findPreparedSparqlIriReference,
   materializePreparedSparql,
   prepareSparql,
   type PreparedSparql,

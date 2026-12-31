@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   INVENTORY_SCHEMA_FIRST_RELEASES_V1,
@@ -40,20 +40,6 @@ export const consoleRollbackStoresIo: RollbackStoresIo = {
   log: (message) => console.log(message),
   error: (message) => console.error(message),
 };
-
-/** The release in a blue-green slot, from its git or npm layout. */
-export function readSlotVersion(slotDir: string): string | null {
-  for (const pkgPath of [
-    join(slotDir, 'packages', 'cli', 'package.json'),
-    join(slotDir, 'node_modules', '@origintrail-official', 'dkg', 'package.json'),
-  ]) {
-    try {
-      const version = String((JSON.parse(readFileSync(pkgPath, 'utf-8')) as { version?: string }).version ?? '').trim();
-      if (version) return version;
-    } catch { /* try next */ }
-  }
-  return null;
-}
 
 /**
  * The newest inventory schema `release` opens: 0 for releases before the
@@ -162,6 +148,8 @@ function refusalLines(
     lines.push(
       'Stop the node first. If a service manager restarts it, stop the service, then run "dkg rollback" again.',
     );
+  } else if (refusal.reason === 'incompatible-inventory-head') {
+    lines.push('Keep the complete inventory and run the release that wrote it or a qualified compatible reader.');
   } else if (refusal.reason === 'pending-rebuild') {
     lines.push(
       `Start ${currentVersion} once so it finishes rebuilding the database, stop it, then run "dkg rollback" again.`,

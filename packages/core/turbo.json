@@ -7,7 +7,9 @@
       "inputs": [
         "$TURBO_DEFAULT$",
         "$TURBO_ROOT$/scripts/testing/package.json",
-        "$TURBO_ROOT$/scripts/testing/property-options.ts"
+        "$TURBO_ROOT$/scripts/testing/system-language.ts",
+        "$TURBO_ROOT$/scripts/testing/property-options.ts",
+        "$TURBO_ROOT$/scripts/testing/swm-inventory-capacity.ts"
       ]
     },
     "test:coverage": {
@@ -18,7 +20,9 @@
         "$TURBO_ROOT$/scripts/ci/check-coverage.mjs",
         "$TURBO_ROOT$/test-policy/coverage-baselines.json",
         "$TURBO_ROOT$/scripts/testing/package.json",
-        "$TURBO_ROOT$/scripts/testing/property-options.ts"
+        "$TURBO_ROOT$/scripts/testing/system-language.ts",
+        "$TURBO_ROOT$/scripts/testing/property-options.ts",
+        "$TURBO_ROOT$/scripts/testing/swm-inventory-capacity.ts"
       ]
     }
   }

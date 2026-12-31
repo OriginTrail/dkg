@@ -1,11 +1,10 @@
+import { COMMON_WRITE_CASES, ASSET_GROUP_WRITE, type WriteRequestCase } from './common-write-cases.js';
 import { Worker } from 'node:worker_threads';
 import oxigraph from 'oxigraph';
 import { vi } from 'vitest';
 import { OxigraphStore } from '../../src/adapters/oxigraph.js';
 import { OxigraphWorkerStore } from '../../src/adapters/oxigraph-worker.js';
-import type { ReadGraphWriteOptions } from '../../src/read-graph/adapter-contract.js';
-import { authorCommitInput } from '../rfc64-author-commit-cas-harness.js';
-import { ASSET, G, META, P, q, S, normalizeRecordedRequests, type RecordedRequest } from './write-request-recording.js';
+import { ASSET, q, S, normalizeRecordedRequests, type RecordedRequest } from './write-request-recording.js';
 
 /**
  * Records what embedded Oxigraph is asked to do for each write method: the
@@ -16,51 +15,16 @@ import { ASSET, G, META, P, q, S, normalizeRecordedRequests, type RecordedReques
  */
 type EmbeddedStore = OxigraphStore | OxigraphWorkerStore;
 
-/** One write call, and the index of the engine call or message in which it changes data. */
-export interface OxigraphWriteCase {
-  readonly name: string;
-  readonly dataRequest: number;
+export interface OxigraphWriteCase extends WriteRequestCase<EmbeddedStore> {
   /** False for a write the worker store does not have. */
   readonly worker?: false;
-  readonly run: (store: EmbeddedStore, options?: ReadGraphWriteOptions) => Promise<unknown>;
 }
 
 export const OXIGRAPH_WRITE_CASES: readonly OxigraphWriteCase[] = [
-  { name: 'insert', dataRequest: 0,
-    run: (store, options) => store.insert([q(S, '"one"'), q(S, '"two"')], options) },
-  { name: 'delete', dataRequest: 0,
-    run: (store, options) => store.delete([q(S, '"one"')], options) },
-  { name: 'delete with a blank node', dataRequest: 0,
-    run: (store, options) => store.delete([q('_:b1', '"one"')], options) },
-  { name: 'deleteByPattern', dataRequest: 0,
-    run: (store, options) => store.deleteByPattern({ graph: G, subject: S }, options) },
-  { name: 'deleteByPatternWithoutCount', dataRequest: 0,
-    run: (store, options) => store.deleteByPatternWithoutCount({ graph: G, predicate: P }, options) },
-  { name: 'deleteBySubjectPrefix', dataRequest: 0,
-    run: (store, options) => store.deleteBySubjectPrefix(G, 'urn:test:write-requests:s', options) },
-  { name: 'dropGraph', dataRequest: 0,
-    run: (store, options) => store.dropGraph(G, options) },
-  { name: 'update', dataRequest: 0,
-    run: (store, options) => store.update(
-      `DELETE WHERE { GRAPH <${G}> { <${S}> ?p ?o } }`, { ...options, touchedGraphs: [G] }) },
-  { name: 'replaceGraph', dataRequest: 0,
-    run: (store, options) => store.replaceGraph(G, [q(S, '"one"'), q(S, '"two"')], options) },
-  { name: 'replaceGraph with no quads', dataRequest: 0,
-    run: (store, options) => store.replaceGraph(G, [], options) },
-  { name: 'replaceAssetGroup', dataRequest: 0, worker: false,
-    run: (store, options) => (store as OxigraphStore).replaceAssetGroup([ASSET], options) },
-  { name: 'replaceGraphAndSubject', dataRequest: 0,
-    run: (store, options) => store.replaceGraphAndSubject(
-      G, ASSET.graphQuads, META, ASSET.metadataSubject, ASSET.metadataQuads, options) },
-  { name: 'replaceSubject', dataRequest: 0,
-    run: (store, options) => store.replaceSubject(G, S, [q(S, '"one"')], options) },
-  { name: 'replaceSubjectAndInsert', dataRequest: 0,
-    run: (store, options) => store.replaceSubjectAndInsert(
-      G, S, [q(S, '"one"')], [q('urn:test:write-requests:s3', '"three"')], options) },
-  { name: 'rfc64AuthorCommitCasV1', dataRequest: 0,
-    run: (store, options) => store.rfc64AuthorCommitCasV1(authorCommitInput(), options) },
+  ...COMMON_WRITE_CASES,
+  { ...ASSET_GROUP_WRITE, worker: false,
+    run: (store, options) => ASSET_GROUP_WRITE.run(store as OxigraphStore, options) },
 ];
-
 /** The quads every case starts from, so that the deletes have something to match. */
 const SEED = [q(S, '"one"'), q(S, '"two"'), q('urn:test:write-requests:s2', '"two"'), ...ASSET.metadataQuads];
 

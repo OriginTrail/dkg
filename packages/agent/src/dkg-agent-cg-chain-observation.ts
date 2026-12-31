@@ -280,6 +280,8 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
     const { onChainId, nameHash } = incoming;
     let localId: string | null = null;
     if (nameHash !== null) {
+      const named = this.wireIdToLocalCgId.get(this.contextGraphWireId(nameHash));
+      if (named !== undefined) this.releaseForOwnRegistration(named, mergeOnChainContextGraphFacts(this.onChainContextGraphFacts.get(onChainId), incoming));
       // The live event keeps the canonical setter call it always made (a write
       // site for the row's onChainHash). Enumeration and hydration skip it when
       // the row is already bound, so passes do not re-persist every row.
@@ -288,10 +290,16 @@ export class ContextGraphChainObservationMethods extends DKGAgentBase {
         : this.onChainContextGraphBoundLocalId(nameHash, onChainId))
         ?? this.stageOnChainContextGraphBindingFromNameHash(nameHash, onChainId);
       if (localId === null) {
-        this.log.warn(
-          ctx,
-          `Skipped ambiguous Context Graph name-hash binding ${nameHash.slice(0, 18)}…`,
-        );
+        const withheld = named !== undefined && this.contextGraphBindingState.isWithheld(named);
+        if (!withheld) {
+          this.log.warn(ctx, `Skipped ambiguous Context Graph name-hash binding ${nameHash.slice(0, 18)}…`);
+        } else if (!knownBefore) {
+          this.log.warn(
+            ctx,
+            `Context graph "${named}" is private and not registered yet, so it does not use on-chain context graph ${onChainId}, `
+            + 'which has its name and is not a private registration of its owner',
+          );
+        }
       }
     }
     if (!knownBefore && localId === null && source === 'event') {

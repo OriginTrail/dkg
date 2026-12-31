@@ -75,7 +75,7 @@ import type { PublisherLiveControl } from '../publisher-live-control.js';
  * IIFE, and it is idempotent with the later `cleanupStateFiles()` call, so a
  * failure here lands us exactly where a failed late removal would.
  *
- * `endShareAdmissionWaits` runs first too (GH#3052): a share held back by a
+ * `beginAgentShutdown` runs first too (GH#3052): a share held back by a
  * legacy SWM fence is refused at once from here on, so the promote worker
  * records its job and retries it after the restart, instead of the shutdown
  * deadline cutting the promote off in the middle (which leaves the job to an
@@ -106,7 +106,7 @@ export async function beginGracefulShutdown(deps: {
   publisherControl?: Pick<PublisherLiveControl, 'close'>;
   removeApiPort: () => Promise<void>;
   log: (message: string) => void;
-  endShareAdmissionWaits?: () => void;
+  beginAgentShutdown?: () => void;
   /** Refuses the writes that wait for their graph's catch-up, and every later one that would. */
   endWriteReadinessWaits?: () => void;
   /** Stops the triggers of later catch-up jobs. */
@@ -122,7 +122,7 @@ export async function beginGracefulShutdown(deps: {
   try { void deps.publisherControl?.close().catch(reportControlClose); }
   catch (error) { reportControlClose(error); }
   try {
-    deps.endShareAdmissionWaits?.();
+    deps.beginAgentShutdown?.();
   } catch (err: any) {
     deps.log(`Share admission wait shutdown error: ${err?.message ?? String(err)}`);
   }

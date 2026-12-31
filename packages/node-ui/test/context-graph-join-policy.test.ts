@@ -328,7 +328,7 @@ describe('DashboardDB Context Graph join policy', () => {
     db.close();
   });
 
-  it('time-prunes audit independently while live ledger quota remains authoritative', () => {
+  it('time-prunes audit independently while live ledger quota remains authoritative', async () => {
     const { db } = createDb();
     const now = Date.now();
     db.appendContextGraphJoinPolicyAudit({
@@ -359,7 +359,7 @@ describe('DashboardDB Context Graph join policy', () => {
       WHERE context_graph_id = 'cg-pruned-reservation-audit'
     `).run();
 
-    db.prune();
+    await db.prune();
     expect(db.listContextGraphJoinPolicyAudit('cg-old-audit')).toHaveLength(0);
     expect(db.listContextGraphJoinPolicyAudit('cg-new-audit')).toHaveLength(1);
     expect(db.listContextGraphJoinPolicyAudit('cg-pruned-reservation-audit')).toHaveLength(0);

@@ -63,7 +63,6 @@ async function readVersionSnapshot(refusing: ReadonlyArray<(typeof ENDPOINTS)[nu
   }));
   adapter.initialized = true;
   adapter.init = async () => {};
-  adapter.ensureConfiguredStaticChainIdValidated = async () => 31337n;
   adapter.contracts = { knowledgeAssetStorage: { target: `0x${'33'.repeat(20)}` } };
   adapter.providers = providers;
   adapter.rebindContract = (_contract: unknown, provider: (typeof providers)[number]) => ({

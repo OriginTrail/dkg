@@ -8,7 +8,7 @@ Curated snapshot of bugs and observations surfaced by `pnpm test:devnet:v10-stre
 
 Originally: `publishFromFinalizedAssertion` called `publishFromSharedMemory(contextGraphId, 'all', …)`, which bundled every promoted assertion currently in SWM into one KC. This produced a merkle-root mismatch against the seal computed at finalize time → `tentative` / `kaId: "0"` rejection.
 
-**Fixed in `26c38350`** (PR #436 Round-4 review #9): the seal block in `_meta` now persists `dkg:assertionRootEntity` triples (one per `autoPartition(filteredQuads).keys()`), and `publishFromFinalizedAssertion` reads them back to scope `selection: { rootEntities: seal.rootEntities }`. Test workaround that drained SWM between batches is no longer required, but is retained because it doesn't hurt and it documents why ordering matters when leaving content in SWM.
+**Fixed in `26c38350`** (PR #436): the seal block in `_meta` now persists `dkg:assertionRootEntity` triples (one per `autoPartition(filteredQuads).keys()`), and `publishFromFinalizedAssertion` reads them back to scope `selection: { rootEntities: seal.rootEntities }`. The drain between batches that the suite once needed is gone.
 
 ### Bug 1a (FIXED) — assertionRootEntity round-trip stripped the IRI wrapping
 
@@ -51,7 +51,7 @@ Possibilities to triage:
 - chunk availability gap (related to Bug 1's bundling — KCs may not have been correctly disseminated in the first place)
 - score-formula edge case at low publish counts.
 
-This phase soft-fails (logs the gap, doesn't block the suite) so the test still completes — but the absolute numbers should be tightened before mainnet.
+These two observations are from an early version. Phases 3 and 4 now fail when a staked core, the 7th included, submits no fresh proof or gets no score for it.
 
 ## Confirmed working (no findings)
 

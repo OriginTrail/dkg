@@ -180,6 +180,19 @@ describe('offers', () => {
     }
   });
 
+  it('drop a row that cannot be read at all, and still read the rows beside it', () => {
+    const [row] = rowsOf(serviceOfferQuads(offer));
+    // A model named with a lone surrogate cannot be hashed to its service id; an escape JSON does not know cannot be read.
+    expect(() => serviceIdOf('\ud800')).toThrow();
+    for (const bad of [{ ...row, model: '"\\ud800"' }, { ...row, peerId: '"\\q"' }]) {
+      expect(serviceOffersFromBindings([bad, row!, bad])).toEqual([offer]);
+    }
+    // A lone surrogate where nothing is hashed reads back, and recovers to no signer, rather than throwing there.
+    const [lone] = serviceOffersFromBindings([{ ...row, peerId: '"\\ud800"' }]);
+    expect(lone!.peerId).toBe('\ud800');
+    expect(serviceOfferSignerOf(domain, lone!)).toBeNull();
+  });
+
   it('are signed over every field, and recover to their signer in their domain only', () => {
     expect(serviceOfferSignerOf(domain, offer)).toBe(wallet.address);
     expect(serviceOfferSignerOf(requestDomain(1, domain.verifyingContract), offer)).not.toBe(wallet.address);
@@ -318,6 +331,7 @@ describe("the seller's settings", () => {
       contextGraphId: 'cg', stopServingSeconds: 180, tickSeconds: 300, landing: DEFAULT_LANDING,
       // A llama.cpp backend takes no tool calls unless the settings say it does.
       services: [{ model: 'urn:test:model:a', serviceId: serviceIdOf('urn:test:model:a'), pricePerUnit: 1000n, capacity: null, provenance: 'weights-pinned', tools: false, backend: service.backend }],
+      calls: [],
     });
     const landing = { landingIntervalMinutes: 60, finalLandingSeconds: 0, nearLimitShare: 0, baseFeeCeilingGwei: 0.5, lastStretchBaseFeeCeilingGwei: 2 };
     expect(resolveSellerConfig({ seller: { enabled: true, services: [service], landing } })!.landing).toEqual({

@@ -137,7 +137,28 @@ export interface SubscriptionTopUp extends TxResult {
 export interface KnowledgeAssetExtension extends TxResult {
   tokenAmount: bigint;
   endEpoch: number;
+  /** The epoch it was paid in: that of the block it was mined in. Absent when the chain could not tell once it was. */
+  epoch?: number;
 }
+
+/** A lifetime extension as it was signed: what its sender keeps before it is sent, to learn later what became of it. */
+export interface SentKnowledgeAssetExtension {
+  kaId: string;
+  /** The asset's end epoch before it. */
+  endEpoch: number;
+  /** TRAC wei. */
+  tokenAmount: string;
+  signedTx: string;
+  /** Its hash, then that of each speed-up at the same nonce: at most one of them is mined. */
+  txHashes: string[];
+}
+
+/**
+ * What became of an extension: it was mined, in `epoch` where the chain can tell; it never can be; or `null` while it
+ * still can. `endEpoch` is there when no receipt is left to show it was mined, only its nonce used and the asset's end
+ * epoch moved to this one: less than its own epochs further, it was somebody else's extension that moved it.
+ */
+export type KnowledgeAssetExtensionOutcome = { mined: { hash: string; epoch?: number; endEpoch?: number } } | { never: true } | null;
 
 /** `ServiceSubscriptions.currentWindowAllowance`. */
 export interface WindowAllowance {
@@ -243,6 +264,8 @@ export type ReceiptBatchOutcome = { landed: ReceiptBatch } | { reverted: true } 
 /** A batch that landed: its `ReceiptBatchAccepted` event and its groups. */
 export interface ReceiptBatch extends TxResult {
   gasUsed: bigint;
+  /** The price each unit of its gas was paid at (the receipt's effective gas price), where the receipt says. */
+  gasPrice?: bigint;
   seller: bigint;
   /** `receiptsDigest` of all its receipt digests, in order. */
   batchDigest: string;
@@ -278,6 +301,23 @@ export interface EpochTotals {
 export interface NodeEpoch {
   servedValue: bigint;
   weightedValue: bigint;
+}
+
+/** A node's operator fee for an epoch: a claim takes `reward × fee / max` of the node's reward, floored (`StakingV10`). */
+export interface OperatorFee {
+  /** The fee in force at the epoch's last second (`ProfileStorage.getOperatorFeePercentageByTimestampReverse`). */
+  fee: bigint;
+  /** `ParametersStorage.maxOperatorFee`. */
+  max: bigint;
+  /**
+   * Once the first claim for the node and epoch took the fee (`ConvictionStakingStorage.isOperatorFeeClaimedForEpoch`),
+   * the split it made, which the chain keeps from then on whatever the largest fee becomes: `nodeReward`, the node's
+   * whole reward it split, publishing's share included, and `net`, what it left of it for the delegators
+   * (`getNetNodeEpochRewards`). `withoutQueryInference`, true when that claim was made while the query/inference
+   * settlement was out of the Hub, so it split publishing's share alone and paid none of the node's query/inference
+   * gross, for good; told from `net` (`claimedSplit`). Absent until then.
+   */
+  claimed?: { nodeReward: bigint; net: bigint; withoutQueryInference?: boolean };
 }
 
 /** The current epoch's times at the latest block, from `Chronos`. */
@@ -317,6 +357,12 @@ export interface MarketplaceWriteOptions {
   from?: string;
 }
 
+/** An extension's durable record: `onBroadcast` before it is sent, and `onBeforeReplacementBroadcast` as for a receipt batch. */
+export interface KnowledgeAssetExtensionOptions extends MarketplaceWriteOptions, Pick<ReceiptBatchSendOptions, 'onBeforeReplacementBroadcast'> {
+  /** Awaited once it is signed, before it is broadcast; a throw sends nothing. */
+  onBroadcast?: (sent: SentKnowledgeAssetExtension) => Promise<void> | void;
+}
+
 /**
  * The marketplace's methods: every one is implemented by an adapter that has
  * the marketplace, and an adapter without it has none (no `marketplaceChain()`).
@@ -326,6 +372,8 @@ export interface MarketplaceWriteOptions {
  */
 export interface MarketplaceChain {
   getMarketplaceContracts(): Promise<MarketplaceContracts>;
+  /** Candidates for legacy receipts, newest evidence first within each landing block. */
+  marketplaceDomainHistory?(landingBlocks: readonly number[]): AsyncIterable<MarketplaceDomain>;
   getEpochTimes(): Promise<EpochTimes>;
 
   // ServiceSubscriptions: an account's owner.
@@ -342,6 +390,10 @@ export interface MarketplaceChain {
   topUpFromAccount(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp>;
   previewCost(accountId: bigint, value: bigint): Promise<{ cost: bigint; discountBps: number }>;
   currentWindowAllowance(accountId: bigint): Promise<WindowAllowance>;
+  /** `ServiceSubscriptions.version()`: from 1.4.0 an account scheduled in full pays for services from its base, within a cap per window, and its top-up buffer. */
+  getServiceSubscriptionsVersion(): Promise<string>;
+  /** `PublishingConviction.version()`: from 10.4.0 it serves those spends of an account scheduled in full. */
+  getPublishingConvictionVersion(): Promise<string>;
   // ServiceSubscriptionsWallet, and the Token allowance it pulls payments under.
   fundFromWallet(request: WalletFundingRequest, opts?: MarketplaceWriteOptions): Promise<SubscriptionFunding>;
   topUpFromWallet(subscriptionId: string, additions: ServiceBudget[], planDigest: string, opts?: MarketplaceWriteOptions): Promise<SubscriptionTopUp>;
@@ -364,6 +416,12 @@ export interface MarketplaceChain {
   getAccountBuyers(accountId: bigint): Promise<string[]>;
   /** The accounts whose `BuyerAdded` events name `buyer`, ascending: those that granted it, revoked or not. */
   listBuyerAccounts(buyer: string): Promise<bigint[]>;
+  /**
+   * The digest of the terms the grant to `buyer` that consumed the account's grant `nonce` was added with, as its
+   * `BuyerAdded` carries it: the terms both parties signed, whatever limits its owner set since. `null` when no grant
+   * to `buyer` consumed that nonce.
+   */
+  grantDigest(accountId: bigint, buyer: string, nonce: bigint): Promise<string | null>;
   // QueryInferenceSettlement.
   /**
    * Sent from a registered operational wallet, as a random-sampling proof is.
@@ -374,6 +432,7 @@ export interface MarketplaceChain {
   /**
    * Send a batch's signed transaction again, as `onBroadcast` was given it: the same hash and nonce, so it lands
    * at most once. One the network already holds is no error; its outcome is read with `getReceiptBatchOutcome`.
+   * An extension's signed transaction is sent again the same way.
    */
   rebroadcastReceiptBatch(signedTx: string): Promise<void>;
   getReceiptBatchOutcome(txHash: string): Promise<ReceiptBatchOutcome>;
@@ -387,6 +446,12 @@ export interface MarketplaceChain {
   stakeFactor(identityId: bigint): Promise<bigint>;
   epochPool(epoch: number): Promise<bigint>;
   queryInferenceGross(epoch: number, identityId: bigint): Promise<bigint>;
+  /**
+   * A node's operator fee for `epoch`: the fee in force at the epoch's last second, and the
+   * `ParametersStorage.maxOperatorFee` a claim divides it by, as it takes the fee from the node's reward (`StakingV10`);
+   * once a claim took it, the split that claim made.
+   */
+  getOperatorFee(identityId: bigint, epoch: number): Promise<OperatorFee>;
   // QueryInferenceStorage.
   batchState(): Promise<BatchState>;
   nonceWord(subscriptionId: string, identityId: bigint, word: bigint): Promise<bigint>;
@@ -403,6 +468,7 @@ export interface MarketplaceChain {
   getShardingTableNodeId(identityId: bigint): Promise<string | null>;
   getNodeEpochScore(epoch: number, identityId: bigint): Promise<bigint>;
   // A node's Core Node gate: ProfileStorage, ConvictionStakingStorage and ParametersStorage.
+  getNodeName(identityId: bigint): Promise<string>;
   profileExists(identityId: bigint): Promise<boolean>;
   /** The node's V10 stake, the one the sharding table admits it by. */
   getNodeStake(identityId: bigint): Promise<bigint>;
@@ -423,7 +489,12 @@ export interface MarketplaceChain {
    * would pay from (gas, and the TRAC it costs), which pays the ask for the asset's bytes over `epochs` more
    * epochs (at least 1 wei), approved first. Anyone may extend any asset; no ACKs, no Conviction discount.
    */
-  extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: MarketplaceWriteOptions): Promise<KnowledgeAssetExtension>;
+  extendKnowledgeAssetLifetime(kaId: bigint, epochs: number, opts?: KnowledgeAssetExtensionOptions): Promise<KnowledgeAssetExtension>;
+  /**
+   * What became of an extension that was sent. It never can be mined once a finalized block shows that its wallet
+   * used its nonce and that the asset's end epoch has not moved.
+   */
+  getKnowledgeAssetExtensionOutcome(sent: SentKnowledgeAssetExtension): Promise<KnowledgeAssetExtensionOutcome>;
 }
 
 /** A method `ChainAdapter` declares optional, which the marketplace needs present. */
@@ -435,15 +506,17 @@ type AdapterMethod<K extends keyof ChainAdapter> = NonNullable<ChainAdapter[K]>;
  * sharding table, which keys are an identity's operational keys, the identity
  * a wallet is an operational key of (`IdentityStorage.getIdentityId`, the
  * settlement's read of a batch's sender), typed-data signing with its wallets,
- * and a Knowledge Asset's update context, whose end epoch an offer is valid
- * through. An adapter's `marketplaceChain()` returns it, so the compiler
- * checks that the adapter implements all of it.
+ * a Knowledge Asset's update context, whose end epoch an offer is valid
+ * through, and what storing that many bytes for that many epochs costs, which
+ * an offer's publish and extension pay. An adapter's `marketplaceChain()`
+ * returns it, so the compiler checks that the adapter implements all of it.
  */
 export interface MarketplaceChainAdapter extends MarketplaceChain {
   getPublishingConvictionAccountInfo: AdapterMethod<'getPublishingConvictionAccountInfo'>;
   getConvictionAccountLockDurationEpochs: AdapterMethod<'getConvictionAccountLockDurationEpochs'>;
   getPublishingConvictionAgents: AdapterMethod<'getPublishingConvictionAgents'>;
   listNodePublishingConvictionAccounts: AdapterMethod<'listNodePublishingConvictionAccounts'>;
+  listPublishingConvictionAccountsForWallets: AdapterMethod<'listPublishingConvictionAccountsForWallets'>;
   getPublishingConvictionContracts: AdapterMethod<'getPublishingConvictionContracts'>;
   getIdentityId: AdapterMethod<'getIdentityId'>;
   getIdentityIdForAddress: AdapterMethod<'getIdentityIdForAddress'>;
@@ -451,6 +524,7 @@ export interface MarketplaceChainAdapter extends MarketplaceChain {
   verifyACKIdentityDetailed: AdapterMethod<'verifyACKIdentityDetailed'>;
   signTypedDataAs: AdapterMethod<'signTypedDataAs'>;
   getKnowledgeAssetUpdateContext: AdapterMethod<'getKnowledgeAssetUpdateContext'>;
+  getRequiredPublishTokenAmount: AdapterMethod<'getRequiredPublishTokenAmount'>;
 }
 
 /** The marketplace's one member of `ChainAdapter`. */

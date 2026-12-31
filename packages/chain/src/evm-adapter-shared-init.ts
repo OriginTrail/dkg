@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { captureRpcActivityObserver, notifyRpcActivity, withRpcActivityObserver } from './rpc-activity-observer.js';
 import {
   AbortableKeyedSingleFlight,
   SingleFlightInvalidatedError,
@@ -62,14 +63,18 @@ export class SharedAdapterInitialization {
     return this.#observers.size;
   }
 
+  /** Shared lifetime check for initialization and lazy binding owners. */
+  assertAlive(): void {
+    if (this.#destroyed) throw new Error('chain adapter was destroyed and is not initialized again');
+  }
+
   /** Resolves once the adapter is initialized, by a run this caller shares. */
   async ensure(): Promise<void> {
     while (!this.host.isInitialized()) {
-      if (this.#destroyed) throw new Error('chain adapter was destroyed and is not initialized again');
+      this.assertAlive();
       const starter = activeRpcRequestContext();
-      const observer = starter.onProgress === undefined
-        ? undefined
-        : { notify: starter.onProgress, signal: starter.signal };
+      const activity = captureRpcActivityObserver();
+      const observer = activity === undefined ? undefined : { notify: activity, signal: starter.signal };
       if (observer !== undefined) this.#observers.add(observer);
       try {
         await this.#flight.run(
@@ -85,12 +90,11 @@ export class SharedAdapterInitialization {
           (signal) => withDetachedRpcRequestContext('foreground', () => withRpcRequestContext(
             {
               signal,
-              onProgress: () => this.reportProgress(),
               ...(starter.admissionPriority === undefined
                 ? {}
                 : { admissionPriority: starter.admissionPriority }),
             },
-            () => this.#run(starter.requestClass),
+            () => withRpcActivityObserver(() => this.reportProgress(), () => this.#run(starter.requestClass)),
           )),
           starter.signal,
           () => this.host.markInitialized(),
@@ -116,8 +120,7 @@ export class SharedAdapterInitialization {
   reportProgress(): void {
     for (const observer of this.#observers) {
       // As for a request of its own: a cancelled caller hears nothing more.
-      if (observer.signal?.aborted) continue;
-      try { observer.notify(); } catch { /* an observer cannot change the run */ }
+      notifyRpcActivity(observer.notify, observer.signal);
     }
   }
 

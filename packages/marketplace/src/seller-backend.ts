@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /**
- * A seller's backend for one of its services (OT-RFC-27): the connector's calls, whether the last one answered, and
- * what the backend has shown of tools since the node started. The seller makes one per service, and maps what a call
- * comes to onto the wire.
+ * A seller's backend for one of its services (OT-RFC-27): the connector's calls, whether the last one answered, when
+ * it came back and when the backend last answered, why it failed, and what the backend has shown of tools since the
+ * node started. A check asks the backend whether it answers at no cost, and counts as a call. The seller makes one per
+ * service, and maps what a call comes to onto the wire.
  *   - A call that answers marks the backend up; one with tools that answers shows the backend takes tools.
  *   - A call that fails marks it down, and its error goes to the seller as it came.
  *   - A backend that refuses a buyer's call with tools as made (400 or 422) may refuse its tools, or what that call
@@ -62,8 +63,9 @@ export interface ServiceBackendSettings {
   timeoutMs: number;
 }
 
+/** A call refused as too long for the model says nothing of its tools. */
 const refusedAsMade = (err: unknown): err is UpstreamError =>
-  err instanceof UpstreamError && err.status !== undefined && CALL_INVALID.has(err.status);
+  err instanceof UpstreamError && err.status !== undefined && CALL_INVALID.has(err.status) && !err.tooLong;
 
 export class ServiceBackend {
   private answered: 'up' | 'down' = 'up';
@@ -71,6 +73,12 @@ export class ServiceBackend {
   private tools: 'served' | 'refused' | undefined;
   /** The check of the backend's tools, while one is out. */
   private check: Promise<void> | undefined;
+  /** When a buyer's call or a check last came back from the backend, answered or not, in ms by this host's clock; when it was made, before any. */
+  private lastCall = Date.now();
+  /** When the backend last answered a buyer's call, in ms by this host's clock; `null` before it has. */
+  private lastAnswer: number | null = null;
+  /** Why its last call or check failed, in the backend's or the node's words, never a key; `undefined` once one answers. */
+  private failure: string | undefined;
 
   constructor(
     private readonly connector: Connector,
@@ -83,6 +91,48 @@ export class ServiceBackend {
     return this.answered;
   }
 
+  /** When `state` was last read, in ms by this host's clock: the last buyer's call or check, or the node's start before any. */
+  get checkedAt(): number {
+    return this.lastCall;
+  }
+
+  /** When the backend last answered a buyer's call or a check, in ms by this host's clock; `null` before it has, since the node started. */
+  get lastAnsweredAt(): number | null {
+    return this.lastAnswer;
+  }
+
+  /** Why its last call or check failed; `undefined` while the last answered. */
+  get problem(): string | undefined {
+    return this.failure;
+  }
+
+  /**
+   * Check whether the backend answers now, at no cost (`Connector.probe`), and keep what the check found as the
+   * backend's state, as a buyer's call would. A backend whose connector cannot be checked so keeps its state.
+   */
+  async probe(): Promise<void> {
+    if (!this.connector.probe) return;
+    try {
+      await this.connector.probe();
+    } catch (err) {
+      this.failed(err);
+      return;
+    }
+    this.answeredNow();
+  }
+
+  private failed(err: unknown): void {
+    this.answered = 'down';
+    this.lastCall = Date.now();
+    this.failure = err instanceof Error ? err.message : String(err);
+  }
+
+  private answeredNow(): void {
+    this.answered = 'up';
+    this.lastCall = this.lastAnswer = Date.now();
+    this.failure = undefined;
+  }
+
   /** Whether the service takes tool calls now: its settings say so, and its backend has not refused them. */
   get takesTools(): boolean {
     return this.settings.takesTools && this.tools !== 'refused';
@@ -90,21 +140,22 @@ export class ServiceBackend {
 
   /**
    * A buyer's call, as the connector answers it. A call with tools refused as made while nothing is known of the
-   * backend's tools waits for their check, within its time limit, and then fails with its own error.
+   * backend's tools waits for their check, within its time limit, and then fails with its own error. A large call
+   * brings its own time limit (`timeoutMs`).
    */
-  async complete(call: CompletionCall): Promise<Completion> {
+  async complete(call: CompletionCall, continuationScope?: string, timeoutMs?: number): Promise<Completion> {
     const sentAt = Date.now();
     let completion: Completion;
     try {
-      completion = await this.connector.complete(call);
+      completion = await (timeoutMs === undefined ? this.connector.complete(call, continuationScope) : this.connector.complete(call, continuationScope, timeoutMs));
     } catch (err) {
-      this.answered = 'down';
+      this.failed(err);
       if (call.tools && refusedAsMade(err) && this.tools === undefined) {
-        await within(this.checkTools(), Math.min(TOOLS_CHECK_WAIT_MS, this.settings.timeoutMs - (Date.now() - sentAt)));
+        await within(this.checkTools(), Math.min(TOOLS_CHECK_WAIT_MS, (timeoutMs ?? this.settings.timeoutMs) - (Date.now() - sentAt)));
       }
       throw err;
     }
-    this.answered = 'up';
+    this.answeredNow();
     if (call.tools) this.tools = 'served';
     return completion;
   }

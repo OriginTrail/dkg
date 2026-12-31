@@ -17,8 +17,8 @@
 //     count that the tombstone, the summary and the self tally all read.
 
 import { readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { join } from 'node:path';
+import { startedDirectly } from './started-directly.mjs';
 
 const SETTLED_STATES = new Set(['succeeded', 'failed']);
 const SHARE_JOB_POLL_INTERVAL_MS = 5_000;
@@ -217,8 +217,7 @@ async function main([command, ...args]) {
   throw new Error('usage: swm-soak-accepted-writes.mjs resolve|count <logDir> ...');
 }
 
-const invokedPath = process.argv[1] ? pathToFileURL(resolve(process.argv[1])).href : undefined;
-if (invokedPath === import.meta.url) {
+if (startedDirectly(import.meta.url)) {
   main(process.argv.slice(2)).catch((error) => {
     console.error(`[swm-soak-accepted-writes] ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;

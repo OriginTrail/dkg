@@ -1,8 +1,8 @@
+import { hasPromoteCommitMarkerFormat, usesLegacyPromoteStorageLane } from './async-promote-format.js';
 import { recordUnstartedPromoteAttempt, canRetireBoundRejection, PROMOTE_NO_EFFECT_REJECTION_CODE } from './promote-no-effect-rejection.js';
 import { asyncAdmissionUsage } from '@origintrail-official/dkg-core';
 import { isBoundPromoteJob } from './bound-promote-job.js';
 import {
-  ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION,
   type PromoteAttemptError,
   type PromoteAttemptState,
   type PromoteJob,
@@ -12,12 +12,13 @@ import {
 import { isPromotePostCommitAttemptError } from './async-promote-queue-utils.js';
 import { PROMOTE_RETRYABLE_FAILURE_CODE } from './promote-replay-safety.js';
 import { jobFailureReason } from './job-failure-reason.js';
+import { WORKSPACE_RECIPIENT_KEY_MISSING_CODE } from './workspace-recipient-key-errors.js';
 
 /**
  * Counts one expired-lease transition as soon as its write has committed, so a
  * later job's failing read or write in the same sweep cannot drop it.
  */
-export function countLeaseRecovery(summary: PromoteRecoverySummary, outcome: keyof PromoteRecoverySummary): void {
+export function countLeaseRecovery(summary: PromoteRecoverySummary, outcome: 'reclaimed' | 'abandoned'): void {
   summary[outcome] += 1;
   asyncAdmissionUsage.recordShareLeaseRecovery({ reclaimed: 0, abandoned: 0, [outcome]: 1 });
 }
@@ -42,6 +43,9 @@ export const PROMOTE_PREREQUISITE_RETRY_WINDOW_MS = 60 * 60_000;
  * same backoff curve. The row's budget is left as it was, so an attempt count
  * above it shows that the job is being kept by the window, and an operator
  * `recover` starts from the original budget.
+ *
+ * A bound share is otherwise retried without a limit. A member's missing key is
+ * the exception: it may exist nowhere, so its attempts count for every job.
  */
 export function promoteRetryAttempt(
   job: PromoteJob,
@@ -52,7 +56,8 @@ export function promoteRetryAttempt(
 ): (PromoteAttemptState & { nextRetryAt: number }) | undefined {
   const withinWindow = error.diagnosticCode === PROMOTE_RETRYABLE_FAILURE_CODE
     && now - job.enqueuedAt < PROMOTE_PREREQUISITE_RETRY_WINDOW_MS;
-  if (attemptCount >= job.attempt.maxRetries && !withinWindow && !isBoundPromoteJob(job)) return undefined;
+  const unlimited = isBoundPromoteJob(job) && error.diagnosticCode !== WORKSPACE_RECIPIENT_KEY_MISSING_CODE;
+  if (attemptCount >= job.attempt.maxRetries && !withinWindow && !unlimited) return undefined;
   return {
     count: attemptCount,
     maxRetries: job.attempt.maxRetries,
@@ -65,15 +70,14 @@ export function isAutomaticallyRecoverablePostCommitFailure(job: PromoteJob): bo
   return job.state === 'failed'
     && job.reason === undefined
     && job.commitMarker?.swmInserted !== true
-    && (job.formatVersion ?? 0) >= ASYNC_PROMOTE_QUEUE_MIN_AUTO_RECOVERABLE_FORMAT_VERSION
-    && (job.formatVersion ?? 0) <= 4
+    && hasPromoteCommitMarkerFormat(job.formatVersion)
     && !missingStorageLaneForAuthorOnlyJob(job)
     && !requiresManualInspection(job)
     && isPromotePostCommitAttemptError(job.attempt.lastError);
 }
 
 export function missingStorageLaneForAuthorOnlyJob(job: PromoteJob): boolean {
-  return (job.formatVersion ?? 0) < 3
+  return usesLegacyPromoteStorageLane(job.formatVersion)
     && job.request.agentAddress === undefined
     && job.request.authorAgentAddress !== undefined;
 }
@@ -117,6 +121,10 @@ export function promoteFailureTransition(
       job: { ...job, state: 'failed_retrying', updatedAt: now, lease: undefined, attempt: retryAttempt },
       transition: { state: 'failed_retrying', jobId: job.jobId, attemptCount, nextRetryAt: retryAttempt.nextRetryAt },
     };
+  }
+  // The last attempt without the key is final, as one is that has nothing left to look for.
+  if (error.retryable && error.diagnosticCode === WORKSPACE_RECIPIENT_KEY_MISSING_CODE) {
+    error = { ...error, classification: 'fatal', retryable: false };
   }
   return {
     job: {

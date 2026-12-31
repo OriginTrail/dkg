@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import yaml from 'js-yaml';
+import { compareInOneLanguage } from '@origintrail-official/dkg-core';
 
 export type CclFactTuple = [string, ...unknown[]];
 
@@ -49,7 +50,7 @@ function tupleKey(tuple: unknown[]): string {
 }
 
 function compareTuples(left: unknown[], right: unknown[]): number {
-  return tupleKey(left).localeCompare(tupleKey(right));
+  return compareInOneLanguage(tupleKey(left), tupleKey(right));
 }
 
 export function parseCclPolicy(content: string): CclCanonicalPolicy {

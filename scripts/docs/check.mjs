@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { resolve, dirname, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { markdownFiles, sequenceDiagramFaults } from './sequence-diagrams.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const read = path => readFileSync(resolve(root, path), 'utf8');
@@ -15,9 +16,9 @@ const posix = path => path.split('\\').join('/');
 const linksUnpublishedPage = (page, rel) =>
   !page.startsWith('docs/archive/') && /^docs\/.+\.md$/.test(posix(rel)) && !pages.includes(posix(rel));
 
-// Check only the published corpus, not deliberately unpublished engineering archives.
+// Repository entry points can link to files outside the published GitBook corpus.
 function validateLinks() {
-  for (const page of pages) {
+  for (const page of [...pages, 'examples/README.md']) {
     if (!existsSync(resolve(root, page))) { failures.push(`Missing navigation target: ${page}`); continue; }
     const text = read(page).replace(/^```[^\n]*\n[\s\S]*?^```\s*$/gm, '');
     const targets = [
@@ -36,7 +37,7 @@ function validateLinks() {
         failures.push(`${page}: missing/outside-repository link ${target}`);
       } else if (statSync(absolute).isDirectory() && !existsSync(resolve(absolute, 'README.md'))) {
         failures.push(`${page}: link to a directory without README.md: ${target}`);
-      } else if (linksUnpublishedPage(page, rel)) {
+      } else if (pages.includes(page) && linksUnpublishedPage(page, rel)) {
         failures.push(`${page}: links to unpublished page ${target}; add it to SUMMARY.md or drop the link`);
       }
     }
@@ -95,6 +96,10 @@ updateTable('docs/references/availability.md', 'capabilities', availability);
 updateTable('docs/references/tool-route-map.md', 'tool-routes', table);
 
 validateLinks();
+// Every page counts, also one that isn't published: the repository shows its diagrams, too.
+for (const file of ['docs', 'packages'].filter(folder => existsSync(resolve(root, folder))).flatMap(folder => markdownFiles(resolve(root, folder)))) {
+  for (const { line, fault } of sequenceDiagramFaults(readFileSync(file, 'utf8'))) failures.push(`${posix(relative(root, file))}:${line}: ${fault}`);
+}
 const quickstart = read('docs/getting-started/quickstart.md');
 const inlineFixture = quickstart.match(/```turtle\n([\s\S]*?)```/)?.[1];
 if (inlineFixture !== read('examples/docs/atlas.ttl')) failures.push('Quickstart Turtle differs from the executable fixture');

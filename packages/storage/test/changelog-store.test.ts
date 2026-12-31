@@ -578,11 +578,14 @@ describe('ChangelogStore — opaque update handling', () => {
 
     // Hinted update → attributable → marker emitted for G2.
     await base.insert([q('http://ex.org/seed', G2)]); // pre-create so hasGraph is true
+    const hasGraph = vi.spyOn(base, 'hasGraph');
     await log.update(
       `INSERT DATA { GRAPH <${G2}> { <http://ex.org/x> <http://ex.org/p> "y" } }`,
-      { touchedGraphs: [G2] },
+      { touchedGraphs: [G2], change: { removals: [], quads: [q('http://ex.org/x', G2)] }, source: 'test.explicit-update' },
     );
     expect(log.needsReconcile).toBe(false);
+    // What only an update can use does not reach the reads after it.
+    expect(hasGraph).toHaveBeenLastCalledWith(G2, { source: 'test.explicit-update' });
     const g2 = (await log.readChanges(0, 100)).filter((c) => c.graph === G2);
     expect(g2.length).toBeGreaterThanOrEqual(1);
 

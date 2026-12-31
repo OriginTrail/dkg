@@ -126,7 +126,7 @@ describe('caller-owned private access bounds', () => {
 
   it('forwards deadline and cancellation, and never delivers a late response', async () => {
     const controller = new AbortController();
-    let observed: unknown;
+    let observed: { signal?: AbortSignal } | undefined;
     const access = await client(async (_peer, _protocol, _payload, options) => {
       observed = options;
       controller.abort(new Error('caller ended'));
@@ -134,7 +134,8 @@ describe('caller-owned private access bounds', () => {
     });
     await expect(access.requestAccess('publisher-peer', UAL, undefined, { signal: controller.signal, timeoutMs: 100 }))
       .rejects.toThrow('caller ended');
-    expect(observed).toMatchObject({ signal: controller.signal, timeoutMs: 100 });
+    expect(observed?.signal).toBe(controller.signal);
+    expect(observed).toMatchObject({ timeoutMs: 100 });
   });
 
   it('rejects oversized protocol bytes before decoding', async () => {

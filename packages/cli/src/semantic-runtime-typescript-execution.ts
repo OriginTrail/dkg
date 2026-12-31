@@ -3,13 +3,13 @@ import { recoverTerminalExecutionReceipt } from './semantic-runtime-terminal-rec
 import { createHash } from 'node:crypto';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { canonicalizeJson, type CanonicalJsonValue } from '@origintrail-official/dkg-core';
-import { ProgramTraceRecorder, readProgramTrace, hashCanonicalPlan, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
+import { ProgramTraceRecorder, TypeScriptCompilationFailure, TypeScriptProgramFailure, readProgramTrace, hashCanonicalPlan, type SemanticRuntimeConfig, type SemanticProgramBinding } from '@origintrail-official/dkg-semantic-runtime';
 import { canonicalProgramInputs } from './semantic-runtime-bound-invocation.js';
 import { typeScriptInvocationIdentity } from './semantic-runtime-typescript-identity.js';
 import { assertExecutionCapabilityAuthorized } from './semantic-runtime-invocation-policy.js';
-import { assertChildApprovalsAuthorized } from './semantic-runtime-child-authority.js';
+import { MAX_PROGRAM_COMPOSITION_DEPTH, assertChildApprovalsAuthorized } from './semantic-runtime-child-authority.js';
 import { programBindingDigest } from './semantic-runtime-program-bindings.js';
-import { ConfiguredSemanticRuntimeService, SemanticInvocationResult, SemanticProgramError, StoredSemanticProgram, TypeScriptComposition } from './semantic-runtime-types.js';
+import { BoundInvocationTerms, ConfiguredSemanticRuntimeService, SemanticInvocationResult, SemanticProgramError, StoredSemanticProgram, TypeScriptComposition } from './semantic-runtime-types.js';
 import { SR, hashParts, historyIsAtLayer, literalQuad, safeMessage, sameSet, sourceHashOf } from './semantic-runtime-values.js';
 import { assertBoundQueryDefinition, resolveProgramTools } from './semantic-runtime-resolution.js';
 import { loadStoredSemanticProgram } from './semantic-runtime-program-source.js';
@@ -58,12 +58,14 @@ export function assertRequestedToolPermissions(program: StoredSemanticProgram, b
 }
 
 export async function resolveTypeScriptTools(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
-  binding: SemanticProgramBinding, program: StoredSemanticProgram, config: SemanticRuntimeConfig, check: () => Promise<void>) {
+  binding: SemanticProgramBinding, program: StoredSemanticProgram, config: SemanticRuntimeConfig, check: () => Promise<void>,
+  querySemantics?: BoundInvocationTerms['querySemantics']) {
   const digest = programBindingDigest(binding);
   const resolved = await resolveProgramTools({ agent, contextGraphId: binding.contextGraphId, program, config,
     callerAgentAddress: binding.executorAgentAddress, executingAgentAddress: binding.executorAgentAddress,
     executionLayer: binding.executionLayer ?? 'wm', assertAuthorized: check,
-    bound: { binding, digest, assertAuthorized: check }, assetStore: runtime.store, localLlmProvider: runtime.localLlmProvider });
+    bound: { binding, digest, assertAuthorized: check, ...(querySemantics ? { querySemantics } : {}) },
+    assetStore: runtime.store, localLlmProvider: runtime.localLlmProvider });
   if (resolved.tools.some(tool => !tool.effective)) throw new SemanticProgramError('REQUIRED_TOOL_UNAVAILABLE', 'A requested adapter is unavailable', 409);
   return { registry: resolved.registry, policyHashHex: resolved.policyHashHex, continuationPolicy: resolved.continuationPolicy, effectApprovals: resolved.effectApprovals,
     public: { contextGraphId: binding.contextGraphId, programIri: program.programIri, programLayer: program.layer,
@@ -72,7 +74,21 @@ export async function resolveTypeScriptTools(agent: DKGAgent, runtime: Configure
       requiredTools: resolved.tools, previousExecutions: [], executable: true } };
 }
 
-export async function validateTypeScriptProgram(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
+/**
+ * A TypeScript run's failure as the Graph Computer reports it: its own error as it was, an effect it cannot vouch
+ * for, or `TYPESCRIPT_EXECUTION_FAILED`, marked `programFailed` when its host says the Program itself failed.
+ */
+export function typeScriptRunFailure(error: unknown, uncertainEffect?: SemanticProgramError): SemanticProgramError {
+  if (error instanceof SemanticProgramError) return error;
+  if (uncertainEffect) return uncertainEffect;
+  const failure = new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', safeMessage(error), 422);
+  if (error instanceof TypeScriptProgramFailure) failure.programFailed = true;
+  return failure;
+}
+
+/** The Graph Computer's checks of a program before a run. Of the runtime, they need only its TypeScript compiler. */
+export async function validateTypeScriptProgram(agent: DKGAgent,
+  runtime: { typescript?: Pick<NonNullable<ConfiguredSemanticRuntimeService['typescript']>, 'compile'> },
   binding: SemanticProgramBinding, check: () => Promise<void>): Promise<StoredSemanticProgram> {
   await check();
   const program = await loadStoredSemanticProgram(agent, binding.program.contextGraphId, binding.program.programIri,
@@ -85,14 +101,21 @@ export async function validateTypeScriptProgram(agent: DKGAgent, runtime: Config
   assertRequestedToolPermissions(program, binding);
   if (!runtime.typescript) throw new SemanticProgramError('TYPESCRIPT_RUNTIME_UNAVAILABLE', 'TypeScript execution is unavailable', 409);
   try { await runtime.typescript.compile(program.source); }
-  catch (error) { throw new SemanticProgramError('PROGRAM_COMPILATION_FAILED', safeMessage(error), 422); }
+  catch (error) {
+    const failure = new SemanticProgramError('PROGRAM_COMPILATION_FAILED', safeMessage(error), 422);
+    if (error instanceof TypeScriptCompilationFailure) failure.doesNotCompile = true;
+    throw failure;
+  }
   await check();
   return program;
 }
 
 export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: ConfiguredSemanticRuntimeService,
   binding: SemanticProgramBinding, digest: string, invocationId: string, config: SemanticRuntimeConfig,
-  caller: string, inputs: unknown[], authorized: () => Promise<void>, parent?: TypeScriptComposition): Promise<SemanticInvocationResult> {
+  caller: string, inputs: unknown[], authorized: () => Promise<void>, parent?: TypeScriptComposition,
+  terms: BoundInvocationTerms = {}): Promise<SemanticInvocationResult> {
+  // A child's saved queries join as its root's caller pinned them, if it did.
+  const querySemantics = parent?.querySemantics ?? terms.querySemantics;
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(invocationId))
     throw new SemanticProgramError('INVALID_INVOCATION_ID', 'invocationId must be a UUID', 400);
   invocationId = invocationId.toLowerCase();
@@ -100,7 +123,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
   // An invocation grant may expose only an aggregate. It must not reveal private intermediate rows.
   const mayReadTrace = caller.toLowerCase() === binding.executorAgentAddress.toLowerCase();
   const operationKey = `${graph}\0${binding.operationIri}`;
-  if (parent && (parent.ancestors.length >= 8 || parent.ancestors.includes(operationKey)))
+  if (parent && (parent.ancestors.length >= MAX_PROGRAM_COMPOSITION_DEPTH || parent.ancestors.includes(operationKey)))
     throw new SemanticProgramError('PROGRAM_COMPOSITION_LIMIT', 'Program composition is cyclic or exceeds eight levels', 403);
   let inputJson: string;
   try { inputJson = canonicalProgramInputs(inputs); }
@@ -131,7 +154,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
     assertChildApprovalsAuthorized(binding, config, caller);
     checkCapability();
   };
-  const identity = typeScriptInvocationIdentity(digest, caller, inputJson, parent?.ancestors);
+  const identity = typeScriptInvocationIdentity(digest, caller, inputJson, parent?.ancestors, querySemantics);
   const key = `${graph}\0${invocationId}`;
   const existing = runtime.inFlight.get(key);
   if (existing) {
@@ -162,7 +185,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
       if (previous.graphRevision !== identity) throw new SemanticProgramError('INVOCATION_LAYER_CONFLICT', 'Invocation already has different inputs or authority', 409);
       if (previous.status !== 'completed') {
         if (['active', 'failed'].includes(previous.status)) {
-          resolved = await resolveTypeScriptTools(agent, runtime, binding, program, config, check);
+          resolved = await resolveTypeScriptTools(agent, runtime, binding, program, config, check, querySemantics);
           continuation = resolved.continuationPolicy?.(executionIri) ?? null;
         }
         if (!continuation) {
@@ -180,7 +203,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
           ...(mayReadTrace ? { trace: readProgramTrace(runtime.store, executionIri) } : {}) };
       }
     }
-    resolved ??= await resolveTypeScriptTools(agent, runtime, binding, program, config, check);
+    resolved ??= await resolveTypeScriptTools(agent, runtime, binding, program, config, check, querySemantics);
     const artifact = await runtime.typescript!.compile(program.source);
     const manifest = new TextEncoder().encode(artifact.manifest), planId = hashCanonicalPlan(manifest);
     runtime.store.registerStrategyArtifact({ artifactHash: planId, strategyId: program.programIri, version: program.version,
@@ -203,6 +226,9 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
     const childExecutions: string[] = [], startedAt = new Date();
     const trace = new ProgramTraceRecorder(runtime.store, executionIri);
     try {
+      // A caller that waits no longer, or whose time now leaves too little for the run, starts nothing.
+      if (terms.signal?.aborted || (terms.startBy !== undefined && Date.now() > terms.startBy))
+        throw new SemanticProgramError('PROGRAM_EXECUTION_CANCELLED', 'The caller stopped waiting before the Program started', 409);
       const output = await runtime.typescript!.execute(artifact, inputJson,
         { ...grant, timeoutMs: Math.max(1, Math.min(grant.timeoutMs, budget.deadline - Date.now())) }, async effect => trace.call(
           { id: String(effect.id), kind: effect.kind, target: effect.kind === 'tool' ? effect.tool : effect.program }, async call => {
@@ -231,7 +257,8 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
           const hex = hashParts([invocationId, String(effect.id)]);
           const childId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
           const result = await invokeBoundSemanticProgram(agent, runtime, pin.contextGraphId, pin.operationIri, childId,
-            config, caller, { inputs: effect.args, composition: { ancestors: [...(parent?.ancestors ?? []), operationKey], budget, assertParent: check } });
+            config, caller, { inputs: effect.args, composition: { ancestors: [...(parent?.ancestors ?? []), operationKey], budget, assertParent: check,
+              ...(querySemantics ? { querySemantics } : {}) } });
           await check();
           call.executionIri = result.executionIri;
           childExecutions.push(result.executionIri);
@@ -256,8 +283,7 @@ export async function invokeTypeScriptProgram(agent: DKGAgent, runtime: Configur
       return { ...(mayReadTrace ? { trace: trace.trace } : {}), invocationId, executionIri, executionLayer: layer, ...(persistence.ual ? { executionUal: persistence.ual } : {}), outputs: [output], persisted: true };
     } catch (error) {
       trace.finish(error);
-      const failure = error instanceof SemanticProgramError ? error : budget.uncertainEffect
-        ?? new SemanticProgramError('TYPESCRIPT_EXECUTION_FAILED', safeMessage(error), 422);
+      const failure = typeScriptRunFailure(error, budget.uncertainEffect);
       // A revoked grant must not leak earlier successful reads through diagnostics.
       failure.trace = undefined;
       try { await check(); if (mayReadTrace) failure.trace = trace.trace; }

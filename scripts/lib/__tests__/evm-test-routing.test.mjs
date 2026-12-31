@@ -49,6 +49,15 @@ test('runner routes every requested file once and continues after a failed test'
   assert.throws(() => runFixture('unknown', { run: () => assert.fail('must not execute') }), /Unknown EVM scope/);
 });
 
+test('the shell entry runs the tests also when the checkout is reached through a link', (t) => {
+  const root = fs.mkdtempSync(path.join(tmpdir(), 'dkg-evm-linked-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.symlinkSync(EVM_REPO_ROOT, path.join(root, 'checkout'), 'junction');
+  // The runner refuses this scope before it starts anything. One that takes itself for imported ends with 0.
+  const { status, stderr } = spawnSync('bash', [path.join(root, 'checkout/scripts/test-evm-integration.sh'), 'no-such-scope'], { encoding: 'utf8' });
+  assert.deepEqual([status, stderr], [1, 'Unknown EVM scope: no-such-scope\n']);
+});
+
 test('EVM evidence requires executed cases in every selected file', (t) => {
   const root = fs.mkdtempSync(path.join(tmpdir(), 'dkg-evm-junit-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -11,9 +11,7 @@
 // below runs its real worker, and its real wait for the selected lane, in this
 // thread.
 import './helpers/catchup-runner-worker-test-harness.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Server } from 'node:http';
-import type { CatchupRunner } from '../src/catchup-runner.js';
+import { describe, expect, it, vi } from 'vitest';
 import {
   CG,
   PEERS,
@@ -21,6 +19,7 @@ import {
   memberEdge,
   revokedAnswer,
 } from './_helpers/readiness-member-edge.js';
+import { readinessRepeatHarness } from './_helpers/readiness-repeat-harness.js';
 import { emptyCatchupTracker, nextFinishedJob, startReadinessRoutes } from './_helpers/readiness-subscribe-routes.js';
 
 await import('../src/catchup-runner-worker-impl.js');
@@ -28,10 +27,9 @@ const { createCatchupRunner } = await import('../src/catchup-runner.js');
 const { daemonState } = await import('../src/daemon/state.js');
 const {
   CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS,
-  readinessRepeatTimers,
-  cancelContextGraphReadinessRepeats,
 } = await import('../src/daemon/context-graph-readiness-repeat.js');
 const { startActivationCatchups } = await import('../src/daemon/context-graph-activation-catchup.js');
+const { toCatchupStatusResponse } = await import('../src/daemon/types.js');
 
 /** Admission of a public graph registered on chain: its finalized public policy. */
 const REGISTERED_PUBLIC = Object.freeze({
@@ -44,55 +42,8 @@ const RESTORED_UNSYNCED = Object.freeze({
   subscribed: true, synced: false, sharedMemorySynced: false, metaSynced: true, syncMode: 'always-on',
 });
 
-interface ArmedTimer {
-  readonly callback: () => void;
-  readonly delayMs: number;
-  cleared: boolean;
-  fired: boolean;
-}
-
 describe('a registered public graph whose catch-up ran before its authority was accepted is caught up again', () => {
-  const previousRunner = daemonState.catchupRunner;
-  const originalTimers = { set: readinessRepeatTimers.set, clear: readinessRepeatTimers.clear };
-  const timers: ArmedTimer[] = [];
-  const servers: Server[] = [];
-  const runners: CatchupRunner[] = [];
-  const stops: Array<() => void> = [];
-
-  beforeEach(() => {
-    readinessRepeatTimers.set = (callback: () => void, delayMs: number) => {
-      const timer: ArmedTimer = { callback, delayMs, cleared: false, fired: false };
-      timers.push(timer);
-      return timer;
-    };
-    readinessRepeatTimers.clear = (handle: unknown) => {
-      (handle as ArmedTimer).cleared = true;
-    };
-  });
-
-  afterEach(async () => {
-    for (const stop of stops.splice(0)) stop();
-    cancelContextGraphReadinessRepeats();
-    readinessRepeatTimers.set = originalTimers.set;
-    readinessRepeatTimers.clear = originalTimers.clear;
-    timers.length = 0;
-    daemonState.catchupRunner = previousRunner;
-    daemonState.catchupAcceptingJobs = true;
-    vi.restoreAllMocks();
-    for (const runner of runners.splice(0)) await runner.close();
-    for (const server of servers.splice(0)) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-
-  /** Timers armed and not yet fired or cleared. */
-  const armed = () => timers.filter((timer) => !timer.cleared && !timer.fired);
-
-  function fire(timer: ArmedTimer | undefined): void {
-    if (!timer) throw new Error('no repeat armed');
-    timer.fired = true;
-    timer.callback();
-  }
+  const { servers, runners, stops, armed, fire } = readinessRepeatHarness();
 
   /**
    * A member Edge of the registered graph, with the real catch-up runner. The
@@ -121,6 +72,7 @@ describe('a registered public graph whose catch-up ran before its authority was 
     daemonState.catchupRunner = runner;
     return {
       member,
+      runner,
       asked,
       /** The node accepts the graph's authority and activates its lane. */
       acceptAuthority: () => { accepted = true; },
@@ -128,6 +80,46 @@ describe('a registered public graph whose catch-up ran before its authority was 
   }
 
   const startRoutes = (member: ReturnType<typeof memberEdge>) => startReadinessRoutes(member, servers);
+
+  it('keeps inactivity on its own run result across later active and durable-only runs', async () => {
+    const { runner, member, acceptAuthority } = registeredMember();
+    member.node.answer = () => emptyAnswer();
+    const first = await runner.run({ contextGraphId: CG, includeSharedMemory: true });
+    acceptAuthority();
+    const [active, durable] = await Promise.all([
+      runner.run({ contextGraphId: CG, includeSharedMemory: true }),
+      runner.run({ contextGraphId: CG, includeSharedMemory: false }),
+    ]);
+    expect(first).toMatchObject({ selectedLaneFoundInactive: true });
+    expect(active).not.toHaveProperty('selectedLaneFoundInactive');
+    expect(durable).not.toHaveProperty('selectedLaneFoundInactive');
+  });
+
+  it('keeps inactivity on a run that is still finishing while an active run starts and completes', async () => {
+    const { runner, member, acceptAuthority } = registeredMember();
+    member.node.answer = () => emptyAnswer();
+    // Hold the inactive run in its finalization, after its lane check and before it returns.
+    let reachedFinalization!: () => void;
+    const inactiveFinalizing = new Promise<void>((resolve) => { reachedFinalization = resolve; });
+    let releaseInactive!: () => void;
+    const inactiveReleased = new Promise<void>((resolve) => { releaseInactive = resolve; });
+    let holdNextFinalization = true;
+    (member.agent as any).refreshMetaSyncedFlags = async () => {
+      if (!holdNextFinalization) return;
+      holdNextFinalization = false;
+      reachedFinalization();
+      await inactiveReleased;
+    };
+
+    const inactive = runner.run({ contextGraphId: CG, includeSharedMemory: true });
+    await inactiveFinalizing;
+    acceptAuthority();
+    const active = await runner.run({ contextGraphId: CG, includeSharedMemory: true });
+    releaseInactive();
+
+    expect(await inactive).toMatchObject({ selectedLaneFoundInactive: true });
+    expect(active).not.toHaveProperty('selectedLaneFoundInactive');
+  });
 
   it('repeats the subscribe job once the authority is in place, and the member is proven synced', async () => {
     const { member, asked, acceptAuthority } = registeredMember();
@@ -144,6 +136,10 @@ describe('a registered public graph whose catch-up ran before its authority was 
     // false until the next restart.
     expect(armed().map((timer) => timer.delayMs)).toEqual([CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS[0]]);
     expect(first.selectedLaneFoundInactive).toBe(true);
+    // Inactivity is job state: the stored run result and the status view keep their shape.
+    expect(first.result).toBeDefined();
+    expect(first.result).not.toHaveProperty('selectedLaneFoundInactive');
+    expect(toCatchupStatusResponse(first).result).not.toHaveProperty('selectedLaneFoundInactive');
 
     // The authority is accepted a second later; the repeat comes due after it.
     acceptAuthority();

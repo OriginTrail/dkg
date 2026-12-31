@@ -86,7 +86,7 @@ describe("the seller's ledger", () => {
     expect(ledger.unlanded(SUB, 0)).toBe(200n);
   });
 
-  it('prunes ended epochs with no batch still sent to a summary and their landed batches, and reads them back', async () => {
+  it('prunes ended epochs with no batch still sent to a summary and their landed and reverted batches, and reads them back', async () => {
     const old = [0, 1, 2, 3].map((n) => call(n, 4));
     const pending = call(0, 5, OTHER);
     const current = call(9, 6);
@@ -106,7 +106,11 @@ describe("the seller's ledger", () => {
     await ledger.prune(6);
     expect(ledger.epochReport(4)).toEqual({
       summary: before.summary,
-      batches: [expect.objectContaining({ batchId: 'landed', digests: [], items: 1, hashes: [ethers.id('tx 1'), ethers.id('tx 2')], counted: '200' })],
+      batches: [
+        expect.objectContaining({ batchId: 'landed', digests: [], items: 1, hashes: [ethers.id('tx 1'), ethers.id('tx 2')], counted: '200' }),
+        // A reverted batch is kept too, with the value it would have landed.
+        expect.objectContaining({ batchId: 'reverted', state: 'reverted', digests: [], items: 1, value: '200' }),
+      ],
     });
     expect(before.summary.counts).toEqual({ served: 0, sent: 0, landed: 2, refused: 1, missed: 1 });
     expect(ledger.served(old[0]!.requestDigest)).toBeUndefined();

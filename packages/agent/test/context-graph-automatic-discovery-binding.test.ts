@@ -12,6 +12,7 @@ import type { ContextGraphBindingState } from '../src/context-graph-binding-stat
 import type { CursorState } from '../src/reconcile-cursor.js';
 import type { SyncPageResult } from '../src/sync/requester/page-fetch.js';
 import { runCuratorMetaRefreshFromPeer } from '../src/curator-meta-refresh.js';
+import { resolveApprovedMemberAcceptanceDecision } from '../src/internal/context-graph-authority/approved-member-acceptance.js';
 import { buildAuthoritativePublicMetaQuads } from '../src/context-graph-public-meta-proof.js';
 import { withSyncAdmissionSource } from '../src/sync/attempt-telemetry.js';
 
@@ -264,9 +265,25 @@ describe('automatic chain and curator discovery retain owned binding', () => {
       quads, checkpointKey: 'native-curator-binding-checkpoint',
       resumedFromOffset: 0, completed: true,
     } as SyncPageResult);
-    const refresh = () => withSyncAdmissionSource('control-plane', () => (
-      runCuratorMetaRefreshFromPeer(f.agent, LOCAL, peer, { force: true })
-    ));
+    const refresh = async (beforeActivation?: () => void) => {
+      const member = '0x00000000000000000000000000000000000000a1';
+      const delegation = `did:dkg:agent-delegation:${LOCAL}:${member}`;
+      let reads = 0;
+      const approvedMember = beforeActivation && await resolveApprovedMemberAcceptanceDecision({
+        approvedAgentAddress: member, expectedDelegateePeerId: 'fixture-peer',
+      }, async () => {
+        if (++reads === 3) beforeActivation();
+        return { kind: 'plaintext' };
+      });
+      if (approvedMember) quads.push(
+        { subject, predicate: DKG_ONTOLOGY.DKG_ALLOWED_AGENT, object: JSON.stringify(member), graph: meta },
+        { subject: delegation, predicate: DKG_ONTOLOGY.DKG_DELEGATION_AGENT, object: JSON.stringify(member), graph: meta },
+        { subject: delegation, predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER, object: '"fixture-peer"', graph: meta },
+        { subject: delegation, predicate: DKG_ONTOLOGY.DKG_DELEGATION_ISSUED_AT, object: JSON.stringify(String(Date.now() - 1_000)), graph: meta },
+      );
+      return withSyncAdmissionSource('control-plane', () => runCuratorMetaRefreshFromPeer(f.agent, LOCAL, peer,
+        { force: true, ...(approvedMember ? { approvedMember } : {}) }));
+    };
     return { ...f, quads, fetch, refresh };
   }
 
@@ -323,7 +340,7 @@ describe('automatic chain and curator discovery retain owned binding', () => {
     { initial: undefined, observed: OWNED, refused: true },
     { initial: FOREIGN, observed: OWNED, refused: true },
     { initial: undefined, observed: FOREIGN, refused: false },
-  ])('rechecks curator root activation after a committed delegation initial=$initial observed=$observed', async ({ initial, observed, refused }) => {
+  ])('rechecks curator activation after awaited authority without publishing partial delegations initial=$initial observed=$observed', async ({ initial, observed, refused }) => {
     const f = await curatorFixture(false, false);
     f.state.setContextGraphSubscription(LOCAL, {
       ...f.state.subscribedContextGraphs.get(LOCAL)!,
@@ -342,52 +359,34 @@ describe('automatic chain and curator discovery retain owned binding', () => {
       subject: delegation, predicate: DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER,
       object: '"fixture-peer"', graph: meta,
     });
-    const replace = f.agent.store.replaceSubject!.bind(f.agent.store);
-    const commits: string[] = [];
-    vi.spyOn(f.agent.store, 'replaceSubject').mockImplementation(async (graph, replacedSubject, quads, options) => {
-      const result = await replace(graph, replacedSubject, quads, options);
-      commits.push(replacedSubject);
-      if (replacedSubject === delegation) {
-        // This earlier native subject commit passed its own admission boundary.
-        f.state.setContextGraphSubscription(LOCAL, {
-          ...f.state.subscribedContextGraphs.get(LOCAL)!,
-          onChainId: observed, onChainHash: HASH,
-        }, { persist: false });
-      }
-      return result;
-    });
-
-    await expect(f.refresh()).resolves.toBe(!refused);
+    const update = vi.spyOn(f.agent.store, 'update');
+    await expect(f.refresh(() => {
+      f.state.setContextGraphSubscription(LOCAL, {
+        ...f.state.subscribedContextGraphs.get(LOCAL)!, onChainId: observed, onChainHash: HASH,
+      }, { persist: false });
+    })).resolves.toBe(!refused);
     if (refused) {
-      expect(commits).toEqual([delegation]);
+      expect(update).not.toHaveBeenCalled();
       expect(await rootRows()).toEqual(before);
     } else {
-      expect(commits).toEqual([delegation, subject]);
+      expect(update).toHaveBeenCalledOnce();
     }
     const retainedDelegation = await f.agent.store.query(
       'ASK WHERE { GRAPH <' + meta + '> { <' + delegation + '> <'
       + DKG_ONTOLOGY.DKG_ALLOWED_DELEGATEE_PEER + '> "fixture-peer" } }',
     );
-    expect(retainedDelegation).toEqual({ type: 'boolean', value: true });
+    expect(retainedDelegation).toEqual({ type: 'boolean', value: !refused });
     expect(f.state.subscribedContextGraphs.get(LOCAL)?.onChainId).toBe(observed);
   });
 
-  it('rechecks the native binding after awaited projection reads before activation', async () => {
+  it('rechecks the native binding after awaited authority before activation', async () => {
     const f = await curatorFixture(false, false);
-    const query = f.agent.store.query.bind(f.agent.store);
-    vi.spyOn(f.agent.store, 'query').mockImplementation(async (sparql, options) => {
-      const result = await query(sparql, options);
-      if (options?.source === 'agent.metaRefresh.readLocalRevocations') {
-        f.state.setContextGraphSubscription(LOCAL, {
-          ...f.state.subscribedContextGraphs.get(LOCAL)!,
-          onChainId: OWNED, onChainHash: HASH,
-        }, { persist: false });
-      }
-      return result;
-    });
-    const replace = vi.spyOn(f.agent.store, 'replaceSubject');
-    await expect(f.refresh()).resolves.toBe(false);
-    expect(replace).not.toHaveBeenCalled();
+    const update = vi.spyOn(f.agent.store, 'update');
+    await expect(f.refresh(() => {
+      f.state.setContextGraphSubscription(LOCAL, {
+        ...f.state.subscribedContextGraphs.get(LOCAL)!, onChainId: OWNED, onChainHash: HASH,
+      }, { persist: false });
+    })).resolves.toBe(false);
+    expect(update).not.toHaveBeenCalled();
     expect(f.state.subscribedContextGraphs.get(LOCAL)?.onChainId).toBe(OWNED);
-  });
-});
+  });});

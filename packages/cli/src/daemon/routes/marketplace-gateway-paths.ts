@@ -8,6 +8,8 @@
 export const MARKETPLACE_GATEWAY_ROUTES = Object.freeze({
   models: { method: 'GET', path: '/api/marketplace/v1/models' },
   chat: { method: 'POST', path: '/api/marketplace/v1/chat/completions' },
+  calls: { method: 'GET', path: '/api/marketplace/v1/calls' },
+  runCall: { method: 'POST', path: '/api/marketplace/v1/calls/run' },
 });
 
 /** Whether a request is one of the gateway's routes, which check access keys themselves. */

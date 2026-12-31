@@ -16,7 +16,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { AccessClient, type AccessSendSurface } from '../src/access-client.js';
 import { AccessHandler } from '../src/access-handler.js';
-import { generateGraphKnowledgeAssetMetadata } from '../src/metadata.js';
+import { generateGraphKnowledgeAssetMetadata, replaceLocallyTrustedKnowledgeAssetControls } from '../src/metadata.js';
 import { computePrivateRootV10 } from '../src/merkle.js';
 
 const CONTEXT_GRAPH = 'rootless-access';
@@ -100,7 +100,7 @@ async function seedRootlessPrivateKA(options: {
       scope,
       options.subGraphName,
     );
-  await store.insert(generateGraphKnowledgeAssetMetadata(
+  const metadata = generateGraphKnowledgeAssetMetadata(
     {
       ual: UAL,
       contextGraphId: CONTEXT_GRAPH,
@@ -117,8 +117,10 @@ async function seedRootlessPrivateKA(options: {
       subGraphName: options.subGraphName,
     },
     { status: 'tentative' },
-  ));
-  await store.insert([rootContextGraphRegistration()]);
+  );
+  // A node that publishes an asset saves its settings for it as well.
+  await replaceLocallyTrustedKnowledgeAssetControls(store, UAL, metadata);
+  await store.insert([...metadata, rootContextGraphRegistration()]);
   return { store, privateStore, scope, payload, privateRoot };
 }
 
@@ -227,7 +229,7 @@ describe('rootless graph-scoped private access', () => {
     };
 
     const response = await request(new AccessHandler(store, new TypedEventBus()));
-    const pageQueries = queries.filter((sparql) => sparql.includes('ORDER BY ?s ?p ?o'));
+    const pageQueries = queries.filter((sparql) => sparql.includes('ORDER BY ?s ?p '));
 
     expect(response.granted).toBe(true);
     expect(pageQueries).toHaveLength(2);

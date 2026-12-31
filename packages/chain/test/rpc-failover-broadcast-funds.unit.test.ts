@@ -1,3 +1,4 @@
+import { ValidatedRpcEndpoint } from '../src/validated-rpc-endpoint.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * #3591 — the publisher re-runs a job on a refusal for funds, because the refusal proves its
@@ -91,14 +92,13 @@ describe('RpcFailoverClient.broadcast — a refusal for funds after an attempt t
 
   it('keeps a refusal when the earlier attempt failed before anything was sent', async () => {
     const refusal = fundsRefusal();
-    const primary = { broadcastTransaction: recorder(async () => undefined) };
+    const primary = { send: async () => { throw abortedRpcError(); }, broadcastTransaction: recorder(async () => undefined) };
     const backup = { broadcastTransaction: recorder(async () => { throw refusal; }) };
     const client = new RpcFailoverClient(
-      () => [{ provider: primary as any, rpcUrl: URLS[0] }, { provider: backup as any, rpcUrl: URLS[1] }],
+      () => [new ValidatedRpcEndpoint(primary as never, URLS[0], 31337n), { providerForRequest: async () => backup as any, rpcUrl: URLS[1] }],
       () => 'evm:31337',
       {
         prepareForSigning: NEVER_PREPARE,
-        validateEndpoint: async (endpoint) => { if (endpoint.rpcUrl === URLS[0]) throw abortedRpcError(); },
       },
     );
 
@@ -192,7 +192,7 @@ describe('a real provider: what fails is the send itself', () => {
   }
 
   const clientOver = (...servers: LoopbackJsonRpcServer[]) => new RpcFailoverClient(
-    () => servers.map((server) => ({ provider: provider(server.url), rpcUrl: server.url })),
+    () => servers.map((server) => new ValidatedRpcEndpoint(provider(server.url), server.url)),
     () => 'evm:31337',
     { prepareForSigning: NEVER_PREPARE },
   );

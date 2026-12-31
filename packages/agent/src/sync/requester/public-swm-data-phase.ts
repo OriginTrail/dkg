@@ -25,7 +25,7 @@
 
 import type { Quad } from '@origintrail-official/dkg-storage';
 import { getSyncCheckpointKey } from '../checkpoint/state.js';
-import { parseGraphScopedSwmRecoveryDescriptors } from '../graph-scoped-swm-recovery.js';
+import { parseGraphScopedSwmRecoveryDescriptors, type GraphScopedSwmRecoveryDescriptor } from '../graph-scoped-swm-recovery.js';
 import { sharedMemoryCompletionFields } from '../shared-memory-completion.js';
 import type { SyncPageResult } from './page-fetch.js';
 
@@ -48,6 +48,19 @@ export interface PublicSwmDataPhasePlan {
   readonly transportGraphs: ReadonlySet<string>;
 }
 
+/** Shared policy after each lane establishes its own metadata completeness and legacy roots. */
+export function planSwmAggregateData(
+  hasLegacyRoots: boolean,
+  descriptors: readonly GraphScopedSwmRecoveryDescriptor[],
+): PublicSwmDataPhasePlan {
+  return {
+    fetch: hasLegacyRoots || descriptors.some(({ snapshotSource }) => snapshotSource.locator.kind === 'graph'),
+    transportGraphs: new Set(descriptors.flatMap(({ assertionGraph, snapshotSource: { locator } }) => (
+      locator.kind === 'graph' ? [assertionGraph, locator.graph] : [assertionGraph]
+    ))),
+  };
+}
+
 /** Whether the round needs its data phase, from its metadata alone. Never throws. */
 export function planPublicSwmDataPhase(metadata: PublicSwmMetadata): PublicSwmDataPhasePlan {
   const fetchAll: PublicSwmDataPhasePlan = { fetch: true, transportGraphs: new Set() };
@@ -64,13 +77,7 @@ export function planPublicSwmDataPhase(metadata: PublicSwmMetadata): PublicSwmDa
     // The round parses its verified metadata again for the snapshot phase and reports a failure there.
     return fetchAll;
   }
-  return {
-    fetch: metadata.metaQuads.some((quad) => quad.predicate === DKG_ROOT_ENTITY)
-      || descriptors.some(({ snapshotSource }) => snapshotSource.locator.kind === 'graph'),
-    transportGraphs: new Set(descriptors.flatMap(({ assertionGraph, snapshotSource: { locator } }) => (
-      locator.kind === 'graph' ? [assertionGraph, locator.graph] : [assertionGraph]
-    ))),
-  };
+  return planSwmAggregateData(metadata.metaQuads.some((quad) => quad.predicate === DKG_ROOT_ENTITY), descriptors);
 }
 
 export interface PublicSwmDataPhase {

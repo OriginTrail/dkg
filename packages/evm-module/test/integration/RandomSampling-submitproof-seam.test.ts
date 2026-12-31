@@ -1,4 +1,4 @@
-import { loadFixture, time } from '@nomicfoundation/hardhat-network-helpers';
+import { loadFixture, mineUpTo, time } from '@nomicfoundation/hardhat-network-helpers';
 import { expect } from 'chai';
 import { ethers } from 'ethers';
 import hre from 'hardhat';
@@ -14,6 +14,8 @@ import {
   ContextGraphStorage,
   ContextGraphValueStorage,
   CGWeightTreeStorage,
+  ConvictionStakingStorage,
+  ParametersStorage,
 } from '../../typechain';
 import { createProfile } from '../helpers/profile-helpers';
 
@@ -91,13 +93,11 @@ const CURATED_ACCESS = 1; // accessPolicy=1 ⇒ getIsCurated()=true ⇒ catalog 
 const TEST_KA_BYTE_SIZE = 128n;
 
 /**
- * V10 `RandomSampling.submitProof` happy path — NOT exercised by any running
- * test today (the integration suite's Proof-Submission block is behind
- * `describe.skip(... OBSOLETE: V8 stake pipeline)`). Uses the V10-clean
- * direct-storage setup from RandomSampling-curated.test.ts (an `onlyContracts`
+ * V10 `RandomSampling.submitProof` happy path and the rules for one challenge per
+ * proof period. Uses the V10-clean direct-storage setup from RandomSampling-curated.test.ts (an `onlyContracts`
  * operator seeds the KA + CG state), plus createProfile + ShardingTable
- * insertNode for the challenging node. No stake: proof verification is
- * stake-independent (stake only gates the post-proof score checkpoint).
+ * insertNode for the challenging node. Proof verification needs no stake, so
+ * only the proof-period test adds some, to read the score.
  *
  * Test B pins the OT-RFC-43 / R3 multi-store (generation) seam: submitProof
  * verifies against the KA store RECORDED in the challenge
@@ -538,6 +538,48 @@ describe('@integration RandomSampling submitProof + multi-store seam (R3)', () =
       node.identityId,
     );
     expect(solved.solved).to.equal(true);
+  });
+
+  it('allows one challenge and one proof in a proof period, counts and scores it once, and takes no proof after it', async () => {
+    const cgId = await createPublicCG();
+    const kaId = await seedKa(cgId);
+    const node = await setupChallengingNode();
+    // With the full stake and no publishing, a proof is worth the baseline: 0.002.
+    const stake = await (await hre.ethers.getContract<ParametersStorage>('ParametersStorage')).maximumStake();
+    const staking = await hre.ethers.getContract<ConvictionStakingStorage>('ConvictionStakingStorage');
+    await staking.connect(opSigner).createPosition(1, node.identityId, stake, 0, 0, 0);
+    const sampling = RandomSampling.connect(node.operational);
+    const proof = () => sampling.submitProof(publicContent, publicProof);
+    // Go to the first block after the running period, so that no step below crosses into the next one by chance.
+    const nextPeriod = async () => {
+      await RandomSampling.updateAndGetActiveProofPeriodStartBlock();
+      const { activeProofPeriodStartBlock } = await RandomSampling.getActiveProofPeriodStatus();
+      await mineUpTo(activeProofPeriodStartBlock + (await RandomSampling.getActiveProofingPeriodDurationInBlocks()));
+    };
+
+    await nextPeriod();
+    const drawn = await sampling.createChallenge();
+    const { epoch, activeProofPeriodStartBlock: start } = await RandomSamplingStorage.getNodeChallenge(node.identityId);
+    await expect(drawn).to.emit(RandomSampling, 'ChallengeGenerated').withArgs(node.identityId, cgId, kaId, 0, epoch, start);
+    await expect(sampling.createChallenge()).to.be.revertedWith(
+      'An unsolved challenge already exists for this node in the current proof period',
+    );
+    await proof();
+    expect((await RandomSamplingStorage.getNodeChallenge(node.identityId)).solved).to.equal(true);
+    await expect(proof()).to.be.revertedWith('This challenge has already been solved');
+    expect(await RandomSamplingStorage.getEpochNodeValidProofsCount(epoch, node.identityId)).to.equal(1);
+    expect(await RandomSamplingStorage.getNodeEpochProofPeriodScore(node.identityId, epoch, start)).to.equal(2n * 10n ** 15n);
+    expect(await RandomSamplingStorage.getNodeEpochScore(epoch, node.identityId)).to.equal(2n * 10n ** 15n);
+    expect(await RandomSamplingStorage.getAllNodesEpochScore(epoch)).to.equal(2n * 10n ** 15n);
+    await expect(sampling.createChallenge()).to.be.revertedWith(
+      'The challenge for this proof period has already been solved',
+    );
+
+    await nextPeriod();
+    await sampling.createChallenge();
+    await nextPeriod();
+    await expect(proof()).to.be.revertedWith('This challenge is no longer active');
+    expect((await RandomSamplingStorage.getNodeChallenge(node.identityId)).solved).to.equal(false);
   });
 
   it('Test B — verifies against the RECORDED store after the bound store is re-pointed (R3 seam)', async () => {

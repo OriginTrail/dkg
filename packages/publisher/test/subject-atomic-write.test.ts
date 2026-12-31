@@ -103,7 +103,7 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     await inner.insert([quad(SUBJECT, '"old"')]);
     const { store, counts } = countingStore(inner, 'real');
 
-    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], 'test.source');
+    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], { source: 'test.source' });
 
     expect(counts.replaceSubject).toBe(1);
     expect(counts.graphDeletes).toBe(0);
@@ -117,7 +117,7 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     await inner.insert([quad(SUBJECT, '"old"')]);
     const { store, counts } = countingStore(inner, 'absent');
 
-    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], 'test.source');
+    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], { source: 'test.source' });
 
     expect(counts.replaceSubject).toBe(0);
     expect(counts.graphDeletes).toBeGreaterThan(0);
@@ -130,7 +130,7 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     await inner.createGraph(GRAPH);
     const { store, counts } = countingStore(inner, 'refuse');
 
-    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], 'test.source');
+    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], { source: 'test.source' });
 
     // The capability was attempted (and refused), then the bounded fallback ran.
     expect(counts.replaceSubject).toBe(1);
@@ -145,15 +145,15 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     await inner.insert([quad(sibling, '"keep"'), quad(SUBJECT, '"old"')]);
     const { store } = countingStore(inner, 'absent'); // force the fallback delete path
 
-    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], 'test.source');
+    await replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"new"')], { source: 'test.source' });
 
     expect(await objectsFor(inner, SUBJECT)).toEqual(['"new"']);
     // The bounded fallback never widened to the sibling row.
     expect(await objectsFor(inner, sibling)).toEqual(['"keep"']);
   });
 
-  describe('last parameter: string | QueryOptions', () => {
-    const OPTIONS: QueryOptions = { source: 'x', priority: 'background' };
+  describe('required source-bearing options', () => {
+    const OPTIONS: QueryOptions & { source: string } = { source: 'x', priority: 'background' };
 
     it('passes a QueryOptions object unchanged to replaceSubject (atomic path)', async () => {
       const inner = new OxigraphStore();
@@ -190,20 +190,6 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
       },
     );
 
-    it('turns a plain string into { source } on the atomic call, the delete and the insert', async () => {
-      const inner = new OxigraphStore();
-      await inner.createGraph(GRAPH);
-      const atomic = countingStore(inner, 'real');
-      await replaceSubjectAtomicallyOrFallback(atomic.store, GRAPH, SUBJECT, [quad(SUBJECT, '"a"')], 'test.source');
-      expect(atomic.options.replaceSubject).toEqual([{ source: 'test.source' }]);
-
-      const fallback = countingStore(inner, 'refuse');
-      await replaceSubjectAtomicallyOrFallback(fallback.store, GRAPH, SUBJECT, [quad(SUBJECT, '"b"')], 'test.source');
-      expect(fallback.options.replaceSubject).toEqual([{ source: 'test.source' }]);
-      expect(fallback.options.deletes).toEqual([{ source: 'test.source' }]);
-      expect(fallback.options.inserts).toEqual([{ source: 'test.source' }]);
-    });
-
     it('still rejects an out-of-contract payload before any store call when given an options object', async () => {
       const other = 'urn:test:subject-atomic-write:other';
       const inner = new OxigraphStore();
@@ -232,7 +218,7 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     const { store, counts } = countingStore(inner, 'absent');
 
     await expect(
-      replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"a"'), quad(other, '"b"')], 'test.source'),
+      replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"a"'), quad(other, '"b"')], { source: 'test.source' }),
     ).rejects.toThrow(/must target subject/);
 
     expect(counts.graphDeletes).toBe(0);
@@ -246,7 +232,7 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     const { store, counts } = countingStore(inner, 'absent');
 
     await expect(
-      replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"a"', 'urn:test:other-graph')], 'test.source'),
+      replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [quad(SUBJECT, '"a"', 'urn:test:other-graph')], { source: 'test.source' }),
     ).rejects.toThrow(/must target subject/);
 
     expect(counts.graphDeletes).toBe(0);
@@ -261,7 +247,7 @@ describe('#1938 replaceSubjectAtomicallyOrFallback', () => {
     // subject/graph match, but a blank-node object — the atomic path rejects this, so the
     // fallback must too (the asymmetry a subject/graph-only re-check would have left open).
     await expect(
-      replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [{ subject: SUBJECT, predicate: PRED, object: '_:b0', graph: GRAPH }], 'test.source'),
+      replaceSubjectAtomicallyOrFallback(store, GRAPH, SUBJECT, [{ subject: SUBJECT, predicate: PRED, object: '_:b0', graph: GRAPH }], { source: 'test.source' }),
     ).rejects.toThrow(/blank node/);
 
     expect(counts.graphDeletes).toBe(0);

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { planPrivateRecoverySource } from '../src/sync/private-recovery-source-planner.js';
+import {
+  formatPrivateRecoverySkip,
+  planPrivateRecoverySource,
+  privateRecoveryNotAsked,
+  type PrivateRecoverySkipDecision,
+} from '../src/sync/private-recovery-source-planner.js';
 
 const CURATOR = '0x1111111111111111111111111111111111111111';
 const STRUCTURAL_CG = `${CURATOR}/private-cg`;
@@ -106,6 +111,25 @@ describe('private recovery source planner', () => {
       authority: 'structural',
       structuralAgent: CURATOR,
     });
+  });
+
+  it.each([
+    ['is not the owner\'s when this node knows another peer as the owner\'s', '12D3KooWUnrelatedPeer', REMOTE_PEER,
+      /connecting peer 12D3KooWUnre is not the owner's \(12D3KooWRemo\)$/, /this peer is not the private graph's owner$/],
+    ['is not told apart while no peer is known as the owner\'s', '12D3KooWUnrelatedPeer', undefined,
+      /peer not resolved yet$/, /does not know the peer of the private graph's owner yet$/],
+    ['is not pulled from because it is the known one', REMOTE_PEER, REMOTE_PEER,
+      /peer not resolved yet$/, /does not know the peer of the private graph's owner yet$/],
+  ])('without a phonebook entry, a peer %s', async (_what, remotePeerId, known, log, notAsked) => {
+    const decision = await planPrivateRecoverySource(input({
+      remotePeerId,
+      resolveStructuralCuratorPeers: vi.fn(async () => []),
+      namedOwnerPeer: async () => known,
+    }));
+    expect(decision.kind).toBe('skip');
+    const skip = decision as PrivateRecoverySkipDecision;
+    expect(formatPrivateRecoverySkip(skip, STRUCTURAL_CG, remotePeerId).message).toMatch(log);
+    expect(privateRecoveryNotAsked(skip)).toMatch(notAsked);
   });
 
   it('distinguishes unresolved legacy curator authority', async () => {

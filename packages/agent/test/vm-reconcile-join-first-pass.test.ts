@@ -1,0 +1,62 @@
+/**
+ * The first pass over a joined graph starts at the subscribe, and a peer may not
+ * be able to serve the graph yet. The pass after the catch-up asks it again at
+ * once, not only when the pause after the first try is over.
+ */
+import { afterEach, describe, expect, it } from 'vitest';
+import { budgetClock, budgetedNode } from './_helpers/budgeted-join.js';
+
+const SUBSCRIBE_AT = 1_000;
+const CATCHUP_MS = 8_000;
+
+type Node = Awaited<ReturnType<typeof budgetedNode>>;
+let node: Node | undefined;
+afterEach(async () => { await node?.close(); node = undefined; });
+
+const pause = (n: Node, ms: number) => new Promise<void>((resolve) => { n.clock.setTimeout(resolve, ms); });
+
+/** A node whose first pass over the joined graph has asked a peer that had nothing yet. */
+async function askedTooEarly(): Promise<Node> {
+  const n = await budgetedNode({ clock: budgetClock(0), peerIsEmpty: true });
+  node = n;
+  n.foundOnChain('joined', '1');
+  await pause(n, SUBSCRIBE_AT);
+  n.join('joined', '1', 20);
+  await pause(n, CATCHUP_MS);
+  await n.runtime.waitForIdle();
+  expect(n.fetched.length).toBeGreaterThan(0);
+  expect(n.has('joined')).toBe(0);
+  return n;
+}
+
+describe('the pass after the catch-up of a joined graph', () => {
+  it('asks a peer again that could not serve the graph at the subscribe', async () => {
+    const n = await askedTooEarly();
+    n.peerIsReady();
+    const readyAt = n.clock.now();
+    expect(n.catchupOver('joined')).toBe(true);
+    await n.runtime.waitForIdle();
+    // Without a new try this pass brings nothing, and they come a minute later.
+    expect(n.has('joined')).toBe(20);
+    expect(Math.max(...n.arrivals.map(({ at }) => at)) - readyAt).toBeLessThan(20_000);
+  }, 60_000);
+
+  it('asks again once only, and leaves a busy peer its pause', async () => {
+    const n = await askedTooEarly();
+    const { peerId, policy } = n.peerPauses;
+    const now = 1_000_000;
+    policy.recordSetback('joined', peerId, 'responder-busy', now);
+    expect(policy.heldOff('joined', peerId, now + 1, false)).toBe(true);
+    n.catchupOver('joined');
+    expect(policy.heldOff('joined', peerId, now + 1, false)).toBe(true);
+    policy.recordServed('joined', peerId, now + 1);
+    await n.runtime.waitForIdle();
+    const fetches = n.fetched.length;
+    // Nothing came, so the peer has its minute now, however often the user subscribes.
+    n.join('joined', '1', 20);
+    await n.runtime.waitForIdle();
+    n.catchupOver('joined');
+    await n.runtime.waitForIdle();
+    expect(n.fetched.length).toBe(fetches);
+  }, 60_000);
+});

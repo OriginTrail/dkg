@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  SELECTED_SWM_COVERED_RETRY_BUDGET_MS,
   runSelectedSwmContinuations,
 } from '../src/sync/selected-swm-continuation.js';
 import {
@@ -384,5 +385,247 @@ describe('selected RFC-64 SWM continuation', () => {
     });
 
     expect(summary.continuationPasses).toBe(1);
+  });
+
+  describe('when another peer already covered the graph', () => {
+    /** A round that accepted part of a manifest and stored nothing. */
+    const unfinishedManifestRound = () => ({
+      ...cleanDurableResult(),
+      timedOutPhases: 1,
+      metadataContinuationYields: 1,
+    });
+    const failedAfterManifestRound = () => ({
+      ...cleanDurableResult(),
+      failedPhases: 1,
+      backoffWorthyFailures: 1,
+    });
+    /** The pass a covered provider's retry is given. */
+    const SHORT = { maxDurationMs: SELECTED_SWM_COVERED_RETRY_BUDGET_MS };
+    /** A manifest the transport interrupted three times and left unfinished. */
+    const INTERRUPTED = { progress: 1_000, generation: 0, completed: false, transportInterruptions: 3 };
+
+    const continueWalk = (
+      unit: ReturnType<typeof selectedUnit>,
+      options: Pick<
+        Parameters<typeof runSelectedSwmContinuations>[0],
+        'coveredElsewhere' | 'onStop'
+      >,
+    ) => runSelectedSwmContinuations({
+      providerPeerId: PEER,
+      units: [unit],
+      passConfig: { maxPasses: 4, budgetMs: 600_000 },
+      nowMs: () => 1,
+      emptyResult: cleanDurableResult,
+      runWithAdmission: async (_item, work) => work(),
+      merge,
+      markDeferred: (current) => current,
+      ...options,
+    });
+
+    it('gives a provider whose manifest the transport interrupted a short retry instead of a full round', async () => {
+      const contextGraphId = 'selected-covered-interrupted-manifest';
+      // The retry is interrupted again and carries the manifest no further.
+      const run = vi.fn(async () => unfinishedManifestRound());
+      const coveredElsewhere = vi.fn((id: string) => id === contextGraphId);
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: INTERRUPTED,
+          afterRun: () => INTERRUPTED,
+        }),
+        { coveredElsewhere, onStop: stop },
+      );
+
+      expect(coveredElsewhere).toHaveBeenCalledWith(contextGraphId);
+      expect(run.mock.calls).toEqual([[SHORT]]);
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 1,
+        reason: 'coverage-stalled',
+      });
+      // This provider's own verdict does not change: its manifest is unfinished.
+      expect(execution.incompleteContextGraphIds).toEqual([contextGraphId]);
+    });
+
+    it('lets that short retry finish a manifest that names snapshots no other peer gave', async () => {
+      const contextGraphId = 'selected-covered-distinct-snapshots';
+      // The stream works again: the rest of the manifest, and its three snapshots.
+      const run = vi.fn(async () => result(contextGraphId, 3, 3, { insertedDataTriples: 3 }));
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: INTERRUPTED,
+          afterRun: () => ({ progress: 2_000, generation: 0, completed: true }),
+        }),
+        { coveredElsewhere: () => true },
+      );
+
+      expect(run.mock.calls).toEqual([[SHORT]]);
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(execution.summary.insertedDataTriples).toBe(3);
+      expect(execution.incompleteContextGraphIds).toEqual([]);
+    });
+
+    it('follows a short retry that carried the manifest further with a pass of full length', async () => {
+      const contextGraphId = 'selected-covered-retry-progress';
+      const run = vi.fn(async () => (run.mock.calls.length === 1
+        // Pages past the kept prefix, until the short limit; no interruption.
+        ? unfinishedManifestRound()
+        : result(contextGraphId, 3, 3, { insertedDataTriples: 3 })));
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: INTERRUPTED,
+          afterRun: () => (run.mock.calls.length === 1
+            ? { progress: 1_500, generation: 0, completed: false, transportInterruptions: 0 }
+            : { progress: 2_000, generation: 0, completed: true }),
+        }),
+        { coveredElsewhere: () => true },
+      );
+
+      expect(run.mock.calls).toEqual([[SHORT], [undefined]]);
+      expect(execution.summary.continuationPasses).toBe(2);
+      expect(execution.incompleteContextGraphIds).toEqual([]);
+    });
+
+    it.each([
+      ['reports no interruption', 0],
+      ['does not say', undefined],
+    ] as const)(
+      'gives a covered provider whose manifest only ran out of round time a full round, when the round %s',
+      async (_case, transportInterruptions) => {
+        const contextGraphId = 'selected-covered-manifest-out-of-round-time';
+        const run = vi.fn(async () => result(contextGraphId, 3, 3, { insertedDataTriples: 3 }));
+
+        const execution = await continueWalk(
+          selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+            initial: {
+              progress: 1_000,
+              generation: 0,
+              completed: false,
+              ...(transportInterruptions === undefined ? {} : { transportInterruptions }),
+            },
+            afterRun: () => ({ progress: 2_000, generation: 0, completed: true }),
+          }),
+          { coveredElsewhere: () => true },
+        );
+
+        // The second round carries the rest of the manifest and its snapshots.
+        expect(run.mock.calls).toEqual([[undefined]]);
+        expect(execution.summary.continuationPasses).toBe(1);
+        expect(execution.incompleteContextGraphIds).toEqual([]);
+      },
+    );
+
+    it.each([
+      ['no other peer covered it yet', () => false],
+      ['the caller does not say', undefined],
+    ] as const)('gives an interrupted manifest a full round when %s', async (_case, coveredElsewhere) => {
+      const contextGraphId = 'selected-uncovered-interrupted-manifest';
+      const run = vi.fn(async () => failedAfterManifestRound());
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: INTERRUPTED,
+          afterRun: () => INTERRUPTED,
+        }),
+        { ...(coveredElsewhere ? { coveredElsewhere } : {}), onStop: stop },
+      );
+
+      expect(run.mock.calls).toEqual([[undefined]]);
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 1,
+        reason: 'coverage-stalled',
+      });
+    });
+
+    it('gives a provider whose round failed after its manifest and stored nothing a short retry', async () => {
+      const contextGraphId = 'selected-covered-post-metadata-failure';
+      const run = vi.fn(async () => failedAfterManifestRound());
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, failedAfterManifestRound(), run, {
+          initial: { progress: 12, generation: 0, completed: true },
+          afterRun: () => ({ progress: 12, generation: 0, completed: true }),
+        }),
+        { coveredElsewhere: () => true, onStop: stop },
+      );
+
+      expect(run.mock.calls).toEqual([[SHORT]]);
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 1,
+        reason: 'coverage-stalled',
+      });
+    });
+
+    it('gives a provider whose failed round stored data a full round', async () => {
+      const contextGraphId = 'selected-covered-post-metadata-progress';
+      const run = vi.fn(async () => result(contextGraphId, 3, 3, { insertedDataTriples: 3 }));
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, {
+          ...failedAfterManifestRound(),
+          insertedTriples: 12,
+          insertedMetaTriples: 12,
+        }, run, {
+          initial: { progress: 12, generation: 0, completed: true },
+        }),
+        { coveredElsewhere: () => true },
+      );
+
+      expect(run.mock.calls).toEqual([[undefined]]);
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(execution.incompleteContextGraphIds).toEqual([]);
+    });
+
+    it('gives a provider whose complete manifest names snapshots missing here a full round', async () => {
+      const contextGraphId = 'selected-covered-snapshot-domain';
+      const run = vi.fn(async () => result(contextGraphId, 3, 3));
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, result(contextGraphId, 0, 3), run),
+        { coveredElsewhere: () => true },
+      );
+
+      expect(run.mock.calls).toEqual([[undefined]]);
+      expect(execution.summary.continuationPasses).toBe(1);
+      expect(execution.incompleteContextGraphIds).toEqual([]);
+    });
+
+    it('asks before every pass, so a graph covered mid-walk shortens the pass after an interrupted one', async () => {
+      const contextGraphId = 'selected-covered-mid-walk';
+      let covered = false;
+      // The first pass carries the manifest further and is interrupted; the
+      // graph is covered while it runs. The second adds nothing.
+      const run = vi.fn(async () => {
+        covered = true;
+        return unfinishedManifestRound();
+      });
+      const stop = vi.fn();
+
+      const execution = await continueWalk(
+        selectedUnit(contextGraphId, unfinishedManifestRound(), run, {
+          initial: INTERRUPTED,
+          afterRun: () => ({ ...INTERRUPTED, progress: 2_000 }),
+        }),
+        { coveredElsewhere: () => covered, onStop: stop },
+      );
+
+      expect(run.mock.calls).toEqual([[undefined], [SHORT]]);
+      expect(execution.summary.continuationPasses).toBe(2);
+      expect(stop).toHaveBeenCalledWith({
+        contextGraphId,
+        continuationPasses: 2,
+        reason: 'coverage-stalled',
+      });
+    });
   });
 });

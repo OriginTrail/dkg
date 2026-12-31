@@ -1,4 +1,4 @@
-# Contributing to DKG V9
+# Contributing to OriginTrail DKG V10
 
 Thank you for your interest in contributing to the OriginTrail Decentralized Knowledge Graph!
 
@@ -17,6 +17,28 @@ Thank you for your interest in contributing to the OriginTrail Decentralized Kno
    ```bash
    pnpm test
    ```
+
+## Run a development node
+
+Use the version of pnpm in [package.json](../package.json) and a [supported Node.js release](../docs/use-dkg/updates-and-rollback.md#nodejs-security-releases). After building, run `pnpm dkg --help` from the repository. Without `DKG_HOME`, a checkout uses `~/.dkg-dev/` only while the installed CLI's `~/.dkg/` has no config. If `~/.dkg/config.json` or `~/.dkg/config.yaml` exists, the checkout opens the installed node's home and its store. Set a `DKG_HOME` for this checkout before the first `pnpm dkg init` or `pnpm dkg start`:
+
+```bash
+export DKG_HOME="$HOME/.dkg-dev-my-checkout"
+```
+
+Update the checkout and rebuild it through pnpm. The packaged `dkg update` flow is disabled in this mode.
+
+### Before switching checkouts
+
+Worktrees share the development home by default. A change to the network's `chainResetMarker` can clear data on startup. Stop writers and back up the active backend before switching markers. Use a separate `DKG_HOME` for each checkout and check where its store actually lives.
+
+| Backend | Isolation and recovery |
+| --- | --- |
+| Embedded Oxigraph | Give each checkout its own store file. If the reset renamed the development home's `store.nq`, look there for `store.nq.pre-wipe-*`. A custom file path needs its own backup. |
+| Managed Oxigraph server | Use a separate RocksDB directory for each home. Check any explicit `store.options.location`. The reset clears graphs through the server's update endpoint. Restore from a backup of the managed store. |
+| External SPARQL store | Configure distinct endpoints or namespaces, including the update URL. Two homes can still write to the same graphs. Back up the namespace using the backend's tools. A reset can clear a DKG-managed namespace or remove DKG graphs in a shared store. |
+
+The `store.nq` snapshots cover only that file. For intentional development reuse, review the [reset logic](../packages/cli/src/daemon/chain-reset-wipe.ts) before setting `DKG_SKIP_CHAIN_RESET_WIPE=1`. The override leaves the old marker in place. A subsequent start without it can still trigger the reset.
 
 ## Development Workflow
 
@@ -111,11 +133,11 @@ pnpm test                           # Test all packages
 pnpm --filter @origintrail-official/dkg-core test   # Test a specific package
 ```
 
-See the [README](https://github.com/OriginTrail/dkg/blob/main/README.md) for the full package map.
+See the [package guide](../docs/references/packages.md) for package documentation and [benchmarks](../bench/README.md) for performance tests.
 
 ## Reporting Bugs
 
-Open a [GitHub Issue](https://github.com/OriginTrail/dkg-v9/issues/new) with:
+Include the following details when you [open a GitHub issue](https://github.com/OriginTrail/dkg/issues/new/choose).
 
 - A clear title and description.
 - Steps to reproduce.

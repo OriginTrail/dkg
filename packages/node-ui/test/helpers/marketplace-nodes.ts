@@ -5,7 +5,8 @@
 import React from 'react';
 import { vi } from 'vitest';
 import { PlansView } from '../../src/ui/marketplace/views/PlansView.js';
-import { FIXTURE_IDS, fixtureFetch } from '../../src/ui/marketplace/api/fixtures.js';
+import { FIXTURE_IDS } from '../../src/ui/marketplace/api/fixtures.js';
+import { fixtureFetch } from '../../src/ui/marketplace/api/fixture-node.js';
 import { byTestId, click, flush, render, type, waitForText } from './marketplace-render.js';
 
 export const plans = () => React.createElement(PlansView);

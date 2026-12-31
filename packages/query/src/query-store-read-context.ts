@@ -1,8 +1,7 @@
+import { QUERY_CATALOG_LIMIT_NAME, recordStoreInternalLimit } from '@origintrail-official/dkg-core';
 import {
   isStoreResponseTooLargeError,
-  QUERY_CATALOG_LIMIT_NAME,
   readGraphInventoryByPrefix,
-  recordStoreInternalLimit,
   StoreInternalLimitError,
 } from '@origintrail-official/dkg-storage';
 import { raceAgainstCallerAbort } from './caller-abort.js';
@@ -94,9 +93,12 @@ export interface QueryStoreReadContext extends StoreReadLane {
   readonly signal: AbortSignal | undefined;
   readonly materializationBudget: QueryMaterializationBudget | undefined;
   readonly catalog: StoreReadLane;
+  withGraphInventoryRevision(revision: NonNullable<StoreQueryOptions['graphInventoryRevision']>): StoreReadLane;
   withWithheldGraphRoots(roots: readonly string[]): StoreReadLane;
   readonly shared: {
     readonly cacheKey: string;
+    /** Internal reads without a caller charge; the discovery result owns its envelope. */
+    readonly catalog: StoreReadLane;
     measure<T>(load: (reads: StoreReadLane) => Promise<T>): Promise<MeasuredDiscovery<T>>;
     replay<T>(discovery: MeasuredDiscovery<T>): T;
   };
@@ -178,10 +180,12 @@ export function createQueryStoreReadContext(
     }), options?.signal)],
     signal: options?.signal,
     materializationBudget: budget,
+    withGraphInventoryRevision: revision => createInternalReadLane(store, { ...catalogOptions, graphInventoryRevision: revision }, budget),
     withWithheldGraphRoots: roots => createStoreReadLane(store, { ...options, withheldGraphRoots: [...roots] }, budget),
     catalog,
     shared: {
       measure,
+      catalog: createInternalReadLane(store, sharedOptions),
       replay<T>(discovery: MeasuredDiscovery<T>): T {
         budget?.consumeBytes(discovery.byteCount);
         return discovery.snapshot;

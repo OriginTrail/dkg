@@ -1,9 +1,15 @@
+---
+description: "Learn how a DKG node cleans up old public snapshots of shared memory to save disk space, and how to change its limits or turn it off."
+---
+
 # SWM public snapshot garbage collection
 
 The file-backed shared-memory (SWM) public snapshot store enables a
 pressure-based garbage collector by default. GC v1 is an incident guardrail: it
-bounds disk growth using file age and free-space watermarks. It does not inspect
-RDF references or replication proofs. Set `gc.enabled` to `false` for an
+bounds disk growth using file age and free-space watermarks. The agent and
+publisher runner install an RDF reference checker: pressure eviction retains
+referenced snapshots and stops the pass if that check fails or exceeds two
+seconds. It does not inspect replication proofs. Set `gc.enabled` to `false` for an
 explicit per-node opt-out.
 
 An additional **opt-in finalized-publish collector** can remove unreferenced
@@ -33,15 +39,32 @@ It is separate from v1's emergency age-based eviction; see below.
 GC is enabled unless `gc.enabled` is `false`. When enabled, the store:
 
 1. Checks the snapshot filesystem every `intervalMs` and before a write that
-   could cross a watermark.
+   could cross a watermark. After a pass that freed nothing, writes wait ten
+   seconds before one starts another, or two seconds if the pass stopped at its limit.
 2. Removes abandoned atomic-write `.tmp` files older than `staleTempAgeMs`.
 3. Starts snapshot eviction below `triggerFreeBytes` and deletes eligible
-   `.nq` or legacy `.json` files oldest first.
+   `.nq` or legacy `.json` files oldest first. Once the files of the pass
+   are gone, their persisted page-index rows are deleted. The first failure there
+   is logged and leaves the remaining rows to the pass described below; the
+   evictions still count.
 4. Stops when `targetFreeBytes` is available or no eligible files remain.
 5. Never age-evicts a file newer than `minAgeMs`, or a file in use by this
    process.
 6. Rejects a new snapshot with error code `SNAPSHOT_STORAGE_CAPACITY` when the
    write would consume `hardReserveBytes` and GC cannot recover enough space.
+   A share that meets this has already reached Shared Working Memory, so its
+   answer keeps the code `PROMOTE_POST_COMMIT_FAILURE` and names the refusal in
+   `causeCode`. So do `lastError` of its share job and the log event
+   `async_promote_attempt_failed`. The node finishes the share by itself once
+   there is room again. On a disk that is really full `causeCode` is `DISK_FULL`.
+
+The periodic pass also looks at up to 256 persisted page-index rows, resuming
+where the last one stopped, and removes those whose snapshot file is gone. This
+clears rows left by earlier versions or by an interrupted or failed deletion. A
+row goes only while no reader or writer holds its digest and the file is
+confirmed absent. Rows are kept while the directory holds no snapshot at all, for
+example because its volume is not mounted. The page index is derived data: a
+missing row is rebuilt from the file on the next paged read.
 
 The hard reserve protects the triple store and other node state from an
 `ENOSPC` cascade. It should be lower than the trigger; the target should be at
@@ -53,8 +76,30 @@ values, with omitted watermarks retaining their unscaled defaults.
 
 ## V1 safety boundary
 
-V1 treats sufficiently old snapshots as recoverable cache. Metadata may still
-refer to an evicted digest. Normal SWM synchronization detects a missing or
+With the node's reference checker installed, a candidate is checked under its
+exclusive collection lease before removal. Both explicit references and legacy
+implicit digest references in other graphs protect the file. Snapshot operations
+hold shared leases through their metadata commit even when finalized cleanup is
+off. If protected files prevent reclaiming the reserve, new writes receive
+`SNAPSHOT_STORAGE_CAPACITY` instead of deleting those files.
+
+A reference-aware pressure pass examines at most 32 candidates within a
+five-second scheduling budget (an in-flight query can use its remaining
+two-second deadline). The next pass resumes after the last examined age/path,
+so retained files cannot starve later candidates. This cursor is process-local;
+a restarted store begins with the oldest files again. The bound covers candidate
+reference checks; the existing filesystem directory/stat scan is unchanged.
+A write that would reach into the hard reserve does not stop at this limit: it
+looks for files that can go for up to ten seconds. If it is refused before every
+candidate was looked at, the next such write goes on from there. Once all were
+looked at, such writes are refused for ten seconds without looking again.
+After the bounded pass, write admission still reads free space again and only
+accepts a write that fits above the hard reserve.
+
+Standalone file-store integrations that omit `isSnapshotReferenced` retain the
+older age-only policy: metadata may still refer to an evicted digest. Such
+integrations should install `snapshotReferenceCheck(store)` or disable pressure
+GC when they cannot establish recoverability. Normal SWM synchronization detects a missing or
 invalid local blob, fetches it from a peer, verifies its digest and count, and
 writes it back. Some direct local resolution paths do not yet refetch on demand,
 so nodes that may hold the only copy of locally produced data should use a
@@ -99,9 +144,10 @@ metadata. The background collector, on its existing five-minute interval:
    the payload again; if collection already removed it, normal recovery fetches
    it again before committing metadata. Leases are shared by physical directory identity, including
    symlink/junction and case aliases. A busy digest does not prevent collection
-   of unrelated digests. With cleanup disabled these operation-long leases are
-   not taken, so pressure GC treats a file only as in use while an individual
-   read or write is running, as before this feature. Reuse still asks the store
+   of unrelated digests. With cleanup disabled, operation-long leases are still
+   taken when pressure GC is enabled and a reference checker is installed. A
+   standalone store without a checker keeps the older individual-read/write
+   leases. Reuse still asks the store
    whether the file exists (`snapshotExists`, a check whose short lease stays
    inside the store): a file that pressure GC removed between rounds is fetched
    again rather than reported as present. The probe answers "absent" only for a
@@ -113,6 +159,8 @@ metadata. The background collector, on its existing five-minute interval:
    inside a sync pass still reports the progress the pass had made.
 4. Deletes the unreferenced `.nq`/legacy `.json` file, its cached validation/page
    index, and its persisted page-index row where the adapter supports deletion.
+   If the row cannot be deleted, the retirement record stays and a later pass
+   tries again.
 5. Removes the retirement record last. An interrupted deletion can finish on the
    next pass after restart. Reusing a digest with `putSnapshot` cancels retirement;
    another confirmed publication starts a new grace period.

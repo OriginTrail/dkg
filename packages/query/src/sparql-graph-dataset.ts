@@ -21,6 +21,19 @@ import { isReadGraphPartitionGraph } from '@origintrail-official/dkg-storage';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { sparqlRewriteReady, sparqlRewriteUnsupported, type SparqlRewriteResult } from './sparql-rewrite-result.js';
 
+/** The distinct graphs actually placed by a successful dataset rewrite. */
+export interface GraphDatasetRewriteReady {
+  readonly kind: 'ready';
+  readonly value: PreparedSparqlQuery;
+  readonly routedGraphs: readonly string[];
+}
+export type GraphDatasetRewriteResult<Reason extends string> = GraphDatasetRewriteReady
+  | { readonly kind: 'unsupported'; readonly reason: Reason };
+
+export function graphDatasetRewriteReady(value: PreparedSparqlQuery, graphs: readonly string[]): GraphDatasetRewriteReady {
+  return { kind: 'ready', value, routedGraphs: [...new Set(graphs)] };
+}
+
 /** Complete policy for graph access, dataset scope, and ordered transformations. */
 export interface GraphDatasetPlan {
   readonly graphAccess: GraphAccessMode;
@@ -61,22 +74,56 @@ export function hasRepeatedPath(scope: PreparedSparqlQuery): boolean {
   return tokens.some((_token, index) => isRepeatedPathOperator(tokens, index));
 }
 
+/** Whether the token repeats a path, and is not arithmetic after a function call or a count: `COUNT(*) * 2`, `(?a) * 2`. */
+function repeatsPath(scope: PreparedSparqlQuery, index: number): boolean {
+  const { tokens } = scope.prepared;
+  if (!isRepeatedPathOperator(tokens, index)) return false;
+  if (!isSymbol(tokens[index - 1], ')')) return true;
+  const opening = scope.structure.parentheses.matchingTokenIndexes[index - 1] ?? -1;
+  // A word before the parentheses is a function, unless a literal ends there: `"x"@en (<a>/<b>)+ ?o`, `true (<a>/<b>)+ ?o`.
+  const before = tokens[opening - 1];
+  if (opening < 0 || (before?.kind === 'word' && !isSymbol(tokens[opening - 2], '@') && !['TRUE', 'FALSE'].includes(before.upper))) return false;
+  const path = tokens.slice(opening + 1, index - 1);
+  const isStep = (part: SparqlLexicalToken) => part.kind === 'iri' || part.kind === 'prefixed-name'
+    || (part.kind === 'word' && part.logicalValue === 'a');
+  return path.some(isStep) && path.every(part => isStep(part)
+    || (part.kind === 'symbol' && ['/', '|', '^', '!', '(', ')', '*', '+', '?'].includes(part.logicalValue)));
+}
+
+/** As `hasRepeatedPath`, without the arithmetic: for a choice that can change an answer, not only its route. */
+export function hasRepeatedPathStep(scope: PreparedSparqlQuery): boolean {
+  return scope.prepared.tokens.some((_token, index) => repeatsPath(scope, index));
+}
+
+/** True when the query holds a UNION at any depth. */
+export function hasUnion(scope: PreparedSparqlQuery): boolean {
+  const { tokens, prologue } = scope.prepared;
+  return tokens.some((_token, index) => index > prologue.endTokenIndex && isSparqlKeyword(tokens, index, 'UNION'));
+}
+
+/**
+ * True when the query holds, at any depth, a UNION or a path that Blazegraph reads as
+ * one: with alternatives (`a|b`), or with a step that may be left out (`a?`, `a*`).
+ */
+export function hasAlternatives(scope: PreparedSparqlQuery): boolean {
+  const { tokens, prologue } = scope.prepared;
+  return hasUnion(scope) || tokens.some((token, index) => index > prologue.endTokenIndex && (
+    (!isSymbol(token, '+') && repeatsPath(scope, index))
+    // `||` is the logical operator of an expression.
+    || (isSymbol(token, '|') && !isSymbol(tokens[index - 1], '|') && !isSymbol(tokens[index + 1], '|'))));
+}
+
 /** Atomic paths retain their GRAPH binding; compound paths need constant targets. */
 function needsConstantCallerGraphs(scope: PreparedSparqlQuery): boolean {
-  if (hasNestedSelect(scope) || hasCallerGraphAssignments(scope)) return true;
+  return hasNestedSelect(scope) || hasCallerGraphAssignments(scope) || hasRepeatedCompoundPath(scope);
+}
+
+/** True when a `+`, `*` or `?` repeats a path in parentheses or a negation, not a single step. */
+export function hasRepeatedCompoundPath(scope: PreparedSparqlQuery): boolean {
   const { tokens } = scope.prepared;
-  return tokens.some((token, index) => {
-    if (!isSymbol(token, '+') && !isSymbol(token, '*') && !isSymbol(token, '?')) return false;
-    if (isSymbol(tokens[index - 2], '!')) return true;
-    if (!isSymbol(tokens[index - 1], ')')) return false;
-    const opening = scope.structure.parentheses.matchingTokenIndexes[index - 1] ?? -1;
-    if (opening < 0) return false;
-    const path = tokens.slice(opening + 1, index - 1);
-    // Multiplication after a function call is not a compound property path.
-    return path.length > 0 && path.every(part => part.kind === 'iri' || part.kind === 'prefixed-name'
-      || (part.kind === 'word' && part.logicalValue === 'a')
-      || (part.kind === 'symbol' && ['/', '|', '^', '!', '(', ')', '*', '+', '?'].includes(part.logicalValue)));
-  });
+  return tokens.some((_token, index) => repeatsPath(scope, index) && (isSymbol(tokens[index - 1], ')')
+    // `!<a>*` and `!^<a>*`.
+    || isSymbol(tokens[index - (isSymbol(tokens[index - 2], '^') ? 3 : 2)], '!')));
 }
 
 /**
@@ -153,7 +200,7 @@ export function withDatasetClauses(
  * operands so OPTIONAL/UNION/NOT EXISTS retain their surrounding solutions;
  * graphless per-graph routes have no operand to evaluate, including pure VALUES.
  */
-export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: string): SparqlRewriteResult<PreparedSparqlQuery, 'missing-where'> {
+export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: string): GraphDatasetRewriteResult<'missing-where'> {
   let empty = scope.hasGraphClause ? emptyCallerGraphOperands(scope) : scope;
   if (!scope.hasGraphClause && scope.where) {
     const { openEnd, close } = scope.where;
@@ -162,7 +209,7 @@ export function applyEmptyGraphDataset(scope: PreparedSparqlQuery, absentGraph: 
     empty = transitionGraphScope(scope, `${scope.source.slice(0, openEnd)} { SELECT * WHERE { FILTER(false) { ${scope.source.slice(openEnd, close)} } } } ${scope.source.slice(close)}`);
   }
   const source = withDatasetClauses(empty, [absentGraph], 'FROM');
-  return source === null ? sparqlRewriteUnsupported('missing-where') : sparqlRewriteReady(transitionGraphScope(empty, source));
+  return source === null ? sparqlRewriteUnsupported('missing-where') : graphDatasetRewriteReady(transitionGraphScope(empty, source), []);
 }
 
 /**
@@ -175,7 +222,7 @@ export function applyGraphDataset<Reason extends string>(
   graphs: readonly string[],
   engine: SparqlEngineFamily | null,
   rewrite: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
-): SparqlRewriteResult<PreparedSparqlQuery, Reason | 'missing-where'> {
+): GraphDatasetRewriteResult<Reason | 'missing-where'> {
   // The last check before a caller's scoped read reaches the store: whatever built
   // these graphs, none of them is in a read-graph partition.
   if (graphs.some(isReadGraphPartitionGraph)) {
@@ -197,7 +244,7 @@ export function applyGraphDataset<Reason extends string>(
   }
   const source = withDatasetClauses(rewritten, graphs, plan.datasetClauses);
   if (source === null) return sparqlRewriteUnsupported('missing-where');
-  return sparqlRewriteReady(transitionGraphScope(rewritten, source));
+  return graphDatasetRewriteReady(transitionGraphScope(rewritten, source), graphs);
 }
 
 /** Isolate caller assignments without adding a triple requirement to GRAPH blocks. */

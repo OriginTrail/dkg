@@ -146,6 +146,21 @@ describe('computeUpdateACKDigest — KAV10 update ACK layout [C-1]', () => {
   const GOLDEN_EMPTY_BURN =
     '0xa724809e338fe770609ce210ece9b604693c517f7441f512e9db4371278a7ce4';
 
+  // Captured from the pre-#803 implementation. Every positive update keeps
+  // identical ACK bytes, from the minimum through the integer boundaries.
+  it.each([
+    [1n, 'c4eea8af5a7bbdca61b4477537e84fcb14f46a37d042b8d2514556d44a74ad16'],
+    [2n, '64417d103631e40259c87721acbb43f7d25bb805b5265170d8e5389438386f13'],
+    [2500n, '56808044fa345d73830799d758aac4792afbee4cf132f4f008ceaa8a9215fe68'],
+    [(1n << 96n) - 1n, '627038fc418a222bb6b4a63de5b3219dc2b0a892baaddbbfc0c243fcd283aabb'],
+    [(1n << 256n) - 1n, '1984e94f1e189346db667d632310aafd739730f6693114a0c8583ef5ceb3b7ae'],
+  ] as const)('retains the pre-removal digest for token amount %s', (amount, expected) => {
+    expect(Buffer.from(computeUpdateACKDigest(
+      CHAIN_ID, KAV10_ADDRESS, CG_ID, kaId, preUpdateMerkleRootCount,
+      newMerkleRoot, newByteSize, amount, mintAmount, burnTokenIds, newMerkleLeafCount,
+    )).toString('hex')).toBe(expected);
+  });
+
   it('matches the contract-layout golden vector', () => {
     const digest = computeUpdateACKDigest(
       CHAIN_ID, KAV10_ADDRESS, CG_ID, kaId,

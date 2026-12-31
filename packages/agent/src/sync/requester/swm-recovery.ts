@@ -1,5 +1,6 @@
 import { quarantineUnusableSwmHistory } from './swm-history-admission.js';
-import { snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
+import { planSwmAggregateData } from './public-swm-data-phase.js';
+import { receivedShareAuthorRows, rowsForEveryStore, snapshotOperation, type WorkspaceSnapshotScope } from '@origintrail-official/dkg-publisher';
 import type { Quad } from '@origintrail-official/dkg-storage';
 import {
   withKeyedLocks,
@@ -17,6 +18,7 @@ import {
   createVerifiedSwmRecoveryApplyPlan,
   applyVerifiedSwmRecoveryPlan,
   applyVerifiedSwmRecoveryGraphAsset,
+  wroteGraphAssetRows,
   type SwmRecoveryStore,
   type VerifiedSwmRecoveryGraphApply,
 } from './swm-recovery-apply.js';
@@ -36,12 +38,14 @@ import {
   type GraphScopedSwmRecoveryDescriptor,
 } from '../graph-scoped-swm-recovery.js';
 import type { SharedMemorySnapshotMaterializer } from './swm-snapshot-materializer.js';
+import { isGraphAssetHeld } from './swm-earlier-digest.js';
 import {
   createRecoveryExecutionAdmission,
   type RecoveryExecutionAdmission,
   type RecoveryExecutionGuard,
 } from './recovery-execution-guard.js';
 import { canonicalQuadKey } from './quad-key.js';
+import { SharesLeftOut } from './shares-left-out.js';
 import type { PrivateSwmRecoveryWindow } from './private-swm-recovery-budget.js';
 import {
   composeSyncWorkAdmission,
@@ -397,11 +401,11 @@ async function recoverContextGraphSwmUnlocked(
       completed: false,
     };
   }
-  let metaQuads = deps.includeRootScope === false
+  let metaQuads = receivedShareAuthorRows(deps.includeRootScope === false
     ? meta.quads.filter((quad) => (
       isNamedSubgraphSharedMemoryMetaGraph(deps.contextGraphId, quad.graph)
     ))
-    : meta.quads;
+    : meta.quads);
 
   const registered = deps.getRegisteredSubGraphNames
     ? await boundary.read(() => deps.getRegisteredSubGraphNames!(deps.contextGraphId))
@@ -439,10 +443,7 @@ async function recoverContextGraphSwmUnlocked(
   const metadataOnlyProcessed = await boundary.read(() => deps.processSharedMemoryBatch(
     [], metaQuads, deps.contextGraphId, recoveryRegistered, excluded,
   ));
-  const hasLegacyRoots = metadataOnlyProcessed.entityCreators.length > 0;
-  const hasGraphBackedSnapshots = graphScopedDescriptors.some(
-    (descriptor) => descriptor.snapshotSource.locator.kind === 'graph',
-  );
+  const aggregateData = planSwmAggregateData(metadataOnlyProcessed.entityCreators.length > 0, graphScopedDescriptors);
   let snapshotProgress: Pick<RecoverContextGraphSwmResult, 'readySnapshots' | 'totalSnapshots' | 'cumulativeResolvedSnapshots'> = {
     readySnapshots: 0, totalSnapshots: 0,
   };
@@ -452,6 +453,8 @@ async function recoverContextGraphSwmUnlocked(
   const rewrittenGraphKeys = new Set<string>();
   /** Graph keys whose exact content the store already held, so this run wrote none of it. */
   const heldGraphKeys = new Set<string>();
+  /** Graph keys of assets that this run left out: this node publishes the share that it stores, or has published the asset. */
+  const leftGraphKeys = new Map<string, 'left-for-publish' | 'published-here'>();
   let incrementallyReplacedGraphs = 0;
   let incrementallyInsertedDataQuads = 0;
   let incrementallyInsertedMetaQuads = 0;
@@ -466,6 +469,7 @@ async function recoverContextGraphSwmUnlocked(
   }
   const verifiedMetaKeys = new Set(metadataOnlyProcessed.verifiedMeta.map(canonicalQuadKey));
   let contextGraphEnsured = false;
+  const leftOut = new SharesLeftOut(deps.contextGraphId, deps.snapshotMaterializer, deps.store, (message) => deps.logWarn?.(deps.ctx, message));
 
   const materializeReadySnapshot = async (snapshotRef: string): Promise<void> => {
     for (const descriptor of snapshotDescriptorsByRef.get(snapshotRef) ?? []) {
@@ -478,7 +482,7 @@ async function recoverContextGraphSwmUnlocked(
         throw new Error(`Verified SWM metadata is incomplete for ${descriptor.kaUal}`);
       }
       if (await boundary.read(() => (
-        deps.snapshotMaterializer.isGraphAssetMaterialized(descriptor)
+        isGraphAssetHeld(deps.snapshotMaterializer, deps.contextGraphId, descriptor)
       ))) {
         if (
           descriptor.subGraphName === undefined
@@ -500,11 +504,16 @@ async function recoverContextGraphSwmUnlocked(
               },
             })
           ));
+          if (applied.leftForPublish || applied.publishedHere) {
+            leftGraphKeys.set(graphKey, applied.publishedHere ? 'published-here' : 'left-for-publish');
+            incrementallyReadyGraphs.add(graphKey);
+            continue;
+          }
           const withheld = new Set(applied.withholdRows.map(canonicalQuadKey));
           const insertableMeta = verifiedAssetMeta.filter(
             (quad) => !withheld.has(canonicalQuadKey(quad)),
           );
-          if (insertableMeta.length > 0) await deps.store.insert([...insertableMeta]);
+          if (insertableMeta.length > 0 && !wroteGraphAssetRows(applied)) await deps.store.insert([...insertableMeta]);
           incrementallyInsertedMetaQuads += insertableMeta.length;
           rewrittenGraphKeys.add(graphKey);
         }
@@ -520,12 +529,12 @@ async function recoverContextGraphSwmUnlocked(
       // Admit the retry-safe graph+metadata sequence once. A lease revoked
       // before admission prevents every mutation; one revoked after graph
       // replacement starts cannot interrupt the related witness/meta writes.
-      await boundary.admitAsyncMutation(async () => {
+      const written = await leftOut.unlessRefused(descriptor, boundary, () => boundary.admitAsyncMutation(async () => {
         if (!contextGraphEnsured) {
           await deps.ensureContextGraph(deps.contextGraphId);
           contextGraphEnsured = true;
         }
-        await applyVerifiedSwmRecoveryGraphAsset({
+        const { withholdRows, leftForPublish, publishedHere } = await applyVerifiedSwmRecoveryGraphAsset({
           contextGraphId: deps.contextGraphId,
           asset: {
             kind: 'replace',
@@ -541,11 +550,12 @@ async function recoverContextGraphSwmUnlocked(
               : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
           },
         });
-        if (verifiedAssetMeta.length > 0) {
-          await deps.store.insert([...verifiedAssetMeta]);
-        }
-      });
-      incrementallyReadyGraphs.add(graphKey);
+        if (leftForPublish || publishedHere) leftGraphKeys.set(graphKey, publishedHere ? 'published-here' : 'left-for-publish');
+        // The store has a newer share. Its head must not name this one as well.
+        return withholdRows.length === 0;
+      }));
+      if (written !== undefined) incrementallyReadyGraphs.add(graphKey);
+      if (!written) continue;
       rewrittenGraphKeys.add(graphKey);
       incrementallyReplacedGraphs += 1;
       incrementallyInsertedDataQuads += asset.quads.length;
@@ -578,7 +588,7 @@ async function recoverContextGraphSwmUnlocked(
           for (const descriptor of descriptors) {
             if (!stillMaterialized) break;
             stillMaterialized = await boundary.read(() => (
-              deps.snapshotMaterializer.isGraphAssetMaterialized(descriptor)
+              isGraphAssetHeld(deps.snapshotMaterializer, deps.contextGraphId, descriptor)
             ));
           }
           return stillMaterialized;
@@ -625,7 +635,7 @@ async function recoverContextGraphSwmUnlocked(
       executionBoundary: boundary,
       onSnapshotReady: async (snapshot) => {
         await materializeReadySnapshot(snapshot.ref);
-        snapshotWalkProgress?.markResolved(snapshot.ref);
+        if (!snapshotDescriptorsByRef.get(snapshot.ref)?.some((share) => leftOut.has(share))) snapshotWalkProgress?.markResolved(snapshot.ref);
       },
     });
     snapshotProgress = {
@@ -660,7 +670,7 @@ async function recoverContextGraphSwmUnlocked(
   // Only legacy roots and old graph-backed snapshot rows require the aggregate
   // data phase. New rootless KAs use immutable snapshot refs and never enter
   // this path.
-  const needsAggregateData = hasLegacyRoots || hasGraphBackedSnapshots;
+  const needsAggregateData = aggregateData.fetch;
   const data = needsAggregateData
     ? await fetchPhaseFully(deps, boundary, 'data', wsGraph)
     : { quads: [] as Quad[], outcome: 'completed' as const };
@@ -695,15 +705,8 @@ async function recoverContextGraphSwmUnlocked(
   // Rootless exact graphs and graph-backed immutable snapshots are verified
   // per KA below. Keep them out of the legacy rootEntity worker path so they
   // are not counted as invalid root subjects or inserted by union.
-  const graphScopedTransportGraphs = new Set<string>();
-  for (const descriptor of graphScopedDescriptors) {
-    graphScopedTransportGraphs.add(descriptor.assertionGraph);
-    if (descriptor.snapshotSource.locator.kind === 'graph') {
-      graphScopedTransportGraphs.add(descriptor.snapshotSource.locator.graph);
-    }
-  }
   const legacyDataQuads = dataQuads.filter(
-    (quad) => !graphScopedTransportGraphs.has(quad.graph),
+    (quad) => !aggregateData.transportGraphs.has(quad.graph),
   );
 
   const processed = needsAggregateData
@@ -714,6 +717,7 @@ async function recoverContextGraphSwmUnlocked(
 
   const graphAssets: VerifiedSwmRecoveryGraphApply[] = [];
   for (const descriptor of graphScopedDescriptors) {
+    if (leftOut.has(descriptor)) continue;
     const graphKey = `${descriptor.metaGraph}\u0000${descriptor.assertionGraph}`;
     const retainedSnapshotRef = descriptor.snapshotSource.locator.kind === 'store'
       ? descriptor.snapshotSource.locator.ref
@@ -726,9 +730,7 @@ async function recoverContextGraphSwmUnlocked(
       if (!incrementallyReadyGraphs.has(graphKey)) heldGraphKeys.add(graphKey);
       graphAssets.push(Object.freeze({
         descriptor,
-        kind: rewrittenGraphKeys.has(graphKey)
-          ? 'already-replaced'
-          : 'preserve-equivalent',
+        kind: leftGraphKeys.get(graphKey) ?? (rewrittenGraphKeys.has(graphKey) ? 'already-replaced' : 'preserve-equivalent'),
       }));
       continue;
     }
@@ -746,10 +748,10 @@ async function recoverContextGraphSwmUnlocked(
 
   const applyPlan = createVerifiedSwmRecoveryApplyPlan({
     contextGraphId: deps.contextGraphId,
-    rootData: processed.verifiedData,
+    rootData: rowsForEveryStore(processed.verifiedData),
     roots: processed.entityCreators,
     graphAssets,
-    verifiedMeta: processed.verifiedMeta,
+    verifiedMeta: leftOut.withoutTheirRows(processed.verifiedMeta),
   });
   const applied = await applyVerifiedSwmRecoveryPlan({
     plan: applyPlan,
@@ -760,15 +762,16 @@ async function recoverContextGraphSwmUnlocked(
       replaceMetaForRoots: deps.replaceMetaForRoots,
       replaceMetaForGraphAssets: deps.replaceMetaForGraphAssets,
       snapshotMaterializer: deps.snapshotMaterializer,
-      ...(deps.resolveRootAtomicCompanion === undefined
-        ? {}
-        : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
+      ...(deps.resolveRootAtomicCompanion === undefined ? {} : { resolveRootAtomicCompanion: deps.resolveRootAtomicCompanion }),
       ensureOwnedMap: deps.ensureOwnedMap,
     },
+    unlessRefused: (descriptor, write) => leftOut.unlessRefused(descriptor, boundary, write),
   });
   // The admitted mutation sequence must drain after revocation, but a stale
   // invocation must never be accounted as a completed recovery target.
   boundary.assertCurrent();
+  for (const { metaGraph, assertionGraph } of applied.keptGraphs) heldGraphKeys.add(`${metaGraph}\u0000${assertionGraph}`);
+  for (const { metaGraph, assertionGraph } of applied.leftGraphs ?? []) heldGraphKeys.delete(`${metaGraph}\u0000${assertionGraph}`);
 
   if (processed.droppedDataTriples > 0) {
     deps.logWarn?.(deps.ctx, `SWM recovery for "${deps.contextGraphId}" dropped ${processed.droppedDataTriples} triples with invalid subjects`);
@@ -782,14 +785,15 @@ async function recoverContextGraphSwmUnlocked(
     `${applied.insertedMetaQuads} meta triples`,
   );
 
-  return {
+  return leftOut.endRound({
     replacedRoots: applied.replacedRoots,
     replacedGraphs: applied.replacedGraphs,
     insertedDataQuads: applied.insertedRootQuads + applied.insertedGraphQuads,
     insertedMetaQuads: applied.insertedMetaQuads,
     droppedDataTriples: processed.droppedDataTriples,
     alreadyHeldGraphs: heldGraphKeys.size,
+    leftForPublish: applied.leftForPublish,
     ...snapshotProgress,
     completed: true,
-  };
+  });
 }

@@ -1181,8 +1181,7 @@ describe('RFC-64 unregistered replica authority', () => {
       interval: 100,
     });
     expect(queueSync).toHaveBeenCalledWith(remotePeerId, expect.any(Function), 0, {
-      authorityScopeChanged: true,
-      authorityScopeContextGraphIds: new Set([CONTEXT_GRAPH_ID]),
+      authorityCatchup: { contextGraphIds: new Set([CONTEXT_GRAPH_ID]) },
     });
     await expect(receiver.canUseSharedMemoryForContextGraph(CONTEXT_GRAPH_ID))
       .resolves.toBe(true);

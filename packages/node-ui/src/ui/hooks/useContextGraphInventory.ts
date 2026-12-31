@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { api } from '../api-wrapper.js';
+import { recoverFrom401 } from '../hooks.js';
 import { currentApiToken } from '../lib/apiToken.js';
 import { useProjectsStore, type ContextGraph } from '../stores/projects.js';
 import { subscribeNodeEvents } from './useNodeEvents.js';
@@ -9,6 +10,8 @@ export type InventoryResult = { ok: true; contextGraphs: ContextGraph[] } | { ok
 type InventoryRequest = {
   promise: Promise<InventoryResult>;
   settle: (result: InventoryResult | Promise<InventoryResult>) => void;
+  /** The list has answered, perhaps from the cache. Only the identity is still pending. */
+  listAnswered?: boolean;
 };
 
 let consumers = 0;
@@ -20,7 +23,7 @@ let unsubscribeEvents: (() => void) | null = null;
 const credentialsChanged: InventoryResult = { ok: false, error: 'Credentials changed while refreshing context graphs' };
 
 /** Every caller follows the current same-credential workflow, including forced supersession. */
-export function refreshContextGraphInventory(force = false): Promise<InventoryResult> {
+export function refreshContextGraphInventory(force = false, options?: { revalidate?: boolean }): Promise<InventoryResult> {
   const token = currentApiToken();
   if (authKey !== null && authKey !== token) {
     active?.settle(credentialsChanged);
@@ -28,23 +31,39 @@ export function refreshContextGraphInventory(force = false): Promise<InventoryRe
     useProjectsStore.setState({ contextGraphs: [], inventoryLoaded: false, inventoryError: null });
   }
   authKey = token;
-  if (active && !force) return active.promise;
+  // A caller that wants the node's current list joins only while the list is still on its way.
+  if (active && !force && !(options?.revalidate && active.listAnswered)) return active.promise;
   const previous = active;
   let settle!: InventoryRequest['settle'];
   const promise = new Promise<InventoryResult>(resolve => { settle = resolve; });
-  const request = { promise, settle };
+  const request: InventoryRequest = { promise, settle };
   active = request;
   // Promise adoption transfers all existing callers to the replacing workflow;
   // they need not wait for its superseded network request to finish.
   previous?.settle(promise);
   useProjectsStore.setState({ loading: true });
   const identity = force ? refreshCurrentAgent() : ensureCurrentAgent();
-  const list = Promise.resolve().then(() => api.fetchContextGraphs({ fresh: force }))
+  const list = Promise.resolve().then(() => api.fetchContextGraphs({ fresh: force || options?.revalidate === true }))
     .then(({ contextGraphs }): InventoryResult => {
       if (!Array.isArray(contextGraphs)) throw new Error('Invalid context graph list response');
       return { ok: true, contextGraphs };
     })
-    .catch((error): InventoryResult => ({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+    .catch((error): InventoryResult => {
+      // A read that a token change overtook fails as a 401 too: that one says nothing about the current token.
+      const rejected = error?.status === 401 && active === request && token === currentApiToken() ? recoverFrom401() : null;
+      return { ok: false, error: rejected ?? (error instanceof Error ? error.message : String(error)) };
+    });
+  // The store takes the whole outcome as soon as the list answers. Failure
+  // retains the last successful graphs.
+  void list.then(result => {
+    if (active !== request || token !== currentApiToken()) return;
+    request.listAnswered = true;
+    useProjectsStore.setState(result.ok
+      ? { contextGraphs: result.contextGraphs, inventoryError: null, inventoryLoaded: true, loading: false }
+      : { inventoryError: result.error, inventoryLoaded: true, loading: false });
+  });
+  // The request ends, and awaiters receive the same outcome, once the identity
+  // settled too. They never reconstruct completion from the stored graphs.
   void Promise.all([list, identity]).then(([result]) => {
     if (active !== request) return;
     active = null;
@@ -54,11 +73,6 @@ export function refreshContextGraphInventory(force = false): Promise<InventoryRe
       if (consumers > 0) void refreshContextGraphInventory();
       return;
     }
-    // The store and awaiters receive the same outcome. Failure retains the last
-    // successful graphs; callers never reconstruct completion from that cache.
-    useProjectsStore.setState(result.ok
-      ? { contextGraphs: result.contextGraphs, inventoryError: null, inventoryLoaded: true, loading: false }
-      : { inventoryError: result.error, inventoryLoaded: true, loading: false });
     settle(result);
   });
   return promise;
@@ -114,6 +128,11 @@ export function useContextGraphInventory() {
   const loaded = useProjectsStore(state => state.inventoryLoaded);
   const error = useProjectsStore(state => state.inventoryError);
   useEffect(retainInventory, []);
+  // Effects run after the first render. Never paint an inventory that belongs
+  // to a prior token while retainInventory starts the next request.
+  if (authKey !== currentApiToken()) {
+    return { contextGraphs: [], loading: true, error: null, identity, inventoryLoading: true, inventoryError: null };
+  }
   const listLoading = loading || (!loaded && contextGraphs.length === 0);
   return { contextGraphs, loading: listLoading, error, identity,
     inventoryLoading: listLoading || identity.loading, inventoryError: error || identity.error };

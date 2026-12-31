@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 
 import {ISubscriptionFunding} from "../interfaces/ISubscriptionFunding.sol";
 import {Chronos} from "../storage/Chronos.sol";
+import {ParametersStorage} from "../storage/ParametersStorage.sol";
 import {ServiceSubscriptionsStorage} from "../storage/ServiceSubscriptionsStorage.sol";
 import {QueryInferenceStorage} from "../storage/QueryInferenceStorage.sol";
 import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
@@ -14,16 +15,19 @@ import {SafeCast} from "@openzeppelin/contracts/utils/math/SafeCast.sol";
  *         apply, `ServiceSubscriptions` from a Conviction Account and
  *         `ServiceSubscriptionsWallet` from a wallet: the pause and the
  *         activation, which epoch a subscription may be for, its id, its
- *         budgets, and how a top-up merges into them. Internal functions, so
- *         each contract carries the same code and no library is linked.
+ *         budgets, how a top-up merges into them, and the protocol treasury
+ *         fee of a purchase. Internal functions, so each contract carries the
+ *         same code and no library is linked.
  *
  * A subscription is for one chain epoch. A buyer funds at most one subscription
- * per epoch, for the current epoch or the next one, so a buyer node can fund
- * the next subscription before the boundary.
+ * per epoch, for the current epoch or one of the next
+ * `ParametersStorage.subscriptionLeadEpochs` (1 by default: the next one), so a
+ * buyer node can fund the next subscription before the boundary.
  */
 library SubscriptionLib {
     uint8 internal constant CLASS_INFERENCE = 1;
     uint8 internal constant CLASS_QUERY = 2;
+    uint256 internal constant BPS = 10_000;
 
     /// @notice A top-up's additions, merged into a subscription's stored
     /// budgets.
@@ -51,18 +55,20 @@ library SubscriptionLib {
         }
     }
 
-    /// @dev The subscription of `epoch`, which must be the current epoch or the
-    ///      next one. It ends where the next epoch starts, and starts at the
-    ///      later of the block time and its epoch's start: a subscription
-    ///      funded during its epoch runs from now, a subscription funded ahead
-    ///      from its epoch's start. Neither is ever 0, so the record always
-    ///      reads as existing.
+    /// @dev The subscription of `epoch`, which must be the current epoch or at
+    ///      most `lead` epochs after it (`ParametersStorage.subscriptionLeadEpochs`;
+    ///      1 allows the next one). It ends where the next epoch starts, and
+    ///      starts at the later of the block time and its epoch's start: a
+    ///      subscription funded during its epoch runs from now, a subscription
+    ///      funded ahead from its epoch's start. Neither is ever 0, so the
+    ///      record always reads as existing.
     function timesOf(
         Chronos chronos,
         uint256 epoch,
-        uint256 currentEpoch
+        uint256 currentEpoch,
+        uint256 lead
     ) internal view returns (uint40 startsAt, uint40 endsAt) {
-        if (epoch != currentEpoch && epoch != currentEpoch + 1) {
+        if (epoch < currentEpoch || epoch - currentEpoch > lead) {
             revert ISubscriptionFunding.InvalidFundingRequest("epoch");
         }
         uint256 start = chronos.timestampForEpoch(epoch);
@@ -181,6 +187,20 @@ library SubscriptionLib {
         for (uint256 j; j < m; j++) {
             if (isNew[j]) t.appended[k++] = additions[j];
         }
+    }
+
+    /**
+     * @dev The protocol treasury fee on `amount` of a purchase, as a
+     *      publishing spend takes it: `amount × protocolTreasuryFee / 10000`,
+     *      floored, paid to `protocolTreasury`. 0, with no recipient, while no
+     *      treasury is set. `protocolTreasuryFee` is at most 1,000 bps, so the
+     *      fee never exceeds `amount`. The caller passes what the fee is
+     *      assessed on: a wallet purchase's value, or what a publish of a
+     *      Conviction Account spend's split would book.
+     */
+    function treasuryFee(ParametersStorage params, uint96 amount) internal view returns (address treasury, uint96 fee) {
+        treasury = params.protocolTreasury();
+        if (treasury != address(0)) fee = uint96((uint256(amount) * params.protocolTreasuryFee()) / BPS);
     }
 
     /// @dev A new budget's terms: a known class, a non-zero value and a

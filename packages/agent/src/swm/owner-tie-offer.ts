@@ -24,12 +24,15 @@
  * on-chain id: a Core hosts a graph through the StorageACK gate only once it
  * is registered, so an unregistered graph's tie would serve no Core. A Core
  * reads the tie from the envelope before it handles it as a share, and then
- * refuses it as one: it carries no content and names no content scope.
+ * refuses it as one: it carries no content and names no content scope. That
+ * refusal is expected, so it is logged at DEBUG ({@link ownerTieOfferGraph}).
  */
 
-import { encodeWorkspacePublishRequest, GOSSIP_ENVELOPE_FRESHNESS_MS } from '@origintrail-official/dkg-core';
+import { decodeWorkspacePublishRequest, encodeWorkspacePublishRequest, GOSSIP_ENVELOPE_FRESHNESS_MS } from '@origintrail-official/dkg-core';
+import { isOwnerTieOfferRequest, OWNER_TIE_OFFER_OPERATION_PREFIX } from '@origintrail-official/dkg-publisher';
 import { rememberBounded } from '../bounded-map.js';
 import { isCanonicalAuthoritativeContextGraphId } from '../context-graph-binding-state.js';
+import { readOwnerPeerClaim, readOwnerShareHeader } from '../core-hosted-owner-peer-tie.js';
 import { rfc64UnregisteredAuthorityOwnerV1 } from '../rfc64/unregistered-authority-transport-v1.js';
 
 /** How often one Core is offered one graph's tie at most; within an envelope's freshness window. */
@@ -62,9 +65,22 @@ export function ownerTieOfferRequest(contextGraphId: string, publisherPeerId: st
     nquads: new Uint8Array(),
     manifest: [],
     publisherPeerId,
-    shareOperationId: `owner-tie-${now}`,
+    shareOperationId: `${OWNER_TIE_OFFER_OPERATION_PREFIX}${now}`,
     timestampMs: now,
   });
+}
+
+/**
+ * The graph whose owner tie `wire`, delivered by `fromPeerId`, offers, or null
+ * when it is anything else, a share with content included. Only for the words
+ * of a log line: the envelope's signature is not checked here, and nothing a
+ * node answers or applies may depend on it. Never throws.
+ */
+export function ownerTieOfferGraph(wire: Uint8Array, fromPeerId: string, now: number): string | null {
+  const header = readOwnerShareHeader(wire);
+  const claim = header === null ? null : readOwnerPeerClaim(header, fromPeerId, now);
+  if (claim === null) return null;
+  return isOwnerTieOfferRequest(decodeWorkspacePublishRequest(claim.envelope.payload)) ? claim.contextGraphId : null;
 }
 
 /** One agent's offers, each (graph, Core) at most once per {@link OWNER_TIE_OFFER_INTERVAL_MS}. */
@@ -89,12 +105,17 @@ export class OwnerTieOffers {
       const wallet = rfc64UnregisteredAuthorityOwnerV1(contextGraphId);
       if (wallet === null || !this.#ports.holdsKeyOf(wallet)) return [];
       if (!isCanonicalAuthoritativeContextGraphId(this.#ports.localOnChainId(contextGraphId))) return [];
-      const now = this.#now();
-      const due = (await this.#ports.cores()).filter((peerId) => {
+      const cores = await this.#ports.cores();
+      const dueAt = (now: number) => cores.filter((peerId) => {
         const at = this.#offeredAt.get(`${contextGraphId}\0${peerId}`);
         return at === undefined || now - at >= OWNER_TIE_OFFER_INTERVAL_MS;
       });
-      if (due.length === 0 || !(await this.#ports.isPublic(contextGraphId))) return [];
+      if (dueAt(this.#now()).length === 0 || !(await this.#ports.isPublic(contextGraphId))) return [];
+      // A concurrent offer may have reserved these Cores while policy was read.
+      // Recheck and reserve without an await, using the actual reservation time.
+      const now = this.#now();
+      const due = dueAt(now);
+      if (due.length === 0) return [];
       // Marked before the signature: a failed one is not tried again before the interval ends.
       for (const peerId of due) rememberBounded(this.#offeredAt, `${contextGraphId}\0${peerId}`, now, OWNER_TIE_OFFER_MEMORY_MAX);
       const wire = await this.#ports.sign(contextGraphId, wallet, ownerTieOfferRequest(contextGraphId, this.#ports.selfPeerId(), now));

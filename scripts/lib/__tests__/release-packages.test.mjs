@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { fixture as packageCertificateFixture, releaseGitFixture } from './package-certification-fixture.mjs';
+import { packAndExtract } from '../../testing/packed-package.mjs';
 import { preparedRelease } from '../package-certification/publish.mjs';
 import ts from 'typescript';
 
@@ -115,46 +116,14 @@ function packAndInstallFixture({
   consumerDir = path.join(root, `${fixtureName}-consumer`),
   npmArguments = [],
 }) {
-  const packDir = path.join(root, `${fixtureName}-pack`);
-  const extractedDir = path.join(root, `${fixtureName}-extracted`);
   const installedPackageDir = path.join(
     consumerDir,
     'node_modules',
     ...installedPackageName.split('/'),
   );
-  fs.mkdirSync(packDir, { recursive: true });
-  fs.mkdirSync(extractedDir, { recursive: true });
   fs.mkdirSync(path.dirname(installedPackageDir), { recursive: true });
-  const packed = spawnSync('npm', [
-    'pack',
-    sourcePackageDir,
-    '--pack-destination',
-    packDir,
-    '--json',
-    ...npmArguments,
-  ], {
-    cwd: root,
-    encoding: 'utf8',
-    shell: process.platform === 'win32',
-  });
-  assert.equal(packed.status, 0, `npm pack failed for ${installedPackageName}: ${packed.stderr}`);
-  // Lifecycle scripts may write to stdout even with npm's --json flag.
-  // Each fixture owns a fresh destination, so inspect the actual packed artifact.
-  const tarballs = fs.readdirSync(packDir).filter((entry) => entry.endsWith('.tgz'));
-  assert.equal(tarballs.length, 1, `expected one tarball for ${installedPackageName}`);
-  const [filename] = tarballs;
-  const extracted = spawnSync('tar', [
-    '-xzf',
-    path.join(packDir, filename),
-    '-C',
-    extractedDir,
-  ], { encoding: 'utf8' });
-  assert.equal(
-    extracted.status,
-    0,
-    `tar extraction failed for ${installedPackageName}: ${extracted.stderr}`,
-  );
-  fs.renameSync(path.join(extractedDir, 'package'), installedPackageDir);
+  const extractedPackageDir = packAndExtract({ sourcePackageDir, workDir: path.join(root, `${fixtureName}-packed`), npmArguments });
+  fs.renameSync(extractedPackageDir, installedPackageDir);
   return Object.freeze({ consumerDir, installedPackageDir });
 }
 

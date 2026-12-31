@@ -5,9 +5,7 @@
 // First: the harness mocks `node:worker_threads`, so the catch-up runner loaded
 // below runs its real worker in this thread.
 import './helpers/catchup-runner-worker-test-harness.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createServer, type Server } from 'node:http';
-import type { AddressInfo } from 'node:net';
+import { describe, expect, it, vi } from 'vitest';
 import type { CatchupJobResult, CatchupRunner } from '../src/catchup-runner.js';
 import {
   CG,
@@ -23,109 +21,30 @@ import {
   waitUntil,
   type Authority,
 } from './_helpers/readiness-member-edge.js';
-import { requestAuthentication } from './_helpers/request-authentication.js';
+import { jobSettled } from './_helpers/catchup-job-settled.js';
+import { readinessRepeatHarness } from './_helpers/readiness-repeat-harness.js';
+import { startReadinessRoutes } from './_helpers/readiness-subscribe-routes.js';
 import { recordSharedMemoryPhaseFailure } from '@origintrail-official/dkg-agent/dist/sync/shared-memory-diagnostics.js';
+import { sharedMemoryPeerDeliveriesFor } from '@origintrail-official/dkg-agent';
+
+vi.mock('../src/daemon/context-graph-catchup-job.js', { spy: true });
 
 await import('../src/catchup-runner-worker-impl.js');
 const { createCatchupRunner } = await import('../src/catchup-runner.js');
-const { handleContextGraphRoutes } = await import('../src/daemon/routes/context-graph.js');
 const { daemonState } = await import('../src/daemon/state.js');
 const {
   CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS,
-  readinessRepeatTimers,
   cancelContextGraphReadinessRepeats,
 } = await import('../src/daemon/context-graph-readiness-repeat.js');
 const { startContextGraphCatchupJob } = await import('../src/daemon/context-graph-catchup-job.js');
 const { awaitContextGraphWriteReadiness } = await import('../src/daemon/context-graph-write-readiness.js');
 
-interface ArmedTimer {
-  readonly callback: () => void;
-  readonly delayMs: number;
-  cleared: boolean;
-  fired: boolean;
-}
-
 describe('a public graph that its subscribe job left unproven is caught up again', () => {
-  const previousRunner = daemonState.catchupRunner;
-  const originalTimers = { set: readinessRepeatTimers.set, clear: readinessRepeatTimers.clear };
-  const timers: ArmedTimer[] = [];
-  const servers: Server[] = [];
-  const runners: CatchupRunner[] = [];
-
-  beforeEach(() => {
-    readinessRepeatTimers.set = (callback: () => void, delayMs: number) => {
-      const timer: ArmedTimer = { callback, delayMs, cleared: false, fired: false };
-      timers.push(timer);
-      return timer;
-    };
-    readinessRepeatTimers.clear = (handle: unknown) => {
-      (handle as ArmedTimer).cleared = true;
-    };
-  });
-
-  afterEach(async () => {
-    cancelContextGraphReadinessRepeats();
-    readinessRepeatTimers.set = originalTimers.set;
-    readinessRepeatTimers.clear = originalTimers.clear;
-    timers.length = 0;
-    daemonState.catchupRunner = previousRunner;
-    daemonState.catchupAcceptingJobs = true;
-    vi.restoreAllMocks();
-    for (const runner of runners.splice(0)) await runner.close();
-    for (const server of servers.splice(0)) {
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
-  });
-
-  /** Timers armed and not yet fired or cleared. */
-  const armed = () => timers.filter((timer) => !timer.cleared && !timer.fired);
-
-  function fire(timer: ArmedTimer | undefined): void {
-    if (!timer) throw new Error('no repeat armed');
-    timer.fired = true;
-    timer.callback();
-  }
+  const { timers, servers, runners, armed, fire } = readinessRepeatHarness();
 
   async function startRoutes(member: ReturnType<typeof memberEdge>) {
-    const catchupTracker = { jobs: new Map<string, any>(), latestByContextGraph: new Map<string, string>() };
-    const server = createServer(async (req, res) => {
-      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-      await handleContextGraphRoutes({
-        req,
-        res,
-        agent: member.agent,
-        dashDb: member.store,
-        catchupTracker,
-        url,
-        path: url.pathname,
-        authentication: requestAuthentication({ kind: 'nodeOperator' }),
-      } as any);
-      if (!res.writableEnded) {
-        res.statusCode = 404;
-        res.end();
-      }
-    });
-    servers.push(server);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const { port } = server.address() as AddressInfo;
-    return {
-      catchupTracker,
-      async subscribe(body: Record<string, unknown> = {}): Promise<string> {
-        const response = await fetch(`http://127.0.0.1:${port}/api/context-graph/subscribe`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contextGraphId: CG, includeSharedMemory: true, ...body }),
-        });
-        expect(response.status).toBe(200);
-        return ((await response.json()) as { catchup: { jobId: string } }).catchup.jobId;
-      },
-      job: (jobId: string) => catchupTracker.jobs.get(jobId),
-      finished: (jobId: string) => waitUntil(
-        () => (catchupTracker.jobs.get(jobId)?.finishedAt ? catchupTracker.jobs.get(jobId) : undefined),
-        `job ${jobId}`,
-      ),
-      latestJobId: () => catchupTracker.latestByContextGraph.get(CG),
-    };
+    const api = await startReadinessRoutes(member, servers);
+    return { ...api, subscribe: api.beginSubscribe };
   }
 
   function stubRunner(rounds: Array<() => CatchupJobResult>) {
@@ -218,11 +137,14 @@ describe('a public graph that its subscribe job left unproven is caught up again
     await expect(awaitContextGraphWriteReadiness(member.agent, CG)).resolves.toBe('ready');
   });
 
-  it('keeps an empty graph unproven, and repeats its job, when that peer delivered a page before its stream reset', async () => {
+  it('keeps an empty graph unproven, and repeats its job, when that peer\'s page carried rows before its stream reset', async () => {
     const member = memberEdge();
-    member.node.answer = (peerId) => (
-      peerId === 'peer-8' ? resetAfterFirstPageAnswer() : emptyAnswer(peerId)
-    );
+    member.node.answer = (peerId) => {
+      if (peerId !== 'peer-8') return emptyAnswer(peerId);
+      // The agent notes the rows it accepted from the peer's page.
+      sharedMemoryPeerDeliveriesFor(member.agent).record(peerId, CG, 12);
+      return resetAfterFirstPageAnswer();
+    };
     const runner = createCatchupRunner(member.agent);
     runners.push(runner);
     daemonState.catchupRunner = runner;
@@ -230,7 +152,7 @@ describe('a public graph that its subscribe job left unproven is caught up again
 
     const job = await api.finished(await api.subscribe());
 
-    // A peer that began to answer and then failed may hold what the others do
+    // A peer that delivered rows and then failed may hold what the others do
     // not, so "nobody has anything" is not established.
     expect(job.result.cleanPlaneCompletions.sharedMemory).toMatchObject({ emptyPeers: 7, incompleteResponders: 1 });
     expect(job.result.diagnostics.sharedMemory).toMatchObject({ failedPeers: 0, failedPhases: 1 });
@@ -238,6 +160,36 @@ describe('a public graph that its subscribe job left unproven is caught up again
     expect(member.subscription()).toMatchObject({ subscribed: true, synced: false });
     expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: false });
     expect(armed().map((timer) => timer.delayMs)).toEqual([CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS[0]]);
+  });
+
+  it('proves an empty graph after one short retry when that peer\'s page carried no row before its stream reset', async () => {
+    const member = memberEdge();
+    let asked = 0;
+    member.node.answer = (peerId) => {
+      if (peerId !== 'peer-8') return emptyAnswer(peerId);
+      asked += 1;
+      return resetAfterFirstPageAnswer();
+    };
+    const runner = createCatchupRunner(member.agent);
+    runners.push(runner);
+    daemonState.catchupRunner = runner;
+    const api = await startRoutes(member);
+
+    const job = await api.finished(await api.subscribe());
+
+    // Nothing it delivered is missing here. It was asked once more, broke off
+    // the same way, and stands aside from the round.
+    expect(asked).toBe(2);
+    expect(job.result.cleanPlaneCompletions.sharedMemory).toMatchObject({ emptyPeers: 7, brokeOffWithoutRowsPeers: 2 });
+    expect(job.result.cleanPlaneCompletions.sharedMemory.incompleteResponders).toBeUndefined();
+    expect(job.result.diagnostics.sharedMemory).toMatchObject({
+      failedPeers: 0, failedPhases: 2, interruptedAnswerPhases: 2,
+    });
+    expect(job.status).toBe('done');
+    expect(member.subscription()).toMatchObject({ subscribed: true, synced: true, sharedMemorySynced: true });
+    expect(member.readiness()).toMatchObject({ version: 1, sharedMemoryVerified: true });
+    expect(armed()).toEqual([]);
+    await expect(awaitContextGraphWriteReadiness(member.agent, CG)).resolves.toBe('ready');
   });
 
   it('arms no repeat for a graph the job proved, a private graph, a denial or a job without shared memory', async () => {
@@ -268,6 +220,87 @@ describe('a public graph that its subscribe job left unproven is caught up again
         .toMatchObject({ name: testCase.name, armed: 0 });
       if (testCase.name === 'denied') expect(job.status).toBe('denied');
     }
+  });
+
+  it.each([
+    { name: 'proved the graph', status: 'done', repeats: false, round: cleanEmptyRound },
+    { name: 'left it unproven', status: 'unreachable', repeats: true, round: lossyEmptyRound },
+    { name: 'was put off', status: 'deferred', repeats: true, round: () => ({ ...lossyEmptyRound(), deferredBackpressure: 1 }) },
+    { name: 'failed', status: 'failed', repeats: true, round: (): CatchupJobResult => { throw new Error('no peer answered'); } },
+    { name: 'ran in the worker', status: 'done', repeats: false, round: undefined },
+  ])('asks once for the published assets, after the job of a subscribe call that $name', async ({ status, repeats, round }) => {
+    const member = memberEdge();
+    if (round) stubRunner([round, cleanEmptyRound]);
+    else {
+      const runner = createCatchupRunner(member.agent);
+      runners.push(runner);
+      daemonState.catchupRunner = runner;
+    }
+    const api = await startRoutes(member);
+    const asked: Array<{ contextGraphId: string; jobStatus: string | undefined; finished: boolean }> = [];
+    member.agent.requestVmReconcilePassAfterSubscribe = (contextGraphId) => {
+      const job = api.job(api.latestJobId()!);
+      asked.push({ contextGraphId, jobStatus: job?.status, finished: job?.finishedAt !== undefined });
+      return true;
+    };
+
+    const firstJobId = await api.subscribe();
+    await jobSettled(firstJobId);
+
+    // The job was over by then, with all it writes after its status. A repeat of it asks for nothing more.
+    expect(asked).toEqual([{ contextGraphId: CG, jobStatus: status, finished: true }]);
+    expect(armed()).toHaveLength(repeats ? 1 : 0);
+    if (repeats) {
+      fire(armed()[0]);
+      const repeatJobId = await waitUntil(() => {
+        const latest = api.latestJobId();
+        return latest !== firstJobId ? latest : undefined;
+      }, 'the repeated job');
+      await jobSettled(repeatJobId);
+    }
+    expect(asked).toHaveLength(1);
+  });
+
+  it('asks for the published assets at the subscribe too, while its job still runs', async () => {
+    const member = memberEdge();
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    daemonState.catchupRunner = { run: async () => { await held; return cleanEmptyRound(); }, close: async () => undefined } as never;
+    const asked: unknown[] = [];
+    const ask = (when: string) => (contextGraphId: string) => {
+      asked.push([when, contextGraphId, member.subscription()?.subscribed]);
+      return true;
+    };
+    member.agent.requestVmReconcilePassAtSubscribe = ask('at the subscribe');
+    member.agent.requestVmReconcilePassAfterSubscribe = ask('after the job');
+    const api = await startRoutes(member);
+    const jobId = await api.subscribe();
+    expect(asked).toEqual([['at the subscribe', CG, true]]);
+    release();
+    await jobSettled(jobId);
+    expect(asked).toEqual([['at the subscribe', CG, true], ['after the job', CG, true]]);
+  });
+
+  it.each([
+    { name: 'its id', named: CG },
+    { name: 'the name it got while its job ran', named: '0x1111111111111111111111111111111111111111/named-meanwhile' },
+  ])('asks once for a registered graph under $name, with its on-chain id in the subscription', async ({ named }) => {
+    const member = memberEdge();
+    member.node.authority = {
+      ...PUBLIC_UNREGISTERED,
+      source: 'registered-chain', reason: 'chain-public', registration: 'registered', onChainId: 7n,
+    };
+    // A job whose graph gets its name goes on with a round under that name.
+    stubRunner([() => { if (named !== CG) member.adopt(CG, named); return cleanEmptyRound(); }, cleanEmptyRound]);
+    const asked: unknown[] = [];
+    // The reconciler takes a graph by this row, so it has to be bound when the route asks.
+    member.agent.requestVmReconcilePassAfterSubscribe = (contextGraphId) => {
+      asked.push([contextGraphId, { ...member.agent.getSubscribedContextGraphs().get(contextGraphId) }]);
+      return true;
+    };
+    const api = await startRoutes(member);
+    await jobSettled(await api.subscribe());
+    expect(asked).toEqual([[named, expect.objectContaining({ subscribed: true, onChainId: '7' })]]);
   });
 
   it('stops when the graph is unsubscribed, the daemon stops taking jobs or ends every repeat, or its runner was replaced', async () => {
@@ -709,6 +742,26 @@ describe('a public graph that its subscribe job left unproven is caught up again
       expect(armed()).toEqual([]);
     },
   );
+
+  it('keeps the newest job of a graph when the full job list drops an older one of the same graph', async () => {
+    stubRunner([cleanEmptyRound]);
+    const api = await startRoutes(memberEdge());
+    // The list holds 100 jobs; the oldest of them is an earlier job of this graph.
+    for (let n = 0; n < 100; n += 1) {
+      const contextGraphId = n === 0 ? CG : `other-${n}`;
+      api.catchupTracker.jobs.set(`job-${n}`, {
+        jobId: `job-${n}`, contextGraphId, includeWorkspace: true, status: 'failed', queuedAt: n + 1, finishedAt: n + 1,
+      });
+      api.catchupTracker.latestByContextGraph.set(contextGraphId, `job-${n}`);
+    }
+
+    const newest = await api.subscribe();
+    await api.finished(newest);
+
+    expect(api.job('job-0')).toBeUndefined();
+    expect(api.catchupTracker.jobs.size).toBe(100);
+    expect(api.latestJobId()).toBe(newest);
+  });
 
   it('repeats a job that local backpressure deferred, also when the metadata pull failed', async () => {
     const member = memberEdge();

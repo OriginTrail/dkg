@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { setTimeout as sleep } from 'node:timers/promises';
-import { contextGraphAuthorityProjectionAnchorProvenByLogV1, contextGraphFinalizedNameAbsenceAnchorHoldsV1, peekRetainedAuthoritySnapshotsV1 } from './evm-context-graph-authority-retained.js';
+import { createAuthorityIndexBlockReadV1, createAuthorityIndexNewestGraphReadV1 } from './authority-index-block-reads.js';
+import { createAuthorityAnchorCheckV1 } from './evm-context-graph-authority-anchor-check.js';
+import { createNameAbsenceAdmissionV1, NameCheckEndpointError, reportConfirmedByChainV1, type IncompleteAdmissionV1 } from './evm-context-graph-name-absence.js';
+import { peekRetainedAuthoritySnapshotsV1 } from './evm-context-graph-authority-retained.js';
 export { contextGraphAuthorityProjectionAnchorProvenByLogV1, contextGraphFinalizedNameAbsenceAnchorHoldsV1 } from './evm-context-graph-authority-retained.js';
 import { snapshotAuthorityRevisionTargetsV1, snapshotAuthorityNameHashTargetsV1, authoritySnapshotV1, projectAuthoritySnapshotsByNameHashesV1 } from './evm-context-graph-authority-snapshot.js';
 import { ethers, type Contract, type JsonRpcProvider } from 'ethers';
@@ -53,12 +56,13 @@ import type { ReadOpts } from './rpc-failover-client.js';
 import {
   activeRpcRequestContext,
   withRpcRequestContext,
+  withOwnedRpcRequestContext,
 } from './rpc-request-transport.js';
 import { withRpcUsageConsumer } from './rpc-usage.js';
 
 import { readEvmContextGraphAuthorityIndexRpcV1, readOwnedAuthorityIndexRpcV1, retryCachedAuthorityIndexHeadV1 } from './evm-context-graph-authority-index-rpc.js';
 export { readEvmContextGraphAuthorityIndexRpcV1 } from './evm-context-graph-authority-index-rpc.js';
-import { contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
+import { ContextGraphAuthorityIndexClearedError, contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
 export { contextGraphAuthorityAnchorUnavailableV1 } from './context-graph-authority-index-errors.js';
 
 /** A local log revision moved; this is not evidence of an RPC outage. */
@@ -80,13 +84,14 @@ type ContextGraphAuthorityLogFoldAdmission =
   | Readonly<{ kind: 'fault'; fault: unknown }>;
 
 /** Decide a log fold explicitly, without throwing through transport layers. */
-function admitContextGraphAuthorityLogFold<T>(
-  predicate: ((value: T) => boolean) | undefined,
+async function admitContextGraphAuthorityLogFold<T>(
+  predicate: ((value: T, provider: JsonRpcProvider) => boolean | Promise<boolean>) | undefined,
   value: T,
-): ContextGraphAuthorityLogFoldAdmission {
+  provider: JsonRpcProvider,
+): Promise<ContextGraphAuthorityLogFoldAdmission> {
   if (predicate === undefined) return Object.freeze({ kind: 'served' as const });
   try {
-    return Object.freeze({ kind: predicate(value) ? 'served' as const : 'fallback' as const });
+    return Object.freeze({ kind: await predicate(value, provider) ? 'served' as const : 'fallback' as const });
   } catch (fault) {
     return Object.freeze({ kind: 'fault' as const, fault });
   }
@@ -111,6 +116,7 @@ type EvmContextGraphAuthorityIndexReadInputV1 = Readonly<{
   contract: Contract;
   contractAddress: string;
   provider: JsonRpcProvider;
+  readBlock: ReturnType<typeof createAuthorityIndexBlockReadV1>;
   deploymentBlockNumber: number;
   deploymentBlockPinned?: boolean;
   scanClass?: ContextGraphAuthorityIndexScanClass;
@@ -221,11 +227,8 @@ function authorityIndexScanInputV1(
     readBlockHash: async (blockNumber, lifecycleSignal) => (
       (await withRpcUsageConsumer(
         'authorityIndex.lineage',
-        () => readOwnedAuthorityIndexRpcV1(
-          lifecycleSignal,
-          `${input.stabilizationOperation} block ${blockNumber}`,
-          () => input.provider.getBlock(blockNumber),
-        ),
+        () => withOwnedRpcRequestContext({ signal: lifecycleSignal }, () => input.readBlock(input.provider, blockNumber,
+          `${input.stabilizationOperation} block ${blockNumber}`, lifecycleSignal)),
       ))?.hash ?? null
     ),
     readPage: async (fromBlock, toBlock, lifecycleSignal) => {
@@ -279,11 +282,8 @@ async function readEvmContextGraphAuthorityIndexProjectionV1<T>(
       }
       const stable = await withRpcUsageConsumer(
         'authorityIndex.stabilize',
-        () => readEvmContextGraphAuthorityIndexRpcV1(
-          `${input.stabilizationOperation} stabilization block`,
-          () => input.provider.getBlock(input.finalized.number),
-          input.signal,
-        ),
+        () => input.readBlock(input.provider, input.finalized.number,
+          `${input.stabilizationOperation} stabilization block`, input.signal),
       );
       if (stable?.hash?.toLowerCase() !== input.finalized.hash.toLowerCase()) {
         // Anchored at the operator's depth the anchor can be the head, so a
@@ -340,22 +340,6 @@ interface EvmContextGraphAuthorityIndexRevisionReaderDependenciesV1 {
    * coverage recorded for a retired `ContextGraphStorage`.
    */
   readonly chainEventLogAuthority?: () => ChainEventLogAuthoritySource | undefined;
-}
-
-/**
- * When a read may be given an answer some of its targets are absent from. One
- * policy for both places such an answer can come from, so that they cannot
- * drift apart: the projection the cache retained, and the log fold a refresh
- * has just produced and fenced.
- */
-interface IncompleteAdmissionV1 {
-  /** A retained projection: the cache's `validateIncomplete`. */
-  readonly retained: (
-    projection: ContextGraphAuthorityIndexProjection,
-    served: Readonly<{ withinTick: boolean }>,
-  ) => Promise<boolean>;
-  /** A fold of the node's own log that the refresh produced for this read. */
-  readonly freshLogFold: boolean;
 }
 
 /** Physical provider attempts outlive a cancelled caller and must be drained. */
@@ -417,6 +401,20 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
 ): EvmContextGraphAuthorityIndexReaderV1 {
   const lifecycle = new EvmContextGraphAuthorityIndexRevisionReadLifecycleV1();
   let lifecycleAbort = new AbortController();
+  const readOwner = { lifecycleSignal: () => lifecycleAbort.signal, track: <T>(read: () => Promise<T>) => lifecycle.run(read) };
+  const readBlock = createAuthorityIndexBlockReadV1(readOwner);
+  const checkAnchor = createAuthorityAnchorCheckV1({
+    currentSource: () => dependencies.chainEventLogAuthority?.(),
+    contractAddress: () => dependencies.requireContextGraphStorage().getAddress(),
+    readTipProvider: dependencies.readTipProvider, readBlock,
+  });
+  const finalizedNameAbsenceAdmission = createNameAbsenceAdmissionV1({
+    currentSource: () => dependencies.chainEventLogAuthority?.(),
+    contextGraphStorage: dependencies.requireContextGraphStorage,
+    finalityConfirmations: dependencies.finalityConfirmations,
+    readTipProvider: dependencies.readTipProvider, readBlock,
+    readNewestGraph: createAuthorityIndexNewestGraphReadV1(readOwner),
+  });
   let ownScope: string | undefined;
   let closed = false;
   const assertOpen = (): void => {
@@ -426,6 +424,23 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
   const resolveDeployment = async (address: string, scope: string, label: string) => {
     const lookup = await dependencies.resolveContractDeployBlock(address, label, 'ContextGraphStorage');
     return { lookup, coverageFrom: await dependencies.index.deploymentCoverageFromBlockNumber(scope, lookup) };
+  };
+  /**
+   * Runs a read again when the index was reset under it, for example because the
+   * Hub names another contract. No endpoint failed then, and the next round asks
+   * for the contracts anew. Every round needs a reset of its own. A read that
+   * only waited for another one's scan fails on the contract that changed.
+   */
+  const startOverAfterReset = async <T>(read: () => Promise<T>): Promise<T> => {
+    for (;;) {
+      const { resets } = dependencies.index;
+      try {
+        return await read();
+      } catch (error) {
+        if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError
+          || (resets !== dependencies.index.resets && isContextGraphAuthorityIndexRetryableError(error)))) throw error;
+      }
+    }
   };
   const rescanFinalizedProjection = async <T>(
     operationLabel: string,
@@ -503,7 +518,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
      * `undefined` means the caller consumes no view (the durable refresh), so
      * there is no absence for it to mistake.
      */
-    logAnswerServes?: (value: T) => boolean,
+    logAnswerServes?: (value: T, provider: JsonRpcProvider) => boolean | Promise<boolean>,
   ): Promise<T | ContextGraphAuthorityIndexProjectionFault> => {
     assertOpen();
     const projectionSignal = lifecycleAbort.signal;
@@ -536,7 +551,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
           deploymentId: dependencies.deploymentId,
           contract,
           contractAddress,
-          provider,
+          provider, readBlock,
           deploymentBlockNumber: lookup.blockNumber,
           deploymentBlockPinned: lookup.pinned,
           scanClass,
@@ -593,6 +608,9 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
               }),
             );
             await logged.stabilize();
+            const admission = await admitContextGraphAuthorityLogFold(logAnswerServes, logged.value, provider);
+            // As if the head read below had failed: the next endpoint may answer.
+            if (admission.kind === 'fault' && admission.fault instanceof NameCheckEndpointError) throw admission.fault.cause;
             // The fence belongs to the captured source generation. A Hub
             // rotation, runtime rebuild, or shutdown may replace/remove that
             // source while `anchorHolds` is awaiting the store. Re-read the
@@ -602,11 +620,12 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
             const currentSource = dependencies.chainEventLogAuthority?.();
             if (currentSource === source
               && currentSource.contractAddress === contractAddress) {
-              const admission = admitContextGraphAuthorityLogFold(logAnswerServes, logged.value);
               if (admission.kind === 'served') return logged.value;
               if (admission.kind === 'fault') {
                 return contextGraphAuthorityIndexProjectionFault(admission.fault);
               }
+              // The log said what it can. Asking it again would only ask the chain again.
+              break;
             }
           } catch (error) {
             options.signal?.throwIfAborted();
@@ -643,19 +662,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
           finalityConfirmations: dependencies.finalityConfirmations(),
           readHead: () => withRpcUsageConsumer(
             'authorityIndex.head',
-            () => readEvmContextGraphAuthorityIndexRpcV1(
-              `${operationLabel} chain head`,
-              () => provider.getBlock('latest'),
-              options.signal,
-            ),
+            () => readBlock(provider, 'latest', `${operationLabel} chain head`, options.signal),
           ),
           readBlockAt: (anchorBlockNumber) => withRpcUsageConsumer(
             'authorityIndex.anchor',
-            () => readEvmContextGraphAuthorityIndexRpcV1(
-              `${operationLabel} anchor block ${anchorBlockNumber}`,
-              () => provider.getBlock(anchorBlockNumber),
-              options.signal,
-            ),
+            () => readBlock(provider, anchorBlockNumber, `${operationLabel} anchor block ${anchorBlockNumber}`, options.signal),
           ),
           unavailable: contextGraphAuthorityAnchorUnavailableV1,
         });
@@ -687,7 +698,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       {
         signal: options.signal,
         isRetryable: (error: unknown) => (
-          !options.signal?.aborted && (
+          !options.signal?.aborted && !(error instanceof ContextGraphAuthorityIndexClearedError) && (
             isContextGraphAuthorityIndexRetryableError(error)
             || isRpcEndpointFailoverEligible(error)
           )
@@ -737,36 +748,10 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       scope,
       signal: options.signal,
       project: read,
-      validateAnchor: async (cached) => {
-        // THE SAME short-circuit the escalating read uses. Without it a bounded
-        // reader pays a block read the live path would have avoided, which
-        // inverts the whole point: the read that was trying to save an
-        // `eth_call` ends up costing an `eth_getBlockByNumber` the live caller
-        // never spends.
-        const provenByLog = await contextGraphAuthorityProjectionAnchorProvenByLogV1(
-          cached,
-          dependencies.chainEventLogAuthority?.(),
-          await dependencies.requireContextGraphStorage().getAddress(),
-        );
-        options.signal?.throwIfAborted();
-        if (provenByLog === true) return true;
-        return dependencies.readTipProvider(
-          `${operationLabel} cached projection anchor`,
-          async (provider) => {
-            const anchor = await withRpcUsageConsumer(
-              'authorityProjection.validateAnchor',
-              () => readEvmContextGraphAuthorityIndexRpcV1(
-                `${operationLabel} cached projection anchor block`,
-                () => provider.getBlock(cached.finalized.number),
-                options.signal,
-              ),
-            );
-            if (anchor?.hash == null) return undefined;
-            return anchor.hash.toLowerCase() === cached.finalized.hash.toLowerCase();
-          },
-          { signal: options.signal },
-        );
-      },
+      // THE SAME check the escalating read uses: its log short-circuit keeps a
+      // bounded reader from paying a block read the live path would have avoided.
+      // Only bounded callers come here, so they share the block read, too.
+      validateAnchor: (cached) => checkAnchor(cached, operationLabel, { signal: options.signal, freshness: 'bounded' }),
       onServed: options.onContextGraphAuthorityProjectionServed,
     });
   };
@@ -783,7 +768,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
    * must advance the durable cursor every pass and feeds only the servable
    * durable snapshot.
    */
-  const readFinalizedProjection = async <T>(
+  const readFinalizedProjectionOnce = async <T>(
     operationLabel: string,
     options: ContextGraphAuthorityReadOptions,
     read: (projection: ContextGraphAuthorityIndexProjection) => Readonly<{
@@ -814,33 +799,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
       signal: options.signal,
       project: read,
       ...(incomplete === undefined ? {} : { validateIncomplete: incomplete.retained }),
-      validateAnchor: async (cached) => {
-        const provenByLog = await contextGraphAuthorityProjectionAnchorProvenByLogV1(
-          cached,
-          dependencies.chainEventLogAuthority?.(),
-          await dependencies.requireContextGraphStorage().getAddress(),
-        );
-        // `anchorHolds` has no caller signal of its own. Re-check after that
-        // await before either serving the cache or beginning provider fallback.
-        options.signal?.throwIfAborted();
-        if (provenByLog === true) return true;
-        return dependencies.readTipProvider(
-          `${operationLabel} cached projection anchor`,
-          async (provider) => {
-            const anchor = await withRpcUsageConsumer(
-              'authorityProjection.validateAnchor',
-              () => readEvmContextGraphAuthorityIndexRpcV1(
-                `${operationLabel} cached projection anchor block`,
-                () => provider.getBlock(cached.finalized.number),
-                options.signal,
-              ),
-            );
-            if (anchor?.hash == null) return undefined;
-            return anchor.hash.toLowerCase() === cached.finalized.hash.toLowerCase();
-          },
-          { signal: options.signal },
-        );
-      },
+      validateAnchor: (cached) => checkAnchor(cached, operationLabel, options),
       onServed: options.onContextGraphAuthorityProjectionServed,
       refresh: () => rescanFinalizedProjection(
         operationLabel,
@@ -866,8 +825,8 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         // The SAME predicate the cache admits a projection by, applied to the
         // log-anchored fold. An absent target therefore still costs a live scan
         // at a live head; what the log retires is the reads whose answer it can
-        // actually produce, which is the steady state. The one reader an absent
-        // target is such an answer for is the bounded name read below.
+        // actually produce, which is the steady state. An absent NAME is such an
+        // answer for a bounded read, and for a live one that the chain confirms.
         //
         // That predicate IS `project(candidate).complete` — `read` here — so
         // the fold is admitted by the identical rule and not by a restatement
@@ -913,86 +872,18 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         // aged and reported. The floors differ deliberately — `askedAtMs`
         // precedes the cache's own stamp — and only ever over-report, which is
         // the safe direction.
-        (completed) => read({
+        (completed, provider) => read({
           ...completed,
           fetchedAtMs: resolveProjectionFetchedAtMs(askedAtMs, completed.origin),
-        }).complete || incomplete?.freshLogFold === true,
+        }).complete || (incomplete?.freshLogFold(completed, provider) ?? false),
       ),
     });
     options.signal?.throwIfAborted();
     return projected;
   };
-
-  // An absent name binding is reusable only at the SAME finalized block and
-  // hash. A live caller proves that against the provider. A bounded caller may
-  // instead use the chain event log's generation fence: its tick/freshness
-  // contract bounds staleness, and a moved local generation declines to the
-  // provider path. It also takes the absence from a provider scan still inside
-  // its tick, which is fresher than any fold. This keeps repeatable query/sync
-  // authorization available while a single endpoint is saturated, and off the
-  // provider between ticks, without weakening mutation/key gates.
-  //
-  // The same rule decides the fold a refresh has just produced. A bounded
-  // read took "absent" from a fold another read left in the cache, but could
-  // not produce that fold itself: its refresh discarded the fold and scanned
-  // the provider. A node whose name reads are all for graphs that are not
-  // registered then paid a head read and a paged log scan for every one of
-  // them, each new block again; the sync and query checks of a member of such
-  // a graph repeat every few seconds, at authority priority, and that stream
-  // held the node's request budget against its own transactions. The fold is
-  // as old as the tick's last committed pass, inside the anchor's freshness
-  // rules: the staleness a bounded read accepts for every other answer. A
-  // live read keeps the provider scan.
-  const validateFinalizedNameAbsence = (
-    operationLabel: string,
-    options: ContextGraphAuthorityReadOptions,
-  ) => async (
-    cached: ContextGraphAuthorityIndexProjection,
-    served: Readonly<{ withinTick: boolean }>,
-  ): Promise<boolean> => {
-    const contractAddress = await dependencies.requireContextGraphStorage().getAddress();
-    return contextGraphFinalizedNameAbsenceAnchorHoldsV1(cached, options, {
-      currentSource: dependencies.chainEventLogAuthority?.(),
-      contractAddress,
-      withinTick: served.withinTick,
-      readCurrentFinalized: async () => {
-        const current = await dependencies.readTipProvider(
-          `${operationLabel} absent-name finality`,
-          (provider) => resolveEvmFinalityAnchorWithHeadV1({
-            finalityConfirmations: dependencies.finalityConfirmations(),
-            readHead: () => withRpcUsageConsumer(
-              'authorityProjection.absentNameHead',
-              () => readEvmContextGraphAuthorityIndexRpcV1(
-                `${operationLabel} absent-name chain head`,
-                () => provider.getBlock('latest'),
-                options.signal,
-              ),
-            ),
-            readBlockAt: (blockNumber) => withRpcUsageConsumer(
-              'authorityProjection.absentNameAnchor',
-              () => readEvmContextGraphAuthorityIndexRpcV1(
-                `${operationLabel} absent-name anchor block ${blockNumber}`,
-                () => provider.getBlock(blockNumber),
-                options.signal,
-              ),
-            ),
-            unavailable: contextGraphAuthorityAnchorUnavailableV1,
-          }),
-          { signal: options.signal },
-        );
-        return current.finalized;
-      },
-    });
-  };
-
-  /** The absence rule above, for the retained projection and for a fresh fold alike. */
-  const finalizedNameAbsenceAdmission = (
-    operationLabel: string,
-    options: ContextGraphAuthorityReadOptions,
-  ): IncompleteAdmissionV1 => Object.freeze({
-    retained: validateFinalizedNameAbsence(operationLabel, options),
-    freshLogFold: options.freshness === 'bounded',
-  });
+  const readFinalizedProjection = <T>(...input: Parameters<typeof readFinalizedProjectionOnce<T>>): Promise<T> => (
+    startOverAfterReset(() => readFinalizedProjectionOnce(...input))
+  );
 
   const resolveFinalizedIdsByNameHashes = async (
     rawNameHashes: readonly string[],
@@ -1002,9 +893,10 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
     if (nameHashes.length === 0) return new Map();
+    const reported = reportConfirmedByChainV1(options);
     return readFinalizedProjection(
       operationLabel,
-      options,
+      reported.options,
       ({ view }) => {
         const resolved = new Map<string, bigint>();
         for (const [nameHash, state] of view.statesByNameHashes(nameHashes)) {
@@ -1012,7 +904,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         }
         return { complete: resolved.size === nameHashes.length, value: resolved };
       },
-      finalizedNameAbsenceAdmission(operationLabel, options),
+      finalizedNameAbsenceAdmission(operationLabel, options, nameHashes, reported.onConfirmed),
     );
   };
 
@@ -1024,11 +916,12 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     const nameHashes = snapshotAuthorityNameHashTargetsV1(rawNameHashes);
     options.signal?.throwIfAborted();
     if (nameHashes.length === 0) return new Map();
+    const reported = reportConfirmedByChainV1(options);
     return readFinalizedProjection(
       operationLabel,
-      options,
+      reported.options,
       (projection) => projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection),
-      finalizedNameAbsenceAdmission(operationLabel, options),
+      finalizedNameAbsenceAdmission(operationLabel, options, nameHashes, reported.onConfirmed),
     );
   };
 
@@ -1050,11 +943,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         return dependencies.index.exportSnapshot(request);
       },
       async refresh(options: ContextGraphAuthorityReadOptions = {}): Promise<void> {
-        const result = await rescanFinalizedProjection(
+        const result = await startOverAfterReset(() => rescanFinalizedProjection(
           'refreshContextGraphAuthorityIndex',
           options,
           (scan) => dependencies.index.refresh(scan),
-        );
+        ));
         // This call supplies no log admission predicate, so the fault arm is
         // unreachable. Keep the guard at the boundary if that ever changes.
         if (isContextGraphAuthorityIndexProjectionFault(result)) throw result.fault;
@@ -1169,6 +1062,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
                   contract,
                   contractAddress,
                   provider,
+                  readBlock,
                   deploymentBlockNumber: lookup.blockNumber,
                   deploymentBlockPinned: lookup.pinned,
                   scanClass: activeRpcRequestContext().requestClass,

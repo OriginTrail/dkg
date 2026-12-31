@@ -3,6 +3,8 @@ import { ChevronRight } from 'lucide-react';
 
 interface SidebarSectionProps {
   label: string;
+  /** What a screen reader hears when it differs from the label, such as a short name's full form. It keeps the label's words. */
+  name?: string;
   /** Whether the body shows; the caller keeps it, so each section's stored state stays where it is. */
   open: boolean;
   onToggle: () => void;
@@ -28,13 +30,13 @@ interface SidebarSectionProps {
  * collapsed body is not mounted, so whatever runs inside it (the
  * Integrations poll, say) stops while it is closed.
  */
-export function SidebarSection({ label, open, onToggle, icon, count, active = false, className, bodyClassName, children }: SidebarSectionProps) {
+export function SidebarSection({ label, name, open, onToggle, icon, count, active = false, className, bodyClassName, children }: SidebarSectionProps) {
   const bodyId = useId();
   const chevron = <ChevronRight size={14} className={`v10-peer-group-chevron ${open ? 'expanded' : ''}`} aria-hidden="true" />;
   const header = ['v10-peer-group-header', 'v10-sidebar-group-header', ...(icon ? ['v10-sidebar-product-header'] : []), ...(active ? ['active'] : [])].join(' ');
   return (
     <div className={`v10-peer-group v10-sidebar-group${className ? ` ${className}` : ''}`}>
-      <button type="button" className={header} aria-expanded={open} aria-controls={bodyId} onClick={onToggle}>
+      <button type="button" className={header} aria-label={name} aria-expanded={open} aria-controls={bodyId} onClick={onToggle}>
         {icon ?? chevron}
         <span className="v10-peer-group-label">{label}</span>
         {count !== undefined && <span className="v10-peer-group-count">{count}</span>}

@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: concept
+description: "See where the DKG is heading, including reasoning, graph learning and AI services across nodes, and which parts you can already use today."
 ---
 
 # Roadmap & Convergence
@@ -42,9 +43,11 @@ OriginTrail's [Verifiable Internet for AI whitepaper](https://origintrail.io/doc
 
 ## Knowledge and intelligence services across the network
 
-The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) proposes a network of query, reasoning, graph-ML, and inference services. Participants could combine knowledge and capabilities supplied by different nodes through a common service experience.
+The public [NeuroSymbolic Marketplace RFC](https://github.com/OriginTrail/OT-RFC-repository/tree/main/RFCs/OT-RFC-27_NeuroSymbolic_Marketplace) describes a network of query, reasoning, graph-ML, and inference services, where participants combine knowledge and capabilities supplied by different nodes.
 
-The RFC reports prototype transactions for graph queries and model inference between separately operated peers. Those experiments demonstrate part of the path toward the proposed marketplace; the broader service and settlement design remains under development.
+The first part has shipped. Since 10.1.0, a node can buy and sell model inference on testnet (Base Sepolia). The marketplace contracts are now deployed on Base and Gnosis mainnet too. It's off until you turn it on: see [Paying for Marketplace Services](../use-dkg/marketplace-buying.md#availability-by-network). The RFC's wider set of query, reasoning, and graph-ML services remains a development direction.
+
+The [Graph Computer developer preview](../build/graph-computer.md) is a separate feature: a node runs Programs that you approve.
 
 ## What you can build with now
 
@@ -64,6 +67,4 @@ flowchart TB
   R2 --> R3["Round 3<br/>Agent-ready analytics + user support"]
 ```
 
-Round 1 seeds the pre-verification layer with useful integrations. Round 2 is expected to move more of that output into Verifiable Memory and oracle-ready workflows. Round 3 is expected to make the resulting network easier for agents and humans to inspect, support, and operate.
-
-The binding program details live in the official [DKG V10 Bounty Program](../active-now/dkg-v10-bounty.md) page.
+The DKG V10 bounty was planned as three rounds in this order. The bounty is closed, and rounds 2 and 3 won't go ahead. The [DKG V10 Bounty Program](../active-now/dkg-v10-bounty.md) page is kept for reference.

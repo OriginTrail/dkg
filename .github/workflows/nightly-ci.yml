@@ -23,7 +23,6 @@ jobs:
     # The dispatched CI retains its own contents: read permissions.
     permissions:
       actions: write
-      checks: read # gh run watch reads check annotations when a job fails.
     steps:
       - name: Dispatch the canary nightly profile
         id: dispatch
@@ -48,4 +47,49 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           CI_RUN_ID: ${{ steps.dispatch.outputs.run_id }}
-        run: gh run watch "$CI_RUN_ID" --repo "$GITHUB_REPOSITORY" --interval 60 --exit-status
+        # Poll only the run we just created. A transient read must never replay the POST.
+        shell: bash
+        run: |
+          set -u
+          url="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID"
+          response="$RUNNER_TEMP/nightly-run.json"
+          retries=(5 10 20 40 60)
+          failures=0
+          while true; do
+            if ! code=$(curl --silent --show-error --max-time 30 --output "$response" --write-out '%{http_code}' \
+              -H "Authorization: Bearer $GH_TOKEN" -H 'X-GitHub-Api-Version: 2026-03-10' "$url"); then
+              code=transport
+            fi
+            case "$code" in
+              200)
+                result=$(jq -er --arg id "$CI_RUN_ID" '
+                  select((.id | tostring) == $id) |
+                  if .status == "completed" then .conclusion
+                  elif .status == "queued" or .status == "in_progress" or .status == "waiting" or
+                       .status == "requested" or .status == "pending" then "pending"
+                  else error("Unexpected run status") end' "$response")
+                failures=0
+                if [[ "$result" != pending ]]; then
+                  echo "Canary CI $CI_RUN_ID concluded with $result"
+                  [[ "$result" == success ]] || exit 1
+                  exit 0
+                fi
+                sleep 60
+                ;;
+              404|408|429|5??|transport)
+                if (( failures >= ${#retries[@]} )); then
+                  echo "::error::Cannot read CI run $CI_RUN_ID after retries ($code)"
+                  exit 1
+                fi
+                delay=${retries[failures]}
+                if [[ "$code" == 429 ]]; then delay=60; fi
+                echo "::warning::Reading CI run $CI_RUN_ID failed ($code). Retrying in ${delay}s."
+                sleep "$delay"
+                failures=$((failures + 1))
+                ;;
+              *)
+                echo "::error::Cannot read CI run $CI_RUN_ID (HTTP $code)"
+                exit 1
+                ;;
+            esac
+          done

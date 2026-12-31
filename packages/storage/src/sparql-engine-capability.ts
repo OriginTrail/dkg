@@ -1,7 +1,7 @@
 import { findTripleStoreCapability } from './triple-store.js';
 
 /** SPARQL engines whose evaluation the query layer relies on by name. */
-export type SparqlEngineFamily = 'oxigraph';
+export type SparqlEngineFamily = 'oxigraph' | 'blazegraph';
 
 interface SparqlEngineCapability {
   readonly sparqlEngine: SparqlEngineFamily;
@@ -11,7 +11,7 @@ interface SparqlEngineCapability {
 export function sparqlEngineOf(store: unknown): SparqlEngineFamily | null {
   return findTripleStoreCapability(store, (candidate): candidate is SparqlEngineCapability =>
     typeof candidate === 'object' && candidate !== null
-      && (candidate as Partial<SparqlEngineCapability>).sparqlEngine === 'oxigraph')?.sparqlEngine ?? null;
+      && ['oxigraph', 'blazegraph'].includes((candidate as Partial<SparqlEngineCapability>).sparqlEngine ?? ''))?.sparqlEngine ?? null;
 }
 
 interface DefaultGraphUnionCapability {

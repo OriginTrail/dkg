@@ -1,6 +1,7 @@
 # Devnet validation — BIT value-weighted draw (Phase 2)
 
-Real multi-node devnet run of `scripts/devnet-rs-validation.sh` against the worktree's
+Real multi-node devnet run of `scripts/devnet-rs-validation.sh` (since replaced by
+`scripts/devnet-soak-rs.sh`) against the worktree's
 contracts (clean redeploy; deploy step `057` auto-unlocked the BIT). Exercises the full
 production path: publish (settle-on-spend) → `createChallenge` (Fenwick draw) → `submitProof`,
 across multiple proof periods on real nodes.
@@ -55,7 +56,8 @@ across multiple proof periods on real nodes.
 
 ## Reproduce
 ```
-BOOTSTRAP=1 NUM_NODES=4 NUM_CORE_NODES=4 RS_OBSERVE_S=300 ./scripts/devnet-rs-validation.sh
+DEVNET_NODE_READY_TIMEOUT=90 NUM_CORE_NODES=4 ./scripts/devnet.sh start 6
+./scripts/devnet-soak-rs.sh 1 600
 # then, while the devnet is up:
 node packages/evm-module/scripts/devnet-gas-scan.mjs
 ./scripts/devnet.sh clean

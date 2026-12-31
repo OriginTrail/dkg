@@ -96,9 +96,9 @@ export async function payOut(run: CycleRun): Promise<void> {
   // with value, while the formula at the new λ would pay differently.
   const NEW_LAMBDA = 1_000n;
   const lambdaMoved = await ctx.fork.inSnapshot(async () => {
-    await send(ctx, `Hub owner: forwardCall(QueryInferenceStorage, setLambdaBps(${NEW_LAMBDA})) (in a snapshot)`, owner, HUB, h.interface.encodeFunctionData('forwardCall', [qisAddr, c.qis.interface.encodeFunctionData('setLambdaBps', [NEW_LAMBDA])]));
+    await send(ctx, `Hub owner: forwardCall(ParametersStorage, setLambdaBps(${NEW_LAMBDA})) (in a snapshot)`, owner, HUB, h.interface.encodeFunctionData('forwardCall', [await c.params.getAddress(), c.params.interface.encodeFunctionData('setLambdaBps', [NEW_LAMBDA])]));
     const after = await Promise.all(SELLERS.map((n) => c.qs.queryInferenceGross(A + 1n, n)));
-    return { lambda: await c.qis.lambdaBps(), same: SELLERS.every((n, i) => after[i] === gross[String(n)]) };
+    return { lambda: await c.params.lambdaBps(), same: SELLERS.every((n, i) => after[i] === gross[String(n)]) };
   });
   const wouldPay = SELLERS.map((n, i) => grossOf(pool, NEW_LAMBDA, nodeInputs[i], poolEpoch));
   check(

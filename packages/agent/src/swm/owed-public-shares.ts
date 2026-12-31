@@ -15,8 +15,8 @@
  * envelope as too old.
  *
  * So the agent keeps such a share here, by its operation id, for what it owes:
- *  - `holder`: the share reached no peer at all, or only Cores that refused
- *    it. Any connected Core that takes it settles this; the others then pull
+ *  - `holder`: the share reached no peer at all, or no Core confirmed
+ *    application. Any connected Core that takes it settles this; the others then pull
  *    it from that Core.
  *  - `owner`: the graph's owner, on another node, did not get it. The owner
  *    needs the share itself, not a pulled copy, because only the share carries
@@ -40,12 +40,13 @@
  * records, of at most {@link OWED_PUBLIC_SHARES_MAX_BYTES} together, are kept;
  * the oldest makes room. Shares dropped unsent are warned of once a pass.
  *
- * A pass never writes the agent's memory of Cores that refused a share
- * (`relay-only-share-routes.ts`): a receiver answers a share it will never
- * apply, an outdated version among them, as it answers one for a graph it
- * does not host, so an old share sent again must not keep a Core from the
+ * A pass never adds a refusal to the agent's memory of Cores that refused a
+ * share (`relay-only-share-routes.ts`): a receiver answers a share it will
+ * never apply, an outdated version among them, as it answers one for a graph
+ * it does not host, so an old share sent again must not keep a Core from the
  * next fresh share. A Core that refused a record is only not sent that record
- * again.
+ * again. A Core that takes a record as a holder has applied it, and is
+ * reported ({@link OwedPublicShareInput.onHolderAccepted}).
  */
 
 import { decodeGossipEnvelope, GOSSIP_ENVELOPE_FRESHNESS_MS } from '@origintrail-official/dkg-core';
@@ -112,10 +113,12 @@ export interface OwedPublicShareInput<S> {
   readonly signedAt: number;
   /** What signs `message` again; opaque here. */
   readonly signer: S;
-  /** The share reached no peer at all, or only Cores that refused it. */
+  /** The share reached no peer at all, or no Core confirmed application. */
   readonly holder: boolean;
   /** The graph's owner, on another node, did not get the share. */
   readonly owner: boolean;
+  /** Called with each Core that took the share in a pass as its holder; not with an owner's peer. Best-effort: a throw is ignored. */
+  readonly onHolderAccepted?: (peerId: string) => void;
 }
 
 /** One owed share, as the ports see it. */
@@ -364,13 +367,15 @@ export class OwedPublicShares<S> {
   async #pass(generation: number): Promise<void> {
     const now = this.#now();
     const expired = new DroppedShares();
+    const ownerOnlyExpired = new DroppedShares();
     for (const share of this.#shares.values()) {
       if (now - share.createdAt < OWED_PUBLIC_SHARE_TTL_MS) continue;
       this.#shares.delete(share.shareOperationId);
-      expired.add(share);
+      (share.holder ? expired : ownerOnlyExpired).add(share);
     }
     const warn = (message: string) => this.#ports.logWarn(message);
     expired.flush(warn, `given up after ${OWED_PUBLIC_SHARE_TTL_MS / 60_000} min`);
+    ownerOnlyExpired.flush(message => this.#ports.logInfo(message), `given up after ${OWED_PUBLIC_SHARE_TTL_MS / 60_000} min`);
     this.#droppedForRoom.flush(warn, 'dropped to make room for newer owed shares');
     const lookups: PassLookups = { publicGraphs: new Map(), owners: new Map(), unreadableLogged: new Set() };
     // A share that reached nobody goes first. Within each kind the share tried
@@ -429,6 +434,7 @@ export class OwedPublicShares<S> {
       const outcomes = await Promise.all(holders.map((peerId) => this.#send(peerId, share)));
       if (!this.#open(generation)) return true;
       holders.forEach((peerId, index) => {
+        if (outcomes[index] === 'delivered') reportHolderAccepted(share, peerId);
         if (outcomes[index] === 'rejected') share.refusedBy.set(peerId, this.#now());
       });
       // A Core that does not host the graph refuses as well, so refusals only leave those Cores out of this
@@ -488,6 +494,15 @@ export class OwedPublicShares<S> {
 
   #send(peerId: string, share: OwedRecord<S>): Promise<OwedShareSendOutcome> {
     return settled<OwedShareSendOutcome>(() => this.#ports.send(peerId, share), 'failed');
+  }
+}
+
+/** Report a Core that took `share`; a caller that throws must not end the pass, nor hide the other Cores' answers from it. */
+function reportHolderAccepted(share: OwedPublicShareInput<unknown>, peerId: string): void {
+  try {
+    share.onHolderAccepted?.(peerId);
+  } catch {
+    // Best-effort, as in `ack-quorum.ts`.
   }
 }
 

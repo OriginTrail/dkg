@@ -1,6 +1,6 @@
 /**
  * GH#3134 — the sweep of an author's SWM inventory removes only rows whose asset is finalized at
- * or above the row's version and whose shared-memory head is gone, and counts a head as swept only
+ * or above the row's version and whose shared-memory head is gone, or whose share has expired, and counts a head as swept only
  * once it examined every row of it.
  */
 import {
@@ -22,6 +22,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { setImmediate } from 'node:timers/promises';
 import { startOxigraphSparqlEndpoint } from '../../storage/test/helpers/oxigraph-sparql-endpoint.js';
 
+import type { ExpiredInventoryRowsV1 } from '../src/internal/expired-inventory-row.js';
 import {
   FINALIZED_ROW_RESWEEP_INTERVAL_MS_V1,
   type FinalizedRowRemovalOutcomeV1,
@@ -55,6 +56,20 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     expect(inventory.removed).toEqual([retired.kaUal]);
     expect(inventory.current.rows).toEqual([live, newer, unfinalized]);
     expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 1 });
+  });
+
+  it('lets the row of an earlier version go in a finalized private lane too, as the verified copy is of the newer one', async () => {
+    const store = new OxigraphStore();
+    // An update of a published asset brings no row of its own.
+    const [placed, updated, updateStillShared, versionStillShared] = [row(1n, '1'), row(2n, '1'), row(3n, '1'), row(4n, '1')];
+    await finalize(store, placed, '1');
+    for (const asset of [updated, updateStillShared, versionStillShared]) await finalize(store, asset, '2');
+    await shareCopy(store, row(3n, '2'));
+    await shareCopy(store, versionStillShared);
+    const inventory = fakeInventory([placed, updated, updateStillShared, versionStillShared]);
+
+    await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), keepsFinalizedRows: true })).resolves.toBe(2);
+    expect(inventory.current.rows).toEqual([placed, versionStillShared]);
   });
 
   it('leaves a row that another commit adds while it waits on a removal to the next attempt, on the newer head', async () => {
@@ -99,6 +114,23 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), ...at })).resolves.toBe(1);
     expect(inventory.current.rows).toEqual([]);
     expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 2, finalizedRowsHealed: 1 });
+  });
+
+  it('doubles the pause up to an hour while an unchanged head has nothing to take out', async () => {
+    const store = new OxigraphStore();
+    const inventory = fakeInventory([row(1n, '1')]);
+    let clock = 1_000_000;
+    const passesAfter = async (minutes: number) => {
+      clock += minutes * 60_000;
+      await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), now: () => clock });
+      return finalizedRowHealCountsV1(inventory)!.finalizedRowHealPasses;
+    };
+    const passes = [];
+    for (const minutes of [0, 1, 1, 1, 3, 1, 8, 16, 32, 59, 1, 60]) passes.push(await passesAfter(minutes));
+    expect(passes).toEqual([1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 8, 9]);
+    // Another head is swept at once, and starts with the short pause.
+    inventory.commit([row(2n, '1')]);
+    expect([await passesAfter(0), await passesAfter(1)]).toEqual([10, 11]);
   });
 
   it('tries a removal that failed again at the next sweep of the same head', async () => {
@@ -257,6 +289,110 @@ describe('the sweep of rows of finalized assets (GH#3134)', () => {
     } finally { await store.close(); }
   });
 
+  describe('and rows of expired shares', () => {
+    const expiredRows = (due: readonly SwmAuthorInventoryRowV1[], isGone: ExpiredInventoryRowsV1['isGone'] = async () => true) => {
+      const asked: string[] = [];
+      return { asked, isDue: (target: SwmAuthorInventoryRowV1) => due.includes(target),
+        isGone: async (target: SwmAuthorInventoryRowV1) => { asked.push(target.kaUal); return isGone(target); } };
+    };
+
+    it('removes them together with the finalized ones, and reads nothing more for a share whose time is not up', async () => {
+      const store = new OxigraphStore();
+      const [finalized, expired, fresh] = [row(1n, '1'), row(2n, '1'), row(3n, '1')];
+      await finalize(store, finalized, '1');
+      const inventory = fakeInventory([finalized, expired, fresh]);
+      const rule = expiredRows([expired]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: rule })).toBe(2);
+      expect(inventory.current.rows).toEqual([fresh]);
+      // Once for the batch and once right before the removal.
+      expect(rule.asked).toEqual([expired.kaUal, expired.kaUal]);
+    });
+
+    it('removes the newer version of a published asset when only that version expired', async () => {
+      const store = new OxigraphStore();
+      const edited = row(1n, '2');
+      await finalize(store, edited, '1');
+      const inventory = fakeInventory([edited]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: expiredRows([edited]) })).toBe(1);
+    });
+
+    it('keeps the finalized rows of a finalized private lane, and removes only the expired ones there', async () => {
+      const store = new OxigraphStore();
+      const [finalized, old, expired] = [row(1n, '1'), row(2n, '1'), row(3n, '1')];
+      await finalize(store, finalized, '1');
+      await finalize(store, old, '1');
+      const inventory = fakeInventory([finalized, old, expired]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, {
+        ...sweep(store, inventory), keepsFinalizedRows: true, expired: expiredRows([]),
+      })).toBe(0);
+      expect(await healFinalizedSwmInventoryRowsV1({}, {
+        ...sweep(store, inventory), keepsFinalizedRows: true, expired: expiredRows([old, expired]),
+      })).toBe(1);
+      expect(inventory.current.rows).toEqual([finalized, old]);
+    });
+
+    it('removes the expired rows of a part together, and does not count its head as swept', async () => {
+      const store = new OxigraphStore();
+      const [expired, inUse, another, stale] = [row(1n, '1'), row(2n, '1'), row(3n, '1'), row(4n, '1')];
+      await finalize(store, stale, '1');
+      const inventory = fakeInventory([expired, inUse, another, stale]);
+      const input = { ...sweep(store, inventory), expired: expiredRows([expired, inUse, another], async target => target !== inUse) };
+      const removePart = vi.fn(async (part: readonly unknown[]) => part.length);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, {
+        ...input, snapshot: { ...inventory.current, rows: [expired, inUse, another] }, removePart,
+      })).toBe(2);
+      expect(removePart.mock.calls).toEqual([[[expired, another]]]);
+      expect(finalizedRowHealCountsV1(inventory)).toEqual({ finalizedRowHealPasses: 1, finalizedRowsHealed: 2 });
+      // The same head, with all its rows: they are looked at.
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, input)).toBe(3);
+      expect(inventory.current.rows).toEqual([inUse]);
+    });
+
+    it('keeps the rows of a part whose share is published or comes back while the others are looked at', async () => {
+      const store = new OxigraphStore();
+      const [published, back, going, last] = [row(1n, '1'), row(2n, '1'), row(9n, '1'), row(10n, '1')];
+      // Six that stay in any case, so that the last two are looked at after the first two.
+      const inUse = [3n, 4n, 5n, 6n, 7n, 8n].map((n) => row(n, '1'));
+      // Its verified copy is there, so only a shared copy keeps the row.
+      await finalize(store, back, '1');
+      const all = [published, back, ...inUse, going, last];
+      const inventory = fakeInventory(all);
+      let publishing = false;
+      const expired = expiredRows(all, async (target) => {
+        if (target === last && !publishing) {
+          publishing = true;
+          await shareCopy(store, back);
+        }
+        return !inUse.includes(target as never) && (target !== published || !publishing);
+      });
+      const removePart = vi.fn(async (part: readonly unknown[]) => part.length);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired, removePart })).toBe(2);
+      expect(removePart.mock.calls).toEqual([[[going, last]]]);
+    });
+
+    it('keeps a row whose share comes back while another removal waits', async () => {
+      const store = new OxigraphStore();
+      const [first, again] = [row(1n, '1'), row(2n, '1')];
+      const inventory = fakeInventory([first, again]);
+      let sharedAgain = false;
+      const rule = expiredRows([first, again], async target => target === first || !sharedAgain);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: rule, removeRow: async (target) => {
+        sharedAgain = true;
+        return inventory.removeRow(target);
+      } })).toBe(1);
+      expect(inventory.current.rows).toEqual([again]);
+    });
+
+    it('removes nothing while the store is busy, and tries the same head again', async () => {
+      const store = new OxigraphStore();
+      const expired = row(1n, '1');
+      const inventory = fakeInventory([expired]);
+      const busy = expiredRows([expired], async () => { throw new Error('the store is busy'); });
+      await expect(healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: busy })).rejects.toThrow('the store is busy');
+      expect(inventory.removed).toEqual([]);
+      expect(await healFinalizedSwmInventoryRowsV1(inventory, { ...sweep(store, inventory), expired: expiredRows([expired]) })).toBe(1);
+    });
+  });
 });
 
 function row(kaNumber: bigint, assertionVersion: string): SwmAuthorInventoryRowV1 {

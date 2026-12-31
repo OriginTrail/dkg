@@ -145,6 +145,21 @@ test('proof entry points reject a different published asset with unchanged count
     }
     const valid = JSON.parse(fs.readFileSync(path.join(root, 'verification.json')));
     for (const key of ['sealChanged', 'lifecycleErrors', 'operationErrors', 'contentErrors']) assert.deepEqual(valid[key], []);
+    // A backend may return an equivalent explicit xsd:string / typed-literal
+    // encoding after restart. Metadata and payload must agree on RDF identity.
+    const originalRdf = JSON.parse(fs.readFileSync(path.join(root, 'fixed-deadline/rdf.json')));
+    const encodedRdf = structuredClone(originalRdf);
+    for (const row of encodedRdf.results.bindings) {
+      if (row.o.type === 'literal' && !row.o.datatype && !row.o['xml:lang']) {
+        row.o.type = 'typed-literal'; row.o.datatype = 'http://www.w3.org/2001/XMLSchema#string';
+      }
+    }
+    write('fixed-deadline/rdf.json', encodedRdf);
+    const equivalent = run('verify.py', [arm, 'fixed-deadline']);
+    assert.equal(equivalent.status, 0, equivalent.stderr);
+    const equivalentProof = JSON.parse(fs.readFileSync(path.join(root, 'verification.json')));
+    for (const key of ['sealChanged', 'lifecycleErrors', 'operationErrors', 'contentErrors']) assert.deepEqual(equivalentProof[key], []);
+    write('fixed-deadline/rdf.json', originalRdf);
     const binding = JSON.parse(fs.readFileSync(path.join(root, 'chain-deployment.json')));
     for (const invalidBinding of [
       { ...binding, hub: expectedContract }, { ...binding, blocks: [] },

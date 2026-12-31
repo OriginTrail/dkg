@@ -6,10 +6,14 @@ import {
   type EventScanHorizonLease,
 } from '@origintrail-official/dkg-chain';
 import { describe, expect, it } from 'vitest';
-import { ChainEventPoller, type OnCollectionUpdated } from '../src/chain-event-poller.js';
-import { makeChain, makeHandler } from './helpers/chain-event-lane-fixture.js';
+import type { OnCollectionUpdated } from '../src/chain-event-poller.js';
+import { liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
+import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
+import { prepareCollectionUpdateEvent } from '../src/chain-event-boundary.js';
+import { Logger } from '@origintrail-official/dkg-core';
+import { makeChain } from './helpers/chain-event-lane-fixture.js';
 
-const CADENCE_MS = 12_000;
+const CADENCE_MS = 60_000;
 
 function update(blockNumber: number, blockHash = `0xblock${blockNumber}`): ChainEvent {
   return {
@@ -43,32 +47,41 @@ function collectionUpdatesPoller(
   adapter: ChainAdapter,
   clock: () => number,
   onCollectionUpdated: OnCollectionUpdated,
+  lookbackBlocks = 64,
 ) {
   const saved: number[] = [];
-  const poller = new ChainEventPoller({
-    chain: adapter,
-    publishHandler: makeHandler(),
-    intervalMs: CADENCE_MS,
-    clock,
+  // Exercise scan replay directly. Production update callbacks now run after
+  // scans, so they cannot expire a lease from inside the delivery window.
+  const runner = new ChainEventLaneRunner({
+    chain: adapter, clock, maxRange: 9_000, log: new Logger('lease-replay-test'),
     cursorPersistence: {
       async loadLane() { return undefined; },
       async saveLane(_lane, block) { saved.push(block); },
     },
-    onCollectionUpdated,
+    lanes: [{
+      name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
+      cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }),
+      cadenceMs: CADENCE_MS, replay: { lookbackBlocks,
+      prepare: incoming => {
+        const prepared = prepareCollectionUpdateEvent(incoming);
+        return { blockNumber: prepared.blockNumber, replayKey: prepared.replayKey,
+          dispatch: async () => onCollectionUpdated(prepared) };
+      } },
+    }],
   });
-  const poll = () => (poller as unknown as { poll(): Promise<void> }).poll();
+  const poll = () => runner.poll();
   return { poll, saved };
 }
 
-describe('ChainEventPoller collection updates across an expired scan lease', () => {
-  it('keeps the updates it dispatched when the index commits mid-scan and finishes the range next poll', async () => {
+describe('ChainEventLaneRunner replay across an expired scan lease', () => {
+  it.each([0, 64])('keeps delivered identities across lease expiry with overlap=%s', async lookbackBlocks => {
     const chain = indexedChain([update(50), update(51), update(52)]);
     const seen: number[] = [];
     let now = 0;
     const { poll, saved } = collectionUpdatesPoller(chain.adapter, () => now, async ({ blockNumber }) => {
       seen.push(blockNumber);
       if (seen.length === 2) chain.commit();
-    });
+    }, lookbackBlocks);
 
     await poll();
     expect(seen).toEqual([50, 51]);
@@ -146,6 +159,36 @@ describe('ChainEventPoller collection updates across an expired scan lease', () 
     expect(saved).toEqual([100]);
   });
 
+  it('forgets a replay removed from an empty completed range even when its lease then expires', async () => {
+    const original = update(50);
+    const events = [original];
+    const chain = indexedChain(events);
+    const listen = chain.adapter.listenForEvents.bind(chain.adapter);
+    let expireAtEnd = false;
+    chain.adapter.listenForEvents = async function* (filter) {
+      yield* listen(filter);
+      if (expireAtEnd) chain.commit();
+    };
+    const seen: number[] = [];
+    let now = 0;
+    const { poll, saved } = collectionUpdatesPoller(chain.adapter, () => now, async ({ blockNumber }) => {
+      seen.push(blockNumber);
+    });
+    await poll();
+    events.length = 0;
+    expireAtEnd = true;
+    now = CADENCE_MS;
+    await poll();
+    expect(saved).toEqual([100]);
+
+    events.push(original);
+    expireAtEnd = false;
+    now += 60_000;
+    await poll();
+    expect(seen).toEqual([50, 50]);
+    expect(saved).toEqual([100, 100]);
+  });
+
   it('keeps what it delivered beyond the block where a later attempt stopped', async () => {
     const events = [update(50), update(51), update(52)];
     const chain = indexedChain(events);
@@ -185,7 +228,7 @@ describe('ChainEventPoller collection updates across an expired scan lease', () 
     });
 
     await poll();
-    now = CADENCE_MS;
+    now = 59_999;
     await poll();
     expect(filters).toHaveLength(1);
     expect(seen).toEqual([]);

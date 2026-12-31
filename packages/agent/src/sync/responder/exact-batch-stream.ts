@@ -57,14 +57,21 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     noteRefusal(stage, code);
     throw new ExactBatchResponderRefusal(code);
   };
+  // Authorization and authority preserve their existing pressure refusals.
+  // Response work has a cancellation fence: aborts must not become wire refusals.
+  const rethrowAtStage = (stage: 'authorization' | 'public-authority' | 'export', error: unknown, signal?: AbortSignal): never => {
+    if (signal?.aborted) throw error;
+    if (stage === 'export' && error instanceof ExactBatchAssetMissingError) refuse(stage, 'ASSET_MISSING');
+    if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse(stage, 'BUSY');
+    throw error;
+  };
   const readPublicAuthority = async (contextGraphId: string, signal: AbortSignal): Promise<boolean> => {
     try {
       const authority = await options.resolvePublicContextGraphAuthority(contextGraphId, signal);
       if (authority === 'unavailable') refuse('public-authority', 'BUSY');
       return authority === 'public';
     } catch (error) {
-      if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse('public-authority', 'BUSY');
-      throw error;
+      return rethrowAtStage('public-authority', error);
     }
   };
   const requirePublicAuthority = async (contextGraphId: string, signal: AbortSignal): Promise<void> => {
@@ -89,8 +96,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     try {
       authorized = await options.authorizeSyncRequest(request, peerId, { signal });
     } catch (error) {
-      if (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error)) refuse('authorization', 'BUSY');
-      throw error;
+      return rethrowAtStage('authorization', error);
     }
     if (!authorized) refuse('authorization', 'DENIED');
     signal.throwIfAborted();
@@ -114,10 +120,12 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
       window.acceptAck(acknowledged);
       observeExactBatch(() => options.onStage?.('ack-wait', acknowledged.assetIndex, performance.now() - started, context));
     };
+    // Asked again after each wait: a preparation or a check can wait for the end of a publish.
+    const requireServing = () => { if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY'); };
     try {
       for (const [assetIndex, assetUal] of assetUals.entries()) {
         session.signal.throwIfAborted();
-        if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
+        requireServing();
         const awaitingCredit = !window.canStartAsset;
         // A long batch must stop before the next KA if normal CG authority
         // becomes private. This never enters the private/member join lane.
@@ -131,7 +139,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
             lease = await options.exportCache.acquireEncoded({ contextGraphId: request.contextGraphId, assetUal, readPriority: 'normal',
               signal: session.signal,
               // The source fence also protects the final ASSET_END.
-              authorizeMissingAccessPolicy: () => readPublicAuthority(request.contextGraphId, session.signal),
+              checkGraphPublic: () => readPublicAuthority(request.contextGraphId, session.signal),
               onStage: (stage, durationMs) => options.onStage?.(stage, assetIndex, durationMs, context),
               onFallback: (reason, budgetReason) => observeExactBatch(() => options.onFallback?.(reason, assetIndex, context, budgetReason)) });
             const encodingMs = lease?.encodingDurationMs ?? 0;
@@ -147,11 +155,12 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           if (!prepared) throw new ExactBatchResponderRefusal('RESOURCE_LIMIT');
           session.signal.throwIfAborted();
           if (awaitingCredit) {
-            if (options.servingWithheld?.(request.contextGraphId)) refuse('serving', 'BUSY');
+            requireServing();
             await requirePublicAuthority(request.contextGraphId, session.signal);
             await prepared.assertCurrent();
             session.signal.throwIfAborted();
           }
+          requireServing();
           // Bounded observation cannot affect exporter ownership or response.
           if (prepared.wholePayloadExports !== undefined) {
             observeExactBatch(() => options.onExport?.(assetIndex, prepared.wholePayloadExports!, context));
@@ -169,12 +178,13 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
           }
           observeExactBatch(() => options.onStage?.('send', assetIndex, performance.now() - started, context));
           started = performance.now();
-          // A warm revisionless lease is an earlier independently verified
-          // immutable assertion, not proof that present physical DATA remains
-          // unchanged. Fresh metadata/public profile and available revisions
-          // fence every serve. Receiver chain authentication remains required.
+          // A warm lease is an earlier independently verified immutable
+          // assertion, not proof that present physical DATA remains unchanged.
+          // Fresh metadata/public profile fence every serve. Receiver chain
+          // authentication remains required.
           await prepared.assertCurrent();
           session.signal.throwIfAborted();
+          requireServing();
           observeExactBatch(() => options.onStage?.('source-fence', assetIndex, performance.now() - started, context));
           await send({ kind: K.ASSET_END, assetIndex, sequence, payload: EMPTY });
         } finally { lease?.release(); }
@@ -185,13 +195,7 @@ export function createExactBatchResponderBinding(options: ExactBatchResponderBin
     } catch (error) {
       // Core serializes all closed refusals on the same stream, including a
       // late refusal after DATA. Integrity and source-change errors abort.
-      if (!session.signal.aborted && error instanceof ExactBatchAssetMissingError) {
-        refuse('export', 'ASSET_MISSING');
-      }
-      if (!session.signal.aborted && (isStoreSchedulerBusyError(error) || isStoreOperationTimeoutError(error))) {
-        refuse('export', 'BUSY');
-      }
-      throw error;
+      return rethrowAtStage('export', error, session.signal);
     } finally { window.close(); }
     });
   };

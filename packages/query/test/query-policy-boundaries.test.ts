@@ -119,7 +119,7 @@ describe('partition rejection and caller-local discovery failures', () => {
   it('shares a failed flight, propagates the original failure, and allows a fresh retry', async () => {
     const memo = new ScopedContentGraphDiscoveryMemo({ writeRevisionCoverage: 'all-writers', getWriteRevision: () => ({ generation: 1, stable: true }) });
     const failure = new Error('store unavailable');
-    const value = { snapshot: { inventory: ['urn:recovered'], partitions: [] }, byteCount: 42 };
+    const value = { snapshot: { inventory: ['urn:recovered'], partitions: [], childContextGraphs: new Set<string>() }, byteCount: 42 };
     const load = vi.fn().mockRejectedValueOnce(failure).mockResolvedValueOnce(value);
     const request = { contextKey: 'cg', laneKey: 'read', graphPrefix: root, load };
     const first = memo.get(request);
@@ -146,8 +146,8 @@ describe('graph rewrite compatibility boundaries', () => {
     expect(transitionGraphScope(scope, scope.source)).toBe(scope);
     expect(() => transitionGraphScope(scope, String.raw`SELECT * WHERE { ?s ?p ?\uZZZZ }`))
       .toThrow('graph rewrite produced malformed SPARQL');
-    expect(() => requireGraphScopeRewrite({ kind: 'unsupported', reason: 'nested-union' }))
-      .toThrow('graph rewrite is unsupported: nested-union');
+    expect(() => requireGraphScopeRewrite({ kind: 'unsupported', reason: 'strategy-rejected' }))
+      .toThrow('graph rewrite is unsupported: strategy-rejected');
   });
 
   it('does not add a second graph constraint when declared prefixes already authorize every VALUES entry', () => {

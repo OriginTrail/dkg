@@ -38,6 +38,7 @@ export interface CompletedIdentityWalletAction {
 export type IdentityWalletQueryState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
+  | { status: 'forbidden' }
   | {
       status: 'unavailable';
       reason: 'operational-wallets' | 'identity-contracts';
@@ -191,9 +192,10 @@ function useIdentityWalletQuery(): {
 } {
   const request = useFetch(fetchIdentityWalletQuery, [], 0);
   const state = useMemo<IdentityWalletQueryState>(() => {
+    if (request.forbidden) return { status: 'forbidden' };
     if (request.error) return { status: 'error', message: request.error };
     return request.data ?? { status: 'loading' };
-  }, [request.data, request.error]);
+  }, [request.data, request.error, request.forbidden]);
   return { state, refresh: request.refresh };
 }
 

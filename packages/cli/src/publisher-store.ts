@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { createTripleStore, startReadGraphs, type TripleStore, type TripleStoreConfig } from '@origintrail-official/dkg-storage';
+import { defaultEmbeddedStoreConfig, createTripleStore, startReadGraphs, type TripleStore, type TripleStoreConfig } from '@origintrail-official/dkg-storage';
 import type { DkgConfig } from './config.js';
 import { readGraphStoreSettings, resolveQueryConfig } from './read-graphs-config.js';
 import { applyGraphCatalogConfig } from './graph-catalog-config.js';
@@ -33,8 +33,7 @@ export function publisherStoreConfig(dataDir: string, config: DkgConfig, readOnl
   }
 
   return {
-    backend: 'oxigraph-worker',
-    options: { path: join(dataDir, 'store.nq'), readOnly },
+    ...defaultEmbeddedStoreConfig(dataDir, { readOnly }),
     largeLiteralStorage: defaultLargeLiteralStorage(dataDir, config),
     readGraphs,
     ...(storeConfig?.graphCatalog === undefined ? {} : { graphCatalog: storeConfig.graphCatalog }),

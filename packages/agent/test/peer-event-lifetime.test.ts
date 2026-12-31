@@ -22,7 +22,7 @@ describe('peer event lifetime', () => {
       const scheduler = session.getScheduler();
       expect(createJob).not.toHaveBeenCalled();
       expect(scheduler.enqueueOrdinary('peer-a', () => undefined, 0)).toBe(true);
-      await vi.waitFor(() => expect(createJob).toHaveBeenCalledExactlyOnceWith('peer-a', session));
+      await vi.waitFor(() => expect(createJob).toHaveBeenCalledExactlyOnceWith('peer-a', session, undefined, expect.objectContaining({ settle: expect.any(Function) })));
       expect(observedSession).toBe(session);
     } finally {
       session.close();

@@ -1,0 +1,28 @@
+name: libp2p npm resolution
+on:
+  pull_request:
+    paths:
+      - 'packages/*/package.json'
+      - 'pnpm-lock.yaml'
+      - 'scripts/*libp2p*.mjs'
+      - 'scripts/lib/libp2p-pins.mjs'
+      - 'scripts/lib/__tests__/libp2p-pins.test.mjs'
+      - '.github/workflows/libp2p-npm-resolution.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  npm-resolution:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: node --test scripts/lib/__tests__/libp2p-pins.test.mjs
+      - run: node scripts/check-libp2p-npm-resolution.mjs

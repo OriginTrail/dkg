@@ -1,4 +1,4 @@
-import { withRpcRequestContext } from '@origintrail-official/dkg-chain';
+import { withRpcRequestContext, normalizeContextGraphRegistryPageBudget } from '@origintrail-official/dkg-chain';
 import { CoalescingRecurringTask } from '@origintrail-official/dkg-core';
 
 /**
@@ -53,14 +53,7 @@ export function chainDiscoveryScanOptions(input: {
   watermarkSeeded: boolean;
   pageBudget?: number;
 }): ScanOptions {
-  const configuredPageBudget = input.pageBudget;
-  const pageBudget = (
-    typeof configuredPageBudget === 'number'
-    && Number.isFinite(configuredPageBudget)
-    && configuredPageBudget >= 1
-  )
-    ? Math.floor(configuredPageBudget)
-    : CHAIN_DISCOVERY_SCAN_PAGE_BUDGET;
+  const pageBudget = normalizeContextGraphRegistryPageBudget(input.pageBudget) ?? CHAIN_DISCOVERY_SCAN_PAGE_BUDGET;
   return input.watermarkSeeded
     ? { mode: 'incremental', throwOnChainScanFailure: true, pageBudget }
     : { mode: 'seedLiveTail', throwOnChainScanFailure: true, pageBudget };

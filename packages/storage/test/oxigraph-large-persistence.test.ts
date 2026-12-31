@@ -116,14 +116,15 @@ describe('Oxigraph snapshots beyond one JavaScript string', () => {
         .toEqual({ type: 'boolean', value: true });
       expect(await store!.query('ASK { GRAPH <urn:g> { <urn:s2399> <urn:p> "é🙂 2399" } }'))
         .toEqual({ type: 'boolean', value: true });
+      await store!.insert([{ subject: 'urn:new', predicate: 'urn:p', object: '"saved again"', graph: 'urn:g' }]);
     } finally {
       readLimit.path = '';
       await store?.close();
     }
-    expect(readFileSync(path, 'utf8')).toContain('2399');
+    expect(readFileSync(path, 'utf8')).toContain('saved again');
     const reopened = new OxigraphStore(path);
     try {
-      expect(await reopened.countQuads()).toBe(2402);
+      expect(await reopened.countQuads()).toBe(2403);
       expect(await reopened.query('ASK { ?b <urn:p> "first" . GRAPH <urn:g> { <urn:end> <urn:p> ?b } }'))
         .toEqual({ type: 'boolean', value: true });
     } finally { await reopened.close(); }
@@ -199,10 +200,11 @@ describe('Oxigraph snapshots beyond one JavaScript string', () => {
     const text = '🙂'.repeat(20_000);
     writeFileSync(path, `<urn:big> <urn:p> "${text}" .\n<urn:small> <urn:p> "tail" .\n`);
     const store = new OxigraphStore(path);
+    await store.insert([{ subject: 'urn:new', predicate: 'urn:p', object: '"saved again"', graph: 'urn:g' }]);
     await store.close();
     const reopened = new OxigraphStore(path);
     try {
-      expect(await reopened.countQuads()).toBe(2);
+      expect(await reopened.countQuads()).toBe(3);
       expect(await reopened.query(`ASK { <urn:big> <urn:p> "${text}" }`)).toEqual({ type: 'boolean', value: true });
       expect(await reopened.query('ASK { <urn:small> <urn:p> "tail" }')).toEqual({ type: 'boolean', value: true });
     } finally { await reopened.close(); }
