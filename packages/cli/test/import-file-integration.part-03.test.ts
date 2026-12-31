@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — graceful degrade', () => {
+describe('import-file route — graceful degrade', () => {
 
     let tmpDir: string;
 
@@ -274,6 +274,7 @@ describe('import-file orchestration — graceful degrade', () => {
 
 
     it('skipped re-import rolls back previous assertion data and metadata when metadata insert fails', async () => {
+      agent = makeMockAgent('0xMockAgentPeerId', { draftsByName: true });
       const bodyV1 = buildMultipart([
         { kind: 'text', name: 'contextGraphId', value: 'cg' },
         { kind: 'file', name: 'file', filename: 'doc.md', contentType: 'text/markdown', content: Buffer.from('# V1\n\nBody.\n', 'utf-8') },
@@ -294,6 +295,7 @@ describe('import-file orchestration — graceful degrade', () => {
       expect(statusBefore.status).toBe('completed');
 
       const failingAgent = makeMockAgent('0xMockAgentPeerId', {
+        draftsByName: true,
         insertPartialBeforeErrorPredicate: (quads, callNumber) =>
           callNumber === 1
             ? quads
@@ -366,6 +368,7 @@ describe('import-file orchestration — graceful degrade', () => {
       await expect(agent.store.hasGraph(assertionGraph)).resolves.toBe(true);
 
       const failingAgent = makeMockAgent('0xMockAgentPeerId', {
+        draftsByName: true,
         insertErrorPredicate: (quads) =>
           quads.some(q =>
             q.graph === metaGraph &&
@@ -401,6 +404,7 @@ describe('import-file orchestration — graceful degrade', () => {
 
 
     it('skipped re-import restores prior data even when metadata rollback also fails', async () => {
+      agent = makeMockAgent('0xMockAgentPeerId', { draftsByName: true });
       const bodyV1 = buildMultipart([
         { kind: 'text', name: 'contextGraphId', value: 'cg' },
         { kind: 'file', name: 'file', filename: 'doc.md', contentType: 'text/markdown', content: Buffer.from('# V1\n\nBody.\n', 'utf-8') },
@@ -416,6 +420,7 @@ describe('import-file orchestration — graceful degrade', () => {
         .map(q => ({ ...q }));
 
       const failingAgent = makeMockAgent('0xMockAgentPeerId', {
+        draftsByName: true,
         insertErrorPredicate: (_quads, callNumber) => {
           if (callNumber === 1) return new Error('simulated skipped metadata insert outage');
           if (callNumber === 3) return new Error('simulated metadata rollback outage');

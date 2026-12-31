@@ -1,6 +1,7 @@
 /**
- * E2E tests for the workspace graph: share → GossipSub replicate →
- * query workspace → publishFromSharedMemory → query data graph.
+ * E2E tests for the workspace graph: a finalized assertion is shared → the
+ * other node holds it in its workspace → it is published → both nodes hold it
+ * in the data graph.
  */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { makeTestKaNumberAllocator } from "./_helpers/ka-allocator.js";
@@ -8,6 +9,7 @@ import { DKGAgent as RealDKGAgent } from '../src/index.js';
 import { createEVMAdapter, getSharedContext, createProvider, takeSnapshot, revertSnapshot, HARDHAT_KEYS } from '../../chain/test/evm-test-context.js';
 import { mintTokens } from '../../chain/test/hardhat-harness.js';
 import { ethers } from 'ethers';
+import { waitForSharedMemorySubscriber } from './_helpers/gossip-readiness.js';
 
 type DKGAgent = RealDKGAgent;
 const DKGAgent = {
@@ -21,9 +23,15 @@ const DKGAgent = {
 
 const CONTEXT_GRAPH = 'workspace-e2e';
 const ENTITY = 'urn:e2e:workspace:entity:1';
+const ASSERTION = 'workspace-draft';
 
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
+/** The entity's names in the node's workspace, or without `graphSuffix` in its data graph. */
+async function namesOn(node: DKGAgent, graphSuffix?: '_shared_memory'): Promise<string[]> {
+  const result = await node.query(
+    `SELECT ?name WHERE { <${ENTITY}> <http://schema.org/name> ?name }`,
+    { contextGraphId: CONTEXT_GRAPH, ...(graphSuffix ? { graphSuffix } : {}) },
+  );
+  return result.bindings.map((row) => String(row['name']));
 }
 
 let _fileSnapshot: string;
@@ -63,61 +71,50 @@ describe('Workspace E2E (2 nodes)', () => {
       kaNumberAllocator: makeTestKaNumberAllocator(),
       name: 'WorkspaceB',
       listenPort: 0,
-      chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
+      chainAdapter: createEVMAdapter(HARDHAT_KEYS.REC1_OP),
       nodeRole: 'core',
     });
 
     await nodeA.start();
     await nodeB.start();
-    await sleep(800);
 
     const addrA = nodeA.multiaddrs.find((a) => a.includes('/tcp/') && !a.includes('/p2p-circuit'))!;
     await nodeB.connectTo(addrA);
-    await sleep(500);
-
-    expect(nodeA.peerId).toBeDefined();
-    expect(nodeB.peerId).toBeDefined();
+    await expect.poll(() => nodeA.node.libp2p.getPeers().map(String), {
+      timeout: 5_000, message: 'the peers of node A',
+    }).toContain(nodeB.peerId);
   }, 10000);
 
-  it('node A creates a contextGraph; node B subscribes; A writes to workspace and B receives via GossipSub', async () => {
+  it('node A shares into the workspace of its contextGraph, and node B, which subscribed, receives it', async () => {
     await nodeA.createContextGraph({
       id: CONTEXT_GRAPH,
       name: 'Workspace E2E ContextGraph',
       description: 'For workspace graph tests',
     });
     await nodeA.registerContextGraph(CONTEXT_GRAPH);
-
-    const exists = await nodeA.contextGraphExists(CONTEXT_GRAPH);
-    expect(exists).toBe(true);
-
+    await expect.poll(() => nodeB.contextGraphExists(CONTEXT_GRAPH), {
+      timeout: 10_000, message: 'node B knows the contextGraph',
+    }).toBe(true);
+    nodeA.subscribeToContextGraph(CONTEXT_GRAPH);
     nodeB.subscribeToContextGraph(CONTEXT_GRAPH);
-    await sleep(2000);
+    await waitForSharedMemorySubscriber(nodeA, CONTEXT_GRAPH, nodeB);
 
-    const quads = [
-      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Workspace Draft"', graph: '' as const },
-      { subject: ENTITY, predicate: 'http://schema.org/description', object: '"Replicated via workspace topic"', graph: '' as const },
-    ];
+    await nodeA.assertion.create(CONTEXT_GRAPH, ASSERTION);
+    await nodeA.assertion.write(CONTEXT_GRAPH, ASSERTION, [
+      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Workspace Draft"' },
+      { subject: ENTITY, predicate: 'http://schema.org/description', object: '"Replicated via workspace topic"' },
+    ]);
+    const shared = await nodeA.assertion.promote(CONTEXT_GRAPH, ASSERTION);
+    expect(shared.publishReady).toBe(true);
 
-    const result = await nodeA.share(CONTEXT_GRAPH, quads);
-    expect(result.shareOperationId).toMatch(/^swm-\d+-[a-z0-9]+$/);
-
-    await sleep(5000);
-
-    const onA = await nodeA.query(
-      'SELECT ?name WHERE { <urn:e2e:workspace:entity:1> <http://schema.org/name> ?name }',
-      { contextGraphId: CONTEXT_GRAPH, graphSuffix: '_shared_memory' },
-    );
-    expect(onA.bindings.length).toBe(1);
-    expect(String(onA.bindings[0]['name'])).toMatch(/Workspace Draft/);
-
-    // Node B should receive via GossipSub
-    const onB = await nodeB.query(
-      'SELECT ?name WHERE { <urn:e2e:workspace:entity:1> <http://schema.org/name> ?name }',
-      { contextGraphId: CONTEXT_GRAPH, graphSuffix: '_shared_memory' },
-    );
-    expect(onB.bindings.length).toBeGreaterThan(0);
-    expect(String(onB.bindings[0]['name'])).toMatch(/Workspace Draft/);
-  }, 25000);
+    expect(await namesOn(nodeA, '_shared_memory')).toEqual(['"Workspace Draft"']);
+    await expect.poll(() => namesOn(nodeB, '_shared_memory'), {
+      timeout: 20_000, message: 'the workspace of node B',
+    }).toEqual(['"Workspace Draft"']);
+    // Shared is not published: neither data graph has it yet.
+    expect(await namesOn(nodeA)).toEqual([]);
+    expect(await namesOn(nodeB)).toEqual([]);
+  }, 60_000);
 
   it('query with includeSharedMemory returns workspace data', async () => {
     const unionResult = await nodeA.query(
@@ -129,26 +126,13 @@ describe('Workspace E2E (2 nodes)', () => {
     expect(names.some((n) => n.includes('Workspace Draft'))).toBe(true);
   }, 5000);
 
-  it('node A enshrines workspace to data graph', async () => {
-    // A 10.0.19 receiver refuses legacy (not graph-scoped) ACK requests, so
-    // the shared data is published as a graph-scoped assertion.
-    await nodeA.assertion.create(CONTEXT_GRAPH, 'workspace-draft');
-    await nodeA.assertion.write(CONTEXT_GRAPH, 'workspace-draft', [
-      { subject: ENTITY, predicate: 'http://schema.org/name', object: '"Workspace Draft"' },
-      { subject: ENTITY, predicate: 'http://schema.org/description', object: '"Replicated via workspace topic"' },
-    ]);
-    await nodeA.assertion.promote(CONTEXT_GRAPH, 'workspace-draft');
-    const result = await nodeA.publishFromFinalizedAssertion(CONTEXT_GRAPH, 'workspace-draft');
+  it('node A enshrines workspace to data graph, and both nodes hold it there', async () => {
+    const result = await nodeA.publishFromFinalizedAssertion(CONTEXT_GRAPH, ASSERTION);
     expect(result.status).toBe('confirmed');
     expect(result.ual).toBeDefined();
-  }, 30000);
-
-  it('node A sees enshrined data in data graph', async () => {
-    const dataGraphResult = await nodeA.query(
-      'SELECT ?name WHERE { <urn:e2e:workspace:entity:1> <http://schema.org/name> ?name }',
-      CONTEXT_GRAPH,
-    );
-    expect(dataGraphResult.bindings.length).toBe(1);
-    expect(dataGraphResult.bindings[0]['name']).toBe('"Workspace Draft"');
-  }, 10000);
+    expect(await namesOn(nodeA)).toEqual(['"Workspace Draft"']);
+    await expect.poll(() => namesOn(nodeB), {
+      timeout: 30_000, message: 'the data graph of node B',
+    }).toEqual(['"Workspace Draft"']);
+  }, 60_000);
 });

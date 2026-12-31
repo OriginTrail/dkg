@@ -4,6 +4,8 @@
 // seller with the batches; and an export. The reconciliation of this and the
 // last epoch follows, receipt by receipt.
 import React, { useState } from 'react';
+import { Card } from '../../../components/ds/Card.js';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy } from '../../copy.generated.js';
 import { pendingApi } from '../../api/pending-client.js';
@@ -29,7 +31,7 @@ export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.Rea
   ));
   return (
     <>
-      <div className="ds-card mkt-card" data-testid="mkt-history">
+      <Card data-testid="mkt-history">
         <div className="mkt-cardhead">
           <h2 data-copy="history.title">{copy('history.title')}</h2>
           {list.length > 0 && <button type="button" className="ds-btn" data-testid="mkt-history-export" data-copy="ctl.export" onClick={exportAll}>{copy('ctl.export')}</button>}
@@ -48,7 +50,7 @@ export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.Rea
                 {x.final ? <Badge tone="success" data-copy="history.final">{copy('history.final')}</Badge> : <Badge tone="pending" data-copy="history.open">{copy('history.open')}</Badge>}
               </span>
               <button type="button" className="ds-btn ds-ghost ds-sm" aria-expanded={open === x.epoch} data-testid={`mkt-statement-open-${x.epoch}`} data-copy={open === x.epoch ? 'start.hide' : 'history.lines'}
-                onClick={() => setOpen(open === x.epoch ? null : x.epoch)}>{copy(open === x.epoch ? 'start.hide' : 'history.lines')}</button>
+                onClick={() => setOpen(open === x.epoch ? null : x.epoch)}>{open === x.epoch ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}{copy(open === x.epoch ? 'start.hide' : 'history.lines')}</button>
             </div>
             <div className="mkt-sm" data-copy="history.paid">{copy('history.paid', { paid: fmtTrac(x.paid), value: fmtTrac(x.value), source: sourceName(x.source) })}</div>
             <div className="mkt-muted mkt-xs" data-copy={x.final ? 'history.line.final' : 'history.line.open'}>
@@ -77,7 +79,7 @@ export function HistoryPanel({ catalog }: { catalog: CatalogAnswer }): React.Rea
           </div>
         ))}
         <p className="mkt-muted mkt-xs" data-copy="history.note">{copy('history.note')}</p>
-      </div>
+      </Card>
       <Reconciliation catalog={catalog} epoch={catalog.epoch} />
     </>
   );

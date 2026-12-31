@@ -1977,7 +1977,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       catalogVersion: '1',
       inventoryRowCount: '1',
     });
-    expect(activity).toHaveBeenCalledExactlyOnceWith({ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'] });
+    expect(activity).toHaveBeenCalledExactlyOnceWith({ contextGraphId: CONTEXT_GRAPH_ID, layers: ['swm'], activity: false });
     await provider.synchronizeRfc64PublicCatalogFromProviderV1({
       remotePeerId: author.peerId,
       scope: { networkId: NETWORK_ID, contextGraphId: CONTEXT_GRAPH_ID,
@@ -2605,7 +2605,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     await expect(author.reconcileRfc64PublicCatalogFromSwmInventoryV1({
       contextGraphId: CONTEXT_GRAPH_ID,
       authorAddress: AUTHOR,
-    })).rejects.toThrow(/durable catalog asset could not be resolved/u);
+    })).resolves.toMatchObject({ status: 'empty', targetAssetCount: 0, unlistableShares: 1 });
     expect(author.readRfc64AppliedCatalogHeadV1({
       catalogScopeDigest: catalogScopeDigest(),
       authorAddress: AUTHOR,
@@ -3481,12 +3481,12 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     });
 
     for (const agent of [unified, deprecatedPublic]) {
-      expect((agent as any).config.rfc64CatalogExecutionPlan).toMatchObject({
+      expect((agent as any).config.rfc64CatalogExecutionPlan).toEqual(expect.objectContaining({
         killSwitchActive: false,
         responsibilityDefaultMode: 'legacy',
         contextGraphModes: {},
         track2ContextGraphs: [],
-      });
+      }));
     }
   });
 
@@ -4007,8 +4007,11 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
 
     await expect(recovery).resolves.toMatchObject({
       insertedDataTriples: 0,
-      failedPeers: 1,
-      backoffWorthyFailures: 1,
+      completedPhases: 0,
+      failedPhases: 1,
+      // This node ended the recovery; the peer did nothing wrong.
+      failedPeers: 0,
+      backoffWorthyFailures: 0,
     });
     expect(dataFetch).not.toHaveBeenCalled();
     const stored = await store.query(
@@ -7047,6 +7050,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     });
     const author = await startNativeAgentWithOptions({
       name: 'inherited-deprecated-public-catalog-publisher',
+      operationalPrivateKey: AUTHOR_WALLET.privateKey,
       syncContextGraphs: [CONTEXT_GRAPH_ID],
       catalogActivation: {
         rollout: { defaultMode: 'legacy' },
@@ -8734,7 +8738,9 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       providerAgentAddress,
       coldAgentAddress,
       authorizedColdAgentAddress,
-    ];
+      // Ordinary startup admission uses the configured operational identity.
+      new ethers.Wallet(`0x${'12'.repeat(32)}`).address.toLowerCase() as EvmAddressV1,
+    ].sort();
     const nameHash = ethers.keccak256(ethers.toUtf8Bytes(CONTEXT_GRAPH_ID)).toLowerCase();
     const firstAsset = Object.freeze({
       assertionRoot: ASSERTION_ROOT,
@@ -9000,7 +9006,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       },
     });
     providerPeerAddresses.set(authorizedCold.peerId, authorizedColdAgentAddress);
-    await connectBothWays(authorizedCold, provider);
+    await connectBothWays(provider, authorizedCold);
     const bootstrapIdle = authorizedCold.whenRfc64PublicCatalogBootstrapIdleV1();
     let bootstrapIdleSettled = false;
     void bootstrapIdle.then(
@@ -9153,7 +9159,7 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       },
     });
     providerPeerAddresses.set(cold.peerId, coldAgentAddress);
-    await connectBothWays(cold, provider);
+    await connectBothWays(provider, cold);
     await cold.whenRfc64PublicCatalogBootstrapIdleV1();
 
     expect(cold.readRfc64PublicCatalogBootstrapStatusV1()?.targets[0]).toMatchObject({
@@ -9169,6 +9175,24 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
       errorName: 'Rfc64PublicCatalogNativeReceiverErrorV1',
       errorCode: 'catalog-native-receiver-activation',
       causeCode: 'finalized-vm-composition-incomplete',
+    });
+
+    // The only provider goes away. The next check fails, and the applied catalog keeps its status.
+    const appliedStatus = authorizedCold.readRfc64PublicCatalogBootstrapStatusV1()!.targets[0]!;
+    expect(appliedStatus).toMatchObject({
+      outcome: 'applied',
+      appliedHeadDigest: successor.headObjectDigest,
+      inventoryRowCount: '1',
+      lastError: null,
+    });
+    await provider.stop();
+    agents.splice(agents.indexOf(provider), 1);
+    authorizedCold.requestRfc64PublicCatalogBootstrapPassV1();
+    await authorizedCold.whenRfc64PublicCatalogBootstrapIdleV1();
+    expect(authorizedCold.readRfc64PublicCatalogBootstrapStatusV1()?.targets[0]).toEqual({
+      ...appliedStatus,
+      lastError: 'RFC-64 no configured provider was reachable',
+      updatedAtMs: expect.any(Number),
     });
     await authorizedCold.closeRfc64CatalogRuntimeV1();
     expect(authorizedCold.readRfc64PublicCatalogSynchronizationEvidenceV1(

@@ -180,6 +180,15 @@ export function nextReadGraphState(
   }
 }
 
+/**
+ * The row of a rebuild started from a stored row in any state: what the start
+ * leaves of a dirty row, or of the dirty mark of any other one.
+ */
+export function rebuildReadGraphFrom(stored: ReadGraphStateRow, versions: ReadGraphVersions): ReadGraphStateRow {
+  const dirty = stored.state === 'dirty' ? stored : nextReadGraphState(stored, { kind: 'mark-dirty' })!;
+  return nextReadGraphState(dirty, { kind: 'start-rebuild', versions })!;
+}
+
 /** Whether a release with `versions` may serve or repair a read graph with this row's versions. */
 export function isReadGraphRowAccepted(row: ReadGraphStateRow, versions: ReadGraphVersions): boolean {
   return row.ruleVersion === versions.ruleVersion && versions.acceptedBuilderVersions.includes(row.builderVersion);

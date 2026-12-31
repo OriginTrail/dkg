@@ -7,10 +7,11 @@ import {
   CuratorRejectedError, CuratorUnconfirmedError,
   createPromotePostCommitFailure,
   createPromoteRetryableFailure,
-  PROMOTE_STEP_NAMES,
+  SubGraphLookupUnavailableError, SubGraphNotFoundError,
+  PROMOTE_STEP_NAMES, tagPromoteError, type PromoteStepName,
 } from '@origintrail-official/dkg-publisher';
 import { classifyExactSwmGraphReplaceFailure } from '../../publisher/test/_helpers/promote-replay-safety.js';
-import { diagnosticPromoteStage, untagPromoteMessage } from '../src/daemon/promote-stage-diagnostics.js';
+import { diagnosticPromoteStage, formatPromoteMessage } from '../src/daemon/promote-stage-diagnostics.js';
 import {
   classifyPromoteError,
   safePromoteErrorIdentity,
@@ -40,7 +41,7 @@ describe('diagnosticPromoteStage', () => {
   });
 
   it.each(EXPECTED_STAGES)('retains the producer-owned %s stage without its message', (stage) => {
-    expect(diagnosticPromoteStage(`[promote:${stage}] opaque secret-sentinel failure`)).toBe(stage);
+    expect(diagnosticPromoteStage(tagPromoteError(stage as PromoteStepName, new Error(`opaque secret-sentinel failure`)))).toBe(stage);
   });
 
   it.each([
@@ -53,22 +54,13 @@ describe('diagnosticPromoteStage', () => {
   });
 });
 
-describe('untagPromoteMessage', () => {
-  it.each([
-    ['[promote:assertionScopedQuads] store timeout', 'store timeout'],
-    // The tag is removed whoever chose the label: it is a label, never message text.
-    ['[promote:callerControlled]   network failure', 'network failure'],
-    ['[promote:] failure', 'failure'],
-  ])('removes a leading stage tag: %s', (message, untagged) => {
-    expect(untagPromoteMessage(message)).toBe(untagged);
-  });
-
-  it.each([
-    'untagged failure',
-    'prefix [promote:assertionScopedQuads] failure',
-    '',
-  ])('leaves a message without a leading tag as it is: %j', (message) => {
-    expect(untagPromoteMessage(message)).toBe(message);
+describe('formatPromoteMessage', () => {
+  it('formats typed metadata only at the output boundary, leaving classification text intact', () => {
+    const error = new Error('rate limit exceeded — request timed out');
+    tagPromoteError('encodeWorkspaceGossipPayload', error);
+    expect(formatPromoteMessage(error)).toBe('[promote:encodeWorkspaceGossipPayload] rate limit exceeded — request timed out');
+    expect(error.message).toBe('rate limit exceeded — request timed out');
+    expect(formatPromoteMessage(error, 'safe response')).toBe('[promote:encodeWorkspaceGossipPayload] safe response');
   });
 });
 
@@ -163,21 +155,10 @@ describe('classifyPromoteError', () => {
     });
   });
 
-  // #1464 — the publisher tags a promote error's message with a "[promote:<step>] " prefix so the
-  // failing step is NAMED. The step LABEL must never change the retry classification: the classifier
-  // strips the tag before substring-matching. Regression for the gate-caught collision where the
-  // step label "encodeWorkspaceGossipPayload" injected the "gossip" trigger token, flipping a
-  // transient error to non-retryable cap_exceeded. Fails without the tag-strip.
-  it('#1464 — strips the [promote:<step>] tag before classifying (label tokens do not change the verdict)', () => {
-    // A transient error tagged at the gossip-encode step (label contains "gossip") stays retryable.
-    expect(classifyPromoteError(new Error('[promote:encodeWorkspaceGossipPayload] rate limit exceeded — request timed out')))
+  it('classifies original text independently of the typed step, including the gossip label', () => {
+    expect(classifyPromoteError(tagPromoteError('encodeWorkspaceGossipPayload', new Error('rate limit exceeded — request timed out'))))
       .toEqual({ classification: 'transient', retryable: true });
-    // Identical to the same error untagged.
-    expect(classifyPromoteError(new Error('rate limit exceeded — request timed out')))
-      .toEqual({ classification: 'transient', retryable: true });
-    // A GENUINE gossip-cap error (token in the ORIGINAL message) still classifies cap_exceeded even
-    // when tagged — stripping removes only the injected prefix, never real tokens.
-    expect(classifyPromoteError(new Error('[promote:assertionScopedQuads] Promoted assertion too large for gossip (limit 4 MB)')))
+    expect(classifyPromoteError(tagPromoteError('assertionScopedQuads', new Error('Promoted assertion too large for gossip (limit 4 MB)'))))
       .toEqual({ classification: 'cap_exceeded', retryable: false });
   });
 
@@ -354,6 +335,16 @@ describe('classifyPromoteError', () => {
         outcome: 'indeterminate',
         message,
       }))).toEqual({ classification: 'fatal', retryable: false });
+    }
+  });
+
+  it('shares again later while the owner has not answered for the sub-graph, and not into one nobody registered', () => {
+    const waiting = new SubGraphLookupUnavailableError('graph', 'reports', 'the node of the graph\'s owner could not be reached');
+    expect(classifyPromoteError(waiting)).toEqual({ classification: 'transient', retryable: true });
+    // A bound recovery has no limit on its attempts, and an owner that is gone for good never answers.
+    expect(classifyPromoteError(waiting, { boundRecovery: true })).toEqual({ classification: 'fatal', retryable: false });
+    for (const options of [{}, { boundRecovery: true }]) {
+      expect(classifyPromoteError(new SubGraphNotFoundError('graph', 'reports'), options)).toEqual({ classification: 'fatal', retryable: false });
     }
   });
 

@@ -1,3 +1,5 @@
+export { defaultEmbeddedStoreConfig } from './default-embedded-store.js';
+export { PreparedSubjectProjection, tryReplaceSubjectProjection, type SubjectProjection } from './subject-projection.js';
 export { withReadGraphSnapshotImport } from './read-graph/snapshot-import.js';
 export { asQueryReadAdmissionCapability, type QueryReadAdmissionCapability } from './query-read-admission-capability.js';
 export {
@@ -8,7 +10,7 @@ export { SparqlResultsShapeError } from './sparql-results-shape-error.js';
 export { nonEmptyNamedGraphEnumerationPattern } from './adapters/graph-enumeration-query.js';
 export { preparedSparqlNamesReadGraphPartition } from './read-graph-partition-reference.js';
 export { isReadGraphPartitionGraph } from './graph-enumeration-visibility.js';
-export { dropReadGraphPartitions, noteStoreMayHoldReadGraphPartitions, storeMayHoldReadGraphPartitions } from './read-graph-partition-store.js';
+export { unscopedDatasetPolicy, type UnscopedDatasetPolicy, dropReadGraphPartitions, noteStoreMayHoldReadGraphPartitions, storeMayHoldReadGraphPartitions } from './read-graph-partition-store.js';
 export { clearReadGraphPartitionsNote, mayHoldReadGraphPartitions } from './read-graph-partition-marker.js';
 export { markReadGraphsDirtyAtStart } from './read-graph-partition-startup.js';
 export { isQueryDatasetUnrestrictedError } from './withheld-graph-query.js';
@@ -248,6 +250,8 @@ export {
   readExactGraph,
   readExactGraphPaged,
   readExactGraphPagedWithDiscoveredCount,
+  readExactGraphWithDiscoveredCount,
+  mayReadExactGraphInLargeAnswers,
   supportsBoundedExactGraphExport,
   type ExactGraphReadErrorCode,
   type ExactGraphReadErrorKind,
@@ -258,6 +262,7 @@ export {
   type BoundedGraphPayloadRefusalReason,
   type BoundedGraphPayloadResult,
 } from './bounded-rdf.js';
+export { ROW_ORDER } from './row-order.js';
 export {
   StoreResponseTooLargeError,
   isStoreResponseTooLargeError,
@@ -532,13 +537,13 @@ export {
   type ViewSemantics,
   type ViewSemanticsSettings,
 } from './read-graph/settings.js';
+export { withReadGraphBackgroundSlot } from './read-graph/background-slot.js';
 export {
   DEFAULT_READ_GRAPH_BATCHING,
   ReadGraphJobError,
   buildReadGraph,
   markReadGraphDirty,
   refreshReadGraphRegistry,
-  withReadGraphBackgroundSlot,
   readGraphEnumerationRoots,
   readStoredReadGraphRow,
   removeReadGraph,

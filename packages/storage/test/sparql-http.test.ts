@@ -10,6 +10,7 @@ import {
   createTripleStore,
   getExternalStorePrioritySchedulerSnapshot,
   isSparqlHttpResponseError,
+  supportsAtomicSparqlModify,
   tryReplaceGraphAtomically,
   tryReplaceSubjectAtomically,
   type Quad,
@@ -2678,5 +2679,27 @@ describe('managed update cancellation and queued maintenance admission', () => {
       await Promise.allSettled([continuation, ...(blocker ? [blocker] : [])]);
       await store.close(); fetchSpy.mockRestore();
     }
+  });
+});
+
+
+describe('SPARQL HTTP declared atomic modify', () => {
+  it.each([
+    { options: {}, expected: false },
+    { options: { consistencyProfile: 'best-effort' as const }, expected: false },
+    { options: { consistencyProfile: 'atomic-update' as const }, expected: true },
+    { options: { consistencyProfile: 'atomic-readback' as const }, expected: true },
+    { options: { atomicUpdates: true }, expected: true },
+    { options: { managedByDkg: true, managedOxigraph: true }, expected: false },
+  ])('uses only certified consistency guarantees: $options', async ({ options, expected }) => {
+    const store = new SparqlHttpStore({ queryEndpoint: 'http://127.0.0.1:1/query', ...options });
+    try { expect(supportsAtomicSparqlModify(store)).toBe(expected); }
+    finally { await store.close(); }
+  });
+
+  it('declares atomic modify for a daemon-certified native Oxigraph store', async () => {
+    const store = createManagedOxigraphSparqlStoreV1({ queryEndpoint: 'http://127.0.0.1:1/query' });
+    try { expect(supportsAtomicSparqlModify(store)).toBe(true); }
+    finally { await store.close(); }
   });
 });

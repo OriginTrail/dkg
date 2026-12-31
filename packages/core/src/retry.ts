@@ -1,3 +1,5 @@
+import { asAbortError } from './abort-error.js';
+
 export interface RetryOptions {
   /** Maximum number of attempts (default: 3). */
   maxAttempts?: number;
@@ -114,17 +116,4 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw asAbortError(signal.reason);
-}
-
-function asAbortError(reason: unknown): Error {
-  if (reason instanceof Error) {
-    if (reason.name === 'AbortError') return reason;
-    const err = new Error(reason.message || 'aborted');
-    err.name = 'AbortError';
-    (err as Error & { cause?: unknown }).cause = reason;
-    return err;
-  }
-  const err = new Error(typeof reason === 'string' ? reason : 'aborted');
-  err.name = 'AbortError';
-  return err;
 }

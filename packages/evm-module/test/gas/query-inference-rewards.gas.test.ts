@@ -129,7 +129,6 @@ describe('@gas StakingV10 claims with and without the query/inference pool', fun
       ).deploy(await f.Hub.getAddress())) as unknown as QueryInferenceStorage;
       await fresh.waitForDeployment();
       await f.Hub.setContractAddress('QueryInferenceStorage', await fresh.getAddress());
-      await forward(fresh, 'initialize');
       for (const c of [f.QS, f.StakingV10]) await forward(c, 'initialize');
       expect(await fresh.activationEpoch()).to.equal(0n);
     } else if (mode === 'pool, no storage') {
@@ -142,7 +141,8 @@ describe('@gas StakingV10 claims with and without the query/inference pool', fun
     const writer = await hre.ethers.getImpersonatedSigner(await f.Hub.getContractAddress('PublishingConviction'));
     if (withSpends) {
       await hre.network.provider.send('hardhat_setBalance', [writer.address, '0x1000000000000000000']);
-      await f.Spending.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow((1n << 96n) - 1n);
+      // The cap is ParametersStorage's; the storage applies it while StakingV10 reads it.
+      await f.Params.connect(await hre.ethers.getSigner(await f.Hub.owner())).setBaseServiceCapPerWindow((1n << 96n) - 1n);
     }
 
     const [operational, admin, delegator, buyer] = [f.accounts[30], f.accounts[31], f.accounts[10], f.accounts[20]];

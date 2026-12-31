@@ -9,7 +9,8 @@ import * as path from 'path';
 import { ethers } from 'ethers';
 
 import type { HubLib } from '../../../typechain/contracts/storage/Hub';
-import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, serviceSpendingWorks, servicePairWorks } from '../contracts';
+import { MINIMUM_VERSIONS, atLeastVersion, errorMessage, serviceSpendingWorks, servicePairCheck } from '../contracts';
+import type { Stack } from '../contracts';
 import { field, rpc } from '../network';
 import { requireParameter } from '../parameters';
 import { toJson } from '../report';
@@ -27,6 +28,32 @@ function hubTransactionOf(logFile: string): { to: string; data: string } {
   if (!line) throw new Error(`${logFile} holds no "Hub owner transaction (JSON)" line`);
   const o = asObject(JSON.parse(line.slice(line.indexOf('{'))), `${logFile}: the Hub owner transaction`);
   return { to: asString(o.to, 'to'), data: asString(o.data, 'data') };
+}
+
+/** The marketplace settings `ParametersStorage` holds from 10.1.0 on. */
+export type MarketplaceSettings = {
+  maxItemsPerBatch: bigint;
+  maxGroupsPerBatch: bigint;
+  lambdaBps: bigint;
+  maxBudgetsPerSubscription: bigint;
+  subscriptionLeadEpochs: bigint;
+};
+
+/**
+ * The marketplace settings of the `ParametersStorage` the Hub holds now. The
+ * Hub transaction replaces `ParametersStorage` where the deploy redeployed it,
+ * so after that transaction the settings are read here: the one the context
+ * resolved before it (`ctx.base.params`) still holds the old values.
+ */
+export async function heldSettings(stack: Stack): Promise<MarketplaceSettings> {
+  const params = await stack.held('ParametersStorage');
+  return {
+    maxItemsPerBatch: await params.maxItemsPerBatch(),
+    maxGroupsPerBatch: await params.maxGroupsPerBatch(),
+    lambdaBps: await params.lambdaBps(),
+    maxBudgetsPerSubscription: await params.maxBudgetsPerSubscription(),
+    subscriptionLeadEpochs: await params.subscriptionLeadEpochs(),
+  };
 }
 
 /** The Hub's state diff of a transaction, slots written per contract, from anvil's prestate tracer. */
@@ -67,6 +94,15 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
     string[],
     HubLib.ForwardCallInputArgsStructOutput[],
   ];
+  // A start-over keeps the contracts the network already runs at the version
+  // this release needs: the Hub transaction registers no new address for them.
+  const kept = new Set(
+    ['PublishingConviction', 'StakingV10', 'StakingKPI'].filter((n) => {
+      const r = newContracts.find((x) => x.name === n);
+      return !r || r.addr.toLowerCase() === LIVE[n].evmAddress.toLowerCase();
+    }),
+  );
+  if (kept.size) report.say(`kept as they are: ${[...kept].map((n) => `${n} ${replaced[n]}`).join(', ')}`);
   report.say(
     `Hub.setAndReinitializeContracts: ${newContracts.length} registrations, ${newAssetStorages.length} asset storages, ` +
       `${reinit.length} initialize() calls, ${forwards.reduce((s, f) => s + f.encodedData.length, 0)} forwarded calls`,
@@ -107,10 +143,22 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
     await ctx.fork.send('Hub.setContractAddress(ServiceSubscriptionsStorage)', owner, HUB, register('ServiceSubscriptionsStorage', cssvcNew));
     await ctx.fork.send('Hub.setContractAddress(QueryInferenceSettlement)', owner, HUB, register('QueryInferenceSettlement', qsNew));
     await ctx.fork.send('Hub.forwardCall(QueryInferenceSettlement, initialize)', owner, HUB, forward(qsNew, qsIface.encodeFunctionData('initialize')));
-    guards.stakingV10Old = await expectRevert(ctx, `setActivationEpoch with the settlement registered and StakingV10 ${replaced.StakingV10}`, ownerAddr, HUB, activateData(E0 + 1n));
+    guards.stakingV10Old = kept.has('StakingV10')
+      ? await ctx.tx.refusal(ownerAddr, HUB, activateData(E0 + 1n))
+      : await expectRevert(ctx, `setActivationEpoch with the settlement registered and StakingV10 ${replaced.StakingV10}`, ownerAddr, HUB, activateData(E0 + 1n));
   });
   check('PoolNotWired while the Hub holds no settlement', guards.storageOnly === 'PoolNotWired(QueryInferenceSettlement)', guards.storageOnly);
-  check(`PoolNotWired while StakingV10 is ${replaced.StakingV10}`, guards.stakingV10Old === 'PoolNotWired(StakingV10)', guards.stakingV10Old);
+  if (kept.has('StakingV10')) {
+    // StakingV10 10.2.0 reads the settlement from the Hub on every call, so a
+    // kept one reads the new pool as soon as the settlement is registered.
+    check(
+      `the kept StakingV10 ${replaced.StakingV10} reads the new pool once the settlement is registered: activation goes through`,
+      guards.stakingV10Old === 'did not revert',
+      guards.stakingV10Old,
+    );
+  } else {
+    check(`PoolNotWired while StakingV10 is ${replaced.StakingV10}`, guards.stakingV10Old === 'PoolNotWired(StakingV10)', guards.stakingV10Old);
+  }
 
   const estimate = BigInt(String(await rpc(ctx.hre, 'eth_estimateGas', [{ from: ownerAddr, to: HUB, data: hubTx.data }])));
   report.say(`estimated gas ${estimate}${estimate >= TX_GAS_CAP ? ' ⚠ above the 2^24 transaction gas cap' : ''}`);
@@ -138,7 +186,11 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   const pool = await withPool(ctx);
   const E = await c.chronos.getCurrentEpoch();
   const qis = pool.qis;
-  const activation = E + 1n;
+  // The testnet runbook activates at the next epoch. With ACTIVATION=current,
+  // the rehearsal activates at the current one, as a mainnet launch does: the
+  // marketplace opens at once.
+  const activateNow = process.env.ACTIVATION === 'current';
+  const activation = activateNow ? E : E + 1n;
   const activateCall = forward(await qis.getAddress(), qis.interface.encodeFunctionData('setActivationEpoch', [activation]));
   const activationGas = await measureTx(ctx, ownerAddr, HUB, activateCall);
   report.say(`  activation: gas used ${activationGas.gasUsed}, smallest gas limit ${activationGas.minGasLimit}`);
@@ -158,6 +210,7 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
     'PublishingConviction',
     'StakingV10',
     'StakingKPI',
+    'ParametersStorage',
   ]) {
     versions[n] = await stack.versionAt(await stack.addr(n));
   }
@@ -166,12 +219,13 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   for (const n of ['PublishingConviction', 'ServiceSubscriptions']) {
     check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
   }
+  const pair = servicePairCheck(versions.ServiceSubscriptions, versions.PublishingConviction);
   check(
-    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later, and an older one beside an older one',
-    servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
-    `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
+    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later (1.5.0 or later beside 10.5.0 or later), and an older one beside an older one',
+    pair.ok,
+    pair.detail,
   );
-  for (const n of ['StakingV10', 'StakingKPI']) {
+  for (const n of ['StakingV10', 'StakingKPI', 'ParametersStorage']) {
     check(`${n} is ${MINIMUM_VERSIONS[n]} or later`, atLeastVersion(versions[n], MINIMUM_VERSIONS[n]), versions[n]);
   }
   const spendingInHub = await stack.holds('ServiceSpendingStorage');
@@ -182,10 +236,10 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   );
   if (spendingInHub) {
     const spending = await ctx.hre.ethers.getContractAt(
-      ['function baseServiceCapPerWindow() view returns (uint96)'],
+      ['function effectiveBaseServiceCap() view returns (uint96)'],
       await stack.addr('ServiceSpendingStorage'),
     );
-    const cap: bigint = await spending.getFunction('baseServiceCapPerWindow').staticCall();
+    const cap: bigint = await spending.getFunction('effectiveBaseServiceCap').staticCall();
     check('the cap on base service spending is 0, as the deploy leaves it', cap === 0n, `${cap} wei`);
   }
   check(
@@ -198,30 +252,44 @@ export async function phaseHub(ctx: Ctx): Promise<void> {
   );
   check('StakingKPI reads the settlement from the Hub', (await pool.kpi.queryInferenceSettlement()) === qs);
   check('DKGStakingConvictionNFT re-read StakingV10', (await c.snft.stakingV10()) === (await pool.sv10.getAddress()));
+  // The Hub transaction replaces ParametersStorage when the deploy redeployed
+  // it, so read the one the Hub holds now, not the one `c` resolved before.
   const params = {
-    maxItemsPerBatch: await qis.maxItemsPerBatch(),
-    maxGroupsPerBatch: await qis.maxGroupsPerBatch(),
-    lambdaBps: await qis.lambdaBps(),
+    ...(await heldSettings(stack)),
     activationEpoch: await qis.activationEpoch(),
-    maxBudgetsPerSubscription: await pool.sss.maxBudgetsPerSubscription(),
     epochLength: await c.chronos.epochLength(),
   };
   report.say(`  ${JSON.stringify(toJson(params))}`);
   // parameters.json "testnet", read as the deploy reads it, under the getters the deploy compares.
   const want = {
-    items: requireParameter('QueryInferenceStorage', ['maxItemsPerBatch']).value,
-    groups: requireParameter('QueryInferenceStorage', ['maxGroupsPerBatch']).value,
-    lambda: requireParameter('QueryInferenceStorage', ['lambdaBps']).value,
-    budgets: requireParameter('ServiceSubscriptionsStorage', ['maxBudgetsPerSubscription']).value,
+    items: requireParameter('ParametersStorage', ['maxItemsPerBatch']).value,
+    groups: requireParameter('ParametersStorage', ['maxGroupsPerBatch']).value,
+    lambda: requireParameter('ParametersStorage', ['lambdaBps']).value,
+    budgets: requireParameter('ParametersStorage', ['maxBudgetsPerSubscription']).value,
+    lead: requireParameter('ParametersStorage', ['subscriptionLeadEpochs']).value,
   };
   check(
-    `QueryInferenceStorage holds parameters.json "testnet" (${want.items}, ${want.groups}, λ ${want.lambda})`,
-    params.maxItemsPerBatch === want.items && params.maxGroupsPerBatch === want.groups && params.lambdaBps === want.lambda,
+    `ParametersStorage holds parameters.json "testnet" (${want.items}, ${want.groups}, λ ${want.lambda}, ${want.budgets} budgets, lead ${want.lead})`,
+    params.maxItemsPerBatch === want.items &&
+      params.maxGroupsPerBatch === want.groups &&
+      params.lambdaBps === want.lambda &&
+      params.maxBudgetsPerSubscription === want.budgets &&
+      params.subscriptionLeadEpochs === want.lead,
   );
-  check(`ServiceSubscriptionsStorage.maxBudgetsPerSubscription is ${want.budgets}`, params.maxBudgetsPerSubscription === want.budgets);
-  check(`activation epoch ${activation} = current + 1`, params.activationEpoch === activation);
+  const [, , batchGroups, batchItems] = await qis.batchState();
+  check(
+    'QueryInferenceStorage.batchState and ServiceSubscriptionsStorage.maxBudgetsPerSubscription, which nodes read, report ParametersStorage\'s',
+    batchGroups === params.maxGroupsPerBatch &&
+      batchItems === params.maxItemsPerBatch &&
+      (await pool.sss.maxBudgetsPerSubscription()) === params.maxBudgetsPerSubscription,
+  );
+  check(`activation epoch ${activation} = current${activateNow ? '' : ' + 1'}`, params.activationEpoch === activation);
   for (const n of ['PublishingConviction', 'StakingV10', 'StakingKPI']) {
-    check(`the old ${n} ${replaced[n]} left the Hub's contract set`, !(await h['isContract(address)'](LIVE[n].evmAddress)));
+    if (kept.has(n)) {
+      check(`the kept ${n} ${replaced[n]} is still the Hub's ${n}`, (await h.getContractAddress(n)).toLowerCase() === LIVE[n].evmAddress.toLowerCase());
+    } else {
+      check(`the old ${n} ${replaced[n]} left the Hub's contract set`, !(await h['isContract(address)'](LIVE[n].evmAddress)));
+    }
   }
 
   saveResults(ctx, 'hub', {

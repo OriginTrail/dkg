@@ -331,6 +331,8 @@ body.light .v10-import-dropzone.drag-over { border-color: var(--border-strong); 
 .v10-share-request-time { font-size: var(--fs-micro); color: var(--text-tertiary); }
 .v10-share-request-actions { display: flex; gap: var(--space-6); }
 .v10-share-error { font-size: var(--fs-micro); color: var(--text-danger); margin-top: var(--space-4); }
+/* The node's reason can hold a long id. */
+.v10-share-error, .v10-share-box .ds-error-note { overflow-wrap: anywhere; }
 
 /* ── Wire workspace panel ── */
 .v10-wire-success { padding: var(--space-12) var(--space-16); border-radius: var(--radius-nested); margin-bottom: var(--space-12); font-size: var(--fs-control); }

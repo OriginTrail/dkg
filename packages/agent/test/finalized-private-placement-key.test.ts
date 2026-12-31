@@ -23,6 +23,24 @@ describe('supervisor identity is canonical durable repair identity', () => {
       { ...v2, seal: anotherSeal, kaUal: anotherSeal.kaUal, assertionVersion: anotherSeal.assertionVersion,
         sealDigest: computeCanonicalGraphScopedAuthorSealDigestV1(anotherSeal) },
     ] as Rfc64FinalizedPrivatePlacementRepairV1[];
+    // Every V1 canonical field participates. Scope-bound graph/author fields must
+    // change together to remain valid records; V2 sealed identity is covered above.
+    if (v1.version !== 1) throw new Error('expected legacy marker');
+    const variants = [
+      { contextGraphId: 'other-cg' }, { authorAddress: `0x${'77'.repeat(20)}` },
+      { assertionCoordinate: 'another' }, { assertionVersion: '2' },
+      { kaUal: anotherSeal.kaUal }, { sealDigest: `0x${'88'.repeat(32)}` },
+    ];
+    for (const change of variants) {
+      distinct.push({ ...v1, ...change, inventoryScope: { ...v1.inventoryScope,
+        ...(change.contextGraphId ? { contextGraphId: change.contextGraphId } : {}),
+        ...(change.authorAddress ? { authorAddress: change.authorAddress } : {}),
+      } } as Rfc64FinalizedPrivatePlacementRepairV1);
+    }
+    for (const change of [
+      { networkId: 'otp:20431' }, { governanceChainId: '84532', governanceContractAddress: `0x${'99'.repeat(20)}` },
+      { ownershipTransitionDigest: `0x${'aa'.repeat(32)}` }, { subGraphName: 'part' },
+    ]) distinct.push({ ...v1, inventoryScope: { ...v1.inventoryScope, ...change } } as Rfc64FinalizedPrivatePlacementRepairV1);
     for (const repair of distinct) {
       const digest = Buffer.from(digestRfc64FinalizedPrivatePlacementRepairV1(
         encodeRfc64FinalizedPrivatePlacementRepairV1(repair))).toString('hex');

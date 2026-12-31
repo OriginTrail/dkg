@@ -25,9 +25,8 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   LEGACY_ROOT_CONTENT_SCOPE_VERSION,
   createGraphKnowledgeAssetScope,
-  parseDeterministicKnowledgeAssetUal,
 } from './ka-content-scope.js';
-import { parseContextGraphAssertionUri } from './constants.js';
+import { bindGraphScopedSealAuthorCoordinate, hasGraphScopedSealAuthorIdentity } from './graph-scoped-author-seal-classification.js';
 import { canonicalizeAssertionSealXsdDateTimeValue } from './xsd-date-time.js';
 
 const ONT = 'http://dkg.io/ontology/';
@@ -632,9 +631,7 @@ export function parseGraphScopedAssertionSealCandidate(
   subject: string,
 ): GraphScopedAssertionSealCandidate | undefined {
   const seal = parseGraphScopedAssertionSealStructure(rows, subject);
-  const coordinate = parseContextGraphAssertionUri(subject);
-  return seal && coordinate && coordinate.agentAddress.toLowerCase() === seal.authorAddress.toLowerCase()
-    ? { seal, coordinate } : undefined;
+  return bindGraphScopedSealAuthorCoordinate(seal, subject);
 }
 
 /** Validate seal structure and signing identity, without granting its physical lifecycle owner author authority. */
@@ -656,18 +653,7 @@ export function parseGraphScopedAssertionSealStructure(
       if (new Set(fields.get(predicate) ?? []).size > 1) return undefined;
     }
     const seal = parseAssertionSealQuads(rows, subject);
-    if (!seal
-      || seal.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION
-      || !seal.kaUal) {
-      return undefined;
-    }
-    // Signing author and KA identity must agree independently of storage placement.
-    const sealAuthor = seal.authorAddress.toLowerCase();
-    const ualAuthor = parseDeterministicKnowledgeAssetUal(seal.kaUal).agentAddress.toLowerCase();
-    if (ualAuthor !== sealAuthor) {
-      return undefined;
-    }
-    return seal;
+    return hasGraphScopedSealAuthorIdentity(seal) ? seal : undefined;
   } catch {
     return undefined;
   }

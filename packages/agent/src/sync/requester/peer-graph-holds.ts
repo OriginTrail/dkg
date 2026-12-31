@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { readSyncNotServableReply, type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
+import { readSyncNotServableReply, SyncNotSentError } from '../error-tags.js';
+import { type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 
 /** First hold after a peer could not serve a whole-graph sync of a graph. */
 export const SYNC_PEER_GRAPH_HOLD_BASE_MS = 10 * 60_000;
@@ -7,17 +8,32 @@ export const SYNC_PEER_GRAPH_HOLD_BASE_MS = 10 * 60_000;
 export const SYNC_PEER_GRAPH_HOLD_MAX_MS = 60 * 60_000;
 /** A hold is lengthened by up to this fraction, never shortened. */
 export const SYNC_PEER_GRAPH_HOLD_JITTER = 0.2;
+/** Shortest time between two fetches sent in spite of the same hold. */
+export const SYNC_PEER_GRAPH_HOLD_EARLY_ASK_MS = 60_000;
 const SYNC_PEER_GRAPH_HOLD_MAX_ENTRIES = 4_096;
 
-export interface SyncPeerGraphHold {
+export interface SyncHoldTarget {
   readonly peerId: string;
   readonly contextGraphId: string;
-  /** Which whole-graph fetch is held; see {@link syncPeerGraphHoldScope}. */
+  readonly phase: string;
+  readonly selection: 'full' | 'batch';
+  readonly stage: 'walk' | 'start' | 'continuation';
+}
+
+export interface SyncPeerGraphHold extends SyncHoldTarget {
   readonly scope: string;
   readonly reason: SyncNotServableReason;
   /** Consecutive refusals; that fetch has not completed from this peer in between. */
   readonly refusals: number;
   readonly heldUntil: number;
+  /** Last time the hold was lifted before its end. */
+  readonly liftedAt?: number;
+  /** Lifted, and not refused since. */
+  readonly lifted?: true;
+}
+
+function inForce(hold: SyncPeerGraphHold, at: number): boolean {
+  return at < hold.heldUntil && hold.lifted !== true;
 }
 
 /**
@@ -33,9 +49,14 @@ export function syncPeerGraphHoldScope(fetch: {
   readonly assetUals?: readonly string[];
   readonly recovery?: boolean;
   readonly sinceBatchId?: string;
-}): string | undefined {
+}): Pick<SyncHoldTarget, 'phase' | 'selection'> | undefined {
   if (fetch.includeSharedMemory || fetch.assetUals !== undefined || fetch.recovery === true) return undefined;
-  return fetch.sinceBatchId === undefined ? fetch.phase : `${fetch.phase} from a batch id`;
+  return { phase: fetch.phase, selection: fetch.sinceBatchId === undefined ? 'full' : 'batch' };
+}
+
+function describeScope(target: SyncHoldTarget): string {
+  const stage = target.stage === 'walk' ? '' : ' ' + target.stage;
+  return target.phase + (target.selection === 'batch' ? ' from a batch id' : '') + stage;
 }
 
 /**
@@ -49,6 +70,11 @@ export function syncPeerGraphHoldScope(fetch: {
  * hold doubles with each consecutive refusal up to a cap, the fetch is sent
  * again when it ends, and it clears once the fetch completes from that peer.
  * Other graphs of the peer and other peers of the graph are not affected.
+ *
+ * Two things lift a hold before it ends, because the peer may answer
+ * differently now: a catch-up the user started, and a new connection of the
+ * peer, which may have been restarted. Each lifts it at most once a minute. If
+ * the peer refuses again, the hold goes on to the end it had, no longer.
  *
  * The hold is enforced where every such fetch passes, the page fetch itself:
  * while it is in force the fetch fails at once with
@@ -74,8 +100,8 @@ export class SyncPeerGraphHolds {
     this.maxMs = options.maxMs ?? SYNC_PEER_GRAPH_HOLD_MAX_MS;
   }
 
-  private key(peerId: string, contextGraphId: string, scope: string): string {
-    return `${peerId}\u0000${scope}\u0000${contextGraphId}`;
+  private key({ peerId, contextGraphId, phase, selection, stage }: SyncHoldTarget): string {
+    return JSON.stringify([peerId, contextGraphId, phase, selection, stage]);
   }
 
   /**
@@ -83,28 +109,34 @@ export class SyncPeerGraphHolds {
    * extends one, `undefined` when a hold is already in force: a reply to a
    * request that was in flight when the hold began is the same refusal.
    */
-  refused(
-    peerId: string,
-    contextGraphId: string,
-    scope: string,
-    reply: SyncNotServable,
-  ): SyncPeerGraphHold | undefined {
-    const key = this.key(peerId, contextGraphId, scope);
+  refused(operation: SyncHoldTarget, reply: SyncNotServable, probeUntil?: number): SyncPeerGraphHold | undefined {
+    const key = this.key(operation);
     const at = this.now();
     const previous = this.entries.get(key);
-    if (previous && at < previous.heldUntil) return undefined;
+    if (previous && at < previous.heldUntil) {
+      if (previous.lifted !== true) return undefined;
+      const { lifted: _lifted, ...resumed } = previous;
+      const hold: SyncPeerGraphHold = { ...resumed, reason: reply.reason };
+      this.entries.set(key, hold);
+      return hold;
+    }
     const refusals = (previous?.refusals ?? 0) + 1;
     const own = Math.min(this.baseMs * 2 ** Math.min(refusals - 1, 30), this.maxMs);
     // The responder's own time left is honoured up to the cap, so a peer cannot
     // put a graph out of reach for longer than this node would by itself.
-    const period = Math.min(Math.max(own, reply.retryAfterMs ?? 0), this.maxMs);
+    // A delta walk has only its expiring responder token to resume from.
+    // Give a progressing walk one early probe. Repeated refusals back off normally.
+    const hint = reply.retryAfterMs ?? 0;
+    const probe = operation.stage === 'continuation' && operation.selection === 'batch' && probeUntil !== undefined
+      && at + hint < probeUntil && !previous && hint > 0 && hint < own;
+    const period = probe ? hint : Math.min(Math.max(own, hint), this.maxMs);
     const hold: SyncPeerGraphHold = {
-      peerId,
-      contextGraphId,
-      scope,
+      ...operation,
+      get scope() { return describeScope(this); },
       reason: reply.reason,
       refusals,
-      heldUntil: at + Math.ceil(period * (1 + this.random() * SYNC_PEER_GRAPH_HOLD_JITTER)),
+      ...(previous?.liftedAt === undefined ? {} : { liftedAt: previous.liftedAt }),
+      heldUntil: at + (probe ? period : Math.ceil(period * (1 + this.random() * SYNC_PEER_GRAPH_HOLD_JITTER))),
     };
     this.entries.delete(key);
     this.entries.set(key, hold);
@@ -112,22 +144,54 @@ export class SyncPeerGraphHolds {
     return hold;
   }
 
-  /** The fetch completed from the peer: nothing is remembered against it. */
-  served(peerId: string, contextGraphId: string, scope: string): void {
-    this.entries.delete(this.key(peerId, contextGraphId, scope));
+  /** A new connection of the peer: it may have been restarted, so each of its held fetches may be sent once. */
+  peerConnected(peerId: string): void {
+    for (const [key, hold] of this.entries) if (hold.peerId === peerId) this.lift(key);
   }
 
-  /** The hold in force for this fetch right now, if any. */
-  current(peerId: string, contextGraphId: string, scope: string): SyncPeerGraphHold | undefined {
-    if (this.entries.size === 0) return undefined;
-    const hold = this.entries.get(this.key(peerId, contextGraphId, scope));
-    return hold !== undefined && this.now() < hold.heldUntil ? hold : undefined;
+  /** Lift a hold in force, unless that was done less than a minute ago. */
+  private lift(key: string): void {
+    const hold = this.entries.get(key);
+    const at = this.now();
+    if (hold === undefined || !inForce(hold, at)) return;
+    if (hold.liftedAt !== undefined && at < hold.liftedAt + SYNC_PEER_GRAPH_HOLD_EARLY_ASK_MS) return;
+    this.entries.set(key, { ...hold, liftedAt: at, lifted: true });
+  }
+
+  /**
+   * Only retire the refusal history observed at admission. `userStarted` sends
+   * the fetch in spite of a hold (see {@link lift}).
+   */
+  begin(operation: SyncHoldTarget, report?: (hold: SyncPeerGraphHold) => void, userStarted = false) {
+    const key = this.key(operation);
+    if (userStarted) this.lift(key);
+    const previous = this.entries.get(key);
+    return {
+      held: previous && inForce(previous, this.now()) ? new SyncPeerGraphHeldError(previous, this.now()) : undefined,
+      assertAvailable: () => {
+        const held = this.current(operation);
+        if (held) throw new SyncPeerGraphHeldError(held, this.now());
+      },
+      served: () => { if (previous && this.entries.get(key) === previous) this.entries.delete(key); },
+      failed: (error: unknown, probeUntil?: number) => {
+        const reply = readSyncNotServableReply(error);
+        const hold = reply && this.refused(operation, reply, probeUntil);
+        if (hold) {
+          try { report?.(hold); } catch { /* Logging must preserve the original failure. */ }
+        }
+      },
+    };
+  }
+
+  current(target: SyncHoldTarget): SyncPeerGraphHold | undefined {
+    const hold = this.entries.get(this.key(target));
+    return hold !== undefined && inForce(hold, this.now()) ? hold : undefined;
   }
 
   /** Holds in force, for diagnostics. */
   snapshot(): SyncPeerGraphHold[] {
     const at = this.now();
-    return [...this.entries.values()].filter((hold) => at < hold.heldUntil);
+    return [...this.entries.values()].filter((hold) => inForce(hold, at));
   }
 
   private prune(at: number): void {
@@ -162,45 +226,34 @@ export function describeSyncPeerGraphHold(hold: SyncPeerGraphHold, now = Date.no
 
 /**
  * A fetch that was not sent because its hold is in force. It is this node's own
- * decision, not a failure of the peer or of the transport, and it is worded so
- * that nothing classifies it as either.
+ * decision, not a failure of the peer or of the transport. Its class says so,
+ * because its text names the graph and can contain any word.
  */
-export class SyncPeerGraphHeldError extends Error {
+export class SyncPeerGraphHeldError extends SyncNotSentError {
   constructor(readonly hold: SyncPeerGraphHold, now = Date.now()) {
     super(`not sent: ${describeSyncPeerGraphHold(hold, now)}`);
     this.name = 'SyncPeerGraphHeldError';
   }
 }
 
-/**
- * Feed the outcome of one page fetch to the holds. Only a fetch with a hold
- * scope says something about "this graph from this peer": a refusal starts or
- * extends the hold, a completed walk clears it. The returned promise never
- * rejects, so observing a fetch every waiter has left is safe.
- */
-export function observeSyncPageFetch(
-  holds: SyncPeerGraphHolds,
-  fetch: {
-    readonly peerId: string;
-    readonly contextGraphId: string;
-    /** From {@link syncPeerGraphHoldScope}; `undefined` for a fetch holds do not apply to. */
-    readonly scope: string | undefined;
-  },
-  outcome: Promise<{ readonly completed: boolean }>,
-  onHold: (hold: SyncPeerGraphHold) => void,
-): Promise<void> {
-  const { scope } = fetch;
-  if (scope === undefined) return outcome.then(() => {}, () => {});
-  return outcome.then(
-    (result) => {
-      if (result.completed) holds.served(fetch.peerId, fetch.contextGraphId, scope);
+export function trackSyncWalk(
+  holds: SyncPeerGraphHolds, peerId: string, contextGraphId: string,
+  fetch: Parameters<typeof syncPeerGraphHoldScope>[0] & { readonly userStarted?: boolean },
+  onHold?: (hold: SyncPeerGraphHold) => void,
+) {
+  const scope = syncPeerGraphHoldScope(fetch);
+  const data = fetch.phase === 'data';
+  const walk = scope && !data ? holds.begin({ peerId, contextGraphId, ...scope, stage: 'walk' }, onHold, fetch.userStarted) : undefined;
+  return {
+    heldAtStart: walk?.held,
+    page: !data || !scope ? undefined : (offset: number) => {
+      const page = holds.begin({ peerId, contextGraphId, ...scope, stage: offset === 0 ? 'start' : 'continuation' }, onHold, fetch.userStarted);
+      if (page.held) throw page.held;
+      return page;
     },
-    (error: unknown) => {
-      const reply = readSyncNotServableReply(error);
-      const hold = reply && holds.refused(fetch.peerId, fetch.contextGraphId, scope, reply);
-      if (hold) onHold(hold);
-    },
-  ).catch(() => {
-    // Reporting a hold must not turn an observed fetch into an unhandled rejection.
-  });
+    observe: (outcome: Promise<{ completed: boolean }>) => outcome.then(
+      result => { if (result.completed) walk?.served(); },
+      error => { walk?.failed(error); },
+    ),
+  };
 }

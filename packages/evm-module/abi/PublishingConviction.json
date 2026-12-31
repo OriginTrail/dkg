@@ -869,6 +869,11 @@
             "internalType": "uint16",
             "name": "discountBps",
             "type": "uint16"
+          },
+          {
+            "internalType": "uint96",
+            "name": "feeBasis",
+            "type": "uint96"
           }
         ],
         "internalType": "struct PublishingConviction.ServiceSpend",

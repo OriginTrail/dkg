@@ -1,3 +1,4 @@
+import type { VmRecoveryExecutionEntry, VmRecoveryRotationPolicy } from '../../src/vm-recovery-rotation-policy.js';
 import { AgentWorkLifetime } from '../../src/agent-work-lifetime.js';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import type { OperationContext } from '@origintrail-official/dkg-core';
@@ -43,6 +44,7 @@ interface ExactFetchResult {
   streamOutcome?: ExactBatchStreamOutcome;
   /** How a paged exchange stopped early once the peer had begun to answer it. */
   interruption?: ExactExchangeInterruption;
+  committedExactAssetUals?: readonly string[];
 }
 
 /**
@@ -74,11 +76,9 @@ export interface VmRecoveryHostInternals {
   closeVmReconcileRotationState(): void;
   openVmReconcileRotationState(): void;
   clearNetworkRejectedPeerState(peerId: string): void;
-  vmReconcileRotationState: Map<string, VmReconcileRotationRecord>;
-  vmReconcileRotationAdmissionCursorByCg: Map<string, number>;
+  vmReconcileRotationPolicy: VmRecoveryRotationPolicy;
   vmReconcileTransportBudgetPolicy: VmRecoveryTransportBudgetPolicy;
   vmReconcileRotationNow(): number;
-  vmReconcileRotationSlotKey(target: OrdinalRecoveryTarget): string;
   selectVmReconcileExactCandidate(
     record: VmReconcileRotationRecord | undefined,
     fallbackCandidatePeerIds: readonly string[],
@@ -133,11 +133,7 @@ export interface VmRecoveryHostInternals {
     onChainCgId: bigint;
     peerId: string;
     attempts: readonly {
-      entry: {
-        index: number;
-        target: OrdinalRecoveryTarget;
-        prepared: { slotKey: string; suppressed: boolean };
-      };
+      entry: VmRecoveryExecutionEntry;
       installedRecord: VmReconcileRotationRecord | undefined;
       candidatePeerIds: readonly string[];
     }[];
@@ -169,7 +165,9 @@ export interface VmRecoveryExactFetch {
 /** What a fixture peer answers: a disposition, or an exchange interrupted after it began to answer. */
 export type VmRecoveryFetchAnswer =
   | VmRecoveryUalDisposition
-  | { readonly disposition: 'incomplete'; readonly interruption: ExactExchangeInterruption };
+  | { readonly disposition: VmRecoveryUalDisposition; readonly interruption?: ExactExchangeInterruption;
+      readonly streamOutcome?: ExactBatchStreamOutcome;
+      readonly committedExactAssetUals?: readonly string[] };
 
 export interface VmRecoveryHostHarness<TTarget extends OrdinalRecoveryTarget> {
   readonly agent: DKGAgent;
@@ -307,20 +305,21 @@ export async function createVmRecoveryHostHarness<
           deferredBackpressure: 0,
         },
         disposition,
-        ...(typeof answer === 'string' ? {} : { interruption: answer.interruption }),
+        ...(typeof answer === 'string' ? {} : answer),
       };
     } finally {
       activeFetches -= 1;
     }
   };
   internals.reconcileChainOrdinal = async (
-    _localCgId,
-    _onChainCgId,
+    localCgId,
+    onChainCgId,
     ordinal,
     _headBlock,
     _reconcileOptions,
   ) => recovered.has(ordinal)
-    ? { status: 'reconciled', blockNumber: 100 }
+    // The agent's own look forgets an asset that it finds here.
+    ? (agent.clearVmReconcileRotationStateForSlot(localCgId, onChainCgId, ordinal), { status: 'reconciled', blockNumber: 100 })
     : {
         status: 'pending',
         recovery: {

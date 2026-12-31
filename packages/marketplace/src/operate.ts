@@ -12,6 +12,7 @@
  * are decimal strings of wei with `…Trac` siblings (`…Ether` for ETH); times
  * are chain seconds.
  */
+import { sellerName } from './seller-names.js';
 import type { MarketplaceChainAdapter } from '@origintrail-official/dkg-chain';
 import { MarketplaceRefusal } from './buyer.js';
 import type { LandingReport } from './landing.js';
@@ -89,6 +90,7 @@ export async function sellerStatusView(seller: Seller) {
   })));
   return {
     identityId: Number(identityId),
+    name: await sellerName(chain, identityId),
     epoch: times.epoch,
     startsAt: times.startsAt,
     endsAt: times.endsAt,

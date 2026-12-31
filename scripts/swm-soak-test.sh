@@ -211,7 +211,7 @@ API="${API:-http://127.0.0.1:9200}"
 # broke even when the caller had already supplied valid creds. We
 # now resolve in the documented precedence
 #   AUTH > DKG_AUTH > ${DKG_HOME}/auth.token
-# matching the pattern in scripts/devnet-test.sh and friends.
+# like the other devnet scripts.
 AUTH="${AUTH:-${DKG_AUTH:-}}"
 if [ -z "$AUTH" ]; then
   # Codex PR #572 R3 + R4: fail fast on missing/empty auth token.
@@ -220,7 +220,7 @@ if [ -z "$AUTH" ]; then
   # into a 12h run of unauthorized reads/writes returning empty
   # JSON, which then showed up as misleading zero-delivery output.
   # Now: explicit file-exists + non-empty checks BEFORE the long-
-  # running loop, matching the precedent in scripts/devnet-test.sh.
+  # running loop.
   #
   # Codex PR #572 R4 also flagged the parser itself: `grep -v '^#'
   # | head -1` returns an empty string when the first non-comment

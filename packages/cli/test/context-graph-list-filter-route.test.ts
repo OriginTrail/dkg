@@ -83,6 +83,7 @@ function listingAgent() {
     getContextGraphCurator: async () => undefined,
     isPrivateContextGraph: async () => false,
     curatorDidMatchesChecksumAgent: () => false,
+    localApprovedAgentByCG: new Map<string, string>(),
     callerIsAllowlistedAgentParticipant: async () => false,
     listContextGraphsCacheAllowed: () => true,
     listContextGraphsCacheNow: () => 1_000,

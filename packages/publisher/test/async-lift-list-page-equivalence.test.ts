@@ -16,7 +16,7 @@
  *
  * Each runs over a fixed mixed inventory and as a property over random ones (100 cases per run, 1,000 nightly).
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher } from '../src/index.js';
@@ -108,6 +108,26 @@ function fixedSpecs(): JobSpec[] {
   }
   return specs;
 }
+
+it('checks for included work with one bounded status read even when payloads are missing', async () => {
+  const { store, publisher } = await inventory([
+    { id: 'terminal', kind: 'vm', state: 'finalized', contextGraphId: 'cg-a', acceptedAt: 1 },
+  ]);
+  expect(await publisher.hasIncludedJobs()).toBe(false);
+  await store.insert(Array.from({ length: 256 }, (_, i) => ({
+    subject: jobSubject(`id-${i}`), predicate: CONTROL_STATUS, object: literal('included'), graph: GRAPH,
+  })));
+  const reads = vi.spyOn(store, 'query');
+  expect(await publisher.hasIncludedJobs()).toBe(true);
+  expect(reads).toHaveBeenCalledTimes(1);
+  const [query, options] = reads.mock.calls[0]!;
+  expect(query).toContain(`<${CONTROL_STATUS}> "included"`);
+  expect(query).toMatch(/LIMIT 1$/);
+  expect(query).not.toContain(CONTROL_PAYLOAD);
+  expect(options?.source).toBe('publisher.asyncLift.hasIncludedJobs');
+  const rows = await reads.mock.results[0]!.value;
+  expect(rows.bindings).toHaveLength(1);
+});
 
 describe('publisher job page: the context graph filter is publisherJobReadScope', () => {
   it('selects the publish jobs of the graph, indexed or not, and never a raw lift, for every filter', async () => {

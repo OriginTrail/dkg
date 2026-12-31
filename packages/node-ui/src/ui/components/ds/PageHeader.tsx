@@ -1,5 +1,5 @@
 // A page's title block: the one h1 on the page, its one-line purpose, and an
-// optional badge beside the title. Put it inside a `ds-page`. DESIGN.md · Layout.
+// optional badge beside the title. Put it inside a `ds-page`. DESIGN.md, Layout.
 import React from 'react';
 
 export interface PageHeaderProps {

@@ -49,7 +49,7 @@ describe('recoverContextGraphSwm preserves operation identity for skipped KAs (G
   const UAL3 = 'did:dkg:hardhat:31337/0xcccccccccccccccccccccccccccccccccccccccc/3';
   const localShare = swmFx.share({ version: 1, operationId: 'op-local', marker: 'identity', ual: UAL3 });
   const curatorEquivalent = swmFx.share({ version: 1, operationId: 'storage-ack-x', marker: 'identity', ual: UAL3 });
-  const curatorChanged = swmFx.share({ version: 1, operationId: 'storage-ack-y', marker: 'changed', ual: UAL3 });
+  const curatorChanged = swmFx.share({ version: 1, operationId: 'storage-ack-y', marker: 'changed', ual: UAL3, sharedAt: new Date(1) });
   const providerAShare = swmFx.share({
     version: 1,
     operationId: 'provider-a',
@@ -61,6 +61,7 @@ describe('recoverContextGraphSwm preserves operation identity for skipped KAs (G
     operationId: 'provider-b',
     marker: 'provider-b',
     ual: UAL3,
+    sharedAt: new Date(1),
   });
   const UAL4 = 'did:dkg:hardhat:31337/0xcccccccccccccccccccccccccccccccccccccccc/4';
   const privateRoot = new Uint8Array(32).fill(0xab);

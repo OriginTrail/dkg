@@ -3,12 +3,18 @@ import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readGraphStateGraphIri, readScope } from '@origintrail-official/dkg-core';
 import { BlazegraphStore, OxigraphStore, OxigraphWorkerStore, ReadGraphBuilder, repairReadGraph, readGraphMembership, ReadGraphStore, readGraphBackendRuntime, buildReadGraph, withReadGraphSnapshotImport } from '../src/index.js';
+import { readStoredReadGraphBuildProgress } from '../src/read-graph/build-progress.js';
+import { markReadGraphDirty } from '../src/read-graph/rebuild.js';
 import { isReadGraphSnapshotImportHeld } from '../src/read-graph/snapshot-import-state.js';
 import { parseReadGraphStateRows, readGraphStateRowQuery, readGraphStateReset } from '../src/read-graph/state.js';
 import { AGENT, layerFixture, layeredStore, q, readyRow, expectLayerUnions } from './helpers/read-graph-layer-conformance.js';
+import { copiedGraphs } from './helpers/read-graph-build-resume.js';
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
+// A case takes up to 3.7 s against a live server in passing CI runs, and slow bursts there have pushed single
+// cases past vitest's 5 s default. Live runs get more time; in-memory runs keep the default.
+const LIVE_TIMEOUT_MS = endpoint ? 30_000 : undefined;
 async function fixture(serial = true, backend: 'embedded' | 'worker' | 'blazegraph' = endpoint ? 'blazegraph' : 'embedded') {
   const live = backend === 'blazegraph';
   const raw = live ? new BlazegraphStore(endpoint!) : backend === 'worker' ? new OxigraphWorkerStore() : new OxigraphStore();
@@ -46,6 +52,28 @@ it('keeps small imports incremental and wakes once only after real writes', asyn
     }, wake);
     expect(wake).toHaveBeenCalledOnce();
   } finally { await f.cleanup(); }
+}, LIVE_TIMEOUT_MS);
+
+it('invalidates SWM but maintains VM in the same write after the import threshold', async () => {
+  const f = await fixture();
+  try {
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      await f.fill(16);
+      await f.store.insert([
+        q('urn:mixed:shared', '"shared"', f.graph(17)),
+        q('urn:mixed:verified', '"verified"', f.graphs[1]!),
+      ]);
+      const { wholeSwm, wholeVm } = f.readGraphs;
+      expect((await f.state(wholeSwm))?.state).toBe('dirty');
+      expect((await f.state(wholeVm))?.state).toBe('ready');
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, wholeSwm)).toBe(true);
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, wholeVm)).toBe(false);
+      expect(await f.raw.query(`ASK { GRAPH <${wholeSwm}> { <urn:mixed:shared> ?p ?o } }`)).toMatchObject({ value: false });
+      expect(await f.raw.query(`ASK { GRAPH <${wholeVm}> { <urn:mixed:verified> ?p ?o } }`)).toMatchObject({ value: true });
+    }, () => {});
+    expect((await f.rebuild()).outcome).toBe('done');
+    await expectLayerUnions(f.raw, f.layer, f, 'mixed import');
+  } finally { await f.cleanup(); }
 });
 
 it('marks bulk writes dirty atomically and rebuilds their exact union once after the round', async () => {
@@ -67,7 +95,7 @@ it('marks bulk writes dirty atomically and rebuilds their exact union once after
     expect((await f.rebuild()).outcome).toBe('done');
     await expectLayerUnions(f.raw, f.layer, f, 'rebuilt bulk import');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('keeps ordinary maintenance on an adapter that cannot serialize update transactions', async () => {
   const f = await fixture(false);
@@ -76,6 +104,35 @@ it('keeps ordinary maintenance on an adapter that cannot serialize update transa
     expect((await f.state())?.state).toBe('ready');
     expect(isReadGraphSnapshotImportHeld(f.layer.runtime, f.readGraphs.wholeSwm)).toBe(false);
     await expectLayerUnions(f.raw, f.layer, f, 'snapshot-isolated fallback');
+  } finally { await f.cleanup(); }
+}, LIVE_TIMEOUT_MS);
+
+it('dirties an external bulk row before deleting only the named stored blank node', async () => {
+  const f = await fixture(true, 'embedded');
+  const member = f.graph(17);
+  const readGraph = f.readGraphs.wholeSwm;
+  const pointers = async () => {
+    const result = await f.raw.query(`SELECT ?o WHERE { GRAPH <${member}> { <urn:pointer> ?p ?o } }`);
+    return (result.type === 'bindings' ? result.bindings : []).map(row => row.o!).sort();
+  };
+  try {
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      await f.fill(16);
+      await f.raw.insert([q('urn:pointer', '_:target', member), q('urn:pointer', '_:twin', member)]);
+      const [named, twin] = await pointers();
+      expect(named).toMatch(/^_:/);
+      expect(twin).toMatch(/^_:/);
+      const other = new ReadGraphStore(f.raw, readGraphBackendRuntime(undefined), 'oxigraph');
+      await buildReadGraph({ store: other, batching: { pauseRatio: 0 } },
+        { scope: readScope(f.contextGraphId), layer: MemoryLayer.SharedWorkingMemory });
+      f.layer.runtime.mirror.remove(readGraph);
+      expect((await f.state())?.state).toBe('ready');
+      await f.store.deleteByPattern({ graph: member, subject: 'urn:pointer', object: named! });
+      expect(await pointers()).toEqual([twin]);
+      expect((await f.state())?.state).toBe('dirty');
+      expect(isReadGraphSnapshotImportHeld(f.layer.runtime, readGraph)).toBe(true);
+    }, () => {});
+    expect(isReadGraphSnapshotImportHeld(f.layer.runtime, readGraph)).toBe(false);
   } finally { await f.cleanup(); }
 });
 
@@ -98,7 +155,7 @@ it('fences subgraph rows created by another process after the importer cached it
     const rows = await f.raw.query(`ASK { GRAPH <${sub}> { <urn:bulk:18> ?p ?o } }`);
     expect(rows).toMatchObject({ type: 'boolean', value: true });
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('preserves concurrent ordinary inserts and deletes across the final rebuild', async () => {
   const f = await fixture();
@@ -115,7 +172,7 @@ it('preserves concurrent ordinary inserts and deletes across the final rebuild',
     await expectLayerUnions(f.raw, f.layer, f, 'ordinary writers retained');
     expect(await f.raw.query(`ASK { GRAPH <${f.readGraphs.wholeSwm}> { <urn:bulk:1> ?p ?o } }`)).toMatchObject({ type: 'boolean', value: false });
   } finally { release(); await importing; await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('retains a dirty generation and wakes recovery when an import fails after a committed write', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -128,7 +185,7 @@ it('retains a dirty generation and wakes recovery when an import fails after a c
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'failed round recovery');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('shares the outer scope for nested imports of the same graph', async () => {
   const f = await fixture(); const outer = vi.fn(); const nested = vi.fn();
@@ -142,7 +199,7 @@ it('shares the outer scope for nested imports of the same graph', async () => {
     }, outer);
     expect(outer).toHaveBeenCalledOnce(); expect(nested).not.toHaveBeenCalled();
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('invalidates an external rebuild again in the same request as each later skipped mutation', async () => {
   const f = await fixture();
@@ -161,7 +218,7 @@ it('invalidates an external rebuild again in the same request as each later skip
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'external rebuild superseded');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('wakes after a replace committed but its wrapper threw, while preserving durable dirty evidence', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -179,7 +236,7 @@ it('wakes after a replace committed but its wrapper threw, while preserving dura
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'indeterminate mutation recovered');
   } finally { await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('retains the hold until both independent imports of one graph have drained', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -204,7 +261,7 @@ it('retains the hold until both independent imports of one graph have drained', 
     await f.rebuild();
     await expectLayerUnions(f.raw, f.layer, f, 'concurrent imports complete');
   } finally { releases.forEach(release => release()); await Promise.allSettled(running); await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('drains writes already started by a failing round before releasing its build hold', async () => {
   const f = await fixture(); const wake = vi.fn();
@@ -238,7 +295,7 @@ it('drains writes already started by a failing round before releasing its build 
     expect((await f.rebuild()).outcome).toBe('done');
     await expectLayerUnions(f.raw, f.layer, f, 'drained failed import');
   } finally { release(); await Promise.all(drains); await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
 
 it('uses the same atomic bulk path through the Oxigraph worker', async () => {
   const f = await fixture(true, 'worker');
@@ -268,4 +325,47 @@ it('keeps background jobs and repair out of a held import, then builds immediate
     expect(builder.status()).toMatchObject({ pending: 0, retrying: [], lastJob: { outcome: 'done' } });
     await expectLayerUnions(f.raw, f.layer, f, 'one post-import background build');
   } finally { await builder.close(); await f.cleanup(); }
-});
+}, LIVE_TIMEOUT_MS);
+
+it('starts over a stopped build whose member graph a suppressed import write changed, whatever the build recorded', async () => {
+  const f = await fixture();
+  const key = { scope: readScope(f.contextGraphId), layer: MemoryLayer.SharedWorkingMemory };
+  const batching = { pauseRatio: 0, graphsPerBatch: 1, maxGraphsPerBatch: 1, checkpointMs: 0 };
+  const update = f.raw.update!.bind(f.raw);
+  try {
+    await f.fill(6);
+    await markReadGraphDirty({ store: f.layer }, f.readGraphs.wholeSwm);
+    // The build stops after it has copied a member graph of the import, with a record of its copies.
+    const copied: string[] = [];
+    vi.spyOn(f.raw, 'update').mockImplementation(async (sparql, options) => {
+      const graphs = copiedGraphs(sparql);
+      if (graphs !== undefined && copied.length >= 2 && copied.some((graph) => graph.startsWith(f.graph(0).replace(/100$/, '')))) {
+        throw new Error('connection reset');
+      }
+      await update(sparql, options);
+      copied.push(...(graphs ?? []));
+    });
+    await expect(buildReadGraph({ store: f.layer, batching }, key)).rejects.toThrow('connection reset');
+    vi.restoreAllMocks();
+    const stopped = await f.state();
+    expect((await readStoredReadGraphBuildProgress(f.raw, f.readGraphs.wholeSwm))?.generation).toBe(stopped!.generation);
+    // A large import: its seventeenth write changes a member graph the build copied, and is not maintained.
+    const member = copied.find((graph) => graph.startsWith(f.graph(0).replace(/100$/, '')))!;
+    await withReadGraphSnapshotImport(f.store, f.contextGraphId, async () => {
+      for (let n = 21; n <= 36; n++) await f.put(n);
+      await f.store.replaceGraph!(member, [q('urn:bulk:changed', '"changed"', member)]);
+    }, () => {});
+    expect(await f.state()).toMatchObject({ state: 'dirty', generation: stopped!.generation + 1 });
+    const sent: string[] = [];
+    vi.spyOn(f.raw, 'update').mockImplementation(async (sparql, options) => {
+      sent.push(...(copiedGraphs(sparql) ?? []));
+      return update(sparql, options);
+    });
+    // Batches of the default size: a build that starts over sends every member graph however it batches them.
+    const result = await buildReadGraph({ store: f.layer, batching: { pauseRatio: 0 } }, key);
+    expect(result).toMatchObject({ outcome: 'done', row: { state: 'ready' } });
+    expect(result.resumed).toBeUndefined();
+    expect(sent).toEqual(expect.arrayContaining(copied));
+    await expectLayerUnions(f.raw, f.layer, f, 'a build after a suppressed import write');
+  } finally { await f.cleanup(); }
+}, LIVE_TIMEOUT_MS);

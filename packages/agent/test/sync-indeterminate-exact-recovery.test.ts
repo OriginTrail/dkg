@@ -91,7 +91,7 @@ describe('exact export recovery after an indeterminate unscoped HTTP update', ()
       const last = await f.page(healthy, 'after', 512);
       expect(`${first}\n${last}`).toBe(text(healthy.payload));
       expect(await f.page(healthy, 'after', 600)).toBe('');
-      expect(f.payloadReads()).toBe(4); // old page plus one complete export per recovered page, including EOF
+      expect(f.payloadReads()).toBe(3); // old page plus one complete export per recovered page; the end of an asset needs none
       f.allowWrites();
       await f.store.insert([{ graph: 'urn:another', subject: 'urn:s', predicate: 'urn:p', object: '"ok"' }]);
       expect(f.store.getWriteRevision(healthy.graph).stable).toBe(false);

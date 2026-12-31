@@ -125,7 +125,7 @@ describe('a full catalog in the repair retry', () => {
     expect(CATALOG_FULL_RETRY_INTERVAL_MS_V1).toBe(60 * 60_000);
     expect(FULL_CATALOG_RECHECK_INTERVAL_MS_V1).toBe(CATALOG_FULL_RETRY_INTERVAL_MS_V1);
     const retry = new CatalogRepairRetryV1();
-    retry.observe({ scopeIdentity: 'scope', headRevision: 'head-1' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope', headRevision: 'head-1' } });
     for (let failure = 1; failure <= 3; failure++) {
       const now = failure * 1_000;
       expect(retry.fail(retry.generation, now, 5_000, 'catalog_full')).toBe(true);
@@ -142,10 +142,10 @@ describe('a full catalog in the repair retry', () => {
 
   it('lets a change of the inventory through at once: it may be a removal or a newer version', () => {
     const retry = new CatalogRepairRetryV1();
-    retry.observe({ scopeIdentity: 'scope', headRevision: 'head-1' });
+    retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope', headRevision: 'head-1' } });
     retry.fail(retry.generation, 0, 5_000, 'catalog_full');
     expect(retry.eligible(60_000)).toBe(false);
-    expect(retry.observe({ scopeIdentity: 'scope', headRevision: 'head-2' })).toBe(true);
+    expect(retry.observe({ kind: 'active', revision: { scopeIdentity: 'scope', headRevision: 'head-2' } })).toBe(true);
     expect(retry.eligible(60_000)).toBe(true);
     expect(retry.consecutiveFailures).toBe(0);
   });

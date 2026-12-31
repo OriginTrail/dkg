@@ -59,15 +59,15 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
   };
   const others = s.others === null ? copy('services.position.unknown')
     : s.others.length
-      ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(' · ') })
+      ? copy('editor.others', { list: s.others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, s.unit) })).join(', ') })
       : copy('editor.others.none');
   return (
-    <div className="ds-card-nested mkt-form mkt-editor" data-testid={`mkt-svc-editor-${s.serviceId}`}>
+    <div className="ds-card-nested mkt-form" data-testid={`mkt-svc-editor-${s.serviceId}`}>
       <h3 data-copy="editor.title">{copy('editor.title', { name: s.name })}</h3>
       <label className="mkt-field">
         <span data-copy={s.unit === 'call' ? 'editor.price.call' : 'editor.price.token'}>{copy(s.unit === 'call' ? 'editor.price.call' : 'editor.price.token')}</span>
         <span>
-          <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={price} aria-invalid={!wei} data-testid="mkt-editor-price" onChange={(e) => setPrice(e.target.value)} />{' '}
+          <input className="ds-input mkt-input mkt-input--short" inputMode="decimal" value={price} aria-invalid={!wei} data-testid="mkt-editor-price" onChange={(e) => setPrice(e.target.value)} />{' '}
           <span className="mkt-muted mkt-xs">{priceUnitText(s.unit)}</span>
           {wei && status?.fx.tracUsd != null && s.unit === 'call' ? <span className="mkt-muted mkt-xs"> {usdOf(wei, status.fx.tracUsd)}</span> : null}
         </span>
@@ -86,7 +86,7 @@ export function ServiceEditor({ service: s, status, onClose, onSaved }: {
       </div>
       <label className="mkt-field">
         <span data-copy="editor.capacity">{copy('editor.capacity')}</span>
-        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={capacity} aria-invalid={!capOk} data-testid="mkt-editor-capacity" onChange={(e) => setCapacity(e.target.value)}
+        <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" value={capacity} aria-invalid={!capOk} data-testid="mkt-editor-capacity" onChange={(e) => setCapacity(e.target.value)}
           placeholder={kept.capacity === null ? copy('capacity.none') : undefined} />
       </label>
       {s.kind === 'model' && (

@@ -101,6 +101,7 @@ export function durableMetaJoinRequestExclusionExpression(): string {
 export function durableMetaSubjectAdmissionExpression(
   contextGraphId: string,
   registeredSubGraphNames: readonly string[],
+  keptIdsInside: readonly string[] = [],
 ): string {
   const cgEntity = contextGraphDataGraphUri(contextGraphId);
   const graph = `<${assertSafeIri(contextGraphMetaGraphUri(contextGraphId))}>`;
@@ -117,7 +118,8 @@ export function durableMetaSubjectAdmissionExpression(
   const registeredSubGraphClause = registeredSubGraphSubjects.length
     ? `|| ?s IN (${registeredSubGraphSubjects.join(', ')})`
     : '';
-  return `(
+  const foreign = durableMetaForeignRecordExclusionExpression(graph, keptIdsInside);
+  return `(${foreign === undefined ? '' : `${foreign} && (`}
         ?s = <${assertSafeIri(cgEntity)}>
         || ${durableMetaDelegationSubjectAdmissionExpression(contextGraphId, graph)}
         ${registeredSubGraphClause}
@@ -131,7 +133,25 @@ export function durableMetaSubjectAdmissionExpression(
              FILTER(REGEX(STR(?s), "^did:dkg:[^/]+/0x[0-9A-Fa-f]{40}/[0-9]+$"))
            }
         || EXISTS { GRAPH ${graph} { ?s ${reachesMemoryLayer} ?ml } ${notWorking} }
-      )`;
+      ${foreign === undefined ? '' : ')'})`;
+}
+
+/**
+ * Refuses the subjects that another kept context graph answers for (`foreignRecordSubjects` in
+ * `../owned-graphs.ts`, whose twin this is): the records of the assets in its graphs, and its
+ * names. `undefined` when no kept id lies inside this one, so an ordinary graph's queries stay as
+ * they are.
+ */
+export function durableMetaForeignRecordExclusionExpression(
+  graph: string,
+  keptIdsInside: readonly string[],
+): string | undefined {
+  if (keptIdsInside.length === 0) return undefined;
+  const under = (term: string) => keptIdsInside.map((id) => {
+    const uri = assertSafeIri(contextGraphDataGraphUri(id));
+    return `STR(${term}) = ${sparqlString(uri)} || STRSTARTS(STR(${term}), ${sparqlString(`${uri}/`)})`;
+  }).join(' || ');
+  return `!(${under('?s')}) && !EXISTS { GRAPH ${graph} { ?s <${DKG_ASSERTION_GRAPH}> ?recordGraph } FILTER(${under('?recordGraph')}) }`;
 }
 
 /** Marks the subjects the assertion-name rule can admit. */

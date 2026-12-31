@@ -50,7 +50,7 @@ export function usePrimaryNodeSelection(opts: {
 
   // Pre-select (core convenience). Never overrides a seeded (renew) or already-picked value.
   // Pre-select own id only when confirmed staked; if the list is DOWN, core best-effort defaults to
-  // its own id (the create-time revert recovery is the backstop). Edge (no own identity) → no default.
+  // its own id (the create-time revert recovery is the backstop). Edge Node (no own identity) → no default.
   useEffect(() => {
     // Don't (re-)default while a (re)fetch is in flight. After a create-time rejection the modal
     // clears the rejected id AND kicks a FRESH refetch in the same render batch (nodesLoading→true);

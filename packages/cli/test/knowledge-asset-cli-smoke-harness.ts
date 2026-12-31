@@ -5,6 +5,7 @@
  * process for coverage of their full HTTP and output paths. Each suite owns
  * its DKG_HOME, stub daemon and request log.
  */
+import { missingRecipient } from './_helpers/missing-share-recipient.js';
 import { onTestFinished, vi } from 'vitest';
 import { Command, CommanderError } from 'commander';
 import { createServer } from 'node:http';
@@ -128,7 +129,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
           assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
           status: 'wm-sealed',
           created: true,
-          swmShared: false,
+          sealed: true,
           publishReady: false,
           errors: [{ phase: 'swm-share', error: 'curator acknowledgement timed out' }],
         }));
@@ -136,16 +137,18 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       }
       res.writeHead(201, { 'Content-Type': 'application/json' });
       const promotedCount = body.name === 'already-shared-create' ? 0 : 1;
+      const sealed = Array.isArray(body.quads) && body.finalize !== false;
       res.end(JSON.stringify({
         name: body.name,
         assertionUri: `did:dkg:context-graph:${body.contextGraphId}/assertion/0xAgent/${body.name}`,
-        status: body.alsoShareSwm ? 'swm-shared' : 'wm-sealed',
+        status: body.alsoShareSwm ? 'swm-shared' : sealed ? 'wm-sealed' : 'draft-open',
         written: Array.isArray(body.quads) ? body.quads.length : undefined,
-        merkleRoot: `0x${'11'.repeat(32)}`,
+        merkleRoot: sealed ? `0x${'11'.repeat(32)}` : undefined,
         shareOperationId: body.alsoShareSwm ? 'share-op-create' : undefined,
         swmShared: body.alsoShareSwm ? true : undefined,
         promotedCount: body.alsoShareSwm ? promotedCount : undefined,
-        publishReady: body.alsoShareSwm ? true : undefined,
+        // A create without a seal opens a draft and says nothing about one.
+        ...(sealed ? { sealed: true, publishReady: body.alsoShareSwm === true } : {}),
       }));
       return;
     }
@@ -154,7 +157,24 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
     if (method === 'POST' && lifecycle) {
       const body = await readJsonBody(req);
       record({ method, url, body });
-      const isSharePartial = lifecycle[1] === 'swm/share' && body.contextGraphId === 'partial-share';
+      if (lifecycle[1] === 'swm/share' && body.contextGraphId === 'missing-recipient') {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          error: missingRecipient,
+        }));
+        return;
+      }
+      // swm/share has no answer for "done in part": a share the node still
+      // completes by itself is refused with 503 and the recovery job.
+      if (lifecycle[1] === 'swm/share' && body.contextGraphId === 'share-pending') {
+        res.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '1' });
+        res.end(JSON.stringify({
+          code: 'SHARE_RECOVERY_PENDING', error: 'curator acknowledgement timed out', retryable: true,
+          recoveryJobId: 'share-job-1', recoveryState: 'pending',
+          recoveryStatusUrl: '/api/knowledge-assets/swm/share-jobs/share-job-1',
+        }));
+        return;
+      }
       const isPublishPartial = lifecycle[1] === 'vm/publish' && body.contextGraphId === 'partial-binding';
       if (lifecycle[1] === 'vm/publish' && body.contextGraphId === 'pending-obligation') {
         res.writeHead(207, { 'Content-Type': 'application/json' });
@@ -163,7 +183,7 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       res.writeHead(
         lifecycle[1] === 'vm/publish-async'
           ? 202
-          : isSharePartial || isPublishPartial
+          : isPublishPartial
             ? 207
             : 200,
         { 'Content-Type': 'application/json' },
@@ -173,15 +193,6 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
       } else if (lifecycle[1] === 'wm/finalize') {
         res.end(JSON.stringify({ merkleRoot: `0x${'22'.repeat(32)}`, eip712Digest: `0x${'33'.repeat(32)}` }));
       } else if (lifecycle[1] === 'swm/share') {
-        if (isSharePartial) {
-          res.end(JSON.stringify({
-            swmShared: false,
-            promotedCount: 0,
-            publishReady: false,
-            errors: [{ phase: 'swm-share', error: 'curator acknowledgement timed out' }],
-          }));
-          return;
-        }
         const promotedCount = body.contextGraphId === 'already-shared' ? 0 : 2;
         res.end(JSON.stringify({
           swmShared: true,
@@ -203,7 +214,14 @@ function createSmokeDaemon(record: (call: SmokeCall) => void): ReturnType<typeof
           }));
           return;
         }
-        res.end(JSON.stringify({ kaId: '42', ual: 'did:dkg:ka:42', txHash: '0xpublish', status: 'confirmed' }));
+        res.end(JSON.stringify({
+          kaId: '42', ual: 'did:dkg:ka:42', txHash: '0xpublish', status: 'confirmed',
+          publishAttribution: body.contextGraphId === 'sponsored' ? {
+            signerWallet: '0x1111', signerNodeIdentityId: '11', publisherNodeIdentityId: '11',
+            pcaAccountId: '77', pcaPrimaryNode: '22', allocationNode: '22', allocationStatus: 'designated',
+            publisherDiffersFromPrimary: true,
+          } : undefined,
+        }));
       } else if (lifecycle[1] === 'vm/publish-async') {
         res.end(JSON.stringify({
           jobId: 'vm-job-1',

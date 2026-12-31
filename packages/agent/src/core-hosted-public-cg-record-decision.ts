@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { isAdmittedContextGraphSubscription, isContextGraphSubscriptionStoredAgain } from './context-graph-subscription-policy.js';
 import type { ContextGraphSub } from './dkg-agent-types.js';
 
 /**
@@ -27,6 +28,7 @@ export type CoreHostedPublicCgRecordOutcome =
    * intent and reconcile watermark, so recording waits for activation.
    */
   | 'dormant'
+  | 'activating'
   /**
    * The namespace is a member subscription with no on-chain binding yet; the
    * subscription's own authoritative binding must settle first.
@@ -80,4 +82,91 @@ export function isCoreHostedPublicCgRecorded(
   onChainId: string,
 ): boolean {
   return existing?.coreHosted === true && existing.onChainId === onChainId;
+}
+
+export type NamespaceProof = { source: 'local' | 'caller' } | { source: 'chain'; commitment: string };
+export type NamespaceInput = NamespaceProof | { source: 'numeric' | 'legacy' | 'ledger' | 'verify' };
+
+export interface CoreHostingRequest {
+  contextGraphId: string;
+  localCgId: string;
+  evidence: NamespaceInput;
+  durable: boolean;
+  nudge: boolean;
+}
+
+export function hostingRequest(contextGraphId: string, swmGraphId?: string,
+  options: { durable?: boolean; nudge?: boolean } = {}, evidence: NamespaceInput = { source: 'legacy' },
+): CoreHostingRequest {
+  const localCgId = resolveCoreHostedPublicCgLocalId({ onChainId: contextGraphId, swmGraphId });
+  return { contextGraphId, localCgId, evidence, durable: options.durable === true, nudge: options.nudge !== false };
+}
+
+export function ackFlightKey({ contextGraphId, localCgId, evidence }: CoreHostingRequest): string {
+  return JSON.stringify([contextGraphId, localCgId, evidence.source, evidence.source === 'chain' ? evidence.commitment : null]);
+}
+
+interface HostingFacts {
+  installing: boolean;
+  dormant: boolean;
+  numeric: boolean;
+  generation: number;
+  nameConflict(): boolean;
+  commitment(): string;
+  wireId(name: string): string;
+}
+
+type CheckRetirement = { action: 'check-retirement'; row: ContextGraphSub; id: string; generation: number };
+export type HostedTarget = ContextGraphSub & { coreHosted: true; onChainId: string };
+type WriteHost = { action: 'host'; hosted: HostedTarget };
+type HostingStop = 'already-recorded' | 'namespace-conflict' | 'binding-pending' | 'dormant' | 'activating';
+
+export function initialNamespaceProof(input: NamespaceInput): NamespaceProof | undefined {
+  return input.source === 'chain' || input.source === 'local' || input.source === 'caller' ? input : undefined;
+}
+
+/** Re-evaluate the current row synchronously, including after each chain read.
+ * Only the initial inspection can trigger a namespace lookup. */
+export function inspectCoreHosting(
+  id: string, input: NamespaceInput, proof: NamespaceProof | undefined, existing: ContextGraphSub | undefined,
+  facts: HostingFacts, retirement?: { host: CheckRetirement; live: boolean },
+): HostingStop | 'needs-namespace' | WriteHost | CheckRetirement {
+  if (facts.installing) return 'activating';
+  if (isCoreHostedPublicCgRecorded(existing, id)) return 'already-recorded';
+  if (facts.nameConflict()) return 'namespace-conflict';
+  if (facts.dormant && !isAdmittedContextGraphSubscription(existing)) return 'dormant';
+  if (!facts.numeric && !proof && (input.source === 'verify' || (input.source === 'ledger'
+    && existing?.onChainHash !== undefined && existing.onChainId !== undefined && existing.onChainId !== id
+    && facts.wireId(existing.onChainHash) !== facts.commitment()))) {
+    return 'needs-namespace';
+  }
+  if (existing?.subscribed) {
+    if (existing.onChainId === undefined && !proof && !facts.numeric) return 'binding-pending';
+    if (existing.onChainId !== undefined && existing.onChainId !== id) return 'namespace-conflict';
+  }
+  const predecessor = existing?.onChainId !== undefined && existing.onChainId !== id;
+  if (predecessor && proof?.source === 'local') return 'binding-pending';
+  if (retirement) {
+    return finishCoreHostingRetirement(existing, id, { ...facts, proof }, retirement.host, retirement.live);
+  }
+  if (existing?.onChainId !== undefined && predecessor) return {
+    action: 'check-retirement', row: existing, id: existing.onChainId, generation: facts.generation,
+  };
+  const row = existing ?? { syncMode: 'always-on' as const, subscribed: false, synced: false };
+  return { action: 'host', hosted: { ...row, onChainId: id, coreHosted: true } };
+}
+
+/** A retirement verdict belongs only to the predecessor that triggered the read.
+ * Merge from the latest eligible row so concurrent metadata updates survive. */
+function finishCoreHostingRetirement(
+  existing: ContextGraphSub | undefined, id: string, facts: HostingFacts & { proof?: NamespaceProof }, host: CheckRetirement, live: boolean,
+): HostingStop | WriteHost {
+  if (!existing || host.generation !== facts.generation || existing.onChainId !== host.id
+    || !isContextGraphSubscriptionStoredAgain(host.row, existing)) return 'binding-pending';
+  if (live) return 'namespace-conflict';
+  const hosted: HostedTarget = { ...existing, coreHosted: true, onChainId: id };
+  if (facts.proof?.source === 'chain') hosted.onChainHash = facts.proof.commitment;
+  else if (facts.numeric) delete hosted.onChainHash;
+  else if (hosted.onChainHash && facts.wireId(hosted.onChainHash) !== facts.commitment()) return 'binding-pending';
+  return { action: 'host', hosted };
 }

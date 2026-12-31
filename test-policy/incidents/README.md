@@ -87,3 +87,9 @@ The five pure devnet manifest/parser files run in the required build gate via
 The reusable Windows gate scopes concurrency to the caller run and attempt.
 The parent CI workflow still cancels superseded branch/PR runs, while ordinary
 CI can no longer cancel an independent nightly's Windows evidence.
+
+The receipt of GH-3475 names the commit and the tool versions of its last run and
+keeps both reports with their hashes: the guard mutation fails the named
+assertion, and the restored source passes it. The receipt binds the source of
+`packages/agent/src/dkg-agent-lifecycle.ts`, so the run is repeated whenever that
+file changes.

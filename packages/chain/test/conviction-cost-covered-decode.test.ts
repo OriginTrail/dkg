@@ -9,7 +9,9 @@
  * round-tripping a synthesized log through the same interface.
  */
 import { describe, it, expect } from 'vitest';
-import { Interface } from 'ethers';
+import { pcaReader } from './pca-attribution-reader.js';
+import { attributionEvidence, publishAttribution } from '../src/publish-attribution.js';
+import { Interface, type JsonRpcProvider } from 'ethers';
 import { decodeConvictionCostCovered } from '../src/evm-adapter-base.js';
 import { PublishMethods } from '../src/evm-adapter-publish.js';
 import { getPcaLogicInterface } from '../src/evm-adapter-errors.js';
@@ -100,5 +102,44 @@ describe('decodeConvictionCostCovered (B8)', () => {
       drawnFromEpoch: 500n,
       drawnFromTopUp: 200n,
     });
+  });
+});
+
+describe('confirmed PCA publish attribution', () => {
+  const cost = { accountId: 77n, epoch: 9 };
+  const account = { primary: 22n, createdEpoch: 3, changedEpoch: 4 };
+  const signer = '0x0000000000000000000000000000000000000001';
+
+  it('pins both Hub bindings and account reads to the confirmed block, rejecting a different fork', async () => {
+    const evidence = pcaReader(KAS, 42, cost.accountId);
+    const provider = {
+      getBlock: async (height: number) => ({ hash: height === 42 ? 'canonical' : 'other' }),
+      call: evidence.call,
+    } as unknown as JsonRpcProvider;
+    const lookup = (blockHash: string) => attributionEvidence(provider, KAS, { blockHash, blockNumber: 42 }, signer, cost.accountId);
+    expect(await lookup('canonical')).toEqual({ signerIdentity: 11n, account });
+    expect(evidence.lookups).toEqual([signer]);
+    await expect(lookup('other')).rejects.toThrow('Publish block changed');
+  });
+
+  it('distinguishes the paying wallet, signer identity, claim and PCA allocation', () => {
+    const facts = publishAttribution(signer, 11n, cost, { signerIdentity: 11n, account });
+    expect(facts).toEqual({
+      signerWallet: signer, signerNodeIdentityId: '11', publisherNodeIdentityId: '11', pcaAccountId: '77',
+      pcaPrimaryNode: '22', allocationNode: '22', allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+    });
+    expect(publishAttribution(signer, 22n, cost, { signerIdentity: 11n, account }).publisherDiffersFromPrimary).toBe(false);
+  });
+
+  it('distinguishes an unavailable read, zero designation and a future-only change', () => {
+    expect(publishAttribution(signer, 1n, cost, null)).toMatchObject({
+      allocationNode: null, allocationStatus: 'unknown', publisherDiffersFromPrimary: null,
+    });
+    for (const [primary, changedEpoch, createdEpoch, status, allocation] of [
+      [0n, 3, 3, 'undesignated', null], [22n, 9, 3, 'changed-this-epoch', null], [22n, 9, 9, 'designated', '22'],
+    ] as const) {
+      expect(publishAttribution(signer, 11n, cost, { signerIdentity: 11n, account: { primary, changedEpoch, createdEpoch } }))
+        .toMatchObject({ allocationStatus: status, allocationNode: allocation });
+    }
   });
 });

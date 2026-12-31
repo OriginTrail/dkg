@@ -75,6 +75,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'authorityIndex.lineage',
   'authorityIndex.stabilize',
   'authorityProjection.validateAnchor',
+  'authorityProjection.absentNameHead',
+  'authorityProjection.absentNameAnchor',
   'receiptFinality.head',
   'receiptFinality.header',
 
@@ -141,6 +143,8 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'token.balanceOf',
   'IERC1271.isValidSignature',
   'chronos.getCurrentEpoch',
+  'chronos.startTime',
+  'chronos.epochLength',
   'cgStorage.isContextGraphActive',
   'cgStorage.kaToContextGraph',
   'cgStorage.getContextGraphKaCount',
@@ -168,6 +172,7 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'kas.getMerkleRoots',
   'kas.getLatestMerkleRootPublisher',
   'kas.getLatestMerkleRootAuthor',
+  'kas.getMerkleRootAuthorByIndex',
   'kas.getMerkleLeafCount',
   'kas.getCatalogRoot',
   'kas.getCatalogLeafCount',
@@ -192,14 +197,14 @@ const RPC_USAGE_SNAPSHOT_RAW_CONSUMERS = [
   'queryInferenceStorage.batchState', 'queryInferenceStorage.nonceWord', 'queryInferenceStorage.budgetUsed',
   'queryInferenceStorage.fundingIn', 'queryInferenceStorage.getEpochTotals', 'queryInferenceStorage.getNodeEpoch',
   'shardingTableStorage.getNode', 'randomSamplingStorage.getNodeEpochScore',
-  'profileStorage.profileExists', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
+  'profileStorage.profileExists', 'profileStorage.getName', 'convictionStakingStorage.getNodeStakeV10', 'parametersStorage.minimumStake',
   'parametersStorage.protocolTreasury', 'marketplace wallet balance', 'marketplace wallet nonce', 'marketplace base fee',
   // The seller's earnings: an epoch's operator fee, and the split a claim made of the node's reward.
   'profileStorage.getOperatorFeePercentageByTimestampReverse', 'parametersStorage.maxOperatorFee',
   'convictionStakingStorage.isOperatorFeeClaimedForEpoch', 'convictionStakingStorage.getNetNodeEpochRewards',
   'epochStorage.getEpochPool', 'randomSamplingStorage.getAllNodesEpochScore',
 
-  // Background views coalesced into one request, and the bytecode check before it.
+  // Views coalesced into one request, and the bytecode check before it.
   'multicall3.aggregate3',
   'multicall3.getCode',
 ] as const;
@@ -259,10 +264,17 @@ const RPC_USAGE_SNAPSHOT_HUB_ASSET_NAMES = [
  * v5 adds the seller earnings' reads: an epoch's operator fee, and the split a
  * claim made of the node's reward, with the `EpochStorageV8` Hub lookup.
  *
+ * v8 adds `cgStorage.getContextGraph:cgAuth.listedJoin`: the member list of a
+ * private graph, read before a listed member joins by itself. It also adds
+ * `kas.getMerkleRootAuthorByIndex`, who signed a version of an asset, and four
+ * reads that v7 counted as `other`: `chronos.startTime`, `chronos.epochLength`,
+ * `authorityProjection.absentNameHead` and `authorityProjection.absentNameAnchor`.
+ *
+ * v7 adds `profileStorage.getName` for marketplace display names.
  * v6 adds `serviceSubscriptions.version` and `publishingConviction.version`,
  * which the marketplace reads for an account scheduled in full.
  */
-export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 6 as const;
+export const RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION = 8 as const;
 
 /** Complete closed vocabulary that the cumulative diagnostic may serialize. */
 export const RPC_USAGE_SNAPSHOT_CONSUMERS: readonly string[] = Object.freeze(

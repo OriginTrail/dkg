@@ -30,15 +30,16 @@ import {
 } from '../../src/index.js';
 import { CONTROL_LIFECYCLE_KEY, DEFAULT_CONTROL_GRAPH_URI } from '../../src/async-lift-control-plane.js';
 import { readLiftJournalEntryCount, readLiftQueueDepth } from '../../src/async-queue-depth.js';
-import { kaVmPublishRequest, stageKnowledgeAssetShareSnapshot } from '../../../../scripts/testing/ka-vm-publish.js';
+import { KA_VM_BROADCAST_TX, KA_VM_VALIDATION, kaVmPublishRequest, stageKnowledgeAssetShareSnapshot } from '../../../../scripts/testing/ka-vm-publish.js';
 import { completeResult } from './journal-completion.js';
+import { readUnfinishedPublishShares } from '../../src/unfinished-publishes.js';
 import { recordLiftStore, type RecordedStoreCall } from './queue-boundary-oracle.js';
 import { NOW, at, createRetentionTemplates, fin, seedKeyed } from './lift-retention-fixtures.js';
 
 export type PublisherStack = 'atomic' | 'fallback';
 
 /** Taking these away is what a store without the atomic capabilities looks like to the writers. */
-export const FALLBACK_HIDDEN: readonly string[] = ['replaceSubjectAndInsert', 'replaceSubject'];
+export const FALLBACK_HIDDEN: readonly string[] = ['replaceSubjectAndInsert', 'replaceSubject', 'update'];
 
 /** The data-plane probe the worker handler makes (worker verification reads go through the same store object). */
 export const WORKER_PROBE_SOURCES = ['test.worker.preflight', 'test.worker.execute'] as const;
@@ -188,7 +189,7 @@ export async function runPublisherWorkload(
  * because the AC2 lane trace compares that workload, call for call, with the base SHA, which has no page read.
  *
  * Three jobs are admitted (the control calls), then a walk of the listing in pages of two, a graph-scoped page, a
- * status page and the stats COUNT. The page and stats calls must resolve to the caller's lane and carry no control tag.
+ * status page and the stats COUNT, followed by the startup probe. These reads must resolve to the caller's lane and carry no control tag.
  */
 export async function runPublisherPagingScenario(
   stack: PublisherStack,
@@ -208,8 +209,43 @@ export async function runPublisherPagingScenario(
       await publisher.listPage({ limit: 2, cursor: first.nextCursor! });
       await publisher.listPage({ contextGraphId: 'music-social', status: 'accepted' });
       await publisher.getStats();
+      await publisher.hasIncludedJobs();
     });
     return { stack, calls, handlerObservations: [] };
+  } finally {
+    await inner.close();
+  }
+}
+
+/**
+ * The shares that queued publishes still need, on the same recorded store: one job waits for its turn, one has sent its transaction and one is done. Asked
+ * for all shares, and then for two of them. Kept out of `runPublisherWorkload` like the paging scenario: the base SHA has no such read.
+ */
+export async function runUnfinishedSharesScenario(
+  stack: PublisherStack,
+  options: { ambient?: StoreWorkPriority } = {},
+): Promise<WorkloadRun & { readonly all: string[]; readonly among: string[] }> {
+  const inner = new OxigraphStore();
+  try {
+    const { store, calls } = recordLiftStore(inner, stack === 'fallback' ? FALLBACK_HIDDEN : []);
+    const publisher = new TripleStoreAsyncLiftPublisher(store, { ...clockAndIds().config, journalWrites: true });
+    const scope = <T>(work: () => Promise<T>): Promise<T> =>
+      options.ambient === undefined ? work() : withDefaultStoreWorkPriority(options.ambient, work);
+    return await scope(async () => {
+      const admit = (name: string) => publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name, shareOperationId: `share-${name}` }));
+      const settled = await admit('settled');
+      await publisher.claimNext('wallet-1');
+      await publisher.update(settled, 'validated', { validation: KA_VM_VALIDATION });
+      await publisher.update(settled, 'finalized', { finalization: { mode: 'local' } });
+      const open = await admit('open');
+      await publisher.claimNext('wallet-1');
+      await publisher.update(open, 'validated', { validation: KA_VM_VALIDATION });
+      await publisher.update(open, 'broadcast', { broadcast: KA_VM_BROADCAST_TX });
+      await admit('queued');
+      const all = (await readUnfinishedPublishShares(store)).sort();
+      const among = await readUnfinishedPublishShares(store, ['share-settled', 'share-open']);
+      return { stack, calls, handlerObservations: [], all, among };
+    });
   } finally {
     await inner.close();
   }

@@ -22,6 +22,7 @@ import {
   del,
   requestLongMutation,
 } from './http.js';
+import { describeShareStillRunning } from './share-still-running.js';
 import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/query-catalog';
 
 // Re-export the shared transport so existing `../api.js` consumers of these
@@ -269,7 +270,7 @@ export const fetchOperation = (id: string) =>
   get<{ operation: any; logs: any[]; phases: any[] }>(`/api/operations/${id}`);
 export const fetchErrorHotspots = (periodMs?: number) => {
   const qs = periodMs ? `?periodMs=${periodMs}` : '';
-  return get<{ hotspots: Array<{ phase: string; error_count: number; last_error: string | null; last_occurred: number | null }> }>(`/api/error-hotspots${qs}`);
+  return get<{ hotspots: Array<{ phase: string; operation_name: string; error_count: number; last_error: string | null; last_occurred: number | null }> }>(`/api/error-hotspots${qs}`);
 };
 export const fetchFailedOperations = (params: { phase?: string; operationName?: string; periodMs?: number; q?: string; limit?: number } = {}) => {
   const qs = new URLSearchParams();
@@ -406,7 +407,7 @@ export async function createContextGraph(
   name: string,
   description?: string,
   opts?: { allowedAgents?: string[]; accessPolicy?: number; publishPolicy?: number; register?: boolean },
-): Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string }> {
+): Promise<{ created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string; registerErrorCode?: string }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 30_000);
   try {
@@ -435,7 +436,7 @@ export async function createContextGraph(
       const errBody = await res.json().catch(() => ({}));
       throw new Error((errBody as { error?: string })?.error ?? `HTTP ${res.status}`);
     }
-    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string };
+    const result = await res.json() as { created: string; uri: string; registered?: boolean; onChainId?: string; registerError?: string; registerErrorCode?: string };
     invalidateQueryCache(id);
     return result;
   } catch (err: any) {
@@ -1044,8 +1045,7 @@ export const promoteAssertion = (
 //     (already-promoted re-click, discarded draft, or — the rc.12
 //     bug from issue #864 — a transient state where _meta indicates
 //     persistence but the data graph isn't visible yet). Surface that
-//     ambiguity instead of the misleading literal "Promoted 0 triples
-//     to Shared Memory" toast.
+//     instead of a misleading "Promoted 0 triples to Shared Memory" toast.
 //   • An HttpError with `body.code === 'ASSERTION_NOT_PERSISTED'`
 //     (the new 409 from the /promote route) means we caught the
 //     inconsistency on the daemon side. Re-render the daemon's hint
@@ -1053,7 +1053,7 @@ export const promoteAssertion = (
 //     the user understands re-import is the recovery path.
 export type PromoteOutcome =
   | { kind: 'success'; promotedCount: number; message: string }
-  | { kind: 'noop'; message: string }
+  | { kind: 'noop' | 'running'; message: string }
   | { kind: 'not-persisted'; message: string; expectedTripleCount?: number }
   | { kind: 'payload-too-large'; message: string; actualBytes?: number; limitBytes?: number };
 
@@ -1107,7 +1107,7 @@ export function describePromoteError(
       };
     }
   }
-  return null;
+  return describeShareStillRunning(assertionName, err);
 }
 
 // --- File preview ---
@@ -2317,11 +2317,11 @@ async function mapLocalAgentIntegrationRecord(
       ?? health?.error
       ?? record.runtime?.lastError
       ?? 'One capability is unavailable.';
-  } else if (persistentChat && record.runtime?.status === 'connecting') {
+  } else if (persistentChat && record.runtime?.status === 'connecting' && !record.runtime.lastError) {
+    // With an error recorded the node has stopped waiting: the agent is ready if it answers after all, or else offline.
     status = 'connecting';
     statusLabel = 'Connecting';
-    detail = record.runtime?.lastError
-      ?? `${record.name} is registered and still starting up.`;
+    detail = `${record.name} is registered and still starting up.`;
   } else if (bridgeOnline) {
     status = 'chat_ready';
     statusLabel = primeTurnDetached ? 'Still working' : health?.busy ? 'Working' : 'Ready';

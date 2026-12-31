@@ -268,16 +268,22 @@ export interface ConsentSigned {
   consent: Consent;
 }
 
-/**
- * `accountsPending`: the node was still reading the account list, and `accounts` is the list it read last.
- * `accountsError`: why the last read that finished failed, when it did and none has succeeded since.
- * `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today.
- */
-export interface AccountsAnswer { accounts: Account[]; accountsPending?: boolean; accountsError?: string; consents?: ConsentSigned[] }
+/** An answer that lists the node's accounts. */
+export interface AccountListAnswer {
+  accounts: Account[];
+  /** The node was still reading the account list, or its read failed: `accounts` is the list it read last, and may be empty. */
+  accountsPending?: boolean;
+  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
+  accountsError?: string;
+}
 
-export interface Funding {
+/** `consents`: not in the node's answer yet (pending-routes.ts): the consents this node signed, which it does not keep today. */
+export interface AccountsAnswer extends AccountListAnswer { consents?: ConsentSigned[] }
+
+export interface Funding extends AccountListAnswer {
   buyerWallet: {
-    address: string;
+    /** Null for a caller other than the node operator. */
+    address: string | null;
     eth: string;
     ethEther: string;
     trac: string;
@@ -285,18 +291,13 @@ export interface Funding {
     walletContractAllowance: string;
     walletContractAllowanceTrac: string;
   };
-  accounts: Account[];
-  /** The node was still reading the account list: `accounts` is the list it read last, and may be empty. */
-  accountsPending?: boolean;
-  /** Why the node's last account-list read that finished failed, when it did and none has succeeded since. */
-  accountsError?: string;
   epoch: number;
   epochEndsAt: number;
 }
 
 export interface Contracts {
   chainId: number;
-  buyerWallet: string;
+  buyerWallet: string | null;
   addresses: Record<
     'ServiceSubscriptions' | 'ServiceSubscriptionsWallet' | 'ServiceSubscriptionsStorage'
     | 'QueryInferenceSettlement' | 'QueryInferenceStorage' | 'DKGPublishingConvictionNFT' | 'Token',
@@ -325,7 +326,8 @@ export interface Call {
   units: number;
   value: string;
   valueTrac: string;
-  state: 'held' | 'landed' | 'missed';
+  /** `refused`: its seller refused it, and another call took its place and landed. */
+  state: 'held' | 'landed' | 'missed' | 'refused';
 }
 
 export interface ActivityAnswer { calls: Call[] }
@@ -374,7 +376,7 @@ export interface MadeKey extends Key { secret: string }
 
 /** Why a seller's offer is not listed, or why its last publish or extension failed. */
 export type ListingProblem =
-  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
+  | 'not-core-node' | 'not-admitted' | 'no-trac' | 'no-gas' | 'no-ack-quorum' | 'graph-not-registered' | 'catalog-pending' | 'expired' | 'error';
 
 /**
  * Whether a service's offer is in the catalog: published to Verifiable
@@ -443,7 +445,7 @@ export interface SellerStatus {
   identityId: number;
   gate: Gate;
   scoredThisEpoch: boolean;
-  wallets: Array<{ address: string; eth: string; ethEther: string }>;
+  wallets: Array<{ address: string | null; eth: string; ethEther: string }>;
   offerings: Offering[];
   /**
    * This epoch's receipts by the state each is in now, as the seller's ledger counts them: served and not sent yet,

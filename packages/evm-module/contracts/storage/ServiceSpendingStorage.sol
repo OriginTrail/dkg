@@ -7,6 +7,7 @@ import {IVersioned} from "../interfaces/IVersioned.sol";
 import {HubDependent} from "../abstract/HubDependent.sol";
 import {HubLib} from "../libraries/HubLib.sol";
 import {Chronos} from "./Chronos.sol";
+import {ParametersStorage} from "./ParametersStorage.sol";
 
 /**
  * @title ServiceSpendingStorage
@@ -33,9 +34,11 @@ import {Chronos} from "./Chronos.sol";
  *     nothing a claim has read changes.
  *   - `windowBaseServiceSpent(accountId, w)`: what the account's services
  *     spent from billing window `w`'s base. The cap counts against it.
- *   - `baseServiceCapPerWindow`: the most such an account's services may spend
- *     from one window's base. 0 at deploy, and then such an account pays for
- *     services from its top-up buffer alone.
+ *
+ * The cap, the most such an account's services may spend from one window's
+ * base, is `ParametersStorage.baseServiceCapPerWindow` (1.1.0), read from the
+ * Hub's `ParametersStorage` at each use. It is 0 by default, and then such an
+ * account pays for services from its top-up buffer alone.
  *
  * Writers:
  *   - A spend is recorded only by the contract the Hub names
@@ -43,13 +46,12 @@ import {Chronos} from "./Chronos.sol";
  *     spend, one amount per epoch from the first, and this storage checks that
  *     the amounts sum to the spend, that the first epoch has not ended and that
  *     the spend fits the cap.
- *   - The cap is set only by the Hub owner (`onlyHubOwner`), not through
- *     `Hub.forwardCall`.
+ *   - The cap is set in `ParametersStorage`, as every setting there.
  *
  * Interlock: the cap takes effect only while the Hub's `StakingV10` reads this
  * storage, that is while its `serviceSpendingStorage()` names it. With any
- * other `StakingV10` the effective cap is 0, so no spend is recorded that no
- * claim reads, and a cap above 0 cannot be set (`PoolNotWired`).
+ * other `StakingV10` the effective cap is 0, whatever the setting, so no spend
+ * is recorded that no claim reads.
  *
  * Never replaced, never dropped. A replacement would start empty, and every
  * epoch the recorded spends came from would pay them twice, from the
@@ -58,18 +60,25 @@ import {Chronos} from "./Chronos.sol";
  * may be registered: they do not read it. The deploy's first step (000)
  * refuses both.
  *
- * The declaration order of the state below is the layout: slot 0 packs the
- * inherited `hub` with the cap; slots 1 and 2 hold the mappings.
+ * The declaration order of the state below is the layout: slot 0 holds the
+ * inherited `hub` alone (1.0.0 packed the cap beside it); slots 1 and 2 hold
+ * the mappings.
  */
 contract ServiceSpendingStorage is INamed, IVersioned, HubDependent {
     string private constant _NAME = "ServiceSpendingStorage";
-    string private constant _VERSION = "1.0.0";
+    // Version history:
+    //   1.0.0 — the base spends of accounts scheduled in full, with the cap per
+    //           billing window as its own parameter (`onlyHubOwner`).
+    //   1.1.0 — the cap is `ParametersStorage`'s (10.1.0), read at each use:
+    //           its field, setter, event and `PoolNotWired` are gone.
+    //           `effectiveBaseServiceCap` and `baseServiceRoom` keep their
+    //           signatures, and the mappings their slots.
+    string private constant _VERSION = "1.1.0";
 
     // ============================================================
     //                          Events
     // ============================================================
 
-    event BaseServiceCapPerWindowSet(uint96 oldValue, uint96 newValue);
     /// @notice `amount` of `accountId`'s billing window `window` paid for
     ///         services, moved out of the publishing pool as `epochSpends`, one
     ///         amount per epoch from `firstEpoch` on.
@@ -92,21 +101,12 @@ contract ServiceSpendingStorage is INamed, IVersioned, HubDependent {
     /// @notice The per-epoch amounts do not sum to the spend.
     error ServiceSpendNotConserved(uint96 amount, uint256 sum);
     error ZeroBaseServiceSpend();
-    /// @notice A cap above 0 needs a `reader`, the Hub's `StakingV10`, that
-    ///         reads this storage.
-    error PoolNotWired(string reader);
 
     // ============================================================
     //          State (the declaration order is the layout)
     // ============================================================
 
-    // Slot 0, after the inherited `hub`.
-    /// @notice The most a scheduled account's services may spend from one
-    ///         billing window's base, as set. `effectiveBaseServiceCap` is the
-    ///         one that applies.
-    uint96 public baseServiceCapPerWindow;
-
-    // Slots 1 and 2.
+    // Slots 1 and 2, after the inherited `hub` in slot 0.
     /// @notice epoch => what the recorded spends moved out of its publishing
     ///         pool.
     mapping(uint256 => uint96) public epochServiceSpend;
@@ -122,21 +122,6 @@ contract ServiceSpendingStorage is INamed, IVersioned, HubDependent {
 
     function version() external pure virtual override returns (string memory) {
         return _VERSION;
-    }
-
-    // ============================================================
-    //                 Parameter (onlyHubOwner)
-    // ============================================================
-
-    /// @notice Set the cap per billing window. 0 switches spending from the
-    ///         base off for every scheduled account; what was recorded stays.
-    ///         A cap above 0 is refused until the Hub's `StakingV10` reads this
-    ///         storage (`PoolNotWired`).
-    function setBaseServiceCapPerWindow(uint96 value) external onlyHubOwner {
-        if (value != 0 && !_stakingReadsThis()) revert PoolNotWired("StakingV10");
-        uint96 old = baseServiceCapPerWindow;
-        baseServiceCapPerWindow = value;
-        emit BaseServiceCapPerWindowSet(old, value);
     }
 
     // ============================================================
@@ -189,10 +174,11 @@ contract ServiceSpendingStorage is INamed, IVersioned, HubDependent {
     //                          Views
     // ============================================================
 
-    /// @notice The cap that applies: `baseServiceCapPerWindow` while the Hub's
-    ///         `StakingV10` reads this storage, and 0 otherwise.
+    /// @notice The cap that applies: `ParametersStorage.baseServiceCapPerWindow`
+    ///         while the Hub's `StakingV10` reads this storage, and 0
+    ///         otherwise.
     function effectiveBaseServiceCap() public view returns (uint96) {
-        uint96 cap = baseServiceCapPerWindow;
+        uint96 cap = ParametersStorage(hub.getContractAddress("ParametersStorage")).baseServiceCapPerWindow();
         if (cap == 0 || !_stakingReadsThis()) return 0;
         return cap;
     }

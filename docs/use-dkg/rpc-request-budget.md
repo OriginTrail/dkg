@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: how-to
+description: "Work out how many blockchain RPC requests your DKG node needs, set its request budget to match your provider, and find out what uses it up."
 ---
 
 # Size and diagnose the RPC request budget
@@ -18,6 +19,10 @@ The defaults are `maxRequestsPerSecond: 10`, `burstRequests: 20`,
 Background work has a 2 rps sub-budget under these defaults, while foreground
 work can use the full 10 rps. Startup jitter delays ordinary background work.
 Authority-priority reads retain their own class's rate limit.
+When a user subscribes the node to a graph, the reads that bring its published
+assets may also take permits that would go unused: those that arrive while the
+burst bucket is full. This ends when the assets are there, and at the latest two
+minutes after the subscribe or its first catch-up. The total rate stays the same.
 
 Set overrides in the node's configuration under `chain.rpcRequestBudget`.
 Operator configuration takes precedence over network defaults, field by field.
@@ -121,3 +126,11 @@ time out. Enclosing operation deadlines and caller cancellation remain binding.
 The local-capacity code does not prove an enclosing publish never sent an earlier
 transaction: the publisher's persisted hash/write-ahead gates still determine
 whether retry is safe. See [Held jobs](async-publisher-wallets.md#held-jobs).
+
+A read or receipt lookup can also be admitted just before its attempt deadline
+and time out because the endpoint had almost no time left to answer. If waiting
+for permits took more than three quarters of the attempt, the next endpoint is
+tried as usual, but the timeout is not held against this one: it is not
+de-preferred, and the failover counters in `/api/status` do not include it. An
+endpoint that then returns the receipt still moves ahead of it, because it is
+known to have the transaction's block.

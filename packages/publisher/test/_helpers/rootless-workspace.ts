@@ -1,7 +1,12 @@
+import { ethers } from 'ethers';
 import {
+  GOSSIP_ENVELOPE_VERSION,
+  GOSSIP_TYPE_WORKSPACE_PUBLISH,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
+  computeGossipSigningPayload,
   createGraphKnowledgeAssetScope,
   decodeWorkspacePublishRequest,
+  encodeGossipEnvelope,
   encodeWorkspacePublishRequest,
   knowledgeAssetLayerGraphUri,
   MemoryLayer,
@@ -78,6 +83,27 @@ export function encodeRootlessWorkspaceRequest(
     assertionVersion: scope.assertionVersion,
     publicTripleCount,
     privateTripleCount: input.privateTripleCount ?? 0,
+  });
+}
+
+/** `message` in the gossip envelope `signer`'s node sends it in, for the graph the message names. */
+export async function signedWorkspaceShare(
+  message: Uint8Array,
+  signer: ethers.Wallet,
+  timestamp = new Date().toISOString(),
+): Promise<Uint8Array> {
+  const { contextGraphId } = decodeWorkspacePublishRequest(message);
+  const signature = await signer.signMessage(
+    computeGossipSigningPayload(GOSSIP_TYPE_WORKSPACE_PUBLISH, contextGraphId, timestamp, message),
+  );
+  return encodeGossipEnvelope({
+    version: GOSSIP_ENVELOPE_VERSION,
+    type: GOSSIP_TYPE_WORKSPACE_PUBLISH,
+    contextGraphId,
+    agentAddress: signer.address,
+    timestamp,
+    signature: ethers.getBytes(signature),
+    payload: message,
   });
 }
 

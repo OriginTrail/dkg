@@ -74,6 +74,8 @@ describe('OxigraphStore engine calls with read-graph operations', () => {
     expect(store.readGraphCapabilities.serialUpdates).toBe(true);
     // A planned delete of a quad with a blank node is refused (above), and the store says so.
     expect(store.readGraphCapabilities.plansBlankNodeDeletes).toBe(false);
+    // The engine reads an unchanged graph in one order on every request: a build may copy a large one in OFFSET pages.
+    expect(store.readGraphCapabilities.memberPages).toBe('offset');
   });
 });
 
@@ -96,6 +98,7 @@ describe('OxigraphWorkerStore worker messages with read-graph operations', () =>
       expect([...store.readGraphCapabilities.methods].sort()).toEqual(plannedMethods(workerPlannedCases));
       expect(store.readGraphCapabilities.serialUpdates).toBe(true);
       expect(store.readGraphCapabilities.plansBlankNodeDeletes).toBe(false);
+      expect(store.readGraphCapabilities.memberPages).toBe('offset');
     } finally {
       await store.close();
     }

@@ -1,5 +1,8 @@
+import { liveTailCursorPolicy } from '../src/chain-event-cursor-policy.js';
+import { chainEventReplayIdentity } from '../src/chain-event-boundary.js';
 import { describe, expect, it, vi } from 'vitest';
 import type { ChainEvent } from '@origintrail-official/dkg-chain';
+import { syncProgressUsage } from '@origintrail-official/dkg-core';
 import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { ChainEventLaneRunner } from '../src/chain-event-lane-runner.js';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
@@ -35,9 +38,9 @@ function updateLane(options: {
     chain: adapter,
     lanes: [{
       name: 'collectionUpdates', enabled: () => true, eventTypes: () => ['KnowledgeAssetUpdated'],
-      cursorStrategy: () => ({ kind: 'live-tail', legacyAggregateCursor: true }), cadenceMs: 20,
+      cursorPolicy: () => liveTailCursorPolicy({ legacyAggregateCursor: true }), cadenceMs: 20,
       dispatch: options.dispatch,
-      ...(options.replayLookbackBlocks === undefined ? {} : { replayLookbackBlocks: options.replayLookbackBlocks }),
+      ...(options.replayLookbackBlocks === undefined ? {} : { replay: { lookbackBlocks: options.replayLookbackBlocks, identity: chainEventReplayIdentity } }),
     }],
     maxRange: 9_000,
     clock: () => now,
@@ -66,7 +69,10 @@ describe('chain event lane: a busy store is not a failure (#3578)', () => {
       },
     });
 
+    syncProgressUsage.reset();
     await lane.pollAt(0);
+    // The daemon's `sync_progress` line reports it under the lane's name.
+    expect(syncProgressUsage.take().storeBusyScans).toEqual({ collectionUpdates: 1 });
     expect(lane.log.error).not.toHaveBeenCalled();
     expect(lane.log.warn).toHaveBeenCalledTimes(1);
     expect(lane.log.warn.mock.calls[0][1]).toBe(
@@ -184,7 +190,10 @@ describe('chain event lane: a busy store is not a failure (#3578)', () => {
   ])('keeps the error level for %s', async (_label, failure) => {
     const lane = updateLane({ head: 200, events: [update(150)], dispatch: async () => { throw failure(); } });
 
+    syncProgressUsage.reset();
     await lane.pollAt(0);
+    // Nor does the daemon's `sync_progress` line call it a busy store.
+    expect(syncProgressUsage.take().storeBusyScans).toEqual({});
     expect(lane.log.warn).not.toHaveBeenCalled();
     expect(lane.log.error).toHaveBeenCalledTimes(1);
     expect(lane.log.error.mock.calls[0][1]).toBe(`Poll lane collectionUpdates failed: ${failure().message}`);
@@ -214,7 +223,7 @@ describe('chain event lane: a busy store is not a failure (#3578)', () => {
     await (poller as unknown as { poll(): Promise<void> }).poll();
     expect(poller.storeBusyScans('collectionUpdates')).toBe(1);
     expect(poller.storeBusyScans('vmReconcile')).toBe(0);
-    expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('Poll lane collectionUpdates: store busy'));
+    expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('Collection update retained for retry:'));
     expect(error).not.toHaveBeenCalled();
   });
 });

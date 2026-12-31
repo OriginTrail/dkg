@@ -862,7 +862,7 @@ describe('@integration the OT-RFC-27 smoke test, interrupted and resumed, on the
       await stops(phaseServe(await ctxOf('serve', { stopAt: 'serve.batch-1' })));
       const totals = await fx.f.QIS.getEpochTotals(s.E);
       expect(totals.totalServed).to.be.greaterThan(0n);
-      expect(totals.lambdaBps).to.equal(await fx.f.QIS.lambdaBps());
+      expect(totals.lambdaBps).to.equal(await fx.f.Params.lambdaBps());
       expect((await fx.f.QIS.getNodeEpoch(fx.seller.identityId, s.E)).servedValue).to.equal(totals.totalServed);
     });
 

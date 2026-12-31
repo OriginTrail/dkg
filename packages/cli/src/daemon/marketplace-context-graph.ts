@@ -11,17 +11,30 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import type { OfferAssets, OfferQuad } from '@origintrail-official/dkg-marketplace';
 import { CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS } from './context-graph-readiness-repeat.js';
 import { readLocalAgentSubscriptionAdmission } from './context-graph-subscription-admission.js';
+import { historyForWrite } from './history-for-write.js';
 
 /**
  * Stage `quads` as the asset `name` (created, written and shared, which seals
- * it). Writes add to a draft, so a sealed version is first reopened from the
- * layer it is in and its draft discarded, then the whole offer written anew.
+ * it). Writes add to a draft, so a sealed version is first reopened and its
+ * draft discarded, then the whole offer written anew. A published version is
+ * reopened empty: the new offer replaces all of it, so a published copy that
+ * no longer matches its seal never keeps an offer from being renewed. An offer
+ * whose publish was confirmed while the node stopped is marked as published
+ * first. While a transaction of the offer is open, this throws and leaves the
+ * offer as it is: once mined, only that content can record it. The offer job
+ * then tries again later. Only after these two is the name of a share that has
+ * expired freed.
  */
 async function stageOfferAsset(agent: DKGAgent, contextGraphId: string, name: string, quads: OfferQuad[]): Promise<void> {
-  const state = (await agent.assertion.history(contextGraphId, name))?.state;
-  if (state === 'promoted' || state === 'published' || state === 'finalized') {
-    await agent.assertion.pullFrom(contextGraphId, name, state === 'promoted' ? 'swm' : 'vm', { onConflict: 'replace' });
+  const asset = await agent.assertion.history(contextGraphId, name);
+  let state = asset?.state;
+  if (state === 'promoted' && await agent.finishConfirmedPublish(contextGraphId, name)) state = 'published';
+  else if (asset?.reservedUal && await agent.settleOpenPublish(asset.reservedUal)) {
+    state = (await agent.assertion.history(contextGraphId, name))?.state;
   }
+  if (state === 'promoted') state = (await historyForWrite(agent, contextGraphId, name))?.state;
+  if (state === 'promoted') await agent.assertion.pullFrom(contextGraphId, name, 'swm', { onConflict: 'replace' });
+  if (state === 'published' || state === 'finalized') await agent.assertion.reopenEmpty(contextGraphId, name);
   if (state !== undefined && state !== 'discarded') await agent.assertion.discard(contextGraphId, name);
   await agent.assertion.create(contextGraphId, name);
   await agent.assertion.write(contextGraphId, name, quads);
@@ -67,6 +80,9 @@ export function offerAssetsIn(agent: DKGAgent, contextGraphId: string, admitted:
  * the node starts itself, with the subscribe route's admission: always on,
  * under the on-chain id the admission read, then its catalog responsibility
  * refreshed, as a catch-up refreshes it, so the node shares into it at once.
+ * A new subscription then asks once for the assets already published there, and
+ * so does a saved one that was not active; one that was, as usual after a
+ * restart, leaves them to the periodic sweep.
  * A graph that is not registered on chain is admitted on its owner's signed
  * policy, from a connected peer. An admission that cannot be read yet, as at
  * boot before a peer connects, is asked again after the readiness repeat's
@@ -81,6 +97,8 @@ export function subscribeWhenAdmitted(
   const delays = CONTEXT_GRAPH_READINESS_REPEAT_DELAYS_MS;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Kept over the attempts: one that fails after it subscribed is made again.
+  let newlySubscribed = false;
   const attempt = async (asked: number): Promise<void> => {
     try {
       const admission = await readLocalAgentSubscriptionAdmission(agent, contextGraphId);
@@ -91,9 +109,11 @@ export function subscribeWhenAdmitted(
       }
       if (admission !== 'unavailable') {
         const onChainId = admission.authority.onChainId?.toString(10);
+        newlySubscribed ||= agent.getSubscribedContextGraphs().get(contextGraphId)?.subscribed !== true;
         agent.subscribeToContextGraph(contextGraphId, { syncMode: 'always-on', ...(onChainId === undefined ? {} : { onChainId }) });
         await agent.reconcileRfc64CatalogResponsibilityV1(contextGraphId);
         if (stopped) return;
+        if (newlySubscribed) agent.requestVmReconcilePassAfterSubscribe(contextGraphId);
         options.log?.(`[marketplace] "${contextGraphId}" admits this node: subscribed`);
         options.onAdmitted?.();
         return;

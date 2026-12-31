@@ -4,11 +4,14 @@
 //
 // Groups:
 //   - opt-in: owner only, an account that 10.0.8 or 10.1.0 scheduled (which
-//     switches on, 1.3.0), an expired account, a wired treasury, a repeated
-//     switch, and an account a build older than 10.0.8 created;
-//   - grant: consent by sending or by signature (EOA and ERC-1271), the nonce,
-//     replay, the domain, every invalid term, a transferred NFT, high-s and
-//     compact signatures, and the separation from publishing agents;
+//     switches on, 1.3.0), an expired account, a wired treasury (which no
+//     longer stops it, 1.5.0), a repeated switch, and an account a build older
+//     than 10.0.8 created;
+//   - grant: consent by sending or by signature (EOA and ERC-1271), an EOA that
+//     delegates to code under EIP-7702 (1.6.0: its own key's signature first,
+//     then ERC-1271), the nonce, replay, the domain, every invalid term, a
+//     transferred NFT, high-s and compact signatures, and the separation from
+//     publishing agents;
 //   - a sale of the account NFT: the former owner's opt-in and grants
 //     fund and top up nothing, also once the new owner opts in, and the new
 //     owner grants afresh;
@@ -164,19 +167,17 @@ describe('@integration Conviction Account service spending (ServiceSubscriptions
           .withArgs(second.accountId, false);
       });
 
-      it('a wired treasury reverts ServiceFundingPausedTreasuryWired; switching off still works', async () => {
+      it('a wired treasury no longer stops it (1.5.0): switching on and off both run', async () => {
         const first = await h.createAccountFor();
         const second = await h.createAccountFor();
         await f.SS.connect(owner).setServiceSpending(second.accountId, true);
         await f.Params.setProtocolTreasury(treasury.address);
         await expect(f.SS.connect(owner).setServiceSpending(first.accountId, true))
-          .to.be.revertedWithCustomError(f.SS, 'ServiceFundingPausedTreasuryWired')
-          .withArgs(treasury.address);
+          .to.emit(f.SS, 'ServiceSpendingSet')
+          .withArgs(first.accountId, true);
         await expect(f.SS.connect(owner).setServiceSpending(second.accountId, false))
           .to.emit(f.SS, 'ServiceSpendingSet')
           .withArgs(second.accountId, false);
-        await f.Params.setProtocolTreasury(ethers.ZeroAddress);
-        await f.SS.connect(owner).setServiceSpending(first.accountId, true);
       });
 
       it('a repeated switch reverts ServiceSpendingUnchanged', async () => {
@@ -329,6 +330,71 @@ describe('@integration Conviction Account service spending (ServiceSubscriptions
       await expect(f.SS.connect(owner).addBuyer(t, '0x', await signTerms(buyer, f.SS, t)))
         .to.be.revertedWithCustomError(f.SS, 'InvalidConsentSignature')
         .withArgs(contractParty);
+    });
+
+    // An EOA that delegates to code under EIP-7702 holds the designator 0xef0100 ‖ delegate as its code. This chain
+    // runs no EIP-7702, so the designator is plain code that starts with an invalid opcode: every call to it
+    // reverts, as a call to a delegate that answers no ERC-1271 does. An account with code sends no transaction
+    // here, so another account sends each.
+    const designatorTo = (delegate: string) => ethers.concat(['0xef0100', delegate]);
+    const setCode = (address: string, code: string) => hre.network.provider.send('hardhat_setCode', [address, code]);
+
+    it('an EOA that delegates to code under EIP-7702 consents with its own signature, as owner and as buyer (1.6.0)', async () => {
+      const t = await h.termsFor(accountId, buyer.address);
+      const ownerSig = await signTerms(owner, f.SS, t);
+      const buyerSig = await signTerms(buyer, f.SS, t);
+      // A delegate that answers no ERC-1271.
+      const designator = designatorTo(await f.PCS.getAddress());
+      for (const party of [owner, buyer]) await setCode(party.address, designator);
+      expect(await hre.ethers.provider.getCode(owner.address)).to.equal(designator);
+      expect(await hre.ethers.provider.getCode(buyer.address)).to.equal(designator);
+
+      await expectBuyerAdded(await f.SS.connect(relayer).addBuyer(t, ownerSig, buyerSig), t, 0n);
+    });
+
+    it("an EOA that delegates under EIP-7702 consents with no other key's signature, and not with the malleated twin of its own", async () => {
+      const t = await h.termsFor(accountId, buyer.address);
+      const own = await signTerms(buyer, f.SS, t);
+      await setCode(buyer.address, designatorTo(await f.PCS.getAddress()));
+      for (const bad of [await signTerms(stranger, f.SS, t), highS(own), ethers.dataSlice(own, 0, 63)]) {
+        await expect(f.SS.connect(owner).addBuyer(t, '0x', bad))
+          .to.be.revertedWithCustomError(f.SS, 'InvalidConsentSignature')
+          .withArgs(buyer.address);
+      }
+      await expectBuyerAdded(await f.SS.connect(owner).addBuyer(t, '0x', compact(own)), t, 0n);
+    });
+
+    it("asks an address with code for ERC-1271 only after its own key's signature: an EOA delegated to a wallet consents through either", async () => {
+      // The wallet's code at the buyer's own address, which is how an EOA that delegates to the wallet runs it, with
+      // the wallet's signer, in the buyer's own storage, set to another key. Slot 0 packs the signer and, above it,
+      // forceFailure.
+      const Wallet = await hre.ethers.getContractFactory('MockERC1271Wallet');
+      const wallet = await Wallet.deploy(stranger.address);
+      await setCode(buyer.address, await hre.ethers.provider.getCode(await wallet.getAddress()));
+      const slot0 = async (failing: boolean) =>
+        hre.network.provider.send('hardhat_setStorageAt', [
+          buyer.address,
+          '0x0',
+          ethers.toBeHex((failing ? 1n << 160n : 0n) | BigInt(stranger.address), 32),
+        ]);
+      const asWallet = Wallet.attach(buyer.address) as unknown as MockERC1271Wallet;
+
+      // The wallet refuses every signature, and the buyer's own key still consents: its signature is tried first.
+      await slot0(true);
+      expect([await asWallet.getFunction('signer')(), await asWallet.forceFailure()]).to.deep.equal([stranger.address, true]);
+      let t = await h.termsFor(accountId, buyer.address);
+      await expect(f.SS.connect(owner).addBuyer(t, '0x', await signTerms(stranger, f.SS, t)))
+        .to.be.revertedWithCustomError(f.SS, 'InvalidConsentSignature')
+        .withArgs(buyer.address);
+      await expectBuyerAdded(await f.SS.connect(owner).addBuyer(t, '0x', await signTerms(buyer, f.SS, t)), t, 0n);
+
+      // The wallet accepts its signer's signature, which is not the buyer's key: ERC-1271 decides.
+      await slot0(false);
+      t = await h.termsFor(accountId, buyer.address);
+      await expect(f.SS.connect(owner).addBuyer(t, '0x', await signTerms(buyer2, f.SS, t)))
+        .to.be.revertedWithCustomError(f.SS, 'InvalidConsentSignature')
+        .withArgs(buyer.address);
+      await expectBuyerAdded(await f.SS.connect(owner).addBuyer(t, '0x', await signTerms(stranger, f.SS, t)), t, 1n);
     });
 
     it('self-grant: an owner that sends consents in both roles, and funds as its own buyer', async () => {

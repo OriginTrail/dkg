@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { FinalizedVmChainInventoryLimitErrorV1 } from '@origintrail-official/dkg-chain';
-import { describe, expect, it } from 'vitest';
+import { createOperationContext } from '@origintrail-official/dkg-core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { classifyRfc64CatalogBootstrapFailureV1 } from '../src/dkg-agent-rfc64-catalog-bootstrap.js';
+import {
+  Rfc64CatalogBootstrapOwnerV1,
+  classifyRfc64CatalogBootstrapFailureV1,
+} from '../src/dkg-agent-rfc64-catalog-bootstrap.js';
 import {
   Rfc64CatalogReconciliationTerminalErrorV1,
   Rfc64CatalogSynchronizationErrorV1,
@@ -234,5 +238,117 @@ describe('RFC-64 catalog bootstrap terminal outcome v1', () => {
     });
     expect(dropped).toMatchObject({ outcome: 'dropped', terminalReason: null });
     expect(failed).toMatchObject({ outcome: 'failed', terminalReason: null });
+  });
+});
+
+describe('RFC-64 catalog bootstrap status from check to check v1', () => {
+  const HEAD = `0x${'a1'.repeat(32)}`;
+  const APPLIED = {
+    completionOutcome: 'applied',
+    appliedHead: { currentCatalogHeadDigest: HEAD },
+    catalogVersion: '2',
+    inventoryRowCount: '3',
+    providerPeerIds: ['provider'],
+    appliedProviderPeerId: 'provider',
+  };
+  const UNREACHABLE = new Error('RFC-64 no configured provider was reachable');
+
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** One private catalog. Each check ends as told: with a result, or with an error. */
+  function privateCatalog() {
+    let end: unknown;
+    let selected = true;
+    const owner = new Rfc64CatalogBootstrapOwnerV1({
+      resolvePartition: () => ({
+        track2Policies: [{} as never],
+        track2Targets: [{
+          mode: 'catalog',
+          scope: { contextGraphId: 'private-graph', subGraphName: null, catalogEra: '0' } as never,
+          providers: ['provider'],
+          requiresPrivateVm: true,
+        }],
+        recoveryProviderPeerIds: [],
+      }),
+      resolveReceiverAuthority: () => ({ legacySyncAllowed: false, track2Enabled: selected }),
+      resolveRecoveryPlan: () => { throw new Error('no recovery provider is configured'); },
+      invalidateRecoveryAdmission: () => {},
+      acceptTrack2Policies: () => {},
+      connectToPeerId: async () => {},
+      queueRecoveryPlan: () => ({ kind: 'not-authorized' }),
+      synchronizeTarget: async () => {
+        if (end instanceof Error) throw end;
+        return end as never;
+      },
+      warn: () => {},
+    });
+    return {
+      select: (value: boolean) => { selected = value; },
+      check: async (endsWith: unknown) => {
+        end = endsWith;
+        if (owner.status() === null) owner.start(createOperationContext('system'));
+        else owner.request();
+        await owner.whenIdle();
+        return owner.status()!.targets[0]!;
+      },
+    };
+  }
+
+  it('keeps an applied catalog, its head and its counts when a later check fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000 });
+    const { check } = privateCatalog();
+    const applied = await check(APPLIED);
+    expect(applied).toMatchObject({
+      outcome: 'applied',
+      providerPeerId: 'provider',
+      appliedHeadDigest: HEAD,
+      catalogVersion: '2',
+      inventoryRowCount: '3',
+      lastError: null,
+      updatedAtMs: 1_000,
+    });
+
+    for (const at of [2_000, 3_000]) {
+      vi.setSystemTime(at);
+      expect(await check(UNREACHABLE))
+        .toEqual({ ...applied, lastError: UNREACHABLE.message, updatedAtMs: at });
+    }
+
+    vi.setSystemTime(4_000);
+    expect(await check(APPLIED)).toEqual({ ...applied, updatedAtMs: 4_000 });
+  });
+
+  it('reports a new catalog as failed when its first check fails', async () => {
+    const { check } = privateCatalog();
+    expect(await check(UNREACHABLE)).toMatchObject({
+      outcome: 'failed',
+      appliedHeadDigest: null,
+      catalogVersion: null,
+      inventoryRowCount: null,
+      lastError: UNREACHABLE.message,
+    });
+  });
+
+  it('reports an applied catalog as failed once its graph was deselected in between', async () => {
+    const { check, select } = privateCatalog();
+    await check(APPLIED);
+    select(false);
+    expect(await check(APPLIED)).toMatchObject({ outcome: 'inactive', appliedHeadDigest: null });
+    select(true);
+    expect(await check(UNREACHABLE)).toMatchObject({ outcome: 'failed', appliedHeadDigest: null });
+  });
+
+  it.each([
+    ['no provider has the catalog', null, 'not-found', null],
+    ['the catalog lacks assets the chain lists', new Rfc64CatalogReconciliationTerminalErrorV1({
+      outcome: 'failed',
+      error: new Rfc64PublicCatalogNativeReceiverErrorV1('catalog-native-receiver-incomplete', 'incomplete'),
+    }), 'known-incomplete', 'no-authorized-provider'],
+  ])('clears the applied head when a check finds that %s', async (_, end, outcome, completionReason) => {
+    const { check } = privateCatalog();
+    await check(APPLIED);
+    expect(await check(end)).toMatchObject({
+      outcome, completionReason, appliedHeadDigest: null, inventoryRowCount: null,
+    });
   });
 });

@@ -12,6 +12,7 @@ import {
   createContextGraphAuthorityError,
   createRecipientAuthorityChangedError,
 } from '../../agent/src/internal/context-graph-authority/context-graph-authority.js';
+import { LiftJobPendingChainProofError } from '@origintrail-official/dkg-publisher';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 import { ApiClient } from '../src/api-client.js';
 
@@ -92,6 +93,41 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
       .filter((line) => line.startsWith('[DKG-Daemon] '))
       .map((line) => JSON.parse(line.slice('[DKG-Daemon] '.length)));
   }
+
+  it('answers 503 when the registration before the first publish could not look the name up', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const publish = vi.fn(async () => {
+      throw Object.assign(new Error('context graph is not registered on-chain'), { code: 'CG_NOT_REGISTERED' });
+    });
+    const agent = await startWithPublish(publish);
+    agent.ensureRegisteredForPublish.mockRejectedValueOnce(createContextGraphAuthorityError(
+      'Could not check on chain, so nothing was sent.', { reason: 'chain-name-binding-unavailable' },
+    ));
+
+    const { status, retryAfter, body } = await postPublish();
+
+    expect(status).toBe(503);
+    expect(retryAfter).toBe('1');
+    expect(body).toMatchObject({ code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', retryable: true });
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 400 and publishes nothing when somebody else has registered the name', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const publish = vi.fn(async () => {
+      throw Object.assign(new Error('context graph is not registered on-chain'), { code: 'CG_NOT_REGISTERED' });
+    });
+    const agent = await startWithPublish(publish);
+    agent.ensureRegisteredForPublish.mockRejectedValueOnce(
+      Object.assign(new Error('Its name is on chain as 7.'), { code: 'CONTEXT_GRAPH_NAME_TAKEN' }),
+    );
+
+    const { status, body } = await postPublish();
+
+    expect(status).toBe(400);
+    expect(body).toEqual({ code: 'CONTEXT_GRAPH_NAME_TAKEN', error: expect.stringContaining('Its name is on chain as 7.') });
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
 
   it('answers a retryable 503 with Retry-After when the authority moved while recipient keys resolved', async () => {
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -199,6 +235,66 @@ describe('POST /api/knowledge-assets/:name/vm/publish — a briefly unavailable 
       }));
     },
   );
+
+  it('answers a publish that Shared Memory still held back with a 503 that says what to do', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const cause = 'RFC-64 legacy SWM boundary retirement is in progress; retry promotion '
+      + '(fence raised by receiver-lease on the graph, up 30124 ms)';
+    const publish = vi.fn(async () => {
+      throw Object.assign(new Error(cause), { code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS' });
+    });
+    await startWithPublish(publish);
+
+    const res = await postPublish();
+    expect(res).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      error: 'The node is still applying earlier changes to Shared Memory, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again.',
+      retryable: true,
+    } });
+    expect(publish).toHaveBeenCalledTimes(1);
+    expect(daemonEvents(stderr)).toContainEqual({
+      event: 'knowledge_asset_publish_staging_fenced',
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      cause, contextGraphId: CG_ID, name: ASSERTION_NAME,
+    });
+  });
+
+  it('asks for another try while the node publishes other content of the asset', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const error = 'This node is publishing did:dkg:x right now. No second transaction was sent.';
+    await startWithPublish(vi.fn(async () => {
+      throw Object.assign(new Error(error), { code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS' });
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'KNOWLEDGE_ASSET_PUBLISH_IN_PROGRESS', error, retryable: true,
+    } });
+  });
+
+  it.each([true, false])('names the queued job whose transaction is open (retryable: %s)', async (retryable) => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublish(vi.fn(async () => {
+      throw new LiftJobPendingChainProofError('The queued publish job-1 has sent a transaction.', 'job-1', retryable);
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: retryable ? '5' : null, body: {
+      code: 'LIFT_JOB_PENDING_CHAIN_PROOF', error: 'The queued publish job-1 has sent a transaction.', retryable, existingJobId: 'job-1',
+    } });
+  });
+
+  it('says that a repeat publishes the newer content when the publish gave way to a share', async () => {
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    await startWithPublish(vi.fn(async () => {
+      throw Object.assign(new Error('shared again'), {
+        code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS', sharedDuringWait: true,
+      });
+    }));
+    expect(await postPublish()).toEqual({ status: 503, retryAfter: '5', body: {
+      code: 'RFC64_LEGACY_SWM_BOUNDARY_RETIREMENT_IN_PROGRESS',
+      error: 'The asset was shared again while this publish waited for the node, so this publish has not started '
+        + 'and nothing was sent to the chain for it. Send the same publish again to publish the newer content.',
+      retryable: true,
+    } });
+  });
 
   it('keeps an authority failure that needs a change a server error', async () => {
     await startWithPublishFailure(createContextGraphAuthorityError(

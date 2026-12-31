@@ -116,7 +116,7 @@ describe('OpenClaw bridge API contract', () => {
 
 describe('OpenClaw daemon endpoints', () => {
   const daemonSrc = readCliFile('daemon.ts');
-  const chatOpenClawStart = daemonSrc.indexOf('/api/chat-openclaw');
+  const chatOpenClawStart = daemonSrc.search(/path\s*===\s*["']\/api\/chat-openclaw["']/);
   const chatOpenClawEnd = daemonSrc.indexOf('// -----------------------------------------------------------------------', chatOpenClawStart);
   const chatOclawBlock = daemonSrc.slice(chatOpenClawStart, chatOpenClawEnd === -1 ? undefined : chatOpenClawEnd);
 
@@ -404,7 +404,7 @@ function createTrackingFetch(responses: Array<{ ok: boolean; json: () => Promise
 
 describe('OpenClaw bridge behavioral tests', () => {
   const daemonSrc = readCliFile('daemon.ts');
-  const chatOpenClawStart = daemonSrc.indexOf('/api/chat-openclaw');
+  const chatOpenClawStart = daemonSrc.search(/path\s*===\s*["']\/api\/chat-openclaw["']/);
   const chatOpenClawEnd = daemonSrc.indexOf('// -----------------------------------------------------------------------', chatOpenClawStart);
   const chatOclawBlock = daemonSrc.slice(chatOpenClawStart, chatOpenClawEnd === -1 ? undefined : chatOpenClawEnd);
 
@@ -1207,6 +1207,40 @@ describe('OpenClaw bridge behavioral tests', () => {
         status: 'connecting',
         statusLabel: 'Connecting',
       });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it.each([
+    ['offline, with the recorded reason', { ok: false }, {
+      chatReady: false, status: 'bridge_offline', statusLabel: 'Bridge offline', error: 'Health endpoint responded 404',
+    }],
+    ['ready if it answers after all', { ok: true }, { chatReady: true, status: 'chat_ready', statusLabel: 'Ready' }],
+  ])('once the node has stopped waiting for OpenClaw, fetchLocalAgentIntegrations calls it %s', async (_name, health, expected) => {
+    const { fetch } = createTrackingFetch([
+      {
+        ok: true,
+        json: async () => ({
+          integrations: [
+            {
+              id: 'openclaw',
+              name: 'OpenClaw',
+              description: 'OpenClaw framework adapter',
+              enabled: true,
+              capabilities: { localChat: true, connectFromUi: true },
+              runtime: { status: 'connecting', lastError: 'Health endpoint responded 404' },
+            },
+          ],
+        }),
+      },
+      { ok: true, json: async () => health },
+    ]);
+    const original = globalThis.fetch;
+    globalThis.fetch = fetch;
+    try {
+      const { fetchLocalAgentIntegrations } = await import('../src/ui/api.js');
+      expect((await fetchLocalAgentIntegrations()).integrations[0]).toMatchObject({ persistentChat: true, ...expected });
     } finally {
       globalThis.fetch = original;
     }

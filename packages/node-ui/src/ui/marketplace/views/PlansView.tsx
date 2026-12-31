@@ -8,6 +8,7 @@
 // key. A confirmation that waits for the user with no flow on show for it (a
 // funding of unknown outcome, a plan not saved) is shown above the page.
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { isMarketplaceAbsent, isMarketplaceOff, marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
@@ -25,7 +26,7 @@ import { ProgressSteps } from '../purchase/ProgressSteps.js';
 import { TopUp, WaitingTopUp } from '../purchase/TopUp.js';
 import { topUpAttempts } from '../purchase/topUpAttempts.js';
 import { Treasury } from '../purchase/Treasury.js';
-import { useVisibilityPolling } from '../../hooks/useVisibilityPolling.js';
+import { useAccountsReload } from '../parts/accounts.js';
 import { SubTabs } from '../parts/SubTabs.js';
 import { priceText } from '../parts/price.js';
 import { useSubpages } from '../subpages.js';
@@ -34,9 +35,6 @@ import { HistoryPanel } from './plans/History.js';
 import { GrantsPanel } from './plans/Grants.js';
 import { WalletGrant } from './plans/WalletGrant.js';
 import { serviceName } from '../parts/names.js';
-
-/** How often the funding is read again while the node is still reading the account list. */
-const ACCOUNTS_PENDING_RELOAD_MS = 10_000;
 
 const TABS = [
   { id: 'epoch', key: 'plans.tab.epoch' },
@@ -71,9 +69,8 @@ function draftOf(catalog: CatalogAnswer, plan: Plan | null, epoch: 'current' | '
 /** The plan could not be read: why, and a read again, which is always safe to ask for. */
 function PlanUnread({ err, onRetry }: { err: unknown; onRetry: () => void }): React.ReactElement {
   return (
-    <ErrorCard err={err}>
+    <ErrorCard err={err} onRetry={onRetry} always retryTestId="mkt-plan-reload">
       <span className="mkt-xs" data-testid="mkt-plan-unread" data-copy="plan.unread">{copy('plan.unread')}</span>
-      <button type="button" className="ds-btn" data-testid="mkt-plan-reload" data-copy="ctl.retry" onClick={onRetry}>{copy('ctl.retry')}</button>
     </ErrorCard>
   );
 }
@@ -82,16 +79,16 @@ function PlanUnread({ err, onRetry }: { err: unknown; onRetry: () => void }): Re
 function NotOnPlan({ catalog, current, onPlan, onAdd }: { catalog: CatalogAnswer; current: Subscription; onPlan?: (serviceId: string) => void; onAdd: (serviceId: string) => void }): React.ReactElement {
   const missing = catalog.services.filter((s) => !current.budgets.some((b) => b.serviceId === s.serviceId) && s.offers.some((o) => o.available !== false));
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-addon-list">
-      <h3 data-copy="plans.addon.section">{copy('plans.addon.section')}</h3>
+    <Card data-testid="mkt-addon-list">
+      <h2 data-copy="plans.addon.section">{copy('plans.addon.section')}</h2>
       <p className="mkt-muted mkt-xs" data-copy="plans.addon.section.note">{copy('plans.addon.section.note', { n: current.epoch, next: current.epoch + 1, t: relAt(current.endsAt) })}</p>
       {missing.length === 0 && <div className="mkt-muted mkt-xs" data-copy="plans.addon.none">{copy('plans.addon.none')}</div>}
       {missing.map((s) => (
         <div key={s.serviceId} className="mkt-mhead mkt-prow" data-testid={`mkt-addon-row-${s.serviceId}`}>
           <span>
             <strong title={s.label} data-copy="_data">{serviceName(s)}</strong>{' '}
-            <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(' · ') })}</span>{' '}
-            <span className="mkt-mono mkt-sec" data-copy="_data">{priceText(s.priceMin, s.serviceClass === 'query' ? 'call' : 'token')}</span>
+            <span className="mkt-muted mkt-xs" data-copy="catalog.via">{copy('catalog.via', { sellers: [...new Set(s.offers.map((o) => o.seller))].map(sellerName).join(', ') })}</span>{' '}
+            <span className="mkt-figure mkt-sec" data-copy="_data">{priceText(s.priceMin, s.serviceClass === 'query' ? 'call' : 'token')}</span>
           </span>
           <span className="mkt-fork">
             {onPlan && <button type="button" className="ds-btn" data-testid={`mkt-addplan-${s.serviceId}`} data-copy="catalog.add" onClick={() => onPlan(s.serviceId)}>{copy('catalog.add')}</button>}
@@ -99,7 +96,7 @@ function NotOnPlan({ catalog, current, onPlan, onAdd }: { catalog: CatalogAnswer
           </span>
         </div>
       ))}
-    </div>
+    </Card>
   );
 }
 
@@ -163,12 +160,8 @@ export function PlansView(): React.ReactElement {
     reloadFunding();
   }, [toppedUp, reloadSubs, reloadFunding]);
   // The node answers the funding before it has read the account list when that takes long (the first read on a public
-  // RPC can). While the last funding read says so, the funding is read again on the UI's polling policy: paused while
-  // the tab is hidden, and kept up after a read that failed, until a read brings the list. A poll that finds a funding
-  // read still running skips its turn, so a newer read never supersedes a slow one before it answers.
-  const accountsPending = funding.data?.accountsPending === true;
-  const fundingLoading = funding.loading;
-  useVisibilityPolling(() => { if (!fundingLoading) reloadFunding(); }, accountsPending ? ACCOUNTS_PENDING_RELOAD_MS : 0, { runImmediately: false });
+  // RPC can), or when the read fails.
+  useAccountsReload(funding);
   // The flow on show made a confirmation; the onboarding one is on show with no flow asked for, and is one from here.
   const confirmed = (id: number) => setFlow((f) => ({ ...(f ?? { kind: 'fund', epoch: null }), confirmed: id }));
 
@@ -192,12 +185,12 @@ export function PlansView(): React.ReactElement {
   if (loadErr && !(catalog && subs.data)) {
     return (
       <MarketplacePage page="plans" state="error" clock="clock.note.plans">
-        <div className="ds-card mkt-card"><div data-copy="empty.error">{copy('empty.error')}</div><ErrorCard err={loadErr} onRetry={reloadAll} /></div>
+        <Card><div data-copy="empty.error">{copy('empty.error')}</div><ErrorCard err={loadErr} onRetry={reloadAll} /></Card>
       </MarketplacePage>
     );
   }
   if (!catalog || !subs.data || planPending) {
-    return <MarketplacePage page="plans" state="loading" clock="clock.note.plans"><div className="ds-card mkt-card mkt-muted" data-copy="plans.loading">{copy('plans.loading')}</div></MarketplacePage>;
+    return <MarketplacePage page="plans" state="loading" clock="clock.note.plans"><Card className="mkt-muted" data-copy="plans.loading">{copy('plans.loading')}</Card></MarketplacePage>;
   }
 
   const endsAt = funding.data?.epochEndsAt ?? current?.endsAt ?? null;
@@ -230,7 +223,7 @@ export function PlansView(): React.ReactElement {
     if (!mayEditPlan) {
       return (
         <MarketplacePage page="plans" state="plan-unread" clock="clock.note.plans">
-          <div className="ds-card mkt-card"><div data-copy="empty.error">{copy('empty.error')}</div>{planErr}</div>
+          <Card><div data-copy="empty.error">{copy('empty.error')}</div>{planErr}</Card>
         </MarketplacePage>
       );
     }
@@ -253,7 +246,7 @@ export function PlansView(): React.ReactElement {
         {notices}
         {tabs}
         {sub === 'epoch' && (shown?.kind === 'fund' ? fundFlow(shown, false) : (
-          <div className="ds-card mkt-card">
+          <Card>
             <h2 data-copy="ended.title">{copy('ended.title', { n: catalog.epoch })}</h2>
             <p className="mkt-muted mkt-xs" data-copy={plan.renew ? 'ended.renewed.until' : 'ended.norenew'}>
               {plan.renew ? copy('ended.renewed.until', { n: plan.renewUntilEpoch ?? '—' }) : copy('ended.norenew')}
@@ -262,7 +255,7 @@ export function PlansView(): React.ReactElement {
             <div className="mkt-fork">
               <button type="button" className="ds-btn ds-primary" data-testid="mkt-new-period" data-copy="ended.fund" onClick={() => setFlow({ kind: 'fund', epoch: null })}>{copy('ended.fund', { n: catalog.epoch })}</button>
             </div>
-          </div>
+          </Card>
         ))}
         {sub === 'epoch' && <Reconciliation catalog={catalog} epoch={catalog.epoch - 1} />}
         {sub === 'funding' && fundingTab}

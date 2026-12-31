@@ -13,7 +13,8 @@ export interface EntitySliceRecoveryAuthority {
 }
 
 export type EntityRecoveryPhaseOutcome =
-  | { readonly kind: 'usable'; readonly metadataRows: readonly Quad[]; readonly newlyCountedMetadataRows: number }
+  /** `shares-left-out`: complete but for shares that the store did not take, and the metadata is without their rows. */
+  | { readonly kind: 'usable' | 'shares-left-out'; readonly metadataRows: readonly Quad[]; readonly newlyCountedMetadataRows: number }
   | { readonly kind: 'parse-failed' }
   | { readonly kind: 'evidence-rejected' }
   | { readonly kind: 'incomplete' };
@@ -47,14 +48,14 @@ export function planEntityRecovery(input: {
   readonly readyRefs: ReadonlySet<string>;
 }): EntityRecoveryPlan {
   const readyBatch = input.entityAuthority.batchFor(input.readyRefs);
-  const entityBatch = input.phase.kind === 'usable' || input.phase.kind === 'parse-failed'
+  const entityBatch = 'metadataRows' in input.phase || input.phase.kind === 'parse-failed'
     ? readyBatch
     : { rows: [], refs: [] };
-  const metadataRows = input.phase.kind === 'usable'
+  const metadataRows = 'metadataRows' in input.phase
     ? [...input.phase.metadataRows]
     : entityBatch.rows;
   const rows = [...input.verifiedDataRows, ...metadataRows];
-  const insertedMetaTriples = input.phase.kind === 'usable'
+  const insertedMetaTriples = 'metadataRows' in input.phase
     ? input.phase.newlyCountedMetadataRows
     : metadataRows.length;
   const common = {
@@ -65,7 +66,7 @@ export function planEntityRecovery(input: {
       insertedMetaTriples,
       insertedDataTriples: input.verifiedDataRows.length,
     },
-    recordDataPhase: input.phase.kind === 'usable' || input.verifiedDataRows.length > 0,
+    recordDataPhase: 'metadataRows' in input.phase || input.verifiedDataRows.length > 0,
   };
   return input.phase.kind === 'usable'
     ? { ...common, kind: 'usable', recordMetaPhase: true }

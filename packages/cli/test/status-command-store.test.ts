@@ -32,6 +32,7 @@ async function renderStatus(
 ): Promise<{
   storeLine: string | undefined;
   graphsLine: string | undefined;
+  lines: string[];
   statusRequests: unknown[][];
 }> {
   const lines: string[] = [];
@@ -72,6 +73,7 @@ async function renderStatus(
     return {
       storeLine: lines.find((line) => line.includes('Store:')),
       graphsLine: lines.find((line) => line.includes('Graphs:')),
+      lines,
       statusRequests,
     };
   } finally {
@@ -281,6 +283,23 @@ describe('dkg status external-store rendering', () => {
     const { storeLine } = await renderStatus(store);
 
     expect(storeLine).toBe(`  Store:     sparql-http (http://127.0.0.1:9999/query) — ${rendered}`);
+  });
+});
+
+describe('dkg status on the embedded store', () => {
+  it.each(['oxigraph-worker', 'oxigraph-persistent'])('says under the store line what %s means for a large node', async (storeBackend) => {
+    const { lines, storeLine } = await renderStatus({ storeUrl: null, storeQuads: null }, undefined, { storeBackend });
+
+    expect(storeLine).toBe(`  Store:     ${storeBackend}`);
+    const next = lines[lines.indexOf(storeLine!) + 1];
+    expect(next).toContain('every save writes all of it again');
+    expect(next).toContain('starts with an empty store, your data is not moved');
+  });
+
+  it.each(['oxigraph', 'oxigraph-server', 'blazegraph', 'sparql-http'])('says nothing about it for %s', async (storeBackend) => {
+    const { lines } = await renderStatus({ storeUrl: null, storeQuads: null }, undefined, { storeBackend });
+
+    expect(lines.join('\n')).not.toContain('Embedded store');
   });
 });
 

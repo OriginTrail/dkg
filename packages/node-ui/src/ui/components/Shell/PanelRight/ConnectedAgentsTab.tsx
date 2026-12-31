@@ -463,6 +463,8 @@ export function ConnectedAgentsTab(props: {
                   ? selected.detail
                   : showingStoredSessions
                   ? `${selected.name} has saved sessions on this node. Open one from Sessions or reconnect from the + tab to resume live chat here.`
+                  : selected.error
+                  ? `The node can't reach ${selected.name}: ${selected.error.replace(/\.$/, '')}. Restart ${selected.name}, then choose Refresh in this tab's menu.`
                   : `${selected.name} is temporarily unavailable. Refresh after it recovers to resume chatting here.`}
               </div>
             )}
@@ -487,7 +489,7 @@ export function ConnectedAgentsTab(props: {
                   options={selected.liveSessions!.map((session, index) => ({
                     value: session.sessionId,
                     label: session.sessionName?.trim()
-                      || `${index === 0 ? 'Most recent' : `Session ${index + 1}`} · ${session.sessionId.slice(0, 8)}…`,
+                      || `${index === 0 ? 'Most recent' : `Session ${index + 1}`} (${session.sessionId.slice(0, 8)}…)`,
                   }))}
                   ariaLabel="Prime Agent session"
                   disabled={localSending || selected.busy === true}
@@ -556,7 +558,7 @@ export function ConnectedAgentsTab(props: {
                     }
                   : {
                       title: `${selected.name} is offline.`,
-                      hint: 'Conversation history stays here while the bridge reconnects.',
+                      hint: `Conversation history stays here until ${selected.name} is back.`,
                     };
                 return (
                   <div className="v10-agent-empty-state">
@@ -593,7 +595,7 @@ export function ConnectedAgentsTab(props: {
                       {message.toolCalls?.length
                         ? `Tools: ${message.toolCalls.map((call) => call.name).join(', ')}`
                         : 'Tools: none'}
-                      {message.traceFile ? ` · Trace: ${message.traceFile}` : ''}
+                      {message.traceFile ? `. Trace: ${message.traceFile}` : ''}
                     </div>
                   )}
                   {message.ts && (
@@ -637,7 +639,7 @@ export function ConnectedAgentsTab(props: {
                           ? 'Importing…'
                           : attachment.status === 'completed'
                             ? triples != null
-                              ? `Ready · ${triples} triples`
+                              ? `Ready, ${triples} triples`
                               : 'Ready'
                             : attachment.status === 'skipped'
                               ? 'Stored only'
@@ -657,8 +659,7 @@ export function ConnectedAgentsTab(props: {
                               {attachment.file.name}
                             </div>
                             <div className="v10-attachment-chip-meta">
-                              <span>{formatFileSize(attachment.file.size)}</span>
-                              <span aria-hidden="true">·</span>
+                              <span>{formatFileSize(attachment.file.size)},</span>
                               <span className="v10-attachment-chip-status">{statusLabel}</span>
                             </div>
                           </div>

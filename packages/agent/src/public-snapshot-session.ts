@@ -9,7 +9,7 @@ import { normalizePublicSnapshotSyncOptions, type PublicSnapshotSyncOptions } fr
 import { createPublicSnapshotSourcePlan } from './public-snapshot-source-plan.js';
 import { createPublicSnapshotReader } from './public-snapshot-reader.js';
 import { runGraphScopedPhysicalOperation } from './sync/requester/graph-scoped-operation-fence.js';
-import { isContextGraphSubscriptionStoredAgain, contextGraphSubscriptionAdmissionPremisesEqual } from './context-graph-subscription-policy.js';
+import { isContextGraphSubscriptionStoredAgain, contextGraphSubscriptionAdmissionPremisesHold } from './context-graph-subscription-policy.js';
 
 const jobs = new WeakSet<DKGAgent>();
 export interface PublicSnapshotObservationAcceptor {
@@ -60,9 +60,9 @@ export class PublicSnapshotSessionMethods extends DKGAgentBase {
         captureSubscription: () => this.subscribedContextGraphs.get(contextGraphId),
         captureBindingGeneration: () => this.contextGraphBindingState.capture(contextGraphId),
         isBindingGenerationCurrent: generation => this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation),
-        // Readiness-only changes may be adopted before admission; replacement and rebinding may not.
+        // Readiness-only changes and a first hosting may be adopted before admission; replacement and rebinding may not.
         isEquivalentSubscription: (captured, current) => isContextGraphSubscriptionStoredAgain(captured, current)
-          && contextGraphSubscriptionAdmissionPremisesEqual(captured, current),
+          && contextGraphSubscriptionAdmissionPremisesHold(captured, current),
         assertLifecycleCurrent: () => { if (lifetime !== this.workLifetime.generation) throw new Error(ownershipError); },
         closedError: () => new Error('Node is stopping'), bindingChangedError: () => new Error(ownershipError),
         asAbortError: reason => new Error(ownershipError, { cause: reason }),

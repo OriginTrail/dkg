@@ -4,7 +4,7 @@
 // when chosen, saved from a named epoch on and never with PUT /plan; where the
 // plan is paid from; the access this node gives and asked for; an account a
 // browser wallet adds it to; and a statement per epoch.
-import React from 'react';
+import React, { act } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PlansView } from '../src/ui/marketplace/views/PlansView.js';
 import { useSubpages } from '../src/ui/marketplace/subpages.js';
@@ -44,6 +44,25 @@ describe('marketplace Plans › This epoch', () => {
     expect(rows[2]![1]).toContain('after 670');
     expect(text(c, 'mkt-subscription')).toContain('paid into the network\'s pool from the buyer wallet. Unused value is not refunded');
     expect(c.textContent).not.toContain(MISSING_COPY);
+  });
+
+  it('lists two refused payments of one epoch, each in a row of its own', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      editedNode('active', (method, url, body) => {
+        if (method !== 'GET' || url !== '/api/marketplace/plan/schedule') return;
+        const step = { fromEpoch: 665, toEpoch: 665, at: 0, state: 'refused' };
+        body.steps = [{ ...step, refusal: 'TopUpOutcomeUnknown' }, { ...step, refusal: 'InsufficientAllowance' }];
+      });
+      const c = await render(plans());
+      await waitForText(c, 'What this node will pay next');
+      await waitUntil(() => byTestId(c, 'mkt-pay-steps') !== null, 'the schedule');
+      const rows = [...byTestId(c, 'mkt-pay-steps')!.querySelectorAll('.mkt-payrow')].map((r) => r.getAttribute('data-state'));
+      expect(rows).toEqual(['refused', 'refused']);
+      expect(errors.mock.calls.filter((call) => /same key/.test(String(call[0])))).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
   });
 
   it('says why the next renewal would be refused in the words of its reason, and by its code from a node that sends no arguments', async () => {
@@ -327,6 +346,75 @@ describe('marketplace Plans › Funding', () => {
     });
   });
 
+  it('never says that no other node may pay before the node has read its accounts, and reads them again', async () => {
+    // The first read failed, so its answer lists no account.
+    let reads = 0;
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/accounts') return;
+      reads += 1;
+      if (reads === 1) Object.assign(body, { accounts: [], accountsPending: true, accountsError: 'upstream timeout' });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const c = await render(plans());
+      const given = () => byTestId(c, 'mkt-grants-given')!;
+      await waitUntil(() => !!given()?.querySelector('[data-copy="treasury.accounts.failed"]'), 'the failed look-up');
+      expect(given().textContent).toContain('upstream timeout');
+      expect(given().querySelector('[data-copy="grants.given.none"]')).toBeNull();
+
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      await waitUntil(() => byTestId(c, `mkt-grant-${EDGE_LAB}`) !== null, 'the access this node gives');
+      expect(given().querySelector('[data-copy="treasury.accounts.failed"]')).toBeNull();
+
+      // With the list in, the panel stops reading on its own.
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      await flush();
+      expect(reads).toBe(2);
+      expect(c.textContent).not.toContain(MISSING_COPY);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps the access this node gives, and the way to remove it, while a later read of the list fails', async () => {
+    editedNode('active', (method, url, body) => {
+      if (method === 'GET' && url === '/api/marketplace/accounts') Object.assign(body, { accountsPending: true, accountsError: 'upstream timeout' });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    const c = await render(plans());
+    await waitUntil(() => byTestId(c, `mkt-grant-${EDGE_LAB}`) !== null, 'the access this node gives');
+    expect(byTestId(c, `mkt-grant-remove-${EDGE_LAB}`)).not.toBeNull();
+    expect(byTestId(c, 'mkt-grants-given')!.querySelector('[data-copy="treasury.accounts.failed"]')?.textContent).toContain('upstream timeout');
+  });
+
+  it('says that no other node may pay once the node has read an empty list, not while it still reads', async () => {
+    let reads = 0;
+    editedNode('active', (method, url, body) => {
+      if (method !== 'GET' || url !== '/api/marketplace/accounts') return;
+      reads += 1;
+      Object.assign(body, { accounts: [], accountsPending: reads === 1 });
+    });
+    useSubpages.setState({ plans: 'funding' });
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    try {
+      const c = await render(plans());
+      const shows = (key: string) => !!byTestId(c, 'mkt-grants-given')?.querySelector(`[data-copy="${key}"]`);
+      await waitUntil(() => shows('treasury.accounts.pending'), 'the look-up that still runs');
+      expect(shows('grants.given.none')).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(10_000); });
+      await waitUntil(() => shows('grants.given.none'), 'the empty list');
+      expect(shows('treasury.accounts.pending')).toBe(false);
+
+      await act(async () => { vi.advanceTimersByTime(60_000); });
+      await flush();
+      expect(reads).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('adds no buyer from a request that is not a signed one, is for an account this node does not own, or has expired', async () => {
     const node = useNode('active');
     useSubpages.setState({ plans: 'funding' });
@@ -486,15 +574,15 @@ describe('marketplace Plans › History', () => {
     expect(byTestId(c, 'mkt-history')?.querySelector('[data-testid="mkt-error-card"]')).toBeNull();
   });
 
-  it('gives a statement per epoch: paid, landed and counted, unused, by service, with an export', async () => {
+  it('gives a statement per epoch: paid, used, unused, by service, with an export', async () => {
     useNode('active');
     useSubpages.setState({ plans: 'history' });
     const c = await render(plans());
     await waitForText(c, 'Statements');
     await waitForText(c, 'Epoch 663');
     expect(byTestId(c, 'mkt-statement-664')?.getAttribute('data-final')).toBe('false');
-    expect(text(c, 'mkt-statement-664')).toContain('1.37 TRAC landed and counted so far · 0.155 TRAC held · 8 calls');
-    expect(text(c, 'mkt-statement-663')).toContain('4.62 TRAC landed and counted · 0.38 TRAC stayed in the pool unused · 214 calls');
+    expect(text(c, 'mkt-statement-664')).toContain('8 calls so far: 1.37 TRAC used, 0.155 TRAC held');
+    expect(text(c, 'mkt-statement-663')).toContain('214 calls: 4.62 TRAC used, 0.38 TRAC unused');
     expect(text(c, 'mkt-statement-662')).toContain('Paid 4.5 TRAC from account 7 for 5 TRAC of service');
     await click(byTestId(c, 'mkt-statement-open-663'));
     expect(byTestId(c, 'mkt-statement-lines-663')?.querySelectorAll('tbody tr')).toHaveLength(3);

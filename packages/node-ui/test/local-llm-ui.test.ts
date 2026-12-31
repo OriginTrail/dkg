@@ -236,10 +236,10 @@ describe('DKG Local LLM Node UI surface', () => {
     expect(result).toMatchObject({
       text: 'Catalog evidence',
       profile: 'catalog',
-      toolCalls: [{ name: 'dkg_query_catalog_list', arguments: {} }],
       traceFile: '/tmp/local-llm.log',
       readOnly: true,
     });
+    expect(result.toolCalls).toEqual([expect.objectContaining({ name: 'dkg_query_catalog_list', arguments: {} })]);
     expect(events).toEqual([{ type: 'final', ...result }]);
   });
 

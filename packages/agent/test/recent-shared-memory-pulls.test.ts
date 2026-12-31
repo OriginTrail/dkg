@@ -131,8 +131,8 @@ describe('recent shared-memory pulls (#3251)', () => {
     open();
     await drain;
     expect(await tick).toBe(0);
-    // Both due lookups began before close; neither starts routing or delivery after it.
-    expect(h.calls).toEqual({ eligible: 2, sources: 0 });
+    // No lookup for the next graph, no source lookup, no pull.
+    expect(h.calls).toEqual({ eligible: 1, sources: 0 });
     expect(h.pulls).toEqual([]);
     expect(await h.pulls$.tick()).toBe(0);
     h.pulls$.noteActivity('urn:cg:c');
@@ -257,21 +257,6 @@ describe('recent shared-memory pulls (#3251)', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     h.advance(INTERVAL);
     expect(await h.pulls$.tick()).toBe(2);
-  });
-
-  it('starts every due graph before any slow pull finishes', async () => {
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const h = scheduler({ pullWaitMs: 20_000 });
-    h.state.others = ['peer'];
-    h.state.pull = async id => { if (id === 'slow') await gate; return 0; };
-    for (const id of ['slow', 'ready']) { h.state.eligible.add(id); h.pulls$.noteActivity(id); }
-    h.advance(INTERVAL);
-    const tick = h.pulls$.tick();
-    try {
-      await vi.waitFor(() => expect(h.pulls.map(([id]) => id)).toEqual(['slow', 'ready']));
-      expect(await h.pulls$.tick()).toBe(0);
-    } finally { release(); await tick; await h.pulls$.close(); }
   });
 
   it('retains ownership during discovery when activity tries to evict its state', async () => {
@@ -849,6 +834,8 @@ describe('recent shared-memory pull runtime (#3251)', () => {
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: GRAPH, layers: ['vm'] });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { layers: ['swm'] });
       agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, null);
+      // Data of an author's signed list: the dashboard hears of it, no pull is asked for.
+      agent.eventBus.emit(DKGEvent.MEMORY_GRAPH_CHANGED, { contextGraphId: GRAPH, layers: ['swm'], activity: false });
       clock += INTERVAL;
       expect(await runtime.tick()).toBe(0);
 

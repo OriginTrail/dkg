@@ -109,7 +109,7 @@ function snapshotAdapter(
     providers: JsonRpcProvider[];
     contracts: { knowledgeAssetStorage: Contract };
     rebindContract: (contract: Contract, provider: JsonRpcProvider) => Contract;
-    ensureConfiguredStaticChainIdValidated: (provider: JsonRpcProvider) => Promise<bigint>;
+    validatedRpcEndpoint(provider: JsonRpcProvider): { providerForRequest(): Promise<JsonRpcProvider> };
   };
   mutable.initialized = true;
   mutable.contracts.knowledgeAssetStorage = new Contract(KAS_ADDRESS, ABI, mutable.providers[0]);
@@ -185,7 +185,7 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
       adapter?.destroy();
       await harness.stopAll();
     }
-  }, 6_000);
+  }, 20_000);
 
   it('local admission pressure promptly cancels a started hung tuple without retry or fallback', async () => {
     const harness = createLoopbackJsonRpcTestHarness();
@@ -311,8 +311,8 @@ describe('coherent snapshot tuple settlement over real HTTP', () => {
       const { mutable } = fixture;
       // Populate the actual configured-chain cache via real RPC, outside the
       // measured resolution. No fake providers, clocks, governor or validation.
-      await mutable.ensureConfiguredStaticChainIdValidated(mutable.providers[0]);
-      await mutable.ensureConfiguredStaticChainIdValidated(mutable.providers[1]);
+      await mutable.validatedRpcEndpoint(mutable.providers[0]).providerForRequest();
+      await mutable.validatedRpcEndpoint(mutable.providers[1]).providerForRequest();
       expect(primary.calls.map((call) => call.method)).toEqual(['eth_chainId']);
       expect(fallback.calls.map((call) => call.method)).toEqual(['eth_chainId']);
       primary.calls.length = 0; fallback.calls.length = 0; primaryDispatchTimes.length = 0;

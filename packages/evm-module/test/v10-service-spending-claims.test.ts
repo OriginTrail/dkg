@@ -62,7 +62,7 @@ describe('@integration StakingV10 and StakingKPI 10.2.0 read the publishing pool
     Spending = f.Spending;
     h = rewardsHelpers({ f, domain: await queryInferenceDomain(f.QIS), firstAccount: 30, key: hardhatWallet(60) });
     window = 0n;
-    await Spending.connect(f.accounts[0]).setBaseServiceCapPerWindow(MAX_UINT96);
+    await f.Params.connect(f.accounts[0]).setBaseServiceCapPerWindow(MAX_UINT96);
   });
 
   // -------------------------------------------------------------------------

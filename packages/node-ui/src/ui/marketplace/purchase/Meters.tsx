@@ -7,6 +7,7 @@
 // last one's refusal, with what to do about it: the node sends no other until
 // a budget's value changes, as a top-up by hand changes it.
 import React, { useMemo } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy, type CopyKey } from '../copy.generated.js';
 import type { Budget, BudgetTopUps, Call, CatalogAnswer, Plan, Subscription } from '../api/types.js';
 import { fmtCount, fmtTrac, pctOf, sumWei, unitsOf } from '../amounts.js';
@@ -74,7 +75,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
   }, [s, calls]);
 
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-subscription" data-epoch={s.epoch}>
+    <Card data-testid="mkt-subscription" data-epoch={s.epoch}>
       <div className="mkt-planhead">
         <h2 data-copy="meter.summary">{copy('meter.summary', { n: s.epoch, pct: Math.round(landed), held: Math.round(held) })}</h2>
         <span className="mkt-sec" data-copy="meter.resets">{copy('meter.resets', { t: relAt(s.endsAt, nowMs) })}</span>
@@ -107,7 +108,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
                 <span className="mkt-muted mkt-xs" data-copy={pinned !== undefined ? 'meter.pinned' : 'meter.routed'}>{pinned !== undefined ? copy('meter.pinned', { seller: sellerName(pinned) }) : copy('meter.routed')}</span>
                 {' — '}{copy('meter.line', { landed: Math.round(usedPct), held: Math.round(heldPct) })}
               </span>
-              <span className="mkt-mono mkt-sec" data-copy="chip.left">{copy('chip.left', { pct: leftPct })}</span>
+              <span className="mkt-figure mkt-sec" data-copy="chip.left">{copy('chip.left', { pct: leftPct })}</span>
             </div>
             <div className={`mkt-bar${hit ? ' hit' : usedPct + heldPct >= 85 ? ' warn' : ''}`} role="img" aria-label={copy('meter.bar', { landed: Math.round(usedPct), held: Math.round(heldPct) })}>
               <Fill pct={usedPct} />
@@ -116,12 +117,12 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
             </div>
             <div className="mkt-muted mkt-xs" data-copy="meter.amounts">
               {copy('meter.amounts', { used: fmtTrac(b.used), held: fmtTrac(b.held), left: fmtTrac(freeOf(b)), value: fmtTrac(b.value) })}
-              {' · '}{copy(callsOf(b) ? 'meter.units.calls' : 'meter.units', { n: fmtCount(unitsOf(freeOf(b), b.maxPricePerUnit)), price: priceText(b.maxPricePerUnit, callsOf(b) ? 'call' : 'token') })}
+              {', '}{copy(callsOf(b) ? 'meter.units.calls' : 'meter.units', { n: fmtCount(unitsOf(freeOf(b), b.maxPricePerUnit)), price: priceText(b.maxPricePerUnit, callsOf(b) ? 'call' : 'token') })}
             </div>
             {tops && (
               <div className="mkt-muted mkt-xs" data-testid={`mkt-topups-${b.serviceId}`} data-copy="meter.topups">
                 {copy('meter.topups', { added: fmtTrac(tops.toppedUp), limit: fmtTrac(tops.limit) })}
-                {tops.runsOutAt !== null && next === null && <span data-copy="meter.topups.none">{` · ${copy('meter.topups.none')}`}</span>}
+                {tops.runsOutAt !== null && next === null && <span data-copy="meter.topups.none">{`, ${copy('meter.topups.none')}`}</span>}
               </div>
             )}
             {hit ? (
@@ -131,7 +132,7 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
                 {next !== null && <div className="mkt-sec mkt-xs" data-testid={`mkt-topup-auto-${b.serviceId}`} data-copy={nextNow ? 'meter.topup.now' : 'meter.pace.topup'}>{nextNow ? copy('meter.topup.now') : copy('meter.pace.topup', { t: relAt(next, nowMs) })}</div>}
                 <button type="button" className="ds-btn ds-primary" data-testid={`mkt-topup-${b.serviceId}`} data-copy="fork.topup" onClick={() => onTopUp(b.serviceId)}>{copy('fork.topup')}</button>
                 <span className="mkt-sec mkt-sm" data-copy="meter.hit.wait">
-                  {copy('meter.hit.wait', { t: relAt(s.endsAt, nowMs) })}{others.length ? ` ${copy('meter.hit.switch', { alt: label(others[0].serviceId), pct: Math.round(100 - pctOf(BigInt(others[0].used) + BigInt(others[0].held), others[0].value)) })}` : ''}
+                  {copy('meter.hit.wait', { t: relAt(s.endsAt, nowMs) })}{others.length ? `${copy('meter.hit.switch', { alt: label(others[0].serviceId), pct: Math.round(100 - pctOf(BigInt(others[0].used) + BigInt(others[0].held), others[0].value)) })}` : ''}
                 </span>
               </div>
             ) : (
@@ -148,6 +149,6 @@ export function Meters({ subscription: s, catalog, plan, calls, onTopUp, nowMs =
         );
       })}
       <p className="mkt-muted mkt-xs" data-copy="meter.held.note">{copy('meter.held.note')}</p>
-    </div>
+    </Card>
   );
 }

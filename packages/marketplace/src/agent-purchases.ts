@@ -26,7 +26,7 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
-import { SERVICE_CLASS_QUERY, enrichEvmError, subscriptionIdOf, type Subscription } from '@origintrail-official/dkg-chain';
+import { SERVICE_CLASS_QUERY, subscriptionIdOf, type Subscription } from '@origintrail-official/dkg-chain';
 import { BASE_CAPPED, MarketplaceRefusal, RENEWAL_MIN_SECONDS, refusalOf, type Buyer, type KeyedTopUp } from './buyer.js';
 import { liveOffers } from './catalog.js';
 import type { MarketplaceConfig } from './config.js';
@@ -35,6 +35,7 @@ import { Journal } from './journal.js';
 import { serviceIdOf } from './offers.js';
 import { PlanError, parseSource, parseWei, sourceToWire, type FundingSource, type FundingSourceWire, type PlannedService } from './plan.js';
 import { DEFAULT_STOP_SERVING_SECONDS } from './seller.js';
+import { addedNothing } from './top-up-keys.js';
 import { amount } from './views.js';
 
 export const AGENT_PURCHASES_FILE = 'agent-purchases.jsonl';
@@ -246,10 +247,10 @@ const sourceOfSubscription = (s: Subscription): FundingSource => (s.accountId ==
 /** Refusals that may follow a send: the purchase may have gone. */
 const OUTCOME_UNKNOWN = new Set(['TopUpOutcomeUnknown', 'IdempotencyKeyReused']);
 
-/** Whether a purchase that failed with `err` sent nothing: refused by the checks, or reverted. */
+/** Whether a purchase that failed with `err` surely bought nothing: refused by the checks, or as `addedNothing` says. */
 function sentNothing(err: unknown): boolean {
   if (err instanceof MarketplaceRefusal) return !OUTCOME_UNKNOWN.has(err.code);
-  return enrichEvmError(err) !== null;
+  return addedNothing(err);
 }
 
 /** A refusal from the buyer's checks, said so an agent can tell the user what would change it. */

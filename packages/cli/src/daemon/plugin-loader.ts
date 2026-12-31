@@ -4,6 +4,7 @@ import { isAbsolute, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Logger, createOperationContext } from '@origintrail-official/dkg-core';
 import type { RoutePlugin } from './plugin-api.js';
+import { arePluginRoutes } from './route-access.js';
 
 /**
  * Loader's own `createRequire` anchor. Used as a fallback when no
@@ -214,6 +215,10 @@ export async function loadRoutePlugins(
       if (!isRoutePlugin(candidate)) {
         log.warn(ctx, `route-plugin-load-failed: ${spec}: invalid shape`);
         continue;
+      }
+      if (!arePluginRoutes(candidate.routes)) {
+        const declared = candidate.routes === undefined ? 'declares no routes' : 'has "routes" that cannot be read';
+        log.info(ctx, `route-plugin-operator-only: ${spec} ${declared}, so it answers the node operator only`);
       }
       out.push(candidate);
     } catch (err) {

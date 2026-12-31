@@ -189,7 +189,7 @@ describe('RFC-64 unregistered authority seed store (inventory table)', () => {
     const reopened = await openStore(dataDir);
     await expect(reopened.read(NETWORK_ID, CONTEXT_GRAPH_ID)).rejects.toMatchObject({
       code: 'candidate-database-corrupt',
-      message: /row is malformed/u,
+      message: expect.stringMatching(/row is malformed/u),
     });
     // A replay of the legitimate seed conflicts with the row (no changes) and
     // the stored-generation check runs into the same corrupt row.

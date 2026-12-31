@@ -89,6 +89,10 @@ export interface RecentSharedMemoryPullRuntime {
   close(): Promise<void>;
 }
 
+type RecentSharedMemoryPullSwitches = Pick<
+  DKGAgentConfig, 'nodeRole' | 'syncOnConnectEnabled' | 'durableSyncEnabled' | 'syncSharedMemoryOnConnect'
+>;
+
 /**
  * On for Edges whose sync of shared memory is on: sync on connect, durable
  * sync and shared memory on connect. The periodic peer reconciler is not one
@@ -99,7 +103,7 @@ export interface RecentSharedMemoryPullRuntime {
  * hosts, so they do not run it.
  * Env DKG_RECENT_SHARED_MEMORY_PULL_ENABLED=0 turns it off.
  */
-export function recentSharedMemoryPullsEnabled(config: DKGAgentConfig): boolean {
+export function recentSharedMemoryPullsEnabled(config: RecentSharedMemoryPullSwitches): boolean {
   return (config.nodeRole ?? 'edge') === 'edge'
     && syncOnConnectEnabled(config)
     && durableSyncEnabled(config)
@@ -118,7 +122,7 @@ function errorMessage(error: unknown): string {
  * Returns null when it does not run.
  */
 export function startRecentSharedMemoryPullsIfEnabled(
-  config: DKGAgentConfig, agent: RecentSharedMemoryPullAgent, signal?: AbortSignal,
+  config: RecentSharedMemoryPullSwitches, agent: RecentSharedMemoryPullAgent, signal?: AbortSignal,
 ): RecentSharedMemoryPullRuntime | null {
   if (!recentSharedMemoryPullsEnabled(config)) return null;
   return startRecentSharedMemoryPulls(agent, { signal });
@@ -218,11 +222,14 @@ export function startRecentSharedMemoryPulls(
     ),
   }, options);
 
-  // A shared-memory write that reached this node means the graph is in use.
+  // A shared-memory write that reached this node means the graph is in use,
+  // unless its sender says no: each pull of a catalog-owned graph asks every
+  // connected peer to replay its heads.
   const onMemoryGraphChanged = (data: unknown): void => {
-    const event = data as { contextGraphId?: unknown; layers?: unknown } | null;
+    const event = data as { contextGraphId?: unknown; layers?: unknown; activity?: unknown } | null;
     if (typeof event?.contextGraphId !== 'string') return;
     if (!Array.isArray(event.layers) || !event.layers.includes('swm')) return;
+    if (event.activity === false) return;
     pulls.noteActivity(event.contextGraphId);
   };
   agent.eventBus.on(DKGEvent.MEMORY_GRAPH_CHANGED, onMemoryGraphChanged);

@@ -4,7 +4,7 @@
 
 import { ethers } from 'ethers';
 
-import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, serviceSpendingWorks, servicePairWorks } from '../contracts';
+import { MINIMUM_VERSIONS, NEW_CONTRACTS, atLeastVersion, serviceSpendingWorks, servicePairCheck } from '../contracts';
 import { requireParameter } from '../parameters';
 import { fmt, iso, span } from '../report';
 import { MIN_EPOCH_LEFT, NOTHING_YET, Progress, needsOf, plannedAmounts, requestPlan, planValue } from './config';
@@ -38,10 +38,11 @@ export async function checkDeployment(ctx: PoolCtx, current: bigint): Promise<{ 
     versions[n] = await stack.versionAt(await stack.addr(n));
     report.check(`${n} is ${want} or later`, atLeastVersion(versions[n], want), versions[n]);
   }
+  const pair = servicePairCheck(versions.ServiceSubscriptions, versions.PublishingConviction);
   report.check(
-    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later, and an older one beside an older one',
-    servicePairWorks(versions.ServiceSubscriptions, versions.PublishingConviction),
-    `${versions.ServiceSubscriptions} beside ${versions.PublishingConviction}`,
+    'ServiceSubscriptions 1.4.0 or later is beside PublishingConviction 10.4.0 or later (1.5.0 or later beside 10.5.0 or later), and an older one beside an older one',
+    pair.ok,
+    pair.detail,
   );
   const spendingInHub = await stack.holds('ServiceSpendingStorage');
   report.check(
@@ -84,19 +85,27 @@ export async function checkDeployment(ctx: PoolCtx, current: bigint): Promise<{ 
     activation > current ? `funding opens at ${iso(await epochStart(ctx, activation))}` : undefined,
   );
   report.check('QueryInferenceStorage is not paused', !paused);
-  report.check('no protocol treasury is wired, so Conviction Account funding is open', treasury === ethers.ZeroAddress, treasury);
-  const lambda = requireParameter('QueryInferenceStorage', ['lambdaBps']);
-  const lambdaNow = await c.qis.lambdaBps();
+  report.check('no protocol treasury is wired, so a purchase books its whole value, as the smoke counts it', treasury === ethers.ZeroAddress, treasury);
+  const lambda = requireParameter('ParametersStorage', ['lambdaBps']);
+  const lambdaNow = await c.params.lambdaBps();
   report.check(`λ is parameters.json "testnet"'s ${lambda.value} bps`, lambdaNow === lambda.value, `lambdaBps ${lambdaNow}`);
   const bounds = {
-    maxItemsPerBatch: [await c.qis.maxItemsPerBatch(), requireParameter('QueryInferenceStorage', ['maxItemsPerBatch']).value],
-    maxGroupsPerBatch: [await c.qis.maxGroupsPerBatch(), requireParameter('QueryInferenceStorage', ['maxGroupsPerBatch']).value],
-    maxBudgetsPerSubscription: [await c.sss.maxBudgetsPerSubscription(), requireParameter('ServiceSubscriptionsStorage', ['maxBudgetsPerSubscription']).value],
+    maxItemsPerBatch: [await c.params.maxItemsPerBatch(), requireParameter('ParametersStorage', ['maxItemsPerBatch']).value],
+    maxGroupsPerBatch: [await c.params.maxGroupsPerBatch(), requireParameter('ParametersStorage', ['maxGroupsPerBatch']).value],
+    maxBudgetsPerSubscription: [await c.params.maxBudgetsPerSubscription(), requireParameter('ParametersStorage', ['maxBudgetsPerSubscription']).value],
+    subscriptionLeadEpochs: [await c.params.subscriptionLeadEpochs(), requireParameter('ParametersStorage', ['subscriptionLeadEpochs']).value],
   };
   report.check(
-    'the batch and budget bounds are parameters.json "testnet"\'s',
+    'the batch and budget bounds and the subscription lead are parameters.json "testnet"\'s',
     Object.values(bounds).every(([onChain, want]) => onChain === want),
     Object.entries(bounds).map(([k, [onChain]]) => `${k} ${onChain}`).join(', '),
+  );
+  const [, , batchGroups, batchItems] = await c.qis.batchState();
+  report.check(
+    'the storages report ParametersStorage\'s bounds, as nodes read them (batchState, maxBudgetsPerSubscription)',
+    batchGroups === bounds.maxGroupsPerBatch[0] &&
+      batchItems === bounds.maxItemsPerBatch[0] &&
+      (await c.sss.maxBudgetsPerSubscription()) === bounds.maxBudgetsPerSubscription[0],
   );
   report.set('parameters', { activation, paused, treasury, lambdaNow, bounds });
   return { live: activation !== 0n && activation <= current && !paused && treasury === ethers.ZeroAddress };

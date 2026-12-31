@@ -16,6 +16,7 @@ import {
   createStoreQueryRequestLifecycle,
   isApiQueryCallerDisconnected,
 } from '../store-query-lifecycle.js';
+import { canAdministerNode } from '../../auth.js';
 import { actorFromRequestContext, type RequestContext } from './context.js';
 
 /** Operator read access preserves disabled anonymous clients without widening accepted agents. */
@@ -49,7 +50,8 @@ export async function requireKnowledgeAssetRead(
   input: KnowledgeAssetReadInput,
 ): Promise<KnowledgeAssetReadTarget | null> {
   return requireReadAuthority(ctx, input.cg, CONTEXT_GRAPH_AUTHORITY_RPC_SITES.query, async (cg, callerAgentAddress, signal) => {
-    const resolution = await resolveKnowledgeAssetRead(ctx.agent, { ...input, cg }, { callerAgentAddress, signal });
+    const resolution = await resolveKnowledgeAssetRead(ctx.agent, { ...input, cg }, { callerAgentAddress, signal,
+      readsEveryDraft: canAdministerNode(actorFromRequestContext(ctx).authentication) });
     return { ...resolution, value: resolution.target };
   }, signal => resolveKnowledgeAssetReadTarget(ctx.agent, input, { signal }));
 }

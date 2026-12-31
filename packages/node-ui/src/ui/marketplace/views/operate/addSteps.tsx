@@ -3,6 +3,8 @@
 // call, describe it, price it, and preview the buyer's card. AddService.tsx
 // holds the draft and the List step.
 import React from 'react';
+import { Note } from '../../../components/ds/Note.js';
+import { Card } from '../../../components/ds/Card.js';
 import { Badge } from '../../../components/ds/Badge.js';
 import { copy, type CopyKey } from '../../copy.generated.js';
 import type { CallParameter, SellableAnswer, SellableOperation, SellableQuery, SellerService, TestCallResult } from '../../api/pending-types.js';
@@ -167,12 +169,12 @@ export function TestStep({ d, set, parameters, result, busy, onTest }: {
         <button type="button" className="ds-btn" data-testid="mkt-add-test-run" data-copy="add.test.run" disabled={busy} onClick={onTest}>{busy ? copy('state.working') : copy('add.test.run')}</button>
       </div>
       {result && (
-        <div className={result.ok ? 'mkt-notice mkt-notice--ok' : 'mkt-errcard'} role="status" data-testid="mkt-add-test-result" data-ok={result.ok}>
+        <Note tone={result.ok ? 'success' : 'danger'} stack={!result.ok} role="status" data-testid="mkt-add-test-result" data-ok={result.ok}>
           <strong data-copy={result.ok ? 'add.test.ok' : 'add.test.failed'}>
             {copy(result.ok ? 'add.test.ok' : 'add.test.failed', { ms: result.latencyMs.toLocaleString('en-US'), size: sizeText(result) })}
           </strong>
           {result.ok ? <span className="mkt-mono mkt-xs" data-copy="_data">{result.sample}</span> : <span className="mkt-xs" data-copy="_data">{result.problem}</span>}
-        </div>
+        </Note>
       )}
     </div>
   );
@@ -187,7 +189,7 @@ function sizeText(r: TestCallResult): string {
 export function DescribeStep({ d, set, picked }: { d: AddDraft; set: Set; picked: SellableQuery | SellableOperation | null }): React.ReactElement {
   const limit = (label: CopyKey, key: 'capacity' | 'timeoutS' | 'maxRows' | 'maxKiB', unit: CopyKey | null, testId: string) => (
     <Field label={label}>
-      <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" aria-label={copy(label)} value={d[key]} data-testid={testId} onChange={(e) => set({ [key]: e.target.value } as Partial<AddDraft>)} />
+      <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" aria-label={copy(label)} value={d[key]} data-testid={testId} onChange={(e) => set({ [key]: e.target.value } as Partial<AddDraft>)} />
       {unit ? <> <span className="mkt-muted mkt-xs" data-copy={unit}>{copy(unit)}</span></> : null}
     </Field>
   );
@@ -230,15 +232,15 @@ export function DescribeStep({ d, set, picked }: { d: AddDraft; set: Set; picked
 export function PriceStep({ d, set, others, fx, next }: { d: AddDraft; set: Set; others: Array<{ seller: number; price: string }>; fx: Fx | null; next: number }): React.ReactElement {
   const unit = unitOf(d.kind);
   const wei = weiOfPrice(d.price, unit);
-  const usd = wei && fx?.tracUsd != null ? (unit === 'token' ? copy('catalog.fx.reference', { usd: usdPerMillion(wei, fx.tracUsd) ?? '' }) : `${usdOf(wei, fx.tracUsd)} · ${copy('catalog.fx.reference.short')}`) : '';
+  const usd = wei && fx?.tracUsd != null ? (unit === 'token' ? copy('catalog.fx.reference', { usd: usdPerMillion(wei, fx.tracUsd) ?? '' }) : `${usdOf(wei, fx.tracUsd)} at the ${copy('catalog.fx.reference.short')}`) : '';
   return (
     <div className="mkt-flow" data-testid="mkt-add-price">
       <Field label={unit === 'call' ? 'editor.price.call' : 'editor.price.token'}>
-        <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" aria-label={copy(unit === 'call' ? 'editor.price.call' : 'editor.price.token')} value={d.price} aria-invalid={d.price !== '' && !wei} data-testid="mkt-add-price-input" onChange={(e) => set({ price: e.target.value })} />{' '}
+        <input className="ds-input mkt-input mkt-input--short" inputMode="decimal" aria-label={copy(unit === 'call' ? 'editor.price.call' : 'editor.price.token')} value={d.price} aria-invalid={d.price !== '' && !wei} data-testid="mkt-add-price-input" onChange={(e) => set({ price: e.target.value })} />{' '}
         <span className="mkt-muted mkt-xs">{priceUnitText(unit)}</span>{usd ? <span className="mkt-muted mkt-xs"> {usd}</span> : null}
       </Field>
       <p className="mkt-muted mkt-xs" data-copy="editor.others">
-        {others.length ? copy('editor.others', { list: others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, unit) })).join(' · ') }) : copy('editor.others.none')} {copy('editor.route')}
+        {others.length ? copy('editor.others', { list: others.map((o) => copy('editor.other', { seller: o.seller, price: priceText(o.price, unit) })).join(', ') }) : copy('editor.others.none')} {copy('editor.route')}
       </p>
       <div className="mkt-choice on" data-testid="mkt-add-from">
         <span className="mkt-choice-text"><strong data-copy="editor.standing">{copy('editor.standing', { n: next })}</strong><span className="mkt-muted mkt-xs" data-copy="editor.standing.body">{copy('editor.standing.body')}</span></span>
@@ -255,7 +257,7 @@ export function PreviewStep({ d, name, sellers, provenance }: { d: AddDraft; nam
   return (
     <div className="mkt-flow" data-testid="mkt-add-preview">
       <p className="mkt-sec mkt-sm" data-copy="add.preview.body">{copy('add.preview.body')}</p>
-      <div className="ds-card mkt-card mkt-mcard mkt-preview-card">
+      <Card className="mkt-mcard mkt-preview-card">
         <h3 data-copy="_data">{name}</h3>
         <div className="mkt-mhead">
           <span className="mkt-sec mkt-sm" data-copy="add.preview.meta">
@@ -263,8 +265,8 @@ export function PreviewStep({ d, name, sellers, provenance }: { d: AddDraft; nam
           </span>
           {d.kind === 'model' && <Badge tone="neutral" data-copy={provenance === 'weights-pinned' ? 'prov.pinned' : 'prov.claimed'}>{copy(provenance === 'weights-pinned' ? 'prov.pinned' : 'prov.claimed')}</Badge>}
         </div>
-        <span className="mkt-mono mkt-sec" data-copy="add.preview.price">{copy('add.preview.price', { price: priceText(wei, unit) })}</span>
-      </div>
+        <span className="mkt-figure mkt-sec" data-copy="add.preview.price">{copy('add.preview.price', { price: priceText(wei, unit) })}</span>
+      </Card>
     </div>
   );
 }

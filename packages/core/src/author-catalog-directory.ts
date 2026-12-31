@@ -87,6 +87,12 @@ export interface AuthorCatalogDirectoryNodeV1 {
   readonly entries: readonly AuthorCatalogDirectoryEntryV1[];
 }
 
+/** Internal refinement proved by the structural validator; never changes the wire payload. */
+type ValidatedAuthorCatalogDirectoryNode = Omit<AuthorCatalogDirectoryNodeV1, 'level' | 'entries'> & (
+  | { readonly level: DecimalU64V1 & '0'; readonly entries: readonly AuthorCatalogBucketDescriptorV1[] }
+  | { readonly level: DecimalU64V1 & `${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}${string}`; readonly entries: readonly AuthorCatalogChildDescriptorV1[] }
+);
+
 declare const VERIFIED_AUTHOR_CATALOG_DIRECTORY_PATH_BRAND_V1: unique symbol;
 
 /**
@@ -139,6 +145,14 @@ type NormalizedAuthorCatalogDirectoryPathNode = ValidatedDirectoryPathNodeFacts 
       readonly level: 0n;
       readonly entries: readonly AuthorCatalogBucketDescriptorV1[];
     });
+
+// Decimal scalars are branded strings, so TypeScript needs this level-only guard
+// to select the entry type already proved by structural validation. No entry is re-read.
+function isLeafDirectoryNode(
+  node: ValidatedAuthorCatalogDirectoryNode,
+): node is Extract<ValidatedAuthorCatalogDirectoryNode, { readonly entries: readonly AuthorCatalogBucketDescriptorV1[] }> {
+  return node.level === '0';
+}
 
 const VERIFIED_AUTHOR_CATALOG_DIRECTORY_PATHS_V1 = new WeakMap<
   object,
@@ -196,42 +210,16 @@ function normalizeAuthorCatalogDirectoryPathNode(
   assertSignedControlEnvelope(envelope);
   const { payload, canonicalPayload } = validateDirectoryEnvelopePayload(envelope, scope.bucketCount);
   assertValidatedDirectoryNodeScopeBinding(payload, scope, scopeDigest);
-  const level = BigInt(payload.level);
   const firstBucketId = BigInt(payload.firstBucketId);
   const entries = payload.entries;
   const facts = {
     objectDigest: envelope.objectDigest, firstBucketId, rowCount: sumEntryRows(entries),
     payloadByteLength: BigInt(UTF8.encode(canonicalPayload).byteLength),
   };
-  if (level === 0n) {
-    assertBucketDescriptorEntries(entries);
-    return { ...facts, kind: 'leaf', level: 0n, entries };
+  if (isLeafDirectoryNode(payload)) {
+    return { ...facts, kind: 'leaf', level: 0n, entries: payload.entries };
   }
-  assertChildDescriptorEntries(entries);
-  return { ...facts, kind: 'branch', level, entries };
-}
-
-// The structure check has already admitted only bucket descriptors at level 0
-// and only child descriptors above it. These two guards carry that fact into
-// the type without a cast, and fail closed if the structure check ever changes.
-function assertBucketDescriptorEntries(
-  entries: readonly AuthorCatalogDirectoryEntryV1[],
-): asserts entries is readonly AuthorCatalogBucketDescriptorV1[] {
-  for (let index = 0; index < entries.length; index += 1) {
-    if (!('bucketDigest' in entries[index])) {
-      fail('catalog-directory-path', `leaf entry ${index} is not a bucket descriptor`);
-    }
-  }
-}
-
-function assertChildDescriptorEntries(
-  entries: readonly AuthorCatalogDirectoryEntryV1[],
-): asserts entries is readonly AuthorCatalogChildDescriptorV1[] {
-  for (let index = 0; index < entries.length; index += 1) {
-    if (!('childDigest' in entries[index])) {
-      fail('catalog-directory-path', `branch entry ${index} is not a child descriptor`);
-    }
-  }
+  return { ...facts, kind: 'branch', level: BigInt(payload.level), entries: payload.entries };
 }
 
 export function canonicalizeAuthorCatalogDirectoryNodePayloadBytesV1(
@@ -291,7 +279,7 @@ export function assertSignedAuthorCatalogDirectoryNodeEnvelopeV1(
 /** One directory-specific validation after the generic envelope admission. */
 function validateDirectoryEnvelopePayload(envelope: UnsignedControlEnvelopeV1, bucketCount: CountV1) {
   assertEnvelopeObjectType(envelope.objectType);
-  const payload = envelope.payload;
+  const payload: unknown = envelope.payload;
   assertAuthorCatalogDirectoryNodeStructureV1(payload, bucketCount);
   return { payload, canonicalPayload: canonicalizeDirectoryNodeAfterStructure(payload) };
 }
@@ -534,7 +522,7 @@ export function readVerifiedAuthorCatalogBucketDescriptorV1(
 function assertAuthorCatalogDirectoryNodeStructureV1(
   node: unknown,
   bucketCountValue: CountV1,
-): asserts node is AuthorCatalogDirectoryNodeV1 {
+): asserts node is ValidatedAuthorCatalogDirectoryNode {
   assertAuthorCatalogBucketCountV1(bucketCountValue);
   const bucketCount = BigInt(bucketCountValue);
   if (!isPlainRecord(node)) {

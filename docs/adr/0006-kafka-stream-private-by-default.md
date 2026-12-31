@@ -6,7 +6,7 @@
 - **Supersedes:** ADR 0005
 - **Affected modules:** `packages/kafka-plugin/src/handler.ts`,
   `packages/kafka-plugin/src/discovery.ts`,
-  `packages/kafka-plugin/README.md`, `demo/kafka-streams/run.mjs`,
+  `packages/kafka-plugin/README.md`, `examples/demo/kafka-streams/run.mjs`,
   `packages/kafka-plugin/test/*`
 
 ## Context

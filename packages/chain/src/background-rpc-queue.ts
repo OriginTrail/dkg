@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import type { RpcRequestAdmissionPriority } from './rpc-request-transport.js';
+
 interface Waiter {
-  readonly admissionPriority?: 'authority';
+  readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly enqueuedAtMs: number;
 }
 
@@ -26,6 +28,10 @@ export class BackgroundRpcQueue<T extends Waiter> {
     if (index < 0) return false;
     lane.splice(index, 1);
     return true;
+  }
+
+  firstAwaited(): T | undefined {
+    return this.#ordinary.find(waiter => waiter.admissionPriority === 'awaited');
   }
 
   private agedOrdinary(now: number): T | undefined {

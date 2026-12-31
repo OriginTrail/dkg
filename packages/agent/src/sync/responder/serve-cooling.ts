@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
-import { formatSyncNotServable, type SyncNotServableReason } from '../not-servable.js';
+import { type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
 
 /** First cooling period after a request shape could not be served. */
@@ -33,8 +33,6 @@ export interface SyncResponderRequestShape {
 }
 
 export interface SyncResponderCoolingOptions {
-  /** The handler's busy error: it owns how a refusal is counted, logged and sent. */
-  readonly busyError: (message: string) => Error;
   readonly logWarn: (message: string) => void;
   readonly now?: () => number;
   readonly baseMs?: number;
@@ -116,9 +114,16 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
     const recorded = entries.get(key);
     // A request that overlapped an already recorded failure is the same
     // evidence, not a further failure: it extends nothing.
-    if (reason === undefined || (recorded && startedTick <= recorded.recordedTick)) return;
+    if (reason === undefined) return;
+    if (recorded && startedTick <= recorded.recordedTick) {
+      return { reason: recorded.reason, retryAfterMs: Math.max(0, recorded.until - failedAt) };
+    }
     const failures = (recorded?.failures ?? 0) + 1;
-    const period = Math.min(baseMs * 2 ** Math.min(failures - 1, 30), maxMs);
+    // A delta cannot re-prime its accepted offset. Leave time within the
+    // ten-minute session for one retry, then use ordinary backoff.
+    const probe = shape.stage === 'continuation' && shape.phase === 'data'
+      && shape.plane === 'durable' && shape.selection === 'delta' && failures === 1;
+    const period = probe ? Math.min(60_000, baseMs, maxMs) : Math.min(baseMs * 2 ** Math.min(failures - 1, 30), maxMs);
     entries.delete(key);
     entries.set(key, { failures, reason, recordedTick: (tick += 1), until: failedAt + period });
     prune(failedAt);
@@ -127,6 +132,7 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
       + `"${shape.contextGraphId}" for ${Math.round(period / 1000)}s: ${reason}, `
       + `${failures} in a row (${error instanceof Error ? error.message : String(error)})`,
     );
+    return { reason, retryAfterMs: period };
   };
 
   return {
@@ -144,7 +150,8 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
       const startedAt = now();
       const cooling = entries.get(key);
       if (cooling && startedAt < cooling.until) {
-        throw options.busyError(formatSyncNotServable(cooling.reason, cooling.until - startedAt));
+        const retryAfterMs = cooling.until - startedAt;
+        throw new SyncCoolingFailure('cooling', { reason: cooling.reason, retryAfterMs });
       }
       const startedTick = (tick += 1);
       try {
@@ -156,8 +163,8 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
         if (recorded && startedTick > recorded.recordedTick) entries.delete(key);
         return result;
       } catch (error) {
-        record(shape, key, startedTick, error);
-        throw error;
+        const refusal = record(shape, key, startedTick, error);
+        throw refusal ? new SyncCoolingFailure('failed', refusal, error) : error;
       }
     },
     /** Shapes cooling right now, for tests and diagnostics. */
@@ -171,3 +178,9 @@ export function createSyncResponderCooling(options: SyncResponderCoolingOptions)
 }
 
 export type SyncResponderCooling = ReturnType<typeof createSyncResponderCooling>;
+
+export class SyncCoolingFailure extends Error {
+  constructor(readonly kind: 'failed' | 'cooling', readonly refusal: SyncNotServable, cause?: unknown) {
+    super(cause instanceof Error ? cause.message : refusal.reason, { cause });
+  }
+}

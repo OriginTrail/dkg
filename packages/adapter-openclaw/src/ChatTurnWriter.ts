@@ -30,6 +30,9 @@ import {
  * reset/compaction replays skip same-text occurrences safely.
  */
 
+import { isOwnChannelContext } from "./channel-turn-key.js";
+import { isScopedMarkerCursor, markerCursor, TranscriptMarkers } from "./chat-transcript-markers.js";
+
 interface Logger {
   info?: (...args: unknown[]) => void;
   warn?: (...args: unknown[]) => void;
@@ -216,7 +219,7 @@ export class ChatTurnWriter {
   // transcript. These durable correlation markers let later W4a backfill
   // skip exactly those already-persisted UI pairs across restarts without
   // confusing two legitimate same-content turns.
-  private externalTurnMarkers: Map<string, Map<string, number>> = new Map();
+  private readonly externalTurnMarkers = new TranscriptMarkers();
   private static readonly EXTERNAL_ORDERED_TURN_MARKER = "__external_ordered_turns__";
   // Cursor facts loaded from disk (active or migrated legacy watermark files)
   // are only local claims. Before W4a lets those facts suppress a fresh
@@ -774,10 +777,9 @@ export class ChatTurnWriter {
   }
 
   async onAgentEnd(event: AgentEndContext, ctx?: any): Promise<void> {
-    // B5 — skip dkg-ui channel; DkgChannelPlugin.queueTurnPersistence
-    // owns UI-channel persistence with richer metadata (correlation IDs,
-    // attachment refs). Avoids double-persist under different sessionIds.
-    if (ctx?.channelId === "dkg-ui") return;
+    // B5 — skip our own channel, whichever agent the chat belongs to: DkgChannelPlugin.queueTurnPersistence
+    // stores it with richer metadata, in the memory of that agent. Here it would land in the node's, too.
+    if (isOwnChannelContext(ctx)) return;
     const sessionId = this.deriveSessionId(ctx);
     if (!sessionId) return;
     const identity = this.identityFieldsFromPayload(ctx);
@@ -887,42 +889,30 @@ export class ChatTurnWriter {
         for (let i = 0; i < pairs.length; i++) {
           const { user, assistant, pairIndex, externalTurnIds, externalDirect, messageIds, assistantMessageIds } = pairs[i];
           if (!user && !assistant) continue;
-          // Ordered fallback is content-agnostic; it would over-skip if
-          // a later pair already carries a direct-channel exact marker
-          // whose `(turnId, user, assistant)` matches THIS pair's
-          // content (e.g. T84: pair 1 is a real W4a turn whose text
-          // coincidentally matches a direct-persisted pair 2). In that
-          // case the exact marker will handle the later pair and this
-          // pair is a distinct turn that must persist. We only block
-          // ordered fallback when the later exact marker would actually
-          // cover this pair's content — a later exact marker for SOME
-          // OTHER direct turn (different content) must not block
-          // ordered dedupe of an earlier metadata-stripped pair.
-          const laterExactCoversThisPairContent = externalCursorKey
-            ? this.hasLaterExactMarkerForPairContent(externalCursorKey, pairs, i + 1, user, assistant)
-            : false;
-          const externalMarkerAction = externalCursorKey
-            ? this.consumeExternalTurnMarkersForPair(
-              externalCursorKey,
-              externalTurnIds,
-              user,
-              assistant,
-              externalDirect,
-              i < lastIdx && !laterExactCoversThisPairContent,
-            )
-            : { skip: false, markers: [], rollbackMarkers: [] };
-          if (externalCursorKey && externalMarkerAction.markers.length > 0) {
+          // Exact matches in any owning store take precedence over the
+          // one-shot fallback for a stripped pair in this shared transcript.
+          const cursors = this.externalTurnMarkers.cursors(externalCursorKey);
+          const allowOrdered = i < lastIdx && !cursors.some(key =>
+            this.hasLaterExactMarkerForPairContent(key, pairs, i + 1, user, assistant));
+          let skipped = false;
+          for (const key of cursors) {
+            const externalMarkerAction = this.consumeExternalTurnMarkersForPair(
+              key, externalTurnIds, user, assistant, externalDirect, allowOrdered,
+            );
+            if (!externalMarkerAction.markers.length) continue;
             const watermarkSnapshot = this.snapshotWatermarkState(sessionId);
             if (externalMarkerAction.skip) this.bumpWatermark(sessionId, pairIndex);
             if (!this.commitWatermarkStateSync(sessionId)) {
               for (const marker of externalMarkerAction.rollbackMarkers) {
-                this.restoreExternalTurnMarkerCount(externalCursorKey, marker.marker, marker.count);
+                this.restoreExternalTurnMarkerCount(key, marker.marker, marker.count);
               }
               this.restoreWatermarkState(sessionId, watermarkSnapshot);
               throw new Error("Failed to write external chat-turn marker consumption");
             }
-            if (externalMarkerAction.skip) continue;
+            skipped = externalMarkerAction.skip;
+            break;
           }
+          if (skipped) continue;
           const typedW4bMarkerHit = this.findTypedW4bExternalMarker(
             typedW4bCursorKeys,
             user,
@@ -1164,13 +1154,14 @@ export class ChatTurnWriter {
   }
 
   async markExternalTurnPersistedDurable(opts: {
+    agentAddress?: string;
     sessionKey?: string;
     turnId?: string;
     user: string;
     userAliases?: string[];
     assistant: string;
   }): Promise<void> {
-    const externalCursorKey = this.externalCursorKeyFromSessionKey(opts.sessionKey);
+    const externalCursorKey = markerCursor(this.externalCursorKeyFromSessionKey(opts.sessionKey), opts.agentAddress);
     const markerUsers = this.uniqueStrings([opts.user, ...(opts.userAliases ?? [])]);
     const contentMarkers = this.uniqueStrings(
       markerUsers.flatMap((user) => [
@@ -1270,7 +1261,7 @@ export class ChatTurnWriter {
   }): Promise<void> {
     const sessionIds = this.uniqueStrings([
       ...this.collectResetSessionIds(identity),
-      identity.externalCursorKey,
+      ...this.externalTurnMarkers.cursors(identity.externalCursorKey),
     ]);
     if (sessionIds.length === 0) return;
     const preResetChains = new Map<string, Promise<void>>();
@@ -1361,11 +1352,8 @@ export class ChatTurnWriter {
       // N turns" no longer maps to the new pair indices. Leaving stale
       // count would skip new pairs in `computeDelta`.
       this.w4bSessionCounts.delete(sessionId);
-      // `runReset` includes `identity.externalCursorKey` in the iteration
-      // set so this call is meaningful only when the loop reaches an
-      // entry of `openclaw:transcript:<sk>` shape; for composed session
-      // ids it's a no-op. The coupling is intentional but easy to miss
-      // when refactoring `runReset` later — keep them in sync.
+      // The reset includes every cursor for this transcript. Clear their
+      // one-shot tickets and retain the durable markers for exact replay.
       this.clearExternalOrderedTurnMarker(sessionId);
       this.markDurableCursorKeyTrusted(sessionId);
     }
@@ -2369,7 +2357,7 @@ export class ChatTurnWriter {
   }
 
   private markDurableCursorKeyUntrusted(key: string | undefined): void {
-    if (typeof key === "string" && key.length > 0) {
+    if (typeof key === "string" && key.length > 0 && !isScopedMarkerCursor(key)) {
       this.untrustedDaemonCursorKeys.add(key);
     }
   }
@@ -2412,8 +2400,8 @@ export class ChatTurnWriter {
     w4bInflightSessionIds: string[] = [sessionId],
     w4aCrossPathSessionIds: string[] = [sessionId],
   ): Promise<void> {
-    const statusReader = (this.client as ChatTurnStoreStatusClient | undefined)
-      ?.getChatTurnStoreStatus;
+    const client = this.client as ChatTurnStoreStatusClient | undefined;
+    const statusReader = client?.getChatTurnStoreStatus;
     if (typeof statusReader !== "function") return;
 
     const candidateSessionIds = this.uniqueStrings([
@@ -2429,11 +2417,11 @@ export class ChatTurnWriter {
     const untrustedKeys = allKeys.filter((key) =>
       this.untrustedDaemonCursorKeys.has(key) && this.hasDurableCursorState(key)
     );
-    if (untrustedKeys.length === 0) return;
+    if (!untrustedKeys.length) return;
     const validationSnapshots = this.snapshotDurableCursorKeys(untrustedKeys);
-
     try {
-      const status = await statusReader.call(this.client, candidateSessionIds);
+      const status = await statusReader.call(client, candidateSessionIds);
+      if (this.client !== client) return;
       const staleKeys = new Set<string>();
       const untrustedKeySet = new Set(untrustedKeys);
       if (!status.hasAnyChatTurnData) {
@@ -2461,15 +2449,7 @@ export class ChatTurnWriter {
           );
         }
       }
-      // Mark every non-stale key trusted, including external cursor keys.
-      // Re-validation runs again only when an explicit lifecycle event
-      // (disk load, legacy migration, client swap) flags the key untrusted
-      // through `markDurableCursorKeyUntrusted`. Without this, every
-      // subsequent `onAgentEnd` for a session that owns durable transcript
-      // markers would re-issue the 2-query `getChatTurnStoreStatus` round
-      // trip on the hot Telegram persistence path — and re-validation
-      // doesn't actually verify per-marker content against daemon data,
-      // so the only thing the perpetual untrusted state cost was latency.
+      // Loading, migration and client replacement require revalidation.
       for (const key of untrustedKeys) {
         if (!staleKeys.has(key)) this.markDurableCursorKeyTrusted(key);
       }

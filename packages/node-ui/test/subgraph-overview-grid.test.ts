@@ -206,7 +206,7 @@ describe('SubGraphMiniCard — empty-card-body two-branch copy (S3 polish #2, ux
   //   `entityCount > 0`  (sub-graph has SWM/VM entities promoted out of
   //                       the WM origin and no WM triples this card can
   //                       render) → "Promoted — open to view"
-  // The previous power-user copy ("No WM triples · promoted data only")
+  // The previous power-user copy ("No WM triples, promoted data only")
   // assumed familiarity with WM/SWM mechanics the typical user doesn't
   // share. Pair the new literal with the existing ↗ open button so the
   // implied action is obvious.

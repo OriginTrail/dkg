@@ -14,11 +14,21 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
  * `StakingV10` or `StakingKPI` older than 10.2.0, run while the Hub names a
  * `PublishingConviction` 10.4.0 or later beside no
  * `ServiceSpendingStorage` (kept or redeployed, unless the deployments
- * file records that the network never had one), redeploy or replace a
- * `ServiceSpendingStorage`, or register none where the file records one
+ * file records that the network never had one), replace a
+ * `ServiceSpendingStorage` that holds base spends, or one the file and the Hub
+ * disagree on, or register none where the file records one
  * as deployed with no address, or leave a `StakingV10` or `StakingKPI` older
  * than 10.2.0 beside the one the Hub names, or while it names none, since 052g
- * registers the first one in whichever run reaches it. It only reads.
+ * registers the first one in whichever run reaches it, or leave a marketplace
+ * build that reads its settings from `ParametersStorage` beside one older than
+ * 10.1.0 (`MARKETPLACE_SETTINGS_READERS`), keep, beside one from 10.1.0 on, a
+ * storage older than the version that reads its settings from there
+ * (`MARKETPLACE_SETTINGS_STORAGES`), or start the state of a marketplace
+ * storage the Hub names over (`MARKETPLACE_STORAGE_STATE`) on a mainnet
+ * network, or elsewhere unless `DKG_MARKETPLACE_STATE_RESET` names the
+ * network, a `ServiceSpendingStorage` only while it holds no base spends and
+ * its effective cap is 0. 998 checks that last rule again right before the Hub
+ * transaction. It only reads.
  *
  * `Helpers.deploy` records a new deployment at once, `deployed: true`, and holds
  * its Hub registration in memory until step 998. A step that refuses a run after
@@ -28,10 +38,10 @@ import { requireServiceSpendingBuilds } from '../../utils/conviction-service-dep
  * every deployment:
  *   - in a run of every step, as the first file;
  *   - in a run by any single tag: by the `v10` tag as the first file, and by a
- *     tag that reaches 052b, 052d, 052e, 052g or 055, the steps that need these
- *     builds, as the first dependency of each step that reaches them: 024, 052,
- *     052b, 052d, 052e, 052f, 052g, 053, 054, 055 and 998b. A tag that reaches
- *     none needs no check.
+ *     tag that reaches 052b, 052c, 052d, 052e, 052g or 055, the steps that need
+ *     these builds, as the first dependency of each step that reaches them: 024,
+ *     052, 052b, 052c, 052d, 052e, 052f, 052g, 053, 054, 055 and 998b. A tag
+ *     that reaches none needs no check.
  * In a run by a comma-separated list of tags it need not: a step of an earlier
  * tag that reaches neither can deploy ahead of it, and a refusal then strands
  * that deployment.

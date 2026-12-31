@@ -2,6 +2,7 @@
 import { isSafeIri } from '@origintrail-official/dkg-core';
 import type { StoreRecoveryGenerationReader } from '@origintrail-official/dkg-storage';
 import type { StoreMutation, StoreMutationExecution, StoreMutationOutcome, StoreMutationObserver } from './store-mutation.js';
+import { VerifiedContentMemory } from './verified-content-memory.js';
 
 export interface StoreContentScope {
   readonly graphs: readonly string[];
@@ -9,8 +10,12 @@ export interface StoreContentScope {
   readonly subjects: readonly string[];
 }
 
+/** What this node found out about the graphs of a live scope, kept until the next write to them. */
+export type VerifiedContentAccess = Pick<VerifiedContentMemory, 'recall' | 'remember' | 'noteUnfinished' | 'wasUnfinished'>;
+
 export interface StoreContentProof {
   assertCurrent(): void;
+  readonly verified: VerifiedContentAccess;
   /** Narrow an existing live watch; never reopen a watch after verification. */
   restrict(scope: StoreContentScope): void;
   close(): void;
@@ -40,8 +45,11 @@ function addEffect(graphs: Map<string, GraphEffect>, graph: string, subject?: st
 }
 
 function mutationEffect(mutation: StoreMutation): ContentEffect {
-  if (mutation.everything) return { kind: 'global' };
   const graphs = new Map<string, GraphEffect>();
+  if (mutation.everything) {
+    if (!mutation.writtenGraphs) return { kind: 'global' };
+    for (const graph of mutation.writtenGraphs) if (!isSafeIri(graph) || !addEffect(graphs, graph)) return { kind: 'global' };
+  }
   // Walk the caller's batches directly; a large write must not allocate a second row array.
   for (const entries of [mutation.quads ?? [], mutation.removals ?? []]) {
     for (const { graph, subject } of entries) {
@@ -101,12 +109,16 @@ export class StoreContentFence implements StoreMutationObserver {
   private unboundUncertainty?: ContentEffect;
   // Coalescing numeric epochs under the newest one may delay reuse, never permit it early.
   private supervisedUncertainty?: { generation: number; effect: ContentEffect };
+  /** Emptied by the same writes that end a watch. Only read and filled inside a live scope. */
+  private readonly verified = new VerifiedContentMemory();
 
   constructor(private readonly recoveryGeneration?: StoreRecoveryGenerationReader) {}
 
   begin(mutation: StoreMutation): (outcome: StoreMutationOutcome, execution?: StoreMutationExecution) => void {
     const pending = mutationEffect(mutation);
     this.pending.add(pending);
+    if (pending.kind === 'global') this.verified.forgetAll();
+    else this.verified.forget(pending.graphs.keys());
     for (const watch of this.watches) if (overlaps(watch.effect, pending)) watch.valid = false;
     return (outcome, execution) => {
       this.pending.delete(pending);
@@ -157,6 +169,12 @@ export class StoreContentFence implements StoreMutationObserver {
     };
     return {
       assertCurrent,
+      verified: {
+        recall: (id, graph, content) => { assertCurrent(); return this.verified.recall(id, graph, content, generation); },
+        remember: (id, graph, content, digest) => { assertCurrent(); this.verified.remember(id, graph, content, digest, generation); },
+        noteUnfinished: graph => this.verified.noteUnfinished(graph),
+        wasUnfinished: graph => this.verified.wasUnfinished(graph),
+      },
       restrict: narrowed => {
         assertCurrent();
         const effect = scopeEffect(narrowed);

@@ -6,6 +6,7 @@ import type { ContextGraphJoinAdmissionLockToken } from './context-graph-join-ad
 import type { PreparedContextGraphAgentInviteMutation } from './dkg-agent-context-graph.js';
 import { normalizeAgentDid } from './dkg-agent-helpers.js';
 import type { ContextGraphJoinPolicyRecord, ContextGraphJoinPolicyStore } from './dkg-agent-types.js';
+import { JoinAdmissionMembersUnreadError } from './internal/context-graph-authority/join-admission-members.js';
 
 type ApprovalPreparation =
   | { kind: 'pending'; reason: string; eventType?: 'join_admission_throttled' | 'join_admission_failed' }
@@ -41,6 +42,7 @@ export async function prepareReservedJoinApproval(input: {
     try {
       finalTarget = await host.assertJoinPolicyTarget(contextGraphId, target.ownerAgentAddress, true);
     } catch (error) {
+      if (error instanceof JoinAdmissionMembersUnreadError) throw error;
       return { kind: 'pending', reason: `policy-target-invalid-before-commit:${error instanceof Error ? error.message : String(error)}` };
     }
     if (normalizeAgentDid(finalTarget.ownerDid) !== normalizeAgentDid(target.ownerDid)) {
@@ -71,6 +73,10 @@ export async function prepareReservedJoinApproval(input: {
     if (!recorded) throw new Error('Automatic approval reservation is missing before membership mutation.');
     return { kind: 'ready', prepared, memberCount: members.size };
   } catch (error) {
+    // An unread member list neither names the agent nor shows room below the limit.
+    if (error instanceof JoinAdmissionMembersUnreadError) {
+      return { kind: 'deferred', reason: 'member-list-unread-before-commit', error };
+    }
     return {
       kind: 'pending', reason: `automatic-approval-failed:${error instanceof Error ? error.message : String(error)}`,
       eventType: 'join_admission_failed',

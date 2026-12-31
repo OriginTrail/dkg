@@ -11,7 +11,8 @@
 // maps refusals.
 //
 // Writes, the access keys and their calls, landing and the node's wallets
-// need the node-admin token; other reads need any valid token. The seller's
+// need the node-admin token; other reads need any valid token, and leave the
+// node's wallet addresses out for an agent's. The seller's
 // reads are in marketplace-seller-reads.ts. Amounts are decimal strings of
 // wei with `…Trac` siblings, times are chain seconds, and a refusal is
 // { error, code, args?, retryable }, with the contract error's name as `code`.
@@ -30,7 +31,7 @@ import {
   accountsAccessView,
   addBuyer,
   buyerConsent,
-  catalogView,
+  catalogView, activityView, reconciliationView,
   contractsView,
   dryRunView,
   fundingView,
@@ -61,6 +62,7 @@ import {
 } from '@origintrail-official/dkg-marketplace';
 import { isHubBindingNotFoundError, type BuyerLimits } from '@origintrail-official/dkg-chain';
 import { handleMarketplaceStatus } from './marketplace-status.js';
+import { marketplaceWalletView } from './marketplace-addresses-view.js';
 import { planRouteAnswer } from './marketplace-plan.js';
 import { canAdministerNode } from '../../auth.js';
 import { statementsRouteAnswer } from './marketplace-statements.js';
@@ -182,8 +184,8 @@ async function subscriptionAfter(buyer: Buyer, subscriptionId: string, ctx: Requ
 }
 
 /** The answer to a seller route, under /seller, or `undefined` when none matches. */
-async function sellerAnswer(seller: Seller, method: string, route: string, req: IncomingMessage): Promise<unknown> {
-  if (method === 'GET' && route === '/seller') return sellerStatusView(seller);
+async function sellerAnswer(seller: Seller, method: string, route: string, { req, actor }: RequestContext): Promise<unknown> {
+  if (method === 'GET' && route === '/seller') return marketplaceWalletView(actor.authentication, await sellerStatusView(seller));
   if (method === 'POST' && route === '/seller/land') return landNowView(seller);
   const price = /^\/seller\/offerings\/(0x[0-9a-fA-F]{64})\/price$/.exec(route);
   if (method === 'PUT' && price) {
@@ -247,18 +249,18 @@ async function answer(buyer: Buyer, method: string, route: string, ctx: RequestC
     if (!canAdministerNode(ctx.actor.authentication)) throw new MarketplaceRefusal('NodeAdminRequired');
     const { epoch } = await buyer.chain.getEpochTimes();
     const asked = url.searchParams.get('epoch');
-    return gatewayOf(ctx).activity(asked === null ? epoch : parseEpoch(asked, epoch), url.searchParams.get('key') ?? undefined);
+    return activityView(gatewayOf(ctx), asked === null ? epoch : parseEpoch(asked, epoch), url.searchParams.get('key') ?? undefined);
   }
   if (method === 'GET' && route === '/reconciliation') {
     const { epoch } = await buyer.chain.getEpochTimes();
     const asked = url.searchParams.get('epoch');
-    return gatewayOf(ctx).reconciliation(asked === null ? epoch : parseEpoch(asked, epoch));
+    return reconciliationView(gatewayOf(ctx), asked === null ? epoch : parseEpoch(asked, epoch));
   }
   const statements = await statementsRouteAnswer(buyer, method, route, ctx);
   if (statements !== undefined) return statements;
-  if (method === 'GET' && route === '/funding') return withRedactedAccountsError(await fundingView(buyer));
-  if (method === 'GET' && route === '/accounts') return withRedactedAccountsError(await accountsAccessView(buyer));
-  if (method === 'GET' && route === '/accounts/contracts') return contractsView(buyer);
+  if (method === 'GET' && route === '/funding') return marketplaceWalletView(ctx.actor.authentication, withRedactedAccountsError(await fundingView(buyer)));
+  if (method === 'GET' && route === '/accounts') return marketplaceWalletView(ctx.actor.authentication, withRedactedAccountsError(await accountsAccessView(buyer)));
+  if (method === 'GET' && route === '/accounts/contracts') return marketplaceWalletView(ctx.actor.authentication, await contractsView(buyer));
   const access = await accountAccessRouteAnswer(buyer, method, route, () => bodyOf(req));
   if (access !== undefined) return access;
 
@@ -336,7 +338,7 @@ export async function handleMarketplaceRoutes(ctx: RequestContext): Promise<void
   }
   try {
     const route = decodeURIComponent(path.slice(PREFIX.length));
-    const result = selling ? await sellerAnswer(seller!, method, route, req) : await answer(buyer!, method, route, ctx);
+    const result = selling ? await sellerAnswer(seller!, method, route, ctx) : await answer(buyer!, method, route, ctx);
     if (result === undefined) return jsonResponse(res, 404, { error: 'Not found' });
     return jsonResponse(res, 200, result);
   } catch (err) {

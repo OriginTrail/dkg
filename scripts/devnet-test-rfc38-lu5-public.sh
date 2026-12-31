@@ -9,7 +9,8 @@
 #   - accessPolicy: 0 (public), publishPolicy: 1 (open)
 #   - no allowedAgents
 #   - edge log MUST NOT show the LU-5 chain-key AEAD wrap (public CG
-#     doesn't encrypt the inline payload)
+#     doesn't encrypt the inline payload), and submits the content, not
+#     a curated catalog
 #
 # Same node API surface, same on-chain read-back.
 
@@ -119,10 +120,12 @@ if grep -qE "LU-5: curated CG ${CG_LOCAL_ID//\//\\/} .* wrapping inline ACK payl
 fi
 log "✓ public CG correctly skipped the LU-5 encryption path"
 
-# Public publishes use byteSize from plaintext (no [ciphertext] marker)
-if grep -qE "byteSize=[0-9]+ \[ciphertext\]" <<<"$EDGE_NEW"; then
-  warn "public CG publish log mentions [ciphertext] — verify byteSize override is curated-only"
+# Nor may it be submitted as a curated catalog, which only curated CGs have.
+SUBMITS=$(grep -F 'Submitting V10 on-chain publish tx (' <<<"$EDGE_NEW") || fail "the edge log has no on-chain publish since the CG was created"
+if grep -qF '[catalog]' <<<"$SUBMITS"; then
+  fail "regression: public CG was published as a curated catalog"
 fi
+log "✓ public CG was submitted with its content, not as a curated catalog"
 
 log ""
 log "================================================================"

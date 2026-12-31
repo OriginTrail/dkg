@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: reference
+description: "Why TRAC held on NeuroWeb moved to Ethereum in December 2026, how to claim yours, and how OriginTrail is preparing for quantum computing."
 ---
 
 # Towards a quantum-resistant OriginTrail
@@ -11,7 +12,7 @@ doc_type: reference
 
 OriginTrail is working to become quantum-resistant before quantum computing poses a practical threat to the cryptography it relies on. We also take the same approach to every other risk we can identify: deal with it early, before it can affect the network or its users. This announcement covers two such steps: updating the OriginTrail protocol for quantum resistance, and moving dormant TRAC from NeuroWeb to secure custody on Ethereum.
 
-In an expedited vote, NeuroWeb governance has approved a proposal to move approximately 18 million TRAC held on NeuroWeb to a secure custody wallet on Ethereum. The TRAC is now secure in custody on Ethereum. Owners will be able to claim their TRAC from custody through a mechanism expected to be put in place in the coming week. Until then, owners don't need to do anything.
+In an expedited vote, NeuroWeb governance has approved a proposal to move approximately 18 million TRAC held on NeuroWeb to a secure custody wallet on Ethereum. The transfer is complete, and claims are open: if you held or staked TRAC on NeuroWeb, [claim it on Ethereum](https://claim.origintrail.io). The withdrawal deadline is 18 June 2027.
 
 Once claimed on Ethereum, TRAC has a more direct path into the conviction systems of the OriginTrail Decentralized Knowledge Graph (DKG) V10.
 
@@ -23,8 +24,10 @@ Once claimed on Ethereum, TRAC has a more direct path into the conviction system
 | Amount | Approximately 18 million TRAC (**18,102,949.298 TRAC**) |
 | Vote | NeuroWeb referendum 38, passed Dec 8 2026 in an expedited vote |
 | Custody address | [0xB53d949Fa90D83D7A63A7333536962ED6FB1255f](https://etherscan.io/address/0xB53d949Fa90D83D7A63A7333536962ED6FB1255f) |
-| Claims | Claim mechanism introduced next week |
-| Owner action | None until claims open. After claiming, owners can commit TRAC to DKG V10 conviction. |
+| Claims | Open at [claim.origintrail.io](https://claim.origintrail.io) |
+| Claim contract | [0x522e1d38E795Ba990c67F19246B3F17d5c72541e](https://etherscan.io/address/0x522e1d38E795Ba990c67F19246B3F17d5c72541e) on Ethereum |
+| Withdrawal deadline | 18 June 2027 |
+| Owner action | Claim your TRAC on Ethereum. After that, you can commit it to DKG V10 conviction. |
 
 ### Why now
 
@@ -44,9 +47,9 @@ AI systems are evolving fast, and OriginTrail is part of that evolution. Our pre
 
 ### What this means for TRAC owners
 
-- Your TRAC is already secure in custody on Ethereum.
-- Every owner will be able to claim their TRAC directly on Ethereum.
-- Claims run through a mechanism introduced in December.
+- Your TRAC has moved to Ethereum, and you claim it there at [claim.origintrail.io](https://claim.origintrail.io).
+- If an EVM address (`0x...`) held or staked your TRAC, connect the wallet that manages it and withdraw to the same address on Ethereum. You pay the Ethereum network fee in ETH.
+- If a Substrate address (`gJ...` or `5...`) held your TRAC and it isn't linked to an EVM address, [register an Ethereum address](https://claim.origintrail.io/register/), and the TRAC is sent there.
 - Once claimed on Ethereum, TRAC has a more direct path into DKG V10's conviction systems: publisher conviction and staker conviction.
 
 ### Post-quantum readiness
@@ -59,8 +62,8 @@ We read that as a reason to move early. We are updating the OriginTrail protocol
 
 ### What happens next
 
-The transfer to Ethereum is complete. Once the claim mechanism opens in December, owners can claim their TRAC and commit it straight to DKG V10 publisher or staker conviction.
+The transfer to Ethereum is complete. Once you've claimed your TRAC, you can [bridge it](bridging-trac.md) to Base or Gnosis and commit it to DKG V10 publisher or staker conviction.
 
 The claiming interface will never ask you to send tokens or share a seed phrase. Use only links published on official OriginTrail channels.
 
-**Watch official OriginTrail channels for the claiming launch in December.**
+**[Claim your TRAC](https://claim.origintrail.io)**

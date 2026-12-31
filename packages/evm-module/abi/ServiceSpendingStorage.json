@@ -60,17 +60,6 @@
   {
     "inputs": [
       {
-        "internalType": "string",
-        "name": "reader",
-        "type": "string"
-      }
-    ],
-    "name": "PoolNotWired",
-    "type": "error"
-  },
-  {
-    "inputs": [
-      {
         "internalType": "uint96",
         "name": "amount",
         "type": "uint96"
@@ -109,25 +98,6 @@
     "anonymous": false,
     "inputs": [
       {
-        "indexed": false,
-        "internalType": "uint96",
-        "name": "oldValue",
-        "type": "uint96"
-      },
-      {
-        "indexed": false,
-        "internalType": "uint96",
-        "name": "newValue",
-        "type": "uint96"
-      }
-    ],
-    "name": "BaseServiceCapPerWindowSet",
-    "type": "event"
-  },
-  {
-    "anonymous": false,
-    "inputs": [
-      {
         "indexed": true,
         "internalType": "uint256",
         "name": "accountId",
@@ -160,19 +130,6 @@
     ],
     "name": "BaseServiceSpendRecorded",
     "type": "event"
-  },
-  {
-    "inputs": [],
-    "name": "baseServiceCapPerWindow",
-    "outputs": [
-      {
-        "internalType": "uint96",
-        "name": "",
-        "type": "uint96"
-      }
-    ],
-    "stateMutability": "view",
-    "type": "function"
   },
   {
     "inputs": [
@@ -285,19 +242,6 @@
       }
     ],
     "name": "recordBaseServiceSpend",
-    "outputs": [],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint96",
-        "name": "value",
-        "type": "uint96"
-      }
-    ],
-    "name": "setBaseServiceCapPerWindow",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"

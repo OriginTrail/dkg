@@ -9,12 +9,14 @@
 // source changes from the next epoch on: the running epoch is paid already.
 import { Badge } from '../../components/ds/Badge.js';
 import React, { useState } from 'react';
+import { Card } from '../../components/ds/Card.js';
 import { copy } from '../copy.generated.js';
 import { marketplaceApi } from '../api/client.js';
 import { pendingApi } from '../api/pending-client.js';
 import type { Account, Consent, Funding, Plan, SourceRequest, Tx } from '../api/types.js';
 import { fmtAt, fmtHex, fmtTrac, weiOfTrac } from '../amounts.js';
 import { ErrorCard, refusalKey, relAt } from '../shared.js';
+import { AccountsPending } from '../parts/accounts.js';
 import { DestructiveAction } from '../parts/Confirm.js';
 import { CopyButton } from '../parts/CopyButton.js';
 import { requestOf } from '../views/plans/PayNext.js';
@@ -37,21 +39,21 @@ function LimitsForm({ action, onSent, onCancel }: { action: NonNullable<Action>;
     setBusy(true); setErr(null);
     const call = action.kind === 'consent' ? marketplaceApi.buyerConsent(action.accountId, limits)
       : action.kind === 'add' ? marketplaceApi.addBuyer(action.accountId, limits)
-        : marketplaceApi.funding().then((f) => marketplaceApi.setBuyerLimits(action.accountId, f.buyerWallet.address, limits));
+        : marketplaceApi.funding().then((f) => marketplaceApi.setBuyerLimits(action.accountId, String(f.buyerWallet.address), limits));
     call.then(onSent).catch(setErr).finally(() => setBusy(false));
   };
   return (
     <div className="mkt-form" data-testid="mkt-limits-form">
       <div className="mkt-fork">
         <label className="mkt-xs"><span data-copy="treasury.limit">{copy('treasury.limit')}</span>{' '}
-          <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="decimal" value={limit} onChange={(e) => setLimit(e.target.value)} data-testid="mkt-limit" />{' '}
+          <input className="ds-input mkt-input mkt-input--short" inputMode="decimal" value={limit} onChange={(e) => setLimit(e.target.value)} data-testid="mkt-limit" />{' '}
           <span data-copy="treasury.limit.unit">{copy('treasury.limit.unit')}</span></label>
         <label className="mkt-xs"><span data-copy="treasury.expiry">{copy('treasury.expiry')}</span>{' '}
-          <input className="ds-input mkt-input mkt-input--short mkt-mono" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} data-testid="mkt-limit-days" />{' '}
+          <input className="ds-input mkt-input mkt-input--short" inputMode="numeric" value={days} onChange={(e) => setDays(e.target.value)} data-testid="mkt-limit-days" />{' '}
           <span data-copy="treasury.expiry.unit">{copy('treasury.expiry.unit')}</span></label>
       </div>
       {err ? <ErrorCard err={err} onRetry={send} /> : null}
-      <div className="mkt-fork">
+      <div className="mkt-fork mkt-gate-actions">
         <button type="button" className="ds-btn" data-copy="gate.cancel" onClick={onCancel} disabled={busy}>{copy('gate.cancel')}</button>
         <button type="button" className="ds-btn ds-primary" data-testid="mkt-limits-send" data-copy={`treasury.${action.kind}.cta`} onClick={send} disabled={!ok || busy}>
           {busy ? copy('state.working') : copy(`treasury.${action.kind}.cta`)}
@@ -68,7 +70,7 @@ function Pick({ on, disabled, onPick, testId }: { on: boolean; disabled: boolean
 }
 
 function AccountRow({ a, buyerWallet, onChanged, pick }: {
-  a: Account; buyerWallet: string; onChanged: () => void;
+  a: Account; buyerWallet: string | null; onChanged: () => void;
   pick?: { on: boolean; onPick: () => void };
 }): React.ReactElement {
   const [action, setAction] = useState<Action>(null);
@@ -93,10 +95,11 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
   // An account scheduled in full pays for services from its base only up to a cap per window: say what the cap leaves.
   const windowKey = w.expired ? 'treasury.window.expired' : w.baseCapped ? 'treasury.window.capped' : 'treasury.window';
   return (
-    <div className="mkt-prow mkt-source" data-testid={`mkt-account-${a.accountId}`} data-capable={a.serviceCapable}>
+    <div className={pick ? 'mkt-source mkt-source--pick' : 'mkt-source'} data-testid={`mkt-account-${a.accountId}`} data-capable={a.serviceCapable}>
+      {pick && <Pick on={pick.on} disabled={!usable} onPick={pick.onPick} testId={`mkt-pick-account-${a.accountId}`} />}
+      <div className="mkt-source-body">
       <div className="mkt-mhead">
         <span className="mkt-fork">
-          {pick && <Pick on={pick.on} disabled={!usable} onPick={pick.onPick} testId={`mkt-pick-account-${a.accountId}`} />}
           <strong data-copy="treasury.account">{copy('treasury.account', { id: a.accountId })}</strong>
           <span className="mkt-muted mkt-xs" data-copy={a.ownedByNode ? 'treasury.owned' : 'treasury.owned.other'}>{copy(a.ownedByNode ? 'treasury.owned' : 'treasury.owned.other')}</span>
           {a.serviceCapable
@@ -108,16 +111,16 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
       </div>
       <div className="mkt-muted mkt-xs" data-copy={a.grant ? (a.grant.live ? 'treasury.grant' : 'treasury.grant.dead') : 'treasury.grant.none'}>
         {a.grant ? copy(a.grant.live ? 'treasury.grant' : 'treasury.grant.dead', { limit: fmtTrac(a.grant.maxCostPerEpoch), t: fmtAt(a.grant.expiresAt), rel: relAt(a.grant.expiresAt) }) : copy('treasury.grant.none')}
-        {' · '}<span data-copy={windowKey}>{copy(windowKey, { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
+        {'. '}<span data-copy={windowKey}>{copy(windowKey, { n: w.index, base: fmtTrac(w.baseRemaining), buffer: fmtTrac(w.topUpBuffer) })}</span>
       </div>
       {!a.serviceCapable && spendingOff && !a.ownedByNode && <div className="mkt-errline mkt-xs" data-copy="treasury.fix.other">{copy('treasury.fix.other')}</div>}
       <div className="mkt-muted mkt-xs" data-copy="treasury.lists">
         {copy('treasury.lists', {
-          buyers: a.buyerWallets.length ? a.buyerWallets.map((g) => `${fmtHex(g.buyer)}${g.buyer.toLowerCase() === buyerWallet.toLowerCase() ? ` (${copy('treasury.this.node')})` : ''}`).join(', ') : '—',
+          buyers: a.buyerWallets.length ? a.buyerWallets.map((g) => `${fmtHex(g.buyer)}${g.buyer.toLowerCase() === buyerWallet?.toLowerCase() ? ` (${copy('treasury.this.node')})` : ''}`).join(', ') : '—',
           publishers: a.publisherWallets.length ? a.publisherWallets.map(fmtHex).join(', ') : '—',
         })}
       </div>
-      <div className="mkt-fork">
+      <div className="mkt-fork mkt-source-actions">
         {a.ownedByNode ? (
           <>
             {!a.grant?.live && <button type="button" className="ds-btn" data-testid={`mkt-add-buyer-${a.accountId}`} data-copy="treasury.add" onClick={() => setAction({ kind: 'add', accountId: a.accountId })} disabled={busy}>{copy('treasury.add')}</button>}
@@ -146,10 +149,11 @@ function AccountRow({ a, buyerWallet, onChanged, pick }: {
         <div className="mkt-form" data-testid="mkt-consent">
           <div className="mkt-muted mkt-xs" data-copy="treasury.consent.body">{copy('treasury.consent.body', { id: consent.terms.accountId })}</div>
           <div className="mkt-snippet" data-copy="_data">{JSON.stringify(consent, null, 1)}</div>
-          <CopyButton value={JSON.stringify(consent)} label="treasury.consent.copy" />
+          <div className="mkt-fork"><CopyButton value={JSON.stringify(consent)} label="treasury.consent.copy" /></div>
         </div>
       )}
       {err ? <ErrorCard err={err} /> : null}
+      </div>
     </div>
   );
 }
@@ -182,25 +186,24 @@ export function Treasury({ funding, onChanged, choose, children }: {
   const pickFor = (key: string) => (choose && plan ? { on: chosen === key, onPick: () => setPicked(key) } : undefined);
   const walletPick = pickFor('wallet');
   return (
-    <div className="ds-card mkt-card" data-testid="mkt-treasury">
+    <Card data-testid="mkt-treasury">
       <h2 data-copy="treasury.title">{copy('treasury.title')}</h2>
-      <div className="mkt-wallet mkt-source" data-testid="mkt-buyer-wallet">
+      <div className={walletPick ? 'mkt-source mkt-source--pick' : 'mkt-source'} data-testid="mkt-buyer-wallet">
+        {walletPick && <Pick on={walletPick.on} disabled={false} onPick={walletPick.onPick} testId="mkt-pick-wallet" />}
+        <div className="mkt-source-body">
         <div className="mkt-mhead">
           <span className="mkt-fork">
-            {walletPick && <Pick on={walletPick.on} disabled={false} onPick={walletPick.onPick} testId="mkt-pick-wallet" />}
-            <strong data-copy="treasury.wallet">{copy('treasury.wallet')}</strong>{' '}<span className="mkt-mono mkt-xs" title={w.address} data-copy="_data">{fmtHex(w.address)}</span>
+            <strong data-copy="treasury.wallet">{copy('treasury.wallet')}</strong>{' '}<span className="mkt-mono mkt-xs" title={w.address ?? undefined} data-copy="_data">{fmtHex(w.address)}</span>
           </span>
-          <CopyButton value={w.address} testId="mkt-buyer-wallet-copy" />
+          {w.address && <CopyButton value={w.address} testId="mkt-buyer-wallet-copy" />}
         </div>
-        <span className="mkt-sec mkt-xs" data-copy="treasury.wallet.balances">{copy('treasury.wallet.balances', { eth: w.ethEther, trac: fmtTrac(w.trac), allowance: fmtTrac(w.walletContractAllowance) })}</span><br />
+        <span className="mkt-sec mkt-xs" data-copy="treasury.wallet.balances">{copy('treasury.wallet.balances', { eth: w.ethEther, trac: fmtTrac(w.trac), allowance: fmtTrac(w.walletContractAllowance) })}</span>
         <span className="mkt-muted mkt-xs" data-copy="treasury.wallet.note">{copy('treasury.wallet.note')}</span>
+        </div>
       </div>
       <h3 data-copy="treasury.accounts">{copy('treasury.accounts')}</h3>
-      {funding.accountsPending
-        ? funding.accountsError
-          ? <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.failed">{copy('treasury.accounts.failed', { error: funding.accountsError })}</div>
-          : <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.pending">{copy('treasury.accounts.pending')}</div>
-        : funding.accounts.length === 0 && <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.none">{copy('treasury.accounts.none')}</div>}
+      <AccountsPending answer={funding} />
+      {!funding.accountsPending && funding.accounts.length === 0 && <div className="mkt-muted mkt-xs" data-copy="treasury.accounts.none">{copy('treasury.accounts.none')}</div>}
       {funding.accounts.map((a) => <AccountRow key={a.accountId} a={a} buyerWallet={w.address} onChanged={onChanged} pick={pickFor(`account:${a.accountId}`)} />)}
       {children}
       {choose && plan && (
@@ -212,6 +215,6 @@ export function Treasury({ funding, onChanged, choose, children }: {
       {saved && <div className="mkt-yours" role="status" data-testid="mkt-source-saved" data-copy="treasury.changed">{copy('treasury.changed', { n: next })}</div>}
       {err ? <ErrorCard err={err} /> : null}
       <p className="mkt-muted mkt-xs" data-copy="treasury.note">{copy('treasury.note')}</p>
-    </div>
+    </Card>
   );
 }

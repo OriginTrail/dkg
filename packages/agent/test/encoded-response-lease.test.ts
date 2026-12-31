@@ -6,9 +6,9 @@ function deferred() {
   const promise = new Promise<void>((done) => { resolve = done; });
   return { promise, resolve };
 }
-function fixture(publish?: () => Promise<void> | void) {
+function fixture(publish?: () => Promise<void> | void, mayPublish?: () => boolean) {
   const body = new Uint8Array([1, 2, 3]), metadata = new Uint8Array([4, 5]);
-  const ownership = { assertCurrent: vi.fn(async () => {}), release: vi.fn(), ...(publish ? { publish: vi.fn(publish) } : {}) };
+  const ownership = { assertCurrent: vi.fn(async () => {}), release: vi.fn(), ...(publish ? { publish: vi.fn(publish) } : {}), ...(mayPublish ? { mayPublish } : {}) };
   const lease = createEncodedResponseLease({ body, metadata, plainBytes: 3, identity: 'snapshot',
     wholePayloadExports: 1, encodingDurationMs: 0 }, ownership,
   { changed: () => new Error('changed'), invalid: () => new Error('invalid') });
@@ -47,6 +47,14 @@ describe('encoded response finalization ownership', () => {
     expect(f.ownership.release).toHaveBeenCalledTimes(1);
     await expect(f.lease.assertCurrent()).rejects.toThrow('changed');
     expect(f.ownership.publish).toHaveBeenCalledTimes(1);
+  });
+  it('publishes at the first check that allows it, and only then', async () => {
+    let allowed = false; const mayPublish = vi.fn(() => allowed), f = fixture(() => {}, mayPublish);
+    await f.lease.assertCurrent(); await f.lease.assertCurrent();
+    expect(f.ownership.publish).not.toHaveBeenCalled(); allowed = true;
+    await f.lease.assertCurrent(); await f.lease.assertCurrent();
+    expect(f.ownership.publish).toHaveBeenCalledTimes(1);
+    expect(mayPublish).toHaveBeenCalledTimes(3); f.lease.release();
   });
   it('does not publish after the initial source fence fails', async () => {
     const f = fixture(() => {});

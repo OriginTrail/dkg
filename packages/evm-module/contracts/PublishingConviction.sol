@@ -88,9 +88,10 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  * service spend from the base would count it twice. From 10.4.0 it pays for
  * services from the current window's base up to a cap per window, then from
  * its top-up buffer, which was never scheduled:
- *   - the cap is `ServiceSpendingStorage.baseServiceCapPerWindow`, set
- *     by the Hub owner and 0 at deploy, and with a cap of 0, or no such storage
- *     in the Hub, the buffer alone pays;
+ *   - the cap is `ServiceSpendingStorage.effectiveBaseServiceCap`: since
+ *     `ServiceSpendingStorage` 1.1.0, `ParametersStorage.baseServiceCapPerWindow`
+ *     (before, the storage's own setting), 0 by default; with a cap of 0, or no
+ *     such storage in the Hub, the buffer alone pays;
  *   - the base part is written to `windowSpent`, as a publish's is, so the
  *     window's budget is one for publishing and services;
  *   - the storage records the base part as moved from the staker pool, along
@@ -112,23 +113,34 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  *       a scheduled account's base spent on services, which moves to (b) and
  *       `ServiceSpendingStorage` records (10.4.0);
  *   (b) the query/inference pool, as the service spends that
- *       `ServiceSubscriptions` books there;
+ *       `ServiceSubscriptions` books there, less their treasury fee;
  *   (c) the protocol treasury — as the treasury EMISSION pool
  *       (`TREASURY_SHARD_ID`, written alongside (a) by `_bookWindows` and
  *       paid out per elapsed epoch via `collectTreasuryEmission`) plus the
  *       immediate `ConvictionStakingStorage.transferStake` skims on
- *       publishing spends and on the expiry tail.
+ *       publishing spends, on the expiry tail, and (10.5.0, with
+ *       `ServiceSubscriptions` 1.5.0) on service spends.
  * Fee basis: the treasury fee (`ParametersStorage.protocolTreasuryFee`, bps,
  * read when an amount is booked) is ASSESSED on every staker-bound amount.
  * `_bookWindows` splits a window's remainder into `net` to the staker shard
  * and `fee` to the treasury shard on the SAME forward curve, an accounting
  * split with no TRAC moving in the call, as the 10.0.8 schedule did. A
  * publishing spend and the expiry tail skim their fee at once — the vault is
- * funded at those points. Service spends are refused while a treasury is
- * wired, so they carry no fee. Every fee term is 0 while
- * `protocolTreasury == address(0)` (the live state on every chain today —
- * note `protocolTreasuryFee` itself is live at 300 bps; the unset recipient
- * is the kill switch).
+ * funded at those points. A service spend carries the fee too, on what a
+ * publish of the same split would book: its whole cost for a use-time account,
+ * its top-up part for a scheduled one, whose base its schedule booked. This
+ * contract says which (`ServiceSpend.feeBasis`, 10.5.0), and
+ * `ServiceSubscriptions` (1.5.0), which books the spend, takes the fee on it:
+ * it books the cost less the fee in the query/inference pool and pays the fee
+ * out of the vault at once, so this contract moves no TRAC for a service spend
+ * (10.5.0; until then service spends were refused while a treasury was wired).
+ * A schedule that booked a fee left only the net part of each window's base in
+ * the staker pool, and the account does not keep the split, so a scheduled
+ * account's base pays for no service wherever the treasury shard may hold part
+ * of it (`_treasuryShardMayHold`, 10.5.0): its top-up buffer does.
+ * Every fee term is 0 while `protocolTreasury == address(0)` (the live state
+ * on every chain today — note `protocolTreasuryFee` itself is live at 300 bps;
+ * the unset recipient is the kill switch).
  *
  * Caller gates:
  *   - Mutating entry points driven by user actions are
@@ -303,7 +315,27 @@ contract PublishingConviction is
     //          booking's curve is `_forwardCurve`, shared by `_emitForwardFrom`
     //          and `_recordServiceSpend`. Publishing, `getRemainingAllowance` and
     //          every other view are unchanged.
-    string private constant _VERSION = "10.4.0";
+    // 10.5.0 — the marketplace before it opens. `coverServiceCost` no longer
+    //          reverts `ServiceFundingPausedTreasuryWired` while a protocol
+    //          treasury is set (the error stays declared, so the ABI keeps it):
+    //          `ServiceSubscriptions` 1.5.0 takes the treasury fee from each
+    //          service spend, on what a publish of the same split would book.
+    //          This contract still moves no TRAC for a service spend.
+    //          Publishing and every view are unchanged. Needs
+    //          `ServiceSubscriptions` 1.5.0 or later, which takes the fee: an
+    //          older one would book a service spend with no fee while a
+    //          treasury is set. The cap per window it reads through
+    //          `ServiceSpendingStorage.baseServiceRoom` is
+    //          `ParametersStorage.baseServiceCapPerWindow` from that storage's
+    //          1.1.0 on; this contract reads it the same way. `coverServiceCost`
+    //          returns what the fee is taken on (`ServiceSpend.feeBasis`): the
+    //          whole cost, or the top-up part for an account 10.0.8 or 10.1.0
+    //          scheduled, whose class only this contract reads. Such an account
+    //          spends no base on services wherever the treasury shard may hold
+    //          part of it (`_treasuryShardMayHold`): a schedule that booked a
+    //          fee left only the net part in the staker pool, which a base spend
+    //          would overdraw, and the account does not keep the split.
+    string private constant _VERSION = "10.5.0";
 
     uint256 public constant BPS_DENOMINATOR = 10_000;
     /// @notice EpochStorage shard ID for the staker reward pool. Mirrors
@@ -322,7 +354,8 @@ contract PublishingConviction is
 
     /// @notice The result of a `coverServiceCost` spend (10.1.0), returned to
     ///         `ServiceSubscriptions`, which books `cost` in the
-    ///         query/inference pool (10.2.0) and records the subscription.
+    ///         query/inference pool (10.2.0), less the treasury fee it takes on
+    ///         `feeBasis` (10.5.0), and records the subscription.
     struct ServiceSpend {
         uint96 cost; // value × (10000 − discountBps) / 10000, at least 1 wei: the whole spend
         uint96 spentFromWindow; // from the current billing window's base allowance
@@ -330,6 +363,7 @@ contract PublishingConviction is
         uint40 window; // the billing window spent: _currentBillingWindow(acct)
         uint40 epoch; // chronos.getCurrentEpoch()
         uint16 discountBps;
+        uint96 feeBasis; // what the treasury fee is taken on: cost, or spentFromTopUp if scheduled in full (10.5.0)
     }
 
     // ============================================================
@@ -484,7 +518,8 @@ contract PublishingConviction is
     ///         the Hub names `ServiceSubscriptions`.
     error OnlyServiceSubscriptions(address caller);
     // `ServiceFundingPausedTreasuryWired` / `ZeroServiceValue` are declared in
-    // {IServiceSpendingErrors}, shared with `ServiceSubscriptions`.
+    // {IServiceSpendingErrors}, shared with `ServiceSubscriptions`; since
+    // 10.5.0 nothing here reverts with the first.
     error NoConvictionAccount(address publishingAgent);
     // `InsufficientAllowance` / `AccountExpired` are declared in
     // {IPublishingConvictionErrors} (shared with KnowledgeAssetsLifecycle's
@@ -1022,15 +1057,15 @@ contract PublishingConviction is
      *
      * @dev Caller gate: `onlyServiceSubscriptions`. That contract checks the
      *      owner's opt-in, the grant and its limits before it calls, and
-     *      books `spend.cost` in the query/inference pool after it; this
-     *      function checks neither and adds only the spend.
+     *      books `spend.cost` in the query/inference pool after it, less the
+     *      treasury fee it takes (1.5.0); this function checks neither and
+     *      adds only the spend.
      *
      *      Behaviour — `coverPublishingCost` without the agent lookup, the
      *      KA-lifetime check and the staker-pool booking:
      *        1. `value == 0` reverts `ZeroServiceValue`.
-     *        2. A wired protocol treasury reverts
-     *           `ServiceFundingPausedTreasuryWired`: a service spend carries no
-     *           treasury fee and moves no TRAC.
+     *        2. A wired protocol treasury no longer stops it (10.5.0): the
+     *           caller takes the fee from `spend.cost`.
      *        3. An unknown account reverts `UnknownAccount`, and an expired
      *           one `AccountExpired`.
      *        4. Book the windows that have closed (`_sweepClosedWindows`).
@@ -1039,18 +1074,24 @@ contract PublishingConviction is
      *           first, then the `topUpBalance` buffer. An account that 10.0.8
      *           or 10.1.0 scheduled (`lastSettledWindow` at the lock while it
      *           is live) spends from the base at most the room its window has
-     *           left under the cap (`ServiceSpendingStorage`), and 0
-     *           where the Hub holds no such storage (10.4.0). Short of what it
-     *           may spend reverts `InsufficientAllowance`; nothing is spent
-     *           partially.
+     *           left under the cap (`ServiceSpendingStorage`), 0 where the Hub
+     *           holds no such storage (10.4.0), and 0 wherever the treasury
+     *           shard may hold part of its base (`_treasuryShardMayHold`,
+     *           10.5.0). Short of what it may spend reverts
+     *           `InsufficientAllowance`; nothing is spent partially.
      *        7. Book nothing to the staker pool (10.2.0): the whole spend,
      *           window part and top-up part alike, is `spend.cost`, which the
      *           caller books. For a scheduled account, whose base the staker
      *           pool holds already, the window part is recorded in the storage
      *           as moved from the staker pool along the window's curve
      *           (`_recordServiceSpend`, 10.4.0).
+     *        8. Return what the treasury fee is taken on (`spend.feeBasis`,
+     *           10.5.0): the whole cost, as a publish of it would book, or for
+     *           a scheduled account the top-up part alone, its base having been
+     *           booked by its schedule.
      *
-     *      Does NOT move TRAC: the escrow is already in the vault.
+     *      Does NOT move TRAC: the escrow is already in the vault, and the
+     *      caller pays the treasury fee out of it.
      */
     function coverServiceCost(
         uint256 accountId,
@@ -1059,8 +1100,6 @@ contract PublishingConviction is
         uint96 value
     ) external onlyServiceSubscriptions returns (ServiceSpend memory spend) {
         if (value == 0) revert ZeroServiceValue();
-        address treasury = parametersStorage.protocolTreasury();
-        if (treasury != address(0)) revert ServiceFundingPausedTreasuryWired(treasury);
 
         PublishingConvictionStorage.Account memory acct =
             publishingConvictionStorage.getAccount(accountId);
@@ -1079,15 +1118,13 @@ contract PublishingConviction is
         spend.cost = _discounted(value, acct.discountBps);
         ServiceSpendingStorage spending;
         uint96 baseLimit = type(uint96).max;
-        if (scheduled) {
-            spending = _serviceSpendingStorage();
-            baseLimit = address(spending) == address(0) ? 0 : spending.baseServiceRoom(accountId, spend.window);
-        }
+        if (scheduled) (spending, baseLimit) = _scheduledBaseLimit(acct, accountId, spend.window);
         (spend.spentFromWindow, spend.spentFromTopUp) =
             _spend(acct, accountId, spend.cost, spend.window, spend.epoch, baseLimit);
         if (scheduled && spend.spentFromWindow > 0) {
             _recordServiceSpend(spending, acct, accountId, spend.window, spend.spentFromWindow);
         }
+        spend.feeBasis = scheduled ? spend.spentFromTopUp : spend.cost;
 
         emit ServiceCostCovered(
             accountId,
@@ -1167,6 +1204,44 @@ contract PublishingConviction is
     function _serviceSpendingStorage() internal view returns (ServiceSpendingStorage) {
         if (!hub.isContract("ServiceSpendingStorage")) return ServiceSpendingStorage(address(0));
         return ServiceSpendingStorage(hub.getContractAddress("ServiceSpendingStorage"));
+    }
+
+    /// @dev What a service spend of an account that 10.0.8 or 10.1.0 scheduled
+    ///      may take from the base of billing window `window`, with the storage
+    ///      that records it: the room the cap leaves the window (10.4.0), 0
+    ///      where the Hub holds no `ServiceSpendingStorage`, and 0 wherever the
+    ///      treasury shard may hold part of the base (10.5.0).
+    function _scheduledBaseLimit(
+        PublishingConvictionStorage.Account memory acct,
+        uint256 accountId,
+        uint40 window
+    ) internal view returns (ServiceSpendingStorage spending, uint96 limit) {
+        spending = _serviceSpendingStorage();
+        if (address(spending) == address(0) || _treasuryShardMayHold(acct)) return (spending, 0);
+        limit = spending.baseServiceRoom(accountId, window);
+    }
+
+    /// @dev Whether the schedule of `acct` may have booked part of its base to
+    ///      the treasury shard (10.5.0). While a treasury recipient was set, a
+    ///      schedule booked each window's base to the staker shard less the
+    ///      treasury fee, and the fee to the treasury shard on the same curve.
+    ///      The account does not keep the split, and a base spend moves its
+    ///      whole amount out of the staker pool, which backs it in full only
+    ///      where the schedule booked no fee. Only this contract books to the
+    ///      treasury shard, and each booking or payout outside a network's
+    ///      first epoch finalizes the shard up to the epoch before
+    ///      (`EpochStorage.lastFinalizedEpoch`). So while it has finalized
+    ///      nothing, whatever the shard holds was booked in the first epoch,
+    ///      where no window has closed: by schedules made then, of accounts
+    ///      created then, on curves from epoch 2 to 2 x lock + 1, with any
+    ///      amount too small to spread held as the shard's remainder.
+    function _treasuryShardMayHold(PublishingConvictionStorage.Account memory acct) internal view returns (bool) {
+        EpochStorage es = epochStorage;
+        if (es.lastFinalizedEpoch(TREASURY_SHARD_ID) != 0) return true;
+        if (acct.createdAtEpoch > 1) return false;
+        return
+            es.accumulatedRemainder(TREASURY_SHARD_ID) != 0 ||
+            es.getEpochRangePool(TREASURY_SHARD_ID, 1, 2 * uint256(acct.lockDurationEpochs) + 1) != 0;
     }
 
     /// @dev Record `amount`, what a service spend of a scheduled account took
@@ -1672,18 +1747,16 @@ contract PublishingConviction is
     ///         window's unspent base, and for an account that 10.0.8 or 10.1.0
     ///         scheduled at most the room its window has left under the cap
     ///         (`ServiceSpendingStorage`), 0 where the Hub holds no such
-    ///         storage. 0 once the account has expired. The top-up buffer comes
-    ///         on top.
+    ///         storage or (10.5.0) wherever the treasury shard may hold part
+    ///         of its base (`_treasuryShardMayHold`). 0 once the account has
+    ///         expired. The top-up buffer comes on top.
     function serviceBaseRemaining(uint256 accountId) external view returns (uint96) {
         PublishingConvictionStorage.Account memory acct =
             publishingConvictionStorage.getAccount(accountId);
         if (block.timestamp >= uint256(acct.expiresAtTimestamp)) return 0;
         uint40 window = _currentBillingWindow(acct);
         uint96 limit = type(uint96).max;
-        if (acct.lastSettledWindow >= acct.lockDurationEpochs) {
-            ServiceSpendingStorage spending = _serviceSpendingStorage();
-            limit = address(spending) == address(0) ? 0 : spending.baseServiceRoom(accountId, window);
-        }
+        if (acct.lastSettledWindow >= acct.lockDurationEpochs) (, limit) = _scheduledBaseLimit(acct, accountId, window);
         return _baseRemaining(acct, accountId, window, limit);
     }
 

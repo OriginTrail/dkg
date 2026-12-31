@@ -35,6 +35,14 @@ describe('classifyChainRpcTransportStatus (W2 shared transport-status helper)', 
     expect(r?.body).toMatchObject({ code: 'RPC_RECEIPT_LOOKUP_FAILED', txHash: '0xabc' });
   });
 
+  it('maps RPC_ENDPOINT_MAJORITY_UNAVAILABLE -> 503 (+code)', () => {
+    expect(classifyChainRpcTransportStatus(new ChainRpcTransportError(
+      'RPC_ENDPOINT_MAJORITY_UNAVAILABLE', '1 of 3 backends responded, need 2', { rpcUrls: ['https://rpc.example/v2/KEY'] },
+    ))).toEqual({
+      status: 503, body: { error: '1 of 3 backends responded, need 2', code: 'RPC_ENDPOINT_MAJORITY_UNAVAILABLE' },
+    });
+  });
+
   it('maps local RPC governor saturation to retryable 503/indeterminate', () => {
     expect(classifyChainRpcTransportStatus({
       code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL',
@@ -155,5 +163,22 @@ describe('classifyChainRpcTransportStatus (W2 shared transport-status helper)', 
     expect(error).toContain('[rpc]');
     // The non-URL context is preserved so the response is still meaningful.
     expect(error).toMatch(/RPC endpoints/);
+  });
+
+  // How an address is found in a text is tested in packages/chain/test/web-addresses-in-text.unit.test.ts.
+  it('replaces each whole RPC address in the response and keeps the text around it', () => {
+    const response = { setHeader: vi.fn(), writeHead: vi.fn(), end: vi.fn() } as unknown as ServerResponse;
+    expect(respondIfChainRpcTransportError(response, {
+      code: 'RPC_ENDPOINTS_EXHAUSTED',
+      message:
+        "failed at 'https://rpc.example/v2/ab',SECRET' and https://user:SEC,RET@backup.example "
+        + '({"requestUrl":"https://rpc.example/v2/SECRET","code":429}) '
+        + 'and {"code":429,"requestUrl":"https://rpc.example/?apiKey=!!::!!"} after 3 tries',
+    })).toBe(true);
+    const [body] = vi.mocked(response.end).mock.calls[0];
+    expect(JSON.parse(String(body))).toEqual({
+      code: 'RPC_ENDPOINTS_EXHAUSTED',
+      error: 'failed at \'[rpc]\' and [rpc] ({"requestUrl":"[rpc]","code":429}) and {"code":429,"requestUrl":"[rpc]"} after 3 tries',
+    });
   });
 });

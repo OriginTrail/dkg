@@ -6,13 +6,15 @@ import { isIriTerm } from '../iri-term.js';
 import { stripMetadataLiteral } from '../metadata-literal.js';
 import {
   createAssertionNameMatcher,
+  durableMetaForeignRecordExclusionExpression,
   durableMetaJoinRequestExclusionExpression,
   durableMetaNamedSubjectRowsQuery,
   durableMetaPromotedAssertionsQuery,
   durableMetaSubjectAdmissionExpression,
   DURABLE_META_ASSERTION_SUBJECT_MARKER,
 } from './durable-meta-admission.js';
-import { snapshotBudgetError, snapshotResponseByteLimit, storeResponseActualBytes } from './exact-graph-reader.js';
+import { snapshotResponseByteLimit } from './snapshot-build-limits.js';
+import { snapshotBudgetError, storeResponseActualBytes } from './exact-graph-reader.js';
 import { compareRows } from './row-serialization.js';
 import { createSessionPlanMemo, type SessionPlanMemo } from './session-plan-memo.js';
 import { SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE, type SyncRow } from './snapshot-cache.js';
@@ -167,6 +169,8 @@ export async function buildDurableMetaPlan(params: {
   store: TripleStore;
   contextGraphId: string;
   registeredSubGraphNames: readonly string[];
+  /** Kept ids inside this one, whose names and assets this graph does not list. */
+  keptIdsInside?: readonly string[];
   budgetKey: string;
   signal?: AbortSignal;
   /** Primarily injectable for deterministic tests; production uses the constants above. */
@@ -184,7 +188,9 @@ export async function buildDurableMetaPlan(params: {
   const admissionExpression = durableMetaSubjectAdmissionExpression(
     params.contextGraphId,
     params.registeredSubGraphNames,
+    params.keptIdsInside,
   );
+  const ownRecords = durableMetaForeignRecordExclusionExpression(`<${graph}>`, params.keptIdsInside ?? []);
   const refuse = (reason: 'snapshot_rows' | 'snapshot_bytes', actual: number, limit: number) =>
     snapshotBudgetError({
       key: budgetKey,
@@ -274,7 +280,7 @@ export async function buildDurableMetaPlan(params: {
   }
   if (lifecycleOfName.size > 0) {
     const nameOf = createAssertionNameMatcher(lifecycleOfName.keys());
-    const underAssertionPath = `(isIRI(?s) && CONTAINS(STR(?s), "${DURABLE_META_ASSERTION_SUBJECT_MARKER}"))`;
+    const underAssertionPath = `(isIRI(?s) && CONTAINS(STR(?s), "${DURABLE_META_ASSERTION_SUBJECT_MARKER}")${ownRecords === undefined ? '' : ` && ${ownRecords}`})`;
     for (const group of await readGroups(underAssertionPath, 'sync.responder.readDurableMetaPlanAssertionSubjects')) {
       const subject = group['s'];
       const rowCount = countOf(group, 'the scan of subjects under an assertion path');

@@ -40,8 +40,12 @@ export type RpcRequestClass = 'foreground' | 'background';
  * own class, and in the background class the request is not held by the
  * start-up delay. The request still consumes that class's ordinary rate
  * budget.
+ *
+ * `awaited` marks background work that somebody is waiting for. It may also
+ * take a permit that would otherwise go unused; see `RpcRequestGovernor`.
+ * In the foreground class it changes nothing.
  */
-export type RpcRequestAdmissionPriority = 'authority';
+export type RpcRequestAdmissionPriority = 'authority' | 'awaited';
 
 /**
  * What one deadline-bound attempt is doing at the HTTP boundary: requests still
@@ -52,8 +56,22 @@ export type RpcRequestAdmissionPriority = 'authority';
 interface RpcAttemptProgress {
   waitingForAdmission: number;
   inFlight: number;
+  /** Time spent only waiting for admission, up to `changedAt`. */
+  localWaitMs: number;
+  changedAt: number;
   readonly timeoutSignal: AbortSignal;
   readonly enclosing?: RpcAttemptProgress;
+}
+
+/** Requests are queued locally and no endpoint has one: whatever time passes now is this node's own. */
+function onlyWaitsForAdmission(attempt: RpcAttemptProgress): boolean {
+  return attempt.inFlight === 0 && attempt.waitingForAdmission > 0;
+}
+
+function settleLocalWait(attempt: RpcAttemptProgress): void {
+  const now = performance.now();
+  if (onlyWaitsForAdmission(attempt)) attempt.localWaitMs += now - attempt.changedAt;
+  attempt.changedAt = now;
 }
 
 function noteAttemptProgress(
@@ -61,8 +79,17 @@ function noteAttemptProgress(
   update: (attempt: RpcAttemptProgress) => void,
 ): void {
   for (let attempt = progress; attempt !== undefined; attempt = attempt.enclosing) {
+    settleLocalWait(attempt);
     update(attempt);
   }
+}
+
+/** How one {@link withRpcRequestTimeout} window ended. */
+export interface RpcRequestWindow {
+  /** Its own deadline ended it, not a nested or enclosing deadline and not the caller. */
+  readonly expired: boolean;
+  /** How long its requests only waited for local admission, with none at an endpoint. */
+  readonly localWaitMs: number;
 }
 
 /** A response deadline starts after admission and includes the complete body. */
@@ -73,15 +100,23 @@ export interface RpcResponseStallPolicy {
 
 /** One raw-RPC policy context: priority and cancellation cannot drift apart. */
 export interface RpcRequestContext {
+  /** A sealed job requires live identity on every contributing endpoint. */
+  readonly expectedChainId?: bigint;
+  readonly recoveryLifecycle?: string;
   readonly requestClass: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
   readonly responseStallPolicy?: RpcResponseStallPolicy;
+  /** Set by {@link withGroupedContractReads}; nested scopes inherit it, owned and detached work does not. */
+  readonly groupsContractReads?: true;
   /** Set by {@link withRpcRequestTimeout}; nested scopes inherit it. */
   readonly attemptProgress?: RpcAttemptProgress;
 }
 
 export interface RpcRequestContextInput {
+  /** A sealed job requires live identity on every contributing endpoint. */
+  readonly expectedChainId?: bigint;
+  readonly recoveryLifecycle?: string;
   readonly requestClass?: RpcRequestClass;
   readonly admissionPriority?: RpcRequestAdmissionPriority;
   readonly signal?: AbortSignal;
@@ -91,6 +126,14 @@ export interface RpcRequestContextInput {
 }
 
 const rpcRequestContext = new AsyncLocalStorage<RpcRequestContext>();
+
+function inheritChainId(input: RpcRequestContextInput, parent: RpcRequestContext) {
+  const expectedChainId = input.expectedChainId ?? parent.expectedChainId;
+  if (parent.expectedChainId !== undefined && expectedChainId !== parent.expectedChainId) {
+    throw new Error('Conflicting RPC chain bindings');
+  }
+  return expectedChainId;
+}
 
 export function activeRpcRequestContext(): RpcRequestContext {
   return rpcRequestContext.getStore() ?? { requestClass: 'foreground' };
@@ -102,6 +145,7 @@ export function activeRpcRequestContext(): RpcRequestContext {
  */
 export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () => T): T {
   const parent = activeRpcRequestContext();
+  const expectedChainId = inheritChainId(input, parent);
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
   const inheritedSignal = parent.signal;
   const signal = inheritedSignal === undefined
@@ -113,11 +157,29 @@ export function withRpcRequestContext<T>(input: RpcRequestContextInput, fn: () =
   const responseStallPolicy = input.responseStallPolicy ?? parent.responseStallPolicy;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
+    ...(expectedChainId === undefined ? {} : { expectedChainId }),
+    recoveryLifecycle: parent.recoveryLifecycle ?? input.recoveryLifecycle,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(signal === undefined ? {} : { signal }),
     ...(responseStallPolicy === undefined ? {} : { responseStallPolicy }),
+    ...(parent.groupsContractReads === undefined ? {} : { groupsContractReads: true }),
     ...(parent.attemptProgress === undefined ? {} : { attemptProgress: parent.attemptProgress }),
   }, fn));
+}
+
+/**
+ * Let the batchable views `fn` reads share requests in the foreground class as
+ * well (see `evm-background-read-batching.ts`). For a caller that needs its
+ * answers soon, but asks for so many that one request each is a burden:
+ * background reads already share theirs, under a budget that can hold them
+ * back for longer than such a caller has.
+ *
+ * It changes how a read travels, not what it answers. A shared request serves
+ * several callers, so none of them cancels it; each caller's wait still ends
+ * on its own signals.
+ */
+export function withGroupedContractReads<T>(fn: () => T): T {
+  return rpcRequestContext.run({ ...activeRpcRequestContext(), groupsContractReads: true }, fn);
 }
 
 /**
@@ -138,10 +200,13 @@ function runOwnedRpcRequestContext<T>(
   fn: () => T,
 ): T {
   const parent = activeRpcRequestContext();
+  const expectedChainId = inheritChainId(input, parent);
   const admissionPriority = input.admissionPriority ?? parent.admissionPriority;
   const observer = input.onProgress ?? undefined;
   return withRpcActivityObserver(observer, () => rpcRequestContext.run({
     requestClass: input.requestClass ?? parent.requestClass,
+    ...(expectedChainId === undefined ? {} : { expectedChainId }),
+    recoveryLifecycle: parent.recoveryLifecycle ?? input.recoveryLifecycle,
     ...(admissionPriority === undefined ? {} : { admissionPriority }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
     // Owned physical/background work cannot keep a first waiter's observer.
@@ -156,11 +221,18 @@ function runOwnedRpcRequestContext<T>(
  * Run adapter-owned shared work outside every caller's request policy: no
  * inherited priority, cancellation, observer, attempt accounting or usage
  * attribution. A request that serves several callers at once has none of
- * theirs; each of them waits for it under its own.
+ * theirs; each of them waits for it under its own. Work that serves one kind
+ * of caller alone may be given that kind's priority.
  */
-export function withDetachedRpcRequestContext<T>(requestClass: RpcRequestClass, fn: () => T): T {
-  return withRpcActivityObserver(undefined, () =>
-    rpcRequestContext.run({ requestClass }, () => withRpcUsageIssuerContext({}, fn)));
+export function withDetachedRpcRequestContext<T>(
+  requestClass: RpcRequestClass,
+  fn: () => T,
+  admissionPriority?: RpcRequestAdmissionPriority,
+): T {
+  return withRpcActivityObserver(undefined, () => rpcRequestContext.run(
+    { requestClass, ...(admissionPriority === undefined ? {} : { admissionPriority }) },
+    () => withRpcUsageIssuerContext({}, fn),
+  ));
 }
 
 /**
@@ -199,11 +271,16 @@ export function isRpcRequestTimeout(error: unknown): boolean {
  * governor admission, with no endpoint request still in flight, says nothing about the endpoint:
  * it rejects with the local-capacity code instead of a timeout, so failover
  * neither blames this endpoint nor queues again behind the same governor.
+ *
+ * A request admitted shortly before the deadline does time out at the endpoint.
+ * `onEnd` reports the local wait, so the caller can tell whether that endpoint
+ * had a fair chance to answer.
  */
 export async function withRpcRequestTimeout<T>(
   timeoutMs: number,
   label: string,
   fn: () => Promise<T>,
+  onEnd?: (window: RpcRequestWindow) => void,
 ): Promise<T> {
   const timeoutController = new AbortController();
   const parentSignal = activeRpcRequestAbortSignal();
@@ -215,6 +292,8 @@ export async function withRpcRequestTimeout<T>(
   const progress: RpcAttemptProgress = {
     waitingForAdmission: 0,
     inFlight: 0,
+    localWaitMs: 0,
+    changedAt: performance.now(),
     timeoutSignal: timeoutController.signal,
     ...(enclosing === undefined ? {} : { enclosing }),
   };
@@ -223,11 +302,7 @@ export async function withRpcRequestTimeout<T>(
   let onAbort: (() => void) | undefined;
   const aborted = new Promise<never>((_resolve, reject) => {
     onAbort = () => {
-      if (
-        timeoutController.signal.aborted
-        && progress.inFlight === 0
-        && progress.waitingForAdmission > 0
-      ) {
+      if (timeoutController.signal.aborted && onlyWaitsForAdmission(progress)) {
         reject(createRpcAdmissionTimeoutError(
           `${label} exhausted its ${timeoutMs}ms deadline waiting for local RPC admission with no endpoint request in flight`,
           { cause: timeoutError },
@@ -252,6 +327,8 @@ export async function withRpcRequestTimeout<T>(
   } finally {
     clearTimeout(timer);
     if (onAbort) signal.removeEventListener('abort', onAbort);
+    settleLocalWait(progress);
+    onEnd?.({ expired: timeoutController.signal.aborted, localWaitMs: progress.localWaitMs });
   }
 }
 

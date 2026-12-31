@@ -15,7 +15,7 @@ describe('read-graph adapter contract', () => {
     expect(READ_GRAPH_PLANNED_METHODS).toEqual([
       'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'deleteBySubjectPrefix', 'dropGraph', 'insert',
       'replaceAssetGroup', 'replaceGraph', 'replaceGraphAndSubject', 'replaceSubject', 'replaceSubjectAndInsert',
-      'rfc64AuthorCommitCasV1', 'update',
+      'replaceSubjectProjection', 'rfc64AuthorCommitCasV1', 'update',
     ]);
     expect(READ_GRAPH_METHOD_MAINTENANCE.insert).toBe('insert');
     expect(READ_GRAPH_PLANNED_METHODS).toContain('insert');

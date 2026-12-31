@@ -34,17 +34,6 @@
   {
     "inputs": [
       {
-        "internalType": "string",
-        "name": "name",
-        "type": "string"
-      }
-    ],
-    "name": "InvalidParameter",
-    "type": "error"
-  },
-  {
-    "inputs": [
-      {
         "internalType": "uint8",
         "name": "bits",
         "type": "uint8"
@@ -106,25 +95,6 @@
     ],
     "name": "ZeroSubscriptionStart",
     "type": "error"
-  },
-  {
-    "anonymous": false,
-    "inputs": [
-      {
-        "indexed": false,
-        "internalType": "uint8",
-        "name": "oldValue",
-        "type": "uint8"
-      },
-      {
-        "indexed": false,
-        "internalType": "uint8",
-        "name": "newValue",
-        "type": "uint8"
-      }
-    ],
-    "name": "MaxBudgetsPerSubscriptionSet",
-    "type": "event"
   },
   {
     "inputs": [],
@@ -887,13 +857,6 @@
     "type": "function"
   },
   {
-    "inputs": [],
-    "name": "initialize",
-    "outputs": [],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  },
-  {
     "inputs": [
       {
         "internalType": "uint256",
@@ -1241,19 +1204,6 @@
       }
     ],
     "name": "setGrantRevokedAt",
-    "outputs": [],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  },
-  {
-    "inputs": [
-      {
-        "internalType": "uint8",
-        "name": "value",
-        "type": "uint8"
-      }
-    ],
-    "name": "setMaxBudgetsPerSubscription",
     "outputs": [],
     "stateMutability": "nonpayable",
     "type": "function"

@@ -37,7 +37,7 @@ import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
  * hard requirement on NON-symmetric backends (e.g. sparql-http). The negative
  * control below is the honest substitute that proves byte-sensitivity.
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   OxigraphStore,
   StorePriorityScheduler,
@@ -54,6 +54,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
 import { writeMaterializedVersion, readMaterializedVersion } from '@origintrail-official/dkg-publisher';
+import { VmReconcileLiveCounts } from '../src/internal/vm-reconcile-pass-head.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { SwmHostModeMethods } from '../src/dkg-agent-swm-host.js';
 import { DKGAgentBase } from '../src/dkg-agent-base.js';
@@ -118,6 +119,8 @@ function makeAgentLike(store: OxigraphStore): unknown {
     // This synthetic bound-graph fixture has no local-create provenance.
     localContextGraphProvenance: { hasLocalCreate: () => false },
     rsHealCursorByCg: new Map<string, string>(),
+    // No event reported a new asset, so no pass for one follows.
+    vmReconcileRotationPolicy: { newAssets: { isDue: () => false } },
     log: { info: () => undefined, warn: () => undefined, error: () => undefined },
   });
 }
@@ -571,7 +574,10 @@ describe('healStrandedScopedKCs — content-binding gate', () => {
     agentLike.contextGraphBindingState = new ContextGraphBindingState();
     agentLike.reconcileCursors = new Map();
     agentLike.workLifetime = new AgentWorkLifetime();
+    const recordSweepOutcome = vi.fn();
     agentLike.vmReconcileScheduling = {
+      liveCounts: new VmReconcileLiveCounts(),
+      recordSweepOutcome,
       dispatch: async <T>(_key: string, source: string): Promise<T> => {
         priorities.push(source === 'periodic' ? 'background' : 'foreground');
         return SwmHostModeMethods.prototype.executeVmReconcileForCg.call(
@@ -618,6 +624,7 @@ describe('healStrandedScopedKCs — content-binding gate', () => {
       watermarkAfter: 0,
     });
     expect(priorities).toEqual(['foreground']);
+    expect(recordSweepOutcome).toHaveBeenCalledWith(result, expect.objectContaining({ processed: 0 }), false);
     expect(ordinalAttempts).toEqual([]);
 
     const ctrl = await extractV10KCFromStore(store, BigInt(CTRL_ONCHAIN), KA_ID);

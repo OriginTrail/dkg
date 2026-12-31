@@ -8,7 +8,6 @@ import { resolve } from 'node:path';
  *   1. Random sampling proof submission + on-chain score credit
  *   2. Publish + DKGPublishingConvictionNFT cost coverage
  *   3. Conviction-staking lifecycle (createConviction → withdraw)
- *   4. Operator fee withdrawal lifecycle (request → finalize)
  *
  * RS runs first because it's the most flow-sensitive: it waits for a core
  * node prover tick and the on-chain score to land. Publish/staking can
@@ -30,11 +29,5 @@ export default defineConfig({
     pool: 'forks',
     sequence: { concurrent: false },
     globals: false,
-  },
-  resolve: {
-    modules: [
-      resolve(import.meta.dirname, '../../node_modules'),
-      'node_modules',
-    ],
   },
 });

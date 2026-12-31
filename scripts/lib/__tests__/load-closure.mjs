@@ -19,6 +19,10 @@ export const UNFOLLOWED_LOADS = new Map([
   ["packages/semantic-runtime/src/worker-supervisor.ts: this.options.workerUrl ?? new URL('./worker.js', import.meta.url)", "the default worker is semantic-runtime source covered by the same package route; tests may supply a worker fixture"],
   ["packages/semantic-runtime/src/worker.ts: artifacts.gluePath", "integrity-checked generated Wasm glue built from semantic-runtime and Rust sources, covered by the package rule and full CI for Rust changes"],
   ["packages/semantic-runtime/typescript-runtime/worker.mjs: pathToFileURL(join(message.directory, 'component.js')).href", "a TypeScript Program compiled into a temporary execution directory; compiler sources route with semantic-runtime"],
+  ['packages/cli/scripts/catchup-worker-readiness.mjs: new URL(import.meta.url)',
+    'the readiness check starts another instance of this same module in a worker'],
+  ['packages/cli/scripts/catchup-worker-readiness.mjs: workerData.catchupPackageCheck',
+    'the CLI package gate supplies dist/catchup-runner-worker-impl.js, built from CLI sources under the same route. Tests supply synthetic worker URLs'],
   ["packages/cli/src/daemon/local-llm-service.ts: pathToFileURL(programPath).href", "an operator-configured external Program module whose source hash is pinned; no repository path is configured by default"],
   ["packages/cli/src/semantic-runtime-investigator-adapter.ts: process.env.SEMANTIC_RUNTIME_CODEX_BIN ?? 'codex'", "the installed Codex executable or a test-supplied executable, not repository source"],
   ["packages/cli/src/semantic-runtime-safe-llm-adapter.ts: binary", "the compiled Rust safe-LLM runner or a test fixture; Rust source and build scripts are unknown paths that plan full CI"],
@@ -62,6 +66,8 @@ export const UNFOLLOWED_LOADS = new Map([
     "rdf-utils' built dist/rdf-literal-escape.js, which the benchmark passes to its own worker; built from rdf-utils source the rdf-utils rule routes"],
   ['packages/agent/scripts/bench-sync-telemetry.mjs: pathToFileURL(distFile).href',
     "the agent's built dist/sync/attempt-telemetry.js, built from agent source the agent rule routes"],
+  ['ci.yml nightly-devnet: $cli_entry',
+    'devnet.sh starts packages/cli/dist/cli.js from the build of network-tests.yml for the workflow commit, or a released version\'s under .devnet-versions/. Only the nightly runs it.'],
   ['scripts/devnet.sh: $cli_entry',
     "the CLI entry a devnet node starts from (node_cli_entry): packages/cli/dist/cli.js, built from CLI source whose rule selects both lanes that reach devnet.sh (the CLI lane and the browser suite), or a released version's under .devnet-versions/, outside the repository's files"],
   // Files a child-process or worker call runs that no reading resolves.
@@ -84,7 +90,6 @@ export const UNFOLLOWED_LOADS = new Map([
   ["packages/cli/test/auto-update-versioned-e2e.test.ts: join(releasesDirPath, 'current/packages/cli/dist/cli.js')", 'the generated CLI in a temporary activated slot; its real identity reader is bundled from the repository manifest source'],
   ["packages/cli/test/blazegraph-image-metadata.test.ts: join(cleanCliDir, 'blazegraph-image-metadata.cjs')",
     "a copy of packages/cli/blazegraph-image-metadata.cjs in a temporary checkout; the file itself routes by the CLI rule"],
-  ['packages/cli/test/blue-green-integration.test.ts: cmd', 'the git commands its git() helper runs in temporary repositories'],
   ['packages/cli/test/foreground-supervisor.test.ts: workerScript', 'a worker script the test writes to a temporary directory'],
   ['packages/cli/test/oxigraph-managed-caller-abort.e2e.test.ts: ...args',
     "the supervisor's own spawn arguments, passed through a wrapper that records each child's pid; they launch the Oxigraph server binary, not a repository file"],
@@ -142,6 +147,12 @@ export const UNFOLLOWED_LOADS = new Map([
   ['packages/cli/test/devnet-publish-helpers-smoke.test.ts: toWslPath(scriptPath)',
     'scripts/devnet-publish-helpers.sh (scriptPath), converted to a WSL path on Windows; the helpers route to the CLI lane'],
   ['packages/cli/test/foreground-supervisor-command.test.ts: harnessPath', 'a supervisor harness the test writes to a temporary directory'],
+  ["packages/mcp-dkg/test/hooks-through-a-link.test.ts: path.join(root, 'hooks', hook)",
+    "the package's own hooks, through a link the test makes; mcp-dkg code its rule routes"],
+  ['packages/mcp-dkg/scripts/mcp-registry/promotion.mjs: publisher',
+    'the downloaded mcp-publisher binary, outside the repository, or Node running the recording script its test writes'],
+  ['scripts/testing/owned-process.mjs: command',
+    'the program its callers own: for the MCP start-up check, npx with a published package, or the fixture or built bin its tests pass'],
   // Runners that escape into injectable code (a default, an io object), which
   // may call them with anything.
   ['bench/support/profile-process.mjs: spawnProcess = spawn', 'the command its callers profile, through an injectable spawn'],
@@ -163,6 +174,7 @@ export const UNFOLLOWED_LOADS = new Map([
   ['scripts/ci/discover-vitest-files.mjs: run = spawnSync', 'an injectable spawnSync for its tests; scripts/ci changes run full CI'],
   ['scripts/ci/fetch-trusted-controller.mjs: run = execFileSync', 'an injectable execFileSync (git) for its tests; scripts/ci changes run full CI'],
   ['scripts/ci/run-vitest-junit.mjs: spawnProcess = spawnSync', 'an injectable spawnSync for its tests; scripts/ci changes run full CI'],
+  ['scripts/lib/git-blobs.mjs: spawnProcess = spawnSync', 'the Git binary through an injectable spawnSync; scripts/lib changes run full CI'],
   ['scripts/lib/run-build-command.mjs: spawn = spawnSync', 'an injectable spawnSync for its tests; scripts/lib changes run full CI'],
   ['scripts/run-evm-integration.mjs: run = spawnSync', "an injectable spawnSync for its tests; the EVM runner's changes run full CI"],
 ]);

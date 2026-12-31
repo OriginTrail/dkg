@@ -20,6 +20,27 @@ agent-scoped HTTP token cannot exercise the node's peer identity. This follows
 the existing node-admin policy; disabling daemon authentication also disables
 that HTTP authorization gate.
 
+The publisher authorizes by its own record of who may read the private part of
+that version (`PrivateContentAccessRecords`). It writes the record when it
+shares, publishes or updates the version. The `accessPolicy` in the KA metadata
+describes the asset, including how its public part travels. A version without a
+record is not served. For a version published before these records existed, the
+settings that the node saved at the publish take their place.
+
+A root-scoped asset has no versions, only its metadata. Its private triples are
+stored for its member, so a reader needs the permission of every asset with that
+member in the same context graph or sub-graph. A node keeps the settings of its
+own publishes and takes none from other nodes.
+
+A node operator can list the assets whose private part the node gives to every
+peer, to review them: `dkg ka list-open-private`,
+`GET /api/access/open-private`, or `agent.listPrivateContentOpenToAll` in the
+SDK. For each asset the list makes the lookups that a request makes before it
+reads the content, so it has the assets that the policy opens to every peer. A
+request can still refuse one of them, for example while a newer draft has
+replaced the private part of a shared one. The list gives out no private content
+and changes nothing.
+
 The HTTP request contains exactly `publisherPeerId` and `kaUal`. The peer ID must
 be valid, and the UAL must use the current deterministic V10 KA format. Payment
 proofs and legacy UAL conversion are outside this endpoint's contract.

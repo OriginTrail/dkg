@@ -41,7 +41,7 @@ describe('the fixture node', () => {
     expect(node.answer({ method: 'GET', url: '/api/marketplace/alerts' })?.status).toBe(503);
   });
 
-  it('says an Edge node buys but cannot sell, and a Core node that has not started selling is not selling', () => {
+  it('says an Edge Node buys but can’t sell, and a Core Node that has not started selling is not selling', () => {
     const edge = createFixtureNode('edge').answer({ method: 'GET', url: '/api/marketplace/status' })?.body;
     expect(edge).toMatchObject({ role: 'edge', buying: true, selling: false, identityId: null });
     const starting = createFixtureNode('starting').answer({ method: 'GET', url: '/api/marketplace/status' })?.body;

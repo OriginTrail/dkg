@@ -51,6 +51,7 @@ export interface SyncRowSnapshotLoadLimits {
 }
 
 export interface SyncRowListMemo {
+  snapshotHeadroom?(key: string): ReturnType<SyncResponderSnapshotBudget['headroom']> | undefined;
   /** Store-paged loader limits; present on production memos. */
   readonly snapshotLoadLimits?: Readonly<SyncRowSnapshotLoadLimits>;
   get(
@@ -293,42 +294,22 @@ export function createResponderSyncRowListMemo(
     }
     const budgetEntryId = memoOptions.budget ? Symbol(key) : undefined;
     if (budgetEntryId) {
-      try {
-        memoOptions.budget!.admit({
-          id: budgetEntryId,
-          replaceId: existing?.budgetEntryId,
-          key,
-          phase: memoOptions.phase,
-          rows: value.length,
-          bytesEstimate,
-          onEvict: () => {
-            const current = cached.get(key);
-            if (current?.budgetEntryId !== budgetEntryId) return;
-            clearTimeout(current.cleanupTimer);
-            cached.delete(key);
-            // Memory pressure is not TTL expiry. Active entries are pinned and
-            // cannot reach this callback; completed sessions may reload cleanly.
-          },
-        });
-      } catch (error) {
-        if (error instanceof SyncRowSnapshotBudgetError) {
-          // A refresh whose new snapshot fails admission must not leave the
-          // superseded prior snapshot serveable. admit()'s atomic replace keeps
-          // the old entry on any failure, but the new token is already active,
-          // so a same-token retry (refresh=false) would resume the STALE rows.
-          // Drop it for BOTH the per-snapshot and the global rejection paths.
-          if (existing) deleteCached(key, 'replaced');
-          // Intrinsically-oversized (per-snapshot) snapshots additionally remember
-          // the rejection so later pages of THIS session take the store-bounded
-          // fallback without re-materializing. Global (process-wide) pressure is
-          // transient and is NOT remembered — a retry re-attempts admission and
-          // succeeds once other sessions drain (and the drop above eases pressure).
-          if (isSyncRowSnapshotPagingRequiredError(error)) {
-            rememberRejected(key, error, refreshGeneration);
-          }
-        }
-        throw error;
-      }
+      memoOptions.budget!.admit({
+        id: budgetEntryId,
+        replaceId: existing?.budgetEntryId,
+        key,
+        phase: memoOptions.phase,
+        rows: value.length,
+        bytesEstimate,
+        onEvict: () => {
+          const current = cached.get(key);
+          if (current?.budgetEntryId !== budgetEntryId) return;
+          clearTimeout(current.cleanupTimer);
+          cached.delete(key);
+          // Memory pressure is not TTL expiry. Active entries are pinned and
+          // cannot reach this callback; completed sessions may reload cleanly.
+        },
+      });
     }
 
     if (existing) clearTimeout(existing.cleanupTimer);
@@ -344,6 +325,7 @@ export function createResponderSyncRowListMemo(
 
   return {
     snapshotLoadLimits,
+    snapshotHeadroom: (key) => memoOptions.budget?.headroom(cached.get(key)?.budgetEntryId),
     async get(key, loadRows, options) {
       throwIfAborted(options?.signal);
       // A page-zero request carrying a new responder-session token is an
@@ -461,15 +443,14 @@ export function createResponderSyncRowListMemo(
         })
         .catch((error) => {
           loadOutcome = 'error';
-          // A loader may reject before returning its array when a cheap store
-          // preflight or store-paged builder proves the full query would cross
-          // a response/heap safety bound. Remember intrinsic rejections exactly
-          // like storeCached() does, so later pages in this responder session go
-          // straight to bounded store paging instead of repeating the full load.
-          if (isSyncRowSnapshotPagingRequiredError(error)) {
-            const stale = cached.get(key);
-            if (stale) deleteCached(key, 'replaced');
-            rememberRejected(key, error, options?.refreshGeneration);
+          // Preflight and final admission share one refusal policy. Neither
+          // may leave a superseded generation available to a same-token retry.
+          // Only intrinsic oversize is sticky. Global pressure can clear.
+          if (error instanceof SyncRowSnapshotBudgetError) {
+            if (cached.has(key)) deleteCached(key, 'replaced');
+            if (isSyncRowSnapshotPagingRequiredError(error)) {
+              rememberRejected(key, error, options?.refreshGeneration);
+            }
           }
           throw error;
         })

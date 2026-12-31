@@ -1,9 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { readFileSync as nativeReadFileSync, existsSync as nativeExistsSync } from 'node:fs';
-import { writeFile, rm, mkdtemp } from 'node:fs/promises';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import {
   MarkItDownConverter,
   isMarkItDownAvailable,
@@ -70,6 +67,7 @@ describe('MARKITDOWN_CONTENT_TYPES', () => {
 describe('MarkItDownConverter', () => {
   afterEach(() => {
     restoreIo();
+    _markitdownConverterIo.resetBinCache();
   });
 
   it('exposes all supported content types', () => {
@@ -79,38 +77,19 @@ describe('MarkItDownConverter', () => {
     expect(converter.contentTypes.length).toBeGreaterThanOrEqual(6);
   });
 
-  it('extract returns ConverterOutput with mdIntermediate only (phase 1)', async () => {
-    const converter = new MarkItDownConverter();
+  it('says what is missing when the node has no converter', async () => {
+    _validationIo.existsSync = () => false;
+    _markitdownConverterIo.existsSync = () => false;
+    _markitdownConverterIo.execFileSync = () => { throw new Error('not on the PATH'); };
+    _markitdownConverterIo.resetBinCache();
 
-    const available = isMarkItDownAvailable();
-    if (!available) {
-      await expect(converter.extract({
-        filePath: '/tmp/nonexistent.pdf',
-        contentType: 'application/pdf',
-        agentDid: 'did:dkg:agent:0xAbc',
-      })).rejects.toThrow(/MarkItDown binary not found/);
-      return;
-    }
-
-    const tmpDir = await mkdtemp(join(tmpdir(), 'markitdown-test-'));
-    const testFile = join(tmpDir, 'test.html');
-    await writeFile(testFile, '<html><body><h1>Hello</h1><p>World</p></body></html>');
-
-    try {
-      const result = await converter.extract({
-        filePath: testFile,
-        contentType: 'text/html',
-        agentDid: 'did:dkg:agent:0xTest',
-      });
-
-      expect(typeof result.mdIntermediate).toBe('string');
-      expect(result.mdIntermediate.length).toBeGreaterThan(0);
-      expect((result as { triples?: unknown }).triples).toBeUndefined();
-      expect((result as { sourceFileLinkage?: unknown }).sourceFileLinkage).toBeUndefined();
-    } finally {
-      await rm(tmpDir, { recursive: true, force: true });
-    }
-  }, 30_000);
+    expect(isMarkItDownAvailable()).toBe(false);
+    await expect(new MarkItDownConverter().extract({
+      filePath: '/tmp/nonexistent.pdf',
+      contentType: 'application/pdf',
+      agentDid: 'did:dkg:agent:0xAbc',
+    })).rejects.toThrow(/MarkItDown binary not found/);
+  });
 });
 
 describe('isMarkItDownAvailable', () => {
@@ -121,11 +100,6 @@ describe('isMarkItDownAvailable', () => {
   afterEach(() => {
     restoreIo();
     _markitdownConverterIo.resetBinCache();
-  });
-
-  it('returns a boolean', () => {
-    const result = isMarkItDownAvailable();
-    expect(typeof result).toBe('boolean');
   });
 
   it('ignores a bundled binary when the checksum sidecar is missing', () => {
