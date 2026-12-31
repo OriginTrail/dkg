@@ -240,6 +240,22 @@ describe('a registration that is sent again', () => {
     expect(sent()).toEqual(['12 approve', '13 other']);
   });
 
+  it('reserves a timed-out replay deposit against a sibling adapter after restart', async () => {
+    const { kept, keep, chain, sent, reverted, leaveAllowance } = await lost();
+    const signerWrites = new SignerWriteRegistry();
+    const restarted = simulatedWalletChain({ ledger: chain, signerWrites });
+    const publisher = simulatedWalletChain({ ledger: chain, signerWrites });
+    leaveAllowance();
+    // Longer than the replay window, within the sibling's 20s receipt budget.
+    chain.blockMs = 15_000;
+    const replay = restarted.adapter.resendContextGraphRegistration(kept.at(-1)!, keep, current);
+    expect((await settled(replay)).error.message).toContain('timed out');
+    chain.blockMs = 0;
+    expect((await settled(publisher.register())).value).toMatchObject({ success: true });
+    expect(sent()).toEqual(['12 approve', '13 createContextGraph', '14 approve', '15 createContextGraph']);
+    expect(reverted()).toBe(0);
+  });
+
   it('does not push out the registration of another graph that has got the nonce, which can be sent again itself', async () => {
     const { again, adapter, kept, keep, sent, state, chain, signerWrites } = await lost();
     const first = kept.at(-1)!;
