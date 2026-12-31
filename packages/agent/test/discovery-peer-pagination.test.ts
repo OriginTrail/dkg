@@ -1,22 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DKGQueryEngine } from '@origintrail-official/dkg-query';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { DiscoveryClient } from '../src/discovery.js';
 import { buildAgentProfile } from '../src/profile.js';
 import { MAX_AGENT_PEER_PAGE_SIZE } from '../src/agent-peer-discovery.js';
 import { MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS } from '../src/dkg-agent-constants.js';
+import { openLaneStore, type LaneStore } from './_helpers/lane-store.js';
 
 describe('DiscoveryClient curator peer pagination', () => {
-  const stores: OxigraphStore[] = [];
-  afterEach(async () => { await Promise.all(stores.splice(0).map(store => store.close())); });
-  function fixture() {
-    const store = new OxigraphStore();
-    stores.push(store);
-    const engine = new DKGQueryEngine(store);
-    return { store, engine, discovery: new DiscoveryClient(engine) };
+  const lanes: LaneStore[] = [];
+  afterEach(async () => { await Promise.all(lanes.splice(0).map(lane => lane.close())); });
+  async function fixture() {
+    const lane = await openLaneStore();
+    lanes.push(lane);
+    const engine = new DKGQueryEngine(lane.store);
+    return { store: lane.store, engine, discovery: new DiscoveryClient(engine) };
   }
   it('queries distinct peer IDs in deterministic exclusive-cursor order', async () => {
-    const { engine, discovery } = fixture();
+    const { engine, discovery } = await fixture();
     const query = vi.spyOn(engine, 'query').mockResolvedValue({
       bindings: [
         { peerId: '"peer-011"' },
@@ -30,62 +30,52 @@ describe('DiscoveryClient curator peer pagination', () => {
     )).resolves.toEqual({ peerIds: ['peer-011', 'peer-012'], nextAfterPeerId: null });
 
     const [sparql, options] = query.mock.calls[0]!;
-    expect(sparql).toContain('SELECT DISTINCT (STR(?storedPeerId) AS ?peerId)');
+    expect(sparql).toContain('SELECT DISTINCT ?peerId');
     expect(sparql).toContain('FILTER(STR(?storedPeerId) > "peer-010")');
-    expect(sparql).toContain('ORDER BY ASC(STR(?peerId))');
+    expect(sparql).toContain('ORDER BY ?peerId');
     expect(sparql).toContain('LIMIT 3');
     expect(options).toMatchObject({ contextGraphId: 'agents' });
   });
 
   it('pages real agent-registry data without duplicate profile rows', async () => {
-    const store = new OxigraphStore();
+    const { store, discovery } = await fixture();
     const curator = '0x00000000000000000000000000000000000000ab';
-    try {
-      const first = buildAgentProfile({
-        peerId: 'peer-001', name: 'First', agentAddress: curator, skills: [],
-      });
-      const second = buildAgentProfile({
-        peerId: 'peer-002', name: 'Second', agentAddress: curator, skills: [],
-      });
-      await store.insert([...first.quads, ...second.quads]);
-      const discovery = new DiscoveryClient(new DKGQueryEngine(store));
+    const first = buildAgentProfile({
+      peerId: 'peer-001', name: 'First', agentAddress: curator, skills: [],
+    });
+    const second = buildAgentProfile({
+      peerId: 'peer-002', name: 'Second', agentAddress: curator, skills: [],
+    });
+    await store.insert([...first.quads, ...second.quads]);
 
-      await expect(discovery.findAgentPeerPageByAddress(curator, { limit: 1 }))
-        .resolves.toEqual({ peerIds: ['peer-001'], nextAfterPeerId: 'peer-001' });
-      await expect(discovery.findAgentPeerPageByAddress(
-        curator,
-        { afterPeerId: 'peer-001', limit: 2 },
-      )).resolves.toEqual({ peerIds: ['peer-002'], nextAfterPeerId: null });
-    } finally {
-      await store.close();
-    }
+    await expect(discovery.findAgentPeerPageByAddress(curator, { limit: 1 }))
+      .resolves.toEqual({ peerIds: ['peer-001'], nextAfterPeerId: 'peer-001' });
+    await expect(discovery.findAgentPeerPageByAddress(
+      curator,
+      { afterPeerId: 'peer-001', limit: 2 },
+    )).resolves.toEqual({ peerIds: ['peer-002'], nextAfterPeerId: null });
   });
 
   it('matches legacy mixed-case EVM wallet rows case-insensitively', async () => {
-    const store = new OxigraphStore();
+    const { store, discovery } = await fixture();
     const lowerAddress = '0xabcdef00000000000000000000000000000000ab';
     const mixedAddress = '0xAbCdEf00000000000000000000000000000000aB';
-    try {
-      const profile = buildAgentProfile({
-        peerId: 'peer-checksum', name: 'Checksum Curator', agentAddress: lowerAddress, skills: [],
-      });
-      const legacyQuads = profile.quads.map((quad) => (
-        quad.predicate === 'https://dkg.network/ontology#agentAddress'
-          ? { ...quad, object: `"${mixedAddress}"` }
-          : quad
-      ));
-      await store.insert(legacyQuads);
-      const discovery = new DiscoveryClient(new DKGQueryEngine(store));
+    const profile = buildAgentProfile({
+      peerId: 'peer-checksum', name: 'Checksum Curator', agentAddress: lowerAddress, skills: [],
+    });
+    const legacyQuads = profile.quads.map((quad) => (
+      quad.predicate === 'https://dkg.network/ontology#agentAddress'
+        ? { ...quad, object: `"${mixedAddress}"` }
+        : quad
+    ));
+    await store.insert(legacyQuads);
 
-      await expect(discovery.findAgentPeerPageByAddress(lowerAddress, { limit: 1 }))
-        .resolves.toEqual({ peerIds: ['peer-checksum'], nextAfterPeerId: null });
-    } finally {
-      await store.close();
-    }
+    await expect(discovery.findAgentPeerPageByAddress(lowerAddress, { limit: 1 }))
+      .resolves.toEqual({ peerIds: ['peer-checksum'], nextAfterPeerId: null });
   });
   it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, MAX_AGENT_PEER_PAGE_SIZE + 1])(
     'rejects invalid limit %s before a store query', async limit => {
-      const { engine, discovery } = fixture();
+      const { engine, discovery } = await fixture();
       const query = vi.spyOn(engine, 'query');
       await expect(discovery.findAgentPeerPageByAddress('curator', { limit })).rejects.toThrow(RangeError);
       expect(query).not.toHaveBeenCalled();
@@ -93,21 +83,21 @@ describe('DiscoveryClient curator peer pagination', () => {
   );
 
   it('bounds every page despite optional-profile multiplicity and RDF peer-ID aliases', async () => {
-    const { store, engine, discovery } = fixture();
+    const { store, engine, discovery } = await fixture();
     const wallet = '0x00000000000000000000000000000000000000ab';
     const expected = Array.from({ length: MAX_CONTEXT_GRAPH_PARTICIPANT_AGENTS + 17 }, (_, i) => `peer-${String(i).padStart(4, '0')}`);
-    for (const peerId of expected) {
+    await store.insert(expected.flatMap((peerId) => {
       const profile = buildAgentProfile({ peerId, name: peerId, agentAddress: wallet, skills: [] });
       const identity = profile.quads.find(q => q.predicate.endsWith('#peerId'))!;
-      await store.insert([
+      return [
         ...profile.quads,
         { ...identity, object: `"${peerId}"@en` },
         { ...identity, object: `"${peerId}"^^<http://www.w3.org/2001/XMLSchema#string>` },
         ...Array.from({ length: 40 }, (_, n) => ({
           ...identity, predicate: 'https://dkg.origintrail.io/skill#framework', object: `"framework-${n}"`,
         })),
-      ]);
-    }
+      ];
+    }));
     const query = vi.spyOn(engine, 'query');
     const observed: string[] = [];
     let afterPeerId: string | undefined;
@@ -126,7 +116,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('cancels before querying and rejects late query results after cancellation', async () => {
-    const { engine, discovery } = fixture();
+    const { engine, discovery } = await fixture();
     const controller = new AbortController();
     const query = vi.spyOn(engine, 'query');
     controller.abort();
@@ -145,7 +135,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('snapshots a caller-owned page request before awaiting the query', async () => {
-    const { engine, discovery } = fixture();
+    const { engine, discovery } = await fixture();
     let settle!: (value: { bindings: Array<Record<string, string>> }) => void;
     vi.spyOn(engine, 'query').mockImplementation(() => new Promise(resolve => { settle = resolve; }));
     const request = { limit: 1 };
@@ -156,7 +146,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('rejects a query engine that returns more than the requested lookahead bound', async () => {
-    const { engine, discovery } = fixture();
+    const { engine, discovery } = await fixture();
     vi.spyOn(engine, 'query').mockResolvedValue({ bindings: [
       { peerId: 'peer-001' }, { peerId: 'peer-002' }, { peerId: 'peer-003' },
     ] });
@@ -164,7 +154,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('preserves the published optional-limit array API on real registry data', async () => {
-    const { store, discovery } = fixture();
+    const { store, discovery } = await fixture();
     const wallet = '0x00000000000000000000000000000000000000ab';
     for (const peerId of ['peer-001', 'peer-002', 'peer-003']) {
       await store.insert(buildAgentProfile({ peerId, name: peerId, agentAddress: wallet, skills: [] }).quads);
@@ -175,7 +165,7 @@ describe('DiscoveryClient curator peer pagination', () => {
   });
 
   it('preserves legacy limits larger than a page without issuing an oversized page request', async () => {
-    const { discovery } = fixture();
+    const { discovery } = await fixture();
     const ids = Array.from({ length: MAX_AGENT_PEER_PAGE_SIZE + 100 }, (_, i) => `peer-${String(i).padStart(4, '0')}`);
     const page = vi.spyOn(discovery, 'findAgentPeerPageByAddress').mockImplementation(async (_wallet, request) => {
       const after = request.afterPeerId ? ids.indexOf(request.afterPeerId) + 1 : 0;

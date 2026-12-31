@@ -283,15 +283,17 @@ export class DiscoveryClient implements AgentPeerDiscovery {
     const afterFilter = options.afterPeerId
       ? `FILTER(STR(?storedPeerId) > "${escapeSparqlLiteral(options.afterPeerId)}")`
       : '';
+    // The name is made in the WHERE part: made in the SELECT part, Blazegraph lists an ID that is stored in two forms twice.
     const result = await this.engine.query(`
-      SELECT DISTINCT (STR(?storedPeerId) AS ?peerId) WHERE {
+      SELECT DISTINCT ?peerId WHERE {
         ?agent a <${DKG}Agent> ;
                <${DKG}peerId> ?storedPeerId .
         ${addressMatch}
         FILTER(STRLEN(STR(?storedPeerId)) > 0)
         ${afterFilter}
+        BIND(STR(?storedPeerId) AS ?peerId)
       }
-      ORDER BY ASC(STR(?peerId))
+      ORDER BY ?peerId
       LIMIT ${options.limit + 1}
     `, {
       contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH,
