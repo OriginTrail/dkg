@@ -83,12 +83,17 @@ describe('legacy published presence', () => {
     await insert(contextGraphSubGraphUri(CG, 'two'), [EXTRA]);
     await expectLegacyCopy(handler(), 'one');
     await expectLegacyCopy(handler());
+    const expectChainCheck = async () => {
+      const target = handler();
+      await expect(classify(target, 'one')).resolves.toEqual({ kind: 'present' });
+      await expect(reconcile(target, 'one')).resolves.toBe('no-swm');
+    };
     await store.insert([label(other, 'three')]);
-    await expectMissing(handler(), 'one');
+    await expectChainCheck();
     await store.delete([label(other, 'two'), label(other, 'three')]);
-    await expectMissing(handler(), 'one');
+    await expectChainCheck();
     await store.insert([label(other, 'one')]);
-    await expectMissing(handler(), 'one');
+    await expectChainCheck();
   });
 
   it('ignores an entity-only duplicate of a complete token in the other metadata graph', async () => {

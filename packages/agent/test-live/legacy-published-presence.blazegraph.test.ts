@@ -142,7 +142,9 @@ it('reads both published and private members in one native Blazegraph snapshot',
       }
       expect(await legacyPublishedPresence(store, named)).toMatchObject({ status: 'present' });
       await store.insert([nameRow(ual + '-beta', 'alpha')]);
-      expect(await legacyPublishedPresence(store, named)).toMatchObject({ status: 'missing' });
+      expect(await legacyPublishedPresence(store, named)).toMatchObject({ status: 'unknown' });
+      expect(await legacyPublishedPresence(store, { ...named, merkleRoot: new Uint8Array(32) }))
+        .toMatchObject({ status: 'missing' });
     } finally {
       await store.close();
     }

@@ -82,7 +82,12 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, hasPrivate: boolean, ex
   const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
   if (!members.size || (hasPrivate && !privateRoots.size)) return 'missing';
   if (!expected && snapshot.invalidAnchor) return 'unknown';
-  if (!expected && !privateRoots.size && !anchors.size) return 'missing';
+  if (!expected && !privateRoots.size && !anchors.size) {
+    // A public collision needs the chain root to identify its rows. Only
+    // request a peer copy immediately when a required subject has no data.
+    const held = new Set(snapshot.quads.map(row => row.subject));
+    return [...members].every(subject => held.has(subject)) ? 'unknown' : 'missing';
+  }
   if (!expected && anchors.size !== 1) return 'unknown';
   // Local classification has only the recorded anchor. Reconciliation
   // supplies the actual chain root and cannot settle on an older version.

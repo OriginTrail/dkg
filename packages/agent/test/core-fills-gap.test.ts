@@ -56,7 +56,7 @@ import {
 import {
   DKG_ONTOLOGY,
   SYSTEM_CONTEXT_GRAPHS,
-  contextGraphDataGraphUri,
+  contextGraphDataGraphUri, contextGraphDataUri, contextGraphMetaUri,
   contextGraphWorkspaceGraphUri,
   contextGraphWorkspaceMetaGraphUri,
   createGraphKnowledgeAssetScope,
@@ -75,7 +75,7 @@ import {
   type OrdinalRecoveryTarget,
   type PendingOrdinalRecoveryResult,
 } from '../src/chain-reconciler.js';
-import { packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
+import { buildReconciledKnowledgeAssetUal, packKnowledgeAssetIdFromIdentity } from '../src/ka-identity.js';
 import { CONFIRMATION_AGE_MS } from '../src/reconcile-cursor.js';
 import {
   graphHoldsTriple,
@@ -1151,6 +1151,30 @@ describe('Phase D - local-first VM reconcile and batch recovery', () => {
       chunks: [],
     });
   }
+
+  it('requests a missing legacy copy and checks a restored shared subject against the chain', async () => {
+    const host = await boot();
+    const { chain, store } = host;
+    const id = '667', registered = 667n, kaId = 9617n;
+    const graph = contextGraphMetaUri(id);
+    const ual = buildReconciledKnowledgeAssetUal(chain.chainId, (await chain.getDKGKnowledgeAssetsAddress())!, kaId);
+    const row = { subject: 'urn:asset:shared', predicate: 'urn:value', object: '"original"', graph: contextGraphDataUri(id) };
+    const root = ethers.hexlify(computeFlatKCRootV10([row], []));
+    registerUnmatchedKC(chain, kaId, registered, root);
+    const visit = () => host.reconcileChainOrdinal(id, registered, 0, 100);
+    await store.insert([{ subject: ual, predicate: 'http://dkg.io/ontology/status', object: '"confirmed"', graph }]);
+    // There is nothing to verify yet. Recovery reads the root lazily.
+    await expect(visit()).resolves.toMatchObject({ status: 'pending',
+      recovery: { ordinal: 0, ual, kaId: kaId.toString(), merkleRoot: '', reason: 'no-swm' } });
+    await store.insert([ual, ual + '0'].map(subject => ({
+      subject, predicate: 'http://dkg.io/ontology/entity', object: row.subject, graph,
+    })));
+    await store.insert([{ ...row, object: '"neighbor"' }]);
+    await expect(visit()).resolves.toMatchObject({ status: 'pending',
+      recovery: { ual, merkleRoot: root.slice(2), reason: 'no-swm' } });
+    await store.insert([row]);
+    await expect(visit()).resolves.toMatchObject({ status: 'already', kaId });
+  });
 
   it('reconciles packed rootless ids through their canonical author/number UAL', async () => {
     const internals = await boot();
