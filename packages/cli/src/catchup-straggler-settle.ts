@@ -53,11 +53,13 @@ export interface SettleOnProofWave<Round> {
 }
 
 export interface EarlySettlement<Round> {
+  /** Called once per completed round while this wave still owns it. */
+  readonly completed?: (round: Round) => void;
   /**
    * Whether the graph is proven by everything the walk holds from before this
    * wave together with these finished rounds of it.
    */
-  readonly settlement: (finished: readonly Round[], queued: boolean) => boolean;
+  readonly settlement: (queued: boolean) => boolean;
   /**
    * Of these peers still answering, the quiet ones: each has left a request of
    * the graph unanswered for the grace, and delivered no row of it.
@@ -79,7 +81,6 @@ export interface SettledWave<Round> {
 
 type Membership<Round> = {
   running: Map<string, Promise<Round>>;
-  rounds: Round[];
   queued: boolean;
 };
 
@@ -102,8 +103,8 @@ function quietObserver<Round>(
     queueMicrotask(() => { void drain(); });
   };
   const observe = async (capture: () => Membership<Round>) => {
-    const { running, rounds, queued } = capture();
-    if (!running.size || !policy.settlement(rounds, queued)) return;
+    const { running, queued } = capture();
+    if (!running.size || !policy.settlement(queued)) return;
     if (!graceElapsed) {
       timer ??= setTimeout(() => {
         timer = undefined;
@@ -189,7 +190,7 @@ export function runWaveSettlingOnProof<Round>(
     const changedMembership = () => {
       if (settled) return;
       if (!queued() && !active.size) settle([]);
-      else observer?.publish(() => ({ running: running(), rounds: finishedRounds(), queued: queued() }));
+      else observer?.publish(() => ({ running: running(), queued: queued() }));
     };
     const expire = () => {
       next = peers.length;
@@ -214,6 +215,10 @@ export function runWaveSettlingOnProof<Round>(
         const complete = (round: Round) => {
           active.delete(index);
           results[index] = round;
+          if (!settled) {
+            try { policy?.completed?.(round); }
+            catch (error) { fail(error); return; }
+          }
           changedMembership();
         };
         void permit.run(launch, complete, fail);

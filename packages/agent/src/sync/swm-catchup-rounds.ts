@@ -51,20 +51,20 @@ export class SwmCatchupRounds {
   get planeProvenByData(): boolean { return catchupPlaneProvenByData(this.completion); }
 
   fold(peerId: string, shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions = {}): CatchupPlaneCompletionEvidence {
-    const { completed, evidence } = roundEvidence(shared, options);
-    // Keep the object identity used by the driver's diagnostic envelope.
-    Object.assign(this.diagnostics, mergeFleetSharedMemoryDiagnostics(this.diagnostics, shared));
+    const { completed, evidence } = updateProof(this.completion, this.diagnostics, shared, options);
     this.tracker.recordPeerRound(peerId, shared.swmCoverage, completed);
     if (completed) {
       this.cleanPeerIds.add(peerId);
       this.cleanDataSynced += shared.insertedDataTriples;
       if (sharedMemoryRoundFoundNothingMissing(shared)) this.cleanHeldAssets += shared.alreadyHeldAssets ?? 0;
     }
-    addCatchupPlaneEvidence(this.completion, evidence);
     return evidence;
   }
 
   /**
+   * Retain the batch API for callers of the exported SwmCatchupRounds.
+   * For incremental checks, reuse one preview() across the wave.
+   *
    * Would the public plane be proven with these rounds folded in too? Each
    * round counts exactly as `fold` would count it, into copies, and this
    * accumulator is left as it is. `authority` says whether the graph's plane
@@ -72,24 +72,37 @@ export class SwmCatchupRounds {
    * round of its own among these answers for it.
    */
   provenWith(rounds: readonly SwmCatchupRound[], authority?: { readonly answered: boolean }): boolean {
+    const proof = this.preview();
+    for (const round of rounds) proof.add(round);
+    return proof.ready(authority);
+  }
+
+  /** One wave's provisional proof. Only the final walk-order fold commits
+   * diagnostics, per-peer coverage and progress to the tracker. */
+  preview() {
     const completion = { ...this.completion };
-    let diagnostics: SwmCatchupDiagnostics = { ...this.diagnostics };
-    let authorityAnswered = authority?.answered ?? false;
-    for (const { shared, options = {} } of rounds) {
-      const { completed, evidence } = roundEvidence(shared, options);
-      diagnostics = { ...diagnostics, ...mergeFleetSharedMemoryDiagnostics(diagnostics, shared) };
-      addCatchupPlaneEvidence(completion, evidence);
-      if (options.fromAuthority && completed) authorityAnswered = true;
-    }
-    return catchupPlaneReady(completion, {
-      ...diagnostics,
-      ...(authority ? { authorityUnanswered: !authorityAnswered } : {}),
-    }, { isPrivate: false });
+    const diagnostics: SwmCatchupDiagnostics = { ...this.diagnostics };
+    let authorityCompleted = false;
+    return {
+      add({ shared, options = {} }: SwmCatchupRound): void {
+        const { completed } = updateProof(completion, diagnostics, shared, options);
+        if (options.fromAuthority && completed) authorityCompleted = true;
+      },
+      ready(authority?: { readonly answered: boolean }): boolean {
+        return catchupPlaneReady(completion, {
+          ...diagnostics,
+          ...(authority ? { authorityUnanswered: !authority.answered && !authorityCompleted } : {}),
+        }, { isPrivate: false });
+      },
+    };
   }
 }
 
 /** What one round adds to the plane's evidence, the same for `fold` and `provenWith`. */
-function roundEvidence(shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions): {
+function updateProof(
+  completion: CatchupPlaneCompletionEvidence, diagnostics: SwmCatchupDiagnostics,
+  shared: SharedMemorySyncResult, options: SwmCatchupRoundOptions,
+): {
   completed: boolean;
   evidence: CatchupPlaneCompletionEvidence;
 } {
@@ -100,5 +113,8 @@ function roundEvidence(shared: SharedMemorySyncResult, options: SwmCatchupRoundO
     deliveredNoRows: options.deliveredNoRows,
   });
   if (options.selectedScopeProven) evidence.selectedScopeCompletePeers = 1;
+  // The driver's diagnostic envelope retains this object.
+  Object.assign(diagnostics, mergeFleetSharedMemoryDiagnostics(diagnostics, shared));
+  addCatchupPlaneEvidence(completion, evidence);
   return { completed, evidence };
 }
