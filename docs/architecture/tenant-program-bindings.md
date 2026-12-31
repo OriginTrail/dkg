@@ -222,6 +222,8 @@ asset's persistence finishes. Retrying the **same invocation UUID** can complete
 that receipt after restart without running the guest or its asset/model effects
 again. Timestamp readback compares exact millisecond instants, so Oxigraph's
 `.300Z` to `.3Z` normalization also recovers receipts journaled by older builds.
+Other values are compared in the form that the asset's seal is computed from: a
+price of `1.50` that the store gives back as `1.5` is the same content.
 Different instants, nonzero submillisecond changes and different RDF content
 still conflict. Recovery preserves the journal, asset identity, current authority
 checks and uncertain-mutation guards.
