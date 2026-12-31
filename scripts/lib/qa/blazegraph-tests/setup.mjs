@@ -5,6 +5,7 @@
 import { appendFileSync } from 'node:fs';
 import { afterAll, vi } from 'vitest';
 import { namespaceFor, state } from './namespaces.mjs';
+import { write } from './count-lost.mjs';
 
 const { fetch, setImmediate: nextTurn, setTimeout: realTimeout } = globalThis;
 const { now } = Date;
@@ -83,6 +84,7 @@ afterAll(async () => {
   // One of them is the address that every file gets, and a test may have made some itself.
   const namespaces = Math.max(names.length - 1, state.asked ? 1 : 0);
   const file = globalThis.__vitest_worker__?.filepath ?? '?';
+  await write(file);
   appendFileSync(process.env.BLAZEGRAPH_TESTS_USE, `${JSON.stringify({ file, namespaces, makeMs: state.tookMs, ms: now() - began })}\n`);
   for (const name of names) {
     await fetch(`${process.env.BLAZEGRAPH_TESTS_SERVER}/namespace/${name}`, { method: 'DELETE', signal: AbortSignal.timeout(60_000) })
