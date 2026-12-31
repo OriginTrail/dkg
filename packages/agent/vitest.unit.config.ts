@@ -768,6 +768,7 @@ export default defineConfig({
       // Several nodes in one process, each with the calls and messages of a real one.
       "test/context-graph-names-between-nodes.test.ts",
       "test/registrations-between-nodes.test.ts",
+      "test/new-asset-beside-its-listed-copy.test.ts",
       "test/share-authors-between-nodes.test.ts",
       "test/share-node-list-incomplete.test.ts",
       "test/swm-materialization-budget.test.ts",
