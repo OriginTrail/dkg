@@ -2507,8 +2507,9 @@ export class FinalizationHandler {
   /**
    * Normal chain reconciliation: the exact operation, then the historical confirmed marker of a KA
    * materialized before per-KA graphs. A KA with no local graph-scoped state answers `no-swm` and the
-   * caller fetches it from peers, unless its own old share gives the chain root: then the confirmed
-   * copy is stored from it, and the share goes. Historical operations are never searched.
+   * caller fetches it from peers, unless a share of it here gives the chain root: then the confirmed
+   * copy is stored from it, and the share goes. Historical operations are never searched. When the
+   * chain or the store gives no answer about that share, peers are asked in this pass as well.
    */
   async handleChainReconciledKC(
     rawInput: ChainReconciledKCInput,
@@ -2527,14 +2528,16 @@ export class FinalizationHandler {
     // proves neither the current assertion version nor the current chain root.
     const inOlderLayout = await this.isAlreadyConfirmed(ual, targetMetaGraph, rootMetaGraph);
     const share = await findPublishedContentInOldShare(this.store, this.chain, { ...exact.input, inOlderLayout }, this.unmatchedOldShares);
+    // One in the older layout would count as confirmed below and never be visited again, so it waits for the next pass.
+    const withoutAnswer = inOlderLayout ? 'unverified' : exact.outcome;
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
-      return 'unverified';
+      return withoutAnswer;
     }
     if (share.status === 'found') {
       const stored = await this.applyPublicFinalizedMaterialization({ ...exact.input, ...share.materialization, keepShare: true, retryAs: 'unverified', ctx });
       if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
-      if (stored !== 'verified-vm-metadata-pending') return stored;
+      if (stored !== 'verified-vm-metadata-pending') return stored === 'unverified' ? withoutAnswer : stored;
     }
     if (inOlderLayout) {
       this.log.info(ctx, `Chain-reconcile: legacy ${ual} already confirmed in VM, skipping`);
