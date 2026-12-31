@@ -374,6 +374,7 @@ test('the inspector reports missing controllers as drift and fails on incomplete
 test('replay is advisory on protected branches and runs for each controller-policy change', () => {
   const workflow = parse(read('.github/workflows/supply-chain-scan.yml'));
   const job = workflow.jobs['scanner-freshness'];
+  assert.deepEqual(workflow.on.push.branches.toSorted(), ['main', 'testnet-canary']);
   for (const file of CONTROLLER_POLICY_FILES) assert.ok(workflow.on.push.paths.includes(file), file);
   // Pin the full expression, including operators and grouping. Checking its
   // terms alone would miss e.g. `github.ref_protected || ...` admitting PRs.
@@ -384,6 +385,13 @@ test('replay is advisory on protected branches and runs for each controller-poli
   ].join(' '));
   assert.deepEqual(job.permissions, { contents: 'read' });
   assert.equal(job['continue-on-error'], true);
-  assert.ok(job.steps.some((step) => step.run?.includes('--routes --output ci-policy.json')));
+  const replayStep = job.steps.find(step => step.run?.includes('node scripts/ci/inspect-ci-policy.mjs'));
+  assert.ok(replayStep.run.includes('--routes --output ci-policy.json'));
+  assert.equal(replayStep.if, undefined);
+  for (const file of ['ci.yml', 'evm-integration.yml']) {
+    assert.ok(replayStep.run.includes('--workflow .github/workflows/' + file));
+  }
+  const tooling = job.steps.find(step => step.name === 'Compare pinned CI tooling');
+  assert.equal(tooling.if, "always() && github.event_name != 'push'");
   assert.ok(job.steps.some((step) => step.with?.path === 'ci-policy.json'));
 });
