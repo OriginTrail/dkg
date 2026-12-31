@@ -354,14 +354,19 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
 
     it('names the graphs for what stands before the list that a query brings itself', async () => {
       const [one, two] = graphs.map(graph => `<${graph}>`);
-      const asked = async (between: string) => (await select(`SELECT ?g ?more WHERE { GRAPH ?g {} ${between} VALUES ?g { ${one} ${two} ${one} } }`, options))
-        .map(row => `${row.g} ${row.more ?? '-'}`).sort();
+      // The first graph is listed twice, in two spellings.
+      const again = `u:${graphs[0]!.at(-1)}`;
+      const asked = async (between: string, list = `${one} ${two} ${again}`) => (await select(
+        `PREFIX u: <${graphs[0]!.slice(0, -1)}> SELECT ?g ?more WHERE { GRAPH ?g {} ${between} VALUES ?g { ${list} } }`, options,
+      )).map(row => `${row.g} ${row.more ?? '-'}`).sort();
       // The answers for the published and the shared part are put together without repeats.
       const rows = (first: string, second: string) =>
         [`${graphs[0]} ${first}`, ...(options.includeSharedMemory ? [] : [`${graphs[0]} ${first}`]), `${graphs[1]} ${second}`].sort();
       expect(await asked('BIND(?g AS ?more)')).toEqual(rows(graphs[0]!, graphs[1]!));
       expect(await asked(`OPTIONAL { VALUES (?g ?more) { (${two} <urn:more>) } }`)).toEqual(rows('-', 'urn:more'));
       expect(await asked(`MINUS { VALUES ?g { ${one} } }`)).toEqual([`${graphs[1]} -`]);
+      // A list that also names a graph of another context graph.
+      expect(await asked('BIND(?g AS ?more)', `<${OUTSIDE[0]}> ${two}`)).toEqual([`${graphs[1]} ${graphs[1]}`]);
     });
   });
 
