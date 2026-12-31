@@ -221,6 +221,18 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows(text('MINUS { SELECT * WHERE { <urn:a> <urn:b> <urn:c> } } .'))).toEqual(expected);
   });
 
+  it.each(['published', 'shared'])('evaluates projected EXISTS in the origin of each %s page row', async layer => {
+    const query = `SELECT ?s ?hit ?miss ?side WHERE {
+      { SELECT ?s (IF(EXISTS { ?s <${NOTE}> ?note }, "yes", "no") AS ?hit)
+          (IF(NOT EXISTS { ?s <${NOTE}> ?other }, "yes", "no") AS ?miss)
+        WHERE { ?s <${VIA}> "${layer}" } LIMIT 1 }
+      ?s <${VIA}> ?side
+    } ORDER BY ?s`;
+    expect(await rows(query, { contextGraphId: PROJECTED })).toEqual([{
+      s: 'urn:both', side: layer, hit: layer === 'shared' ? 'yes' : 'no', miss: layer === 'shared' ? 'no' : 'yes',
+    }]);
+  });
+
   it('restores OPTIONAL only from the winning graph and retains an unmatched winner', async () => {
     const page = (layer: string) => rows(`SELECT ?s ?note WHERE {
       { SELECT ?s WHERE { ?s <${VIA}> "${layer}" } LIMIT 1 }

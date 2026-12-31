@@ -27,7 +27,7 @@ interface SelectLayout {
 }
 type SelectPlan = { volatile: boolean } & ({ kind: 'literal'; source: string } | SelectLayout & (
   | { kind: 'direct'; projection: string }
-  | { kind: 'once'; names: string[]; projection: string; sort: OriginSort; labeledBlank?: SourceSpan }
+  | { kind: 'once'; checks: SourceSpan[]; names: string[]; projection: string; sort: OriginSort; labeledBlank?: SourceSpan }
   | { kind: 'page'; page: PageProjection; tieBreak: string }
 ));
 
@@ -138,6 +138,22 @@ type OriginSort = { kind: 'visible' } | {
   inputs: string[];
 };
 
+// Capture whole EXISTS operands, including NOT, without inspecting text
+// inside literals or nested graph patterns.
+function projectionChecks(scope: PreparedSparqlQuery, from: number, to: number): SourceSpan[] {
+  const { tokens } = scope.prepared;
+  const checks: SourceSpan[] = [];
+  for (let i = from; i < to; i++) {
+    if (!isSparqlKeyword(tokens, i, 'EXISTS') || tokens[i + 1]?.raw !== '{') continue;
+    const end = scope.structure.braces.matchingTokenIndexes[i + 1];
+    if (end == null || end >= to) throw new ScopedQueryViolationError('invalid projected EXISTS group');
+    const first = isSparqlKeyword(tokens, i - 1, 'NOT') ? i - 1 : i;
+    checks.push({ start: tokens[first]!.start, end: tokens[end]!.end });
+    i = end;
+  }
+  return checks;
+}
+
 function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginSort | { kind: 'compound' } {
   const visible = new Set(select.outputs.map(output => output.logicalName));
   let hidden: OriginSort | undefined;
@@ -240,7 +256,10 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
       if (!willReplay && !select.children.length && names.length && !deferred) {
         const sort = originSort(scope, select);
         if (sort.kind !== 'compound') {
-          return { kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank };
+          return {
+            kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank,
+            checks: projectionChecks(scope, entry.projectionTokenIndex, where!.openingTokenIndex),
+          };
         }
         if (local.volatile) {
           throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
@@ -348,7 +367,18 @@ function renderLocalSubqueries(
         return source.slice(span.start, call.start) + `IF(isBlank(${part(call)}), BNODE(STRUUID()), (1 / 0))`
           + source.slice(call.end, span.end);
       };
-      const matches = original(plan.prefix) + ' ' + access.origins(original(plan.body), origin) + ' ' + part(plan.closing);
+      // Blazegraph can leave an EXISTS in a SELECT expression unbound.
+      // Compute its truth with a correlated left join inside the same
+      // active graph. The optional marker yields at most one row.
+      let cursor = plan.prefix.start, prefix = '', predicates = '';
+      for (const check of plan.checks) {
+        const marker = allocate('__dkgExists');
+        prefix += original({ start: cursor, end: check.start }) + `(BOUND(${marker}))`;
+        predicates += ` OPTIONAL { BIND(true AS ${marker}) FILTER ${original(check)} }`;
+        cursor = check.end;
+      }
+      prefix += original({ start: cursor, end: plan.prefix.end });
+      const matches = prefix + ' ' + access.origins(original(plan.body) + predicates, origin) + ' ' + part(plan.closing);
       const ranked = sort.kind === 'hidden' && sort.inputs.length
         ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
             { ${head}${origin} ${sort.inputs.join(' ')} ${projection}${matches} ${trailing} }
