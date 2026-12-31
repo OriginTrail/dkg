@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSafeIri } from '@origintrail-official/dkg-core';
-import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, readSparqlQueryBoundaries, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { QueryResult } from '@origintrail-official/dkg-storage';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { isSubqueryGroup } from './sparql-graph-block.js';
@@ -57,18 +57,17 @@ export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSp
   const stars: number[] = [];
   for (let select = 0; select < tokens.length; select++) {
     if (!isSparqlKeyword(tokens, select, 'SELECT')) continue;
-    // What belongs to this SELECT itself: its projection, its pattern, and what follows up to the end of its group.
+    // What belongs to this SELECT itself ends with its group: its projection, its pattern and what follows.
     const counts: number[] = [];
-    let pattern = -1;
-    for (let index = select + 1; index < tokens.length && !is(index, '}'); index++) {
-      if (is(index, '{')) {
-        if (pattern < 0 && !isSparqlKeyword(tokens, index - 1, 'EXISTS')) pattern = index;
-        index = closing(index);
-      } else if (isSparqlKeyword(tokens, index, 'COUNT') && is(index + 1, '(') && is(index + 2, '*') && is(index + 3, ')')) {
-        counts.push(index + 2);
-      }
+    let end = select + 1;
+    for (; end < tokens.length && !is(end, '}'); end++) {
+      if (is(end, '{')) end = closing(end);
+      else if (isSparqlKeyword(tokens, end, 'COUNT') && is(end + 1, '(') && is(end + 2, '*') && is(end + 3, ')')) counts.push(end + 2);
     }
-    if (counts.length && pattern >= 0 && !bindsInEveryRow(scope, pattern, closing(pattern))) stars.push(...counts);
+    if (!counts.length) continue;
+    const { where } = readSparqlQueryBoundaries(scope.prepared, scope.structure,
+      { operationTokenIndex: select, endTokenIndex: Math.min(end, tokens.length) });
+    if (where && !bindsInEveryRow(scope, where.openingTokenIndex, where.closingTokenIndex)) stars.push(...counts);
   }
   return edited(scope, stars
     .map(index => ({ start: tokens[index].start, end: tokens[index].end, text: '1' })));

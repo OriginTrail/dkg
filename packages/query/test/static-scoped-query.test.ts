@@ -51,7 +51,8 @@ describe('static scoped query admission', () => {
         { contextGraphId: CONTEXT_GRAPH, [option]: true },
       );
       expect(result.bindings).toEqual([{ name: '"scoped"' }]);
-      expect(caller).toHaveBeenCalledTimes(2);
+      // The query names its graph itself, so it reads the same for both parts and is asked once.
+      expect(caller).toHaveBeenCalledTimes(1);
     } finally { await store.close(); }
   });
 
