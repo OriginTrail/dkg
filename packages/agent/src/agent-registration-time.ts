@@ -92,10 +92,19 @@ export async function planAgentRegistrationTimes(
   nowMs: number,
   options: QueryOptions,
 ): Promise<{ readonly insert: readonly Quad[]; readonly remove: readonly Quad[] }> {
+  return planRegistrationWrites(await readHeldTimes(store, [...updates.keys()], options), nowMs, updates);
+}
+
+/** The same reduction applies to a locked maintenance page and to an incoming profile. */
+export function planRegistrationWrites(
+  heldTimes: ReadonlyMap<string, readonly Quad[]>,
+  nowMs: number,
+  updates?: ReadonlyMap<string, readonly Quad[]>,
+): { insert: Quad[]; remove: Quad[] } {
   const insert: Quad[] = [];
   const remove: Quad[] = [];
-  const heldTimes = await readHeldTimes(store, [...updates.keys()], options);
-  for (const [subject, update] of updates) {
+  for (const subject of (updates ?? heldTimes).keys()) {
+    const update = updates?.get(subject) ?? [];
     const held = heldTimes.get(subject) ?? [];
     const earliest = earliestUsableTime([...held, ...update].map(timeOf), nowMs);
     if (earliest === undefined) continue;
