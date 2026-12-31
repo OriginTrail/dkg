@@ -18,6 +18,7 @@ import {
   requestSubject,
   serializeJobRecord,
 } from '../../src/async-lift-control-plane.js';
+import { canFenceLiftJobRecord, persistLiftJobRecord } from '../../src/job-record-atomic-write.js';
 import { KA_VM_VALIDATION, kaVmPublishRequest } from '../../../../scripts/testing/ka-vm-publish.js';
 
 export function registerPrimaryPersistenceBlazegraphCases({
@@ -203,6 +204,41 @@ export function registerPrimaryPersistenceBlazegraphCases({
     expect(await rows(store!, witness)).toEqual([]);
     expect((await f.publisher.getStatus(f.jobId))?.status).toBe('claimed');
     expect(f.work).not.toHaveBeenCalled();
+  });
+
+  it('changes a job only over the record that the write names, and reports a write that did nothing', async () => {
+    const id = randomUUID();
+    const graph = `urn:test:publisher-fence:${id}/control-plane`;
+    let now = 1_000;
+    const publisher = new TripleStoreAsyncLiftPublisher(store!, { graphUri: graph, autoRetryEnabled: false, now: () => ++now, idGenerator: () => id });
+    await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: id }));
+    await publisher.claimNext(`wallet-${id}`);
+    await publisher.update(id, 'validated', { validation: KA_VM_VALIDATION });
+    const validated = (await publisher.getStatus(id))!;
+    if (validated.status !== 'validated') throw new Error('Expected canonical validated fixture');
+    const renewed = (lease: number): typeof validated => ({ ...validated, claim: { ...validated.claim, claimLeaseExpiresAt: lease } });
+    const nextAttempt: typeof validated = { ...validated, claim: { ...validated.claim, claimToken: `next-${id}` } };
+    expect(canFenceLiftJobRecord(store!)).toBe(true);
+    const plain = vi.spyOn(store!, 'replaceSubjectAndInsert');
+
+    await persistLiftJobRecord(store!, graph, renewed(9_000), 'validated');
+    expect(plain).not.toHaveBeenCalled();
+    expect(await publisher.getStatus(id)).toEqual(renewed(9_000));
+    const fenced = await rows(store!, graph);
+    await persistLiftJobRecord(store!, graph, renewed(9_000));
+    expect(plain).toHaveBeenCalledOnce();
+    expect(fenced).toEqual(await rows(store!, graph));
+
+    // Another status, and then another claim: these writes were held up on their way.
+    await expect(persistLiftJobRecord(store!, graph, renewed(9_001), 'broadcast')).rejects.toThrow(/was not written/);
+    await persistLiftJobRecord(store!, graph, renewed(9_001), 'any');
+    expect(await publisher.getStatus(id)).toEqual(renewed(9_001));
+    await persistLiftJobRecord(store!, graph, nextAttempt);
+    const next = await rows(store!, graph);
+    for (const over of ['validated', 'any'] as const) {
+      await expect(persistLiftJobRecord(store!, graph, renewed(9_002), over)).rejects.toThrow(/was not written/);
+    }
+    expect(await rows(store!, graph)).toEqual(next);
   });
 
   it('claims independent work while a real journal response is held and duplicate admission waits', async () => {

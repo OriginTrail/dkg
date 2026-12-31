@@ -584,7 +584,7 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
     });
   }
 
-  clearSettledRetry(key: string, generation: number): Promise<void> {
+  clearSettledRetry(key: string, generation: number, endPublisherUpgrade = false): Promise<void> {
     if (this.#closed || this.#closing) return Promise.resolve();
     return this.mutate(() => {
       if (this.#closed) return;
@@ -595,9 +595,10 @@ export class SqliteFinalizationRecoveryStore implements FinalizationRecoveryStor
             failure_streak = 0,
             next_attempt_at = NULL,
             last_error = NULL,
+            publisher_upgrade_pending = CASE WHEN ? = 1 THEN 0 ELSE publisher_upgrade_pending END,
             updated_at = ?
         WHERE key = ? AND generation = ? AND state = 'SETTLED'
-      `).run(this.#policy.now(), key, generation);
+      `).run(endPublisherUpgrade ? 1 : 0, this.#policy.now(), key, generation);
     });
   }
 

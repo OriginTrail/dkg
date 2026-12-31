@@ -93,7 +93,7 @@ sequenceDiagram
         Receiver->>Store: Atomic exact-subject replacement + head CAS
     end
     Receiver-->>Admission: Release after at most 3 seconds
-    Note over Trigger,Admission: A cold logical continuation may reacquire;<br/>foreground demand stops it after the current response
+    Note over Trigger,Admission: A cold logical continuation may reacquire#59;<br/>foreground demand stops it after the current response
 ```
 
 ## Stable Record Identity

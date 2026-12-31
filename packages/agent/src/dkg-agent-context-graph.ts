@@ -1800,6 +1800,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // continues to deny access until a retry completes the mutation. The other
     // nodes get to see the invitation of a removed member from here on.
     await applyReadmissions(this.store, contextGraphId, readmissions);
+    if (readmissions.size > 0) this.contextGraphMetaProjection.markDirty(contextGraphId);
     this.invalidateListContextGraphsCache();
 
 

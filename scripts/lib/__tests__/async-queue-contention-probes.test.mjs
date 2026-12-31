@@ -533,7 +533,7 @@ async function startAbandonedStatusLoad(gate) {
   const world = await epochOn(gate.store);
   const shortWait = {
     ...deps,
-    probeReach: { probeExternalStore: (agent) => deps.probeReach.probeExternalStore(agent, 50) },
+    probeReach: { probeExternalStore: (agent) => deps.probeReach.probeExternalStore(agent, { waitMs: 50 }) },
   };
   const load = await startProbeLoad(world, shortWait, {
     statusMs: 1000,

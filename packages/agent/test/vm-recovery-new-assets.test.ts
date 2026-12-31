@@ -68,6 +68,8 @@ interface GraphOptions {
   readonly privateGraph?: boolean;
   /** The peers are Cores: one that has just delivered several assets is asked for several at once. */
   readonly cores?: boolean;
+  /** When the node itself has no room for a fetch. */
+  readonly full?: (atMs: number) => boolean;
 }
 
 /** Assets that were on chain before the node looked, and that no peer has. */
@@ -81,7 +83,7 @@ async function graph(
   assets: readonly Asset[],
   {
     turnMs = 5 * MINUTE, turns = 24, answerMs = 0, peers = PEERS, connectedAt = () => true, role = 'edge', curatorKnown = true,
-    privateGraph = false, cores = false,
+    privateGraph = false, cores = false, full = () => false,
   }: GraphOptions = {},
 ) {
   const heldAt = (ordinal: number, peerId: string) => {
@@ -151,6 +153,19 @@ async function graph(
       ...(typeof curatorKnown === 'boolean' ? {} : { lookupFailed: !known }),
     };
   };
+  /** When the node wanted to fetch something and had no room for it. */
+  const refusedAt: number[] = [];
+  const hasRoom = () => {
+    const room = !full(elapsed());
+    if (!room) refusedAt.push(elapsed());
+    return room;
+  };
+  const fetch = h.internals.syncExactKnowledgeAssetsFromPeerDetailed;
+  h.internals.syncExactKnowledgeAssetsFromPeerDetailed = async (...request) => hasRoom() ? fetch(...request) : {
+    admission: 'local-admission-deferred', disposition: 'incomplete',
+    result: { fetchedDataTriples: 0, fetchedMetaTriples: 0, insertedTriples: 0, failedPeers: 0, failedPhases: 0, deferredBackpressure: 1 },
+  };
+  vi.spyOn(h.agent, 'vmRecoverySyncAdmissionAvailable').mockImplementation(hasRoom);
   const look = h.internals.reconcileChainOrdinal;
   h.internals.reconcileChainOrdinal = async (cg, onChainCgId, ordinal, head) => {
     looks += 1;
@@ -215,7 +230,7 @@ async function graph(
     expect(failures).toEqual([]);
   };
   const questionsFor = (ordinal: number) => asked.filter(({ ordinals }) => ordinals.includes(ordinal));
-  return { h, runtime, cursor, passes, asked, looked, arrivedAt, upkeep, questionsFor, runUntil };
+  return { h, runtime, cursor, passes, asked, refusedAt, looked, arrivedAt, upkeep, questionsFor, runUntil };
 }
 
 describe('a new asset', () => {
@@ -235,6 +250,20 @@ describe('a new asset', () => {
     await net.runUntil(4 * MINUTE);
     expect([...net.arrivedAt]).toEqual([[0, 0], [1, 20 * SECOND]]);
     expect(net.passes.at(-1)).toEqual({ at: 20 * SECOND, source: 'new-asset' });
+  });
+
+  it.each([1, 25])('whose round comes while the node has no room for a fetch is asked for as soon as it has (%i at once)', async (count) => {
+    const news = Array.from({ length: count }, () => ({ confirmedAt: 10 * SECOND, heldAt: 18 * SECOND }));
+    // No turn in the sweep and no further event helps.
+    const net = await graph([{ confirmedAt: 0, heldAt: 0 }, ...news], { turns: 0, full: (at) => at >= 19 * SECOND && at < 22 * SECOND });
+    await net.runUntil(MINUTE);
+    expect(net.refusedAt[0], 'the round comes while there is no room').toBe(20 * SECOND);
+    const arrivals = news.map((_, index) => net.arrivedAt.get(index + 1) ?? NEVER);
+    expect(Math.min(...arrivals)).toBeGreaterThanOrEqual(22 * SECOND);
+    expect(Math.max(...arrivals)).toBeLessThanOrEqual(25 * SECOND);
+    // Once each since then: the refused fetch is not made up for from every peer.
+    expect(news.map((_, index) => net.questionsFor(index + 1).map(({ at }) => at).filter((at) => at >= 19 * SECOND)))
+      .toEqual(arrivals.map((at) => [at]));
   });
 
   it('that arrives as a share between two rounds sets off no further pass', async () => {
@@ -286,6 +315,23 @@ describe('a new asset', () => {
     ]);
     await net.runUntil(4 * MINUTE);
     expect([...net.arrivedAt]).toEqual([[1, 3 * MINUTE + 7 * SECOND]]);
+  });
+
+  it('is asked for at once when the chain reports another version, also after a pass that found many others missing', async () => {
+    // The node hears of the others later, so they are not new.
+    const others = Array.from({ length: 6 }, () => ({ confirmedAt: 10 * SECOND, eventAfter: 60 * MINUTE, heldAt: NEVER }));
+    const net = await graph([
+      { confirmedAt: 10 * SECOND, heldAt: NEVER, updatedAt: 75 * SECOND, updateEvent: true }, ...others,
+    ], { turnMs: 70 * SECOND });
+    // One pass finds more missing assets than this node remembers.
+    const { newAssets } = (net.h.agent as any).vmReconcileRotationPolicy;
+    newAssets.options = { ...newAssets.options, maxEntries: 3 };
+    await net.runUntil(74 * SECOND);
+    // Its next round comes at 80 s. The pass at 70 s found all of them missing, it first.
+    expect(net.questionsFor(0).at(-1)!.at).toBe(40 * SECOND);
+    expect(net.looked.filter(({ at }) => at === 70 * SECOND).map(({ ordinal }) => ordinal).slice(0, 7)).toEqual([0, 1, 2, 3, 4, 5, 6]);
+    await net.runUntil(2 * MINUTE);
+    expect([...net.arrivedAt]).toEqual([[0, 75 * SECOND]]);
   });
 
   it.each<[string, Partial<Asset>, GraphOptions]>([
@@ -601,20 +647,21 @@ describe('what the node remembers of new assets', () => {
 
   it('knows whether a new asset of a graph is due', () => {
     const { newAssets } = memory();
-    const due = () => ['graph', 'another'].filter((localCgId) => newAssets.isDue(localCgId));
+    const graph = { localCgId: 'graph', onChainCgId: '1' };
+    const due = () => [graph, { ...graph, onChainCgId: '2' }, { ...graph, localCgId: 'another' }].filter((candidate) => newAssets.isDue(candidate));
     newAssets.noteEvent('asset-1');
     newAssets.noteMissing(asset(2)); // That one is older.
     expect(due()).toEqual([]);
     newAssets.noteMissing(asset(1));
-    expect(due()).toEqual(['graph']);
+    expect(due()).toEqual([graph]);
     newAssets.nextRoundAt(asset(1), Infinity);
     expect(due()).toEqual([]);
     vi.advanceTimersByTime(VM_NEW_ASSET_PAUSE_MS);
-    expect(due()).toEqual(['graph']);
+    expect(due()).toEqual([graph]);
     newAssets.forget(asset(1));
     expect(due()).toEqual([]);
     newAssets.noteMissing(asset(1));
-    expect(due()).toEqual(['graph']);
+    expect(due()).toEqual([graph]);
     vi.advanceTimersByTime(VM_NEW_ASSET_MS);
     expect(due()).toEqual([]);
   });
@@ -748,9 +795,15 @@ describe('what the node remembers of new assets', () => {
     newAssets.noteMissing(asset(1));
     newAssets.nextRoundAt(asset(1), Infinity);
     for (let ordinal = 2; ordinal < 9; ordinal += 1) newAssets.noteMissing(asset(ordinal));
-    expect(asksFor(asset(1))).toBe(false);
+    const due = () => newAssets.isDue({ localCgId: 'graph', onChainCgId: '1' });
+    expect([asksFor(asset(1)), due()]).toEqual([false, false]);
     vi.advanceTimersByTime(VM_NEW_ASSET_PAUSE_MS);
-    expect(asksFor(asset(1))).toBe(true);
+    expect([asksFor(asset(1)), due()]).toEqual([true, true]);
+    // Its next pause ends at the event of another version.
+    newAssets.nextRoundAt(asset(1), Infinity);
+    expect([asksFor(asset(1)), due()]).toEqual([false, false]);
+    expect(newAssets.noteEvent('asset-1', '0x12')).toEqual([expect.objectContaining({ localCgId: 'graph', onChainCgId: '1', ordinal: 1 })]);
+    expect([asksFor(asset(1)), due()]).toEqual([true, true]);
   });
 
   it('forgets the oldest news first when there is too much of it', () => {

@@ -455,8 +455,20 @@ export const PATH_TRIGGERS = Object.freeze([
     evmScopes: [],
     reason: 'the CLI admission usage-log tests assert the usage-line field reference',
   },
+  {
+    patterns: [/^docs\/use-dkg\/backpressure-observability\.md$/],
+    lanes: ['bura_cli'],
+    evmScopes: [],
+    reason: 'the CLI sync progress-log tests assert the fields that the operator guide describes',
+  },
   // Files other packages load by relative path, outside their declared
   // dependencies.
+  {
+    patterns: [/^packages\/chain\/test\/fixtures\/multicall3-runtime-code\.txt$/],
+    lanes: ['kosava_node_ui_e2e'],
+    evmScopes: [],
+    reason: 'the devnet of the browser suite puts this contract on its chain',
+  },
   {
     patterns: [/^packages\/publisher\/src\/(?:metadata|metadata-iri|graph-metadata-reader|graph-metadata-envelope|graph-knowledge-asset-controls|materialization-assertion-version|root-scoped-metadata|assertion-lifecycle-events|entity-share-metadata|share-author-record|graph-knowledge-asset-metadata|workspace-metadata-subjects|subject-atomic-write)\.ts$/],
     lanes: ['kosava_node_ui'],

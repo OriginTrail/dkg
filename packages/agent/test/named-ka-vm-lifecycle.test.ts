@@ -137,8 +137,16 @@ describe('named KA VM lifecycle batching', () => {
     const remove = raw.deleteByPatternWithoutCount.bind(raw); const insert = raw.insert.bind(raw);
     vi.spyOn(raw, 'deleteByPatternWithoutCount').mockImplementation(async q => { calls.push(`delete:${q.subject}:${q.predicate}`); await remove(q); });
     vi.spyOn(raw, 'insert').mockImplementation(async qs => { calls.push(`insert:${qs[0]!.subject}:${qs[0]!.predicate}`); await insert(qs); });
+    const drop = raw.delete.bind(raw);
+    vi.spyOn(raw, 'delete').mockImplementation(async qs => { calls.push(`delete:${qs.map(q => `${q.predicate} ${q.object}`)}`); await drop(qs); });
+    const state = rows().find(q => q.predicate === `${DKG}state`)!;
+    await insert(['promoted', 'finalized'].map(object => ({ ...state, object: `"${object}"` })));
     await fast(store)(input);
-    expect(calls).toEqual(rows().flatMap(q => [`delete:${q.subject}:${q.predicate}`, `insert:${q.subject}:${q.predicate}`]));
+    // What a retry goes by comes last: the version, then the state, and the record always has one of that.
+    const version = rows().filter(q => q.predicate === VM_CURRENT_ASSERTION_PRED);
+    const others = rows().filter(q => ![VM_CURRENT_ASSERTION_PRED, state.predicate].includes(q.predicate));
+    expect(calls.splice(-2)).toEqual([`insert:${state.subject}:${state.predicate}`, expect.stringMatching(/^delete:[^,]*state "(promoted|finalized)",[^,]*state "(?!\1)(promoted|finalized)"$/u)]);
+    expect(calls).toEqual([...others, ...version].flatMap(q => [`delete:${q.subject}:${q.predicate}`, `insert:${q.subject}:${q.predicate}`]));
     expect(await all(raw)).toEqual(rows().map(quadToNQuad).sort());
     expect(unsupported).toHaveBeenCalledTimes(mode === 'absent' ? 0 : 1);
   });
@@ -223,7 +231,7 @@ describe('named KA VM lifecycle batching', () => {
     expect(update).toHaveBeenCalledOnce(); expect(remove).not.toHaveBeenCalled();
     update.mockClear();
     await applyPublishedNamedKaVmLifecycle(unknown, input);
-    expect(update).not.toHaveBeenCalled(); expect(remove).toHaveBeenCalledTimes(7);
+    expect(update).not.toHaveBeenCalled(); expect(remove).toHaveBeenCalledTimes(rows().length - 1); // The state is there already.
     expect(await all(raw)).toEqual(rows().map(quadToNQuad).sort());
   });
 

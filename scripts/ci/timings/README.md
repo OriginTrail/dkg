@@ -8,7 +8,9 @@ overhead, and expected JUnit filenames for both the planner and refresher.
 successful main run identified in its `source` field. These timings include
 per-file hooks; the planner adds 1.1 seconds per file for collection/import
 overhead observed in that run. Global Hardhat setup is shared only by the five
-integration shards. Six shards use the existing hermetic unit configuration.
+integration shards. Seven shards use the existing hermetic unit configuration:
+with six, each was planned at 14 minutes and slower hosted runners reached the
+20-minute job limit on test runs that had passed.
 Shard 11 reserves 160 seconds for the RFC-64 evidence and process-death sidecar
 steps (`matrix.sidecars`): 40 seconds for the existing evidence steps and 120
 seconds for the three-boundary catalog durability campaign. The latter runs six

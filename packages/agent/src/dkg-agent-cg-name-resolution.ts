@@ -502,7 +502,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
       );
       return alias;
     });
-    if (changed) this.config.syncContextGraphs = [...new Set(rewritten)];
+    if (changed) this.configOwner.replaceSyncContextGraphs(rewritten);
   }
 
   /** Diagnostics for status surfaces. */

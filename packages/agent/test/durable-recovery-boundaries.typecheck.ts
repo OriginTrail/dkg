@@ -1,6 +1,6 @@
-import type { GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
+import type { AgentGraphOwnedRecoveryRequest, GraphOwnedDurableRecoveryRequest } from '../src/durable-recovery-owned-round.js';
 import type { ManifestResumePlan } from '../src/sync/requester/manifest-resume-policy.js';
-import type { DurableRecoveryRoundOutcome } from '../src/sync/durable-recovery-round.js';
+import type { DurableRecoveryRoundOutcome, DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
 import { createIncompleteDurableSyncResult } from '../src/sync/durable-progress.js';
 
 declare const owned: GraphOwnedDurableRecoveryRequest;
@@ -13,13 +13,31 @@ void invalidPlan;
 // @ts-expect-error A round must state its decision, including when execution never started.
 const missingDecision: DurableRecoveryRoundOutcome = { result: createIncompleteDurableSyncResult() };
 void missingDecision;
-import type { DurableRecoverySlice } from '../src/sync/durable-recovery-round.js';
-// @ts-expect-error A slice must state whether local admission let it start.
+import type { DurableSyncOptions } from '../src/durable-recovery-types.js';
+import type { DurableRecoveryRequest } from '../src/durable-recovery-execution.js';
+import type { DurableSyncAdmissionBoundary } from '../src/sync/requester/admission-boundary.js';
+declare const admission: DurableSyncAdmissionBoundary;
+declare const internal: DurableRecoveryRequest;
+void ({ onWorkStarted: () => {} } satisfies DurableSyncOptions);
+void ({ ...internal, admission } satisfies DurableRecoveryRequest);
+// @ts-expect-error Callers of the agent's sync methods give a callback. The boundary is made of it there.
+void ({ admission } satisfies DurableSyncOptions);
+// @ts-expect-error Behind that entry only the boundary reports how far admission let an operation go.
+void ({ ...internal, options: { onWorkStarted: () => {} } } satisfies DurableRecoveryRequest);
+const { admission: _owners, ...withoutBoundary } = owned;
+// @ts-expect-error The owner of a graph always has a boundary for its round.
+const unreported: GraphOwnedDurableRecoveryRequest = withoutBoundary;
+void unreported;
+
+import type { DKGAgent } from '../src/dkg-agent.js';
+// A caller of the agent's own method gives no boundary, hears of the start by callback, and is told the admission.
+void ((agent: DKGAgent, { host: _host, authority: _authority, ...round }: Omit<GraphOwnedDurableRecoveryRequest, 'admission'>): Promise<DurableRecoverySlice> =>
+  agent.runGraphOwnedDurableRecoveryRound({ ...round, options: { ...round.options, onWorkStarted: () => {} } }));
+// @ts-expect-error The agent makes the boundary of the round itself.
+void ((round: GraphOwnedDurableRecoveryRequest) => ({ ctx: round.ctx, remotePeerId: '', contextGraphId: '', recovery: round.recovery, admission: round.admission }) satisfies AgentGraphOwnedRecoveryRequest);
+// @ts-expect-error The slice always says how far local admission let the round go.
 const missingAdmission: DurableRecoverySlice = { result: createIncompleteDurableSyncResult(), decision: { strategy: 'not-started' } };
 void missingAdmission;
-import { exactRecoveryActionOutcome } from '../src/sync/durable-recovery-action.js';
-// @ts-expect-error An exact request's outcome must state whether local admission let it start.
-void exactRecoveryActionOutcome(createIncompleteDurableSyncResult(), false);
 
 import type { DetailedDurableSyncResult } from '../src/sync/requester/durable-sync-result.js';
 declare const physical: DetailedDurableSyncResult;
@@ -82,6 +100,19 @@ confirmation.forRound({ budget, authenticateHeld, binding: () => ({ generation: 
 const requiredConfirmer: ConfirmHeldAssetsCurrent = confirmation.forRound({ budget, authenticateHeld,
   binding: () => ({ onChainId: '1', generation: 0 }) });
 void requiredConfirmer;
+
+import type { DKGAgentConfig, ResolvedDKGAgentConfig } from '../src/dkg-agent-types.js';
+// Before it creates an agent, a caller may put the list of graphs together step by step.
+const requested: DKGAgentConfig = { name: 'node', syncContextGraphs: [] };
+requested.syncContextGraphs!.push('joined');
+declare const running: ResolvedDKGAgentConfig;
+// @ts-expect-error What a running node syncs changes only in its agent, which tells durable recovery.
+running.syncContextGraphs = [];
+// @ts-expect-error Nor can a graph be added to the list in place.
+running.syncContextGraphs?.push('joined');
+declare const agent: DKGAgent;
+// @ts-expect-error The agent changes it when it subscribes to a graph or leaves one, not for its callers.
+agent.configOwner.replaceSyncContextGraphs([]);
 
 import type { DurableSyncResult } from '../src/index.js';
 import { skippedDurableSync } from '../src/index.js';

@@ -13,7 +13,7 @@ import { fmtCount, fmtTrac, modelName } from './amounts.js';
 import { AdminCard, ErrorCard, OffCard, refusalKey, sellerName } from './shared.js';
 import { PriceLine, ProvBadge, SellerChip } from './views/MarketplaceView.js';
 import { Meters } from './purchase/Meters.js';
-import { Activity } from './purchase/Ledger.js';
+import { Activity, CALL_TONES } from './purchase/Ledger.js';
 import { ConfirmGate } from './purchase/ConfirmGate.js';
 import { KeyOnce } from './purchase/KeyStep.js';
 import type { Confirming } from './purchase/model.js';
@@ -64,8 +64,8 @@ export function MarketplaceGalleryView(): React.ReactElement {
 
         <Sect title={copy('gallery.sect.calls')}>
           <div className="mkt-fchips mkt-wrap" data-testid="mkt-gallery-calls">
-            {(['held', 'landed', 'missed'] as const).map((s) => (
-              <Badge key={s} tone={s === 'missed' ? 'danger' : s === 'held' ? 'warning' : 'success'}>{copy(`activity.state.${s}`)}</Badge>
+            {(['held', 'landed', 'missed', 'refused'] as const).map((s) => (
+              <Badge key={s} tone={CALL_TONES[s]}>{copy(`activity.state.${s}`)}</Badge>
             ))}
           </div>
         </Sect>

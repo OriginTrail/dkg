@@ -18,6 +18,7 @@ import { classifyAndCommitContextGraphCatchup } from '../context-graph-catchup-r
 import {
   beginWalkCatchupJob, recordTerminalOnce, releaseCatchupJob, recordSyntheticCatchupJob,
 } from './catchup-telemetry.js';
+import { activateCatchupLane } from './context-graph-catchup-lane-activation.js';
 import { daemonState, DEBUG_SYNC_TRACE } from './state.js';
 import type { CatchupJob, CatchupTracker } from './types.js';
 
@@ -98,6 +99,7 @@ export function startContextGraphCatchupJob(
   const settled = runWalkCatchupJob(job, async () => {
     if (DEBUG_SYNC_TRACE) console.log(`[catchup] job=${jobId} contextGraph=${jobContextGraphId} started`);
     let targetContextGraphId = jobContextGraphId;
+    if (shouldSyncSharedMemory) activateCatchupLane(agent, targetContextGraphId);
     // The first subscribe may activate the catalog receiver before its
     // finalized public policy is accepted. That transition's one-shot
     // metadata pull then declines, while subsequent catch-up retries skip
@@ -125,6 +127,7 @@ export function startContextGraphCatchupJob(
       targetContextGraphId = resolvedContextGraphId;
       job.resolvedContextGraphId = resolvedContextGraphId;
       catchupTracker.latestByContextGraph.set(resolvedContextGraphId, jobId);
+      if (shouldSyncSharedMemory) activateCatchupLane(agent, targetContextGraphId);
       metadataPull = await pullMetadata(targetContextGraphId);
       result = await daemonState.catchupRunner!.run({
         contextGraphId: targetContextGraphId,

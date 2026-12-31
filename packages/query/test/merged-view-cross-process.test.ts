@@ -203,7 +203,7 @@ it('drops an answer that spans a pause during which a sub-graph was registered a
         return query(sparql, options);
       }
       // Registered as the query looks for the sub-graphs, with the reading after it failing.
-      if (seen.length === 0 && sparql.includes('http://dkg.io/ontology/SubGraph')) {
+      if (seen.length === 0 && sparql.includes('<http://dkg.io/ontology/SubGraph>')) {
         readable = false;
         await update('INSERT');
         seen.push(f.readerLayer.runtime.mirror.get(f.readGraph)!.state);

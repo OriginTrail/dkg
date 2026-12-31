@@ -3,6 +3,7 @@ import type {
   DurableManifestPrefixDigest,
   SyncCheckpointEntry,
 } from '../checkpoint/state.js';
+import { isSyncResponderPlanChangedError } from '../error-tags.js';
 
 export type ManifestCheckpointDecision =
   | {
@@ -188,6 +189,23 @@ export function resolveManifestResumePlan(input: {
         manifestPrefixDigest: decision.prefixUpgrade } }, checkpoint.offset, decision);
   }
   return finish({ checkpointAction: 'keep', seeded: false }, checkpoint?.offset ?? 0, decision);
+}
+
+/**
+ * Whether a failed page zero is asked again under a new session token. A
+ * session the peer no longer has needs one, and so does a session whose plan
+ * differs from the peer's store: a peer up to 10.2.7 keeps that plan. The same
+ * difference under a new token is the peer's lasting state, not a write.
+ */
+export function newSessionOnRetry(isInvalidSession: (error: unknown) => boolean): (error: unknown) => boolean {
+  let difference: string | undefined;
+  return (error) => {
+    if (!isSyncResponderPlanChangedError(error)) return isInvalidSession(error);
+    const { message } = error as Error;
+    const changed = message !== difference;
+    difference = message;
+    return changed;
+  };
 }
 
 /** A held page or explicit refusal does not invalidate a resumed generation.

@@ -1100,7 +1100,7 @@ function collectChangeRecords(
 }
 
 /**
- * Drop the update-only `touchedGraphs` hint, yielding the read-path
+ * Drop the update-only `touchedGraphs` and `change`, yielding the read-path
  * `QueryOptions` (source/priority/signal) to forward to the post-mutation
  * `hasGraph` probes. Intentionally duplicates GraphSetIndexStore's boundary
  * helper of the same name — a trivial destructure kept local to avoid a
@@ -1108,7 +1108,7 @@ function collectChangeRecords(
  */
 function queryOptionsFromUpdateOptions(options?: UpdateOptions): QueryOptions | undefined {
   if (!options) return undefined;
-  const { touchedGraphs: _touchedGraphs, ...readOptions } = options;
+  const { touchedGraphs: _touchedGraphs, change: _change, ...readOptions } = options;
   return readOptions;
 }
 

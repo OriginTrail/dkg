@@ -61,6 +61,41 @@ describe('durable root atomic companion', () => {
     expect(settle).toHaveBeenCalledWith(false);
   });
 
+  it('replaces only the graph and settles false when the companion is not needed for this content', async () => {
+    const store = new OxigraphStore();
+    const settle = vi.fn();
+    const isNeededFor = vi.fn(async () => false);
+    await store.insert(MARKER.map((row) => ({ ...row, object: '"an earlier one"' })));
+
+    await expect(tryReplaceGraphWithDurableRootCompanionAtomically(
+      store, GRAPH, CONTENT, { graphUri: MARKER_GRAPH, subject: MARKER_SUBJECT, quads: MARKER, isNeededFor, settle },
+    )).resolves.toBe(true);
+
+    await expect(store.hasGraph(GRAPH)).resolves.toBe(true);
+    expect(isNeededFor).toHaveBeenCalledExactlyOnceWith(CONTENT);
+    const markers = await store.query(`SELECT ?entry { GRAPH <${MARKER_GRAPH}> { <${MARKER_SUBJECT}> ?p ?entry } }`);
+    expect(markers).toMatchObject({ bindings: [{ entry: '"an earlier one"' }] });
+    expect(settle).toHaveBeenCalledExactlyOnceWith(false);
+  });
+
+  it('commits both when the companion is needed, and settles false without a write when that cannot be told', async () => {
+    const store = new OxigraphStore();
+    const settle = vi.fn();
+    const companion = { graphUri: MARKER_GRAPH, subject: MARKER_SUBJECT, quads: MARKER, settle };
+
+    await expect(tryReplaceGraphWithDurableRootCompanionAtomically(
+      store, GRAPH, CONTENT, { ...companion, isNeededFor: async () => { throw new Error('no answer'); } },
+    )).rejects.toThrow('no answer');
+    await expect(store.hasGraph(GRAPH)).resolves.toBe(false);
+    expect(settle).toHaveBeenLastCalledWith(false);
+
+    await expect(tryReplaceGraphWithDurableRootCompanionAtomically(
+      store, GRAPH, CONTENT, { ...companion, isNeededFor: async () => true },
+    )).resolves.toBe(true);
+    await expect(hasRow(store, MARKER_GRAPH, MARKER_SUBJECT)).resolves.toBe(true);
+    expect(settle).toHaveBeenLastCalledWith(true);
+  });
+
   it('settles indeterminate when dispatch throws after the compound commit', async () => {
     const store = new OxigraphStore();
     const atomicReplace = store.replaceGraphAndSubject!.bind(store);

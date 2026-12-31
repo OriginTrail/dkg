@@ -22,6 +22,7 @@ import {
   selectStoreScheduler,
   setStoreControlPathForTesting,
   type StoreWorkPriority,
+  type UpdateOptions,
 } from '@origintrail-official/dkg-storage';
 import {
   LABEL_TO_BASE,
@@ -104,7 +105,9 @@ describe('publisher queue lane trace with the control path off (AC2)', () => {
       const tagged = run.calls.filter((call) => call.options?.controlQueue !== undefined);
       expect(tagged.length).toBeGreaterThan(100);
       for (const call of tagged) {
-        expect(call.options, `${call.method} ${call.source}`).toEqual({ source: call.source, controlQueue: 'publisher' });
+        // What an update says about its own change (`UpdateOptions`) has no part in its lane.
+        const { touchedGraphs: _touched, writtenGraphs: _written, change: _change, ...rest } = call.options as UpdateOptions;
+        expect(rest, `${call.method} ${call.source}`).toEqual({ source: call.source, controlQueue: 'publisher' });
       }
     }
   });

@@ -17,9 +17,8 @@
  * Rows stored before this distinction carry no mark. Who may read the private
  * part of a share, and who may send its next version, goes by the publisher
  * peer id and the asset's UAL, never by a name here. The one decision that looks
- * at the record: which share of the same version gives way to one its author
- * signed ({@link shareGivesWayToItsAuthor}). A claim that came with a sync can
- * be the author's own later share, so there the time decides ({@link isSignedLater}).
+ * at the record: which of two shares of the same version stays
+ * ({@link shareGivesWay}). As in a sync, that is the one made later.
  */
 
 import { toAgentDid } from '@origintrail-official/dkg-core';
@@ -29,11 +28,12 @@ import { workspaceOperationSubject } from './workspace-metadata-subjects.js';
 export const SHARE_AUTHOR_PREDICATE = 'http://www.w3.org/ns/prov#wasAttributedTo';
 export const SHARE_CLAIMED_AUTHOR_PREDICATE = 'http://dkg.io/ontology/claimedAuthor';
 /**
- * What proved the author of a share that came here itself, not with a sync, and that its author did not sign: `"seal"`
- * when the asset's seal alone did, `"none"` when nothing did. Each node notes it for itself: a synced record has no such row.
+ * What proved the author of a share that came here itself, not with a sync, when its author did not sign the envelope:
+ * `"signed"` when the author signed the statement in the share, `"seal"` when the asset's seal alone did, `"none"` when
+ * nothing did. Each node notes it for itself: a synced record has no such row.
  */
 const SHARE_AUTHOR_PROOF_PREDICATE = 'http://dkg.io/ontology/authorProof';
-export type ShareAuthorProof = 'seal' | 'none';
+export type ShareAuthorProof = 'signed' | 'seal' | 'none';
 
 /** A synced copy whose time lies further ahead of this node's clock states a time that cannot be true. */
 const SHARE_TIME_LEAD_LIMIT_MS = 10 * 60_000;
@@ -58,7 +58,7 @@ export function shareAuthorRow(subject: string, names: ShareAuthorNames, graph: 
     : { subject, predicate: SHARE_AUTHOR_PREDICATE, object: publisherLiteral, graph };
 }
 
-/** The row beside {@link shareAuthorRow} for a share whose author only the seal proves, or nothing. */
+/** The row beside {@link shareAuthorRow} for a share whose author did not sign the envelope. */
 export function shareAuthorProofRow(contextGraphId: string, shareOperationId: string, proof: ShareAuthorProof, graph: string): Quad {
   return { subject: workspaceOperationSubject(contextGraphId, shareOperationId), predicate: SHARE_AUTHOR_PROOF_PREDICATE, object: `"${proof}"`, graph };
 }
@@ -75,12 +75,12 @@ export function receivedShareAuthorRows(rows: readonly Quad[]): Quad[] {
   });
 }
 
-/** The author signed the stored share after all, so what else proved it, or that nothing did, no longer counts. */
+/** The author signed the stored share after all, so that only the seal proved it, or nothing did, no longer counts. */
 export async function dropShareAuthorProof(
   store: Pick<TripleStore, 'query' | 'deleteByPattern'>, metaGraph: string, contextGraphId: string, shareOperationId: string,
 ): Promise<void> {
   const row = { graph: metaGraph, subject: workspaceOperationSubject(contextGraphId, shareOperationId), predicate: SHARE_AUTHOR_PROOF_PREDICATE };
-  const noted = await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <${row.predicate}> ?proof } }`, { source: 'publisher.swm.shareAuthorProof' });
+  const noted = await store.query(`ASK { GRAPH <${row.graph}> { <${row.subject}> <${row.predicate}> ?proof . FILTER(?proof != "signed") } }`, { source: 'publisher.swm.shareAuthorProof' });
   if (noted.type === 'boolean' && noted.value) await store.deleteByPattern(row);
 }
 
@@ -106,18 +106,47 @@ export function isSignedLater(signedAt: Date, stored: readonly { readonly publis
 }
 
 /**
- * Whether the share that these operation records describe gives way to one of the
- * same version that its author signed. With other content it does when its author
- * is only claimed, and either the signed one was made later or nothing proved the
- * claim when the share came here itself. An older signed share that arrives late
- * so never takes the place of the later one that a sync brought. With the same
- * content it does unless the author signed it too, so that two nodes of one
- * author never take turns.
+ * Whether a share signed at `signedAt` follows a stored one whose author this node knows, so that the stored time is
+ * its author's own. The later one follows, except one whose time cannot be true yet while that of the stored one can.
  */
-export async function shareGivesWayToItsAuthor(
+export function followsKnownShare(signedAt: Date, stored: readonly { readonly publishedAt?: string }[], now = Date.now()): boolean {
+  const storedAt = Math.min(...stored.map(({ publishedAt }) => Number(publishedAt ?? Number.NaN)));
+  const limit = now + SHARE_TIME_LEAD_LIMIT_MS;
+  return signedAt.getTime() > storedAt && (signedAt.getTime() <= limit || storedAt > limit);
+}
+
+/** A signed share that arrives, as the one that is stored under the same version sees it. */
+export interface ArrivingShare {
+  /** The author that the asset's UAL names, and the agent that signed the share. */
+  readonly author: string;
+  readonly signer: string;
+  readonly signedByAuthor: boolean;
+  /** It comes from the peer that the stored one is recorded under. */
+  readonly samePublisher: boolean;
+  readonly sameContent: boolean;
+  readonly signedAt: Date;
+}
+
+/**
+ * Whether the share that these operation records describe gives way to another one of the same version. The later one
+ * stays, whichever of them arrives first:
+ *
+ *  - Its author is known: it gives way to a later one that the asset's author signed, or the same agent from the same
+ *    peer. A node with several agents signs with one of them for all.
+ *  - It came with a sync: it gives way to a later one that the author signed.
+ *  - It came here itself, and nothing proves its author: it gives way to any that the author signed.
+ *
+ * The same content counts as well, so that the time of the latest share is kept. There, a copy that another peer sent
+ * gives way to the author's share whatever the times are, unless the author signed that copy too.
+ */
+export async function shareGivesWay(
   store: Pick<TripleStore, 'query'>, metaGraph: string, contextGraphId: string,
-  shareOperationIds: readonly string[], author: string, { sameContent, signedLater }: { readonly sameContent: boolean; readonly signedLater: boolean },
+  stored: { readonly shareOperationIds: readonly string[]; readonly operationAliases: readonly { readonly publishedAt?: string }[] },
+  { author, signer, signedByAuthor, samePublisher, sameContent, signedAt }: ArrivingShare,
 ): Promise<boolean> {
+  const { shareOperationIds, operationAliases } = stored;
+  const followsKnown = followsKnownShare(signedAt, operationAliases);
+  if (!signedByAuthor && !(followsKnown && samePublisher)) return false;
   const operations = shareOperationIds.map((id) => `<${workspaceOperationSubject(contextGraphId, id)}>`);
   const result = await store.query(
     `SELECT ?operation ?name ?value WHERE { GRAPH <${metaGraph}> { VALUES ?operation { ${operations.join(' ')} } `
@@ -127,12 +156,18 @@ export async function shareGivesWayToItsAuthor(
   if (result.type !== 'bindings') return false;
   const names = result.bindings.filter((row) => row['name'] !== SHARE_AUTHOR_PROOF_PREDICATE);
   const proofs = result.bindings.filter((row) => !names.includes(row));
-  if (!sameContent) {
-    return names.length > 0 && names.every((row) => row['name'] === SHARE_CLAIMED_AUTHOR_PREDICATE)
-      && (signedLater || proofs.some((row) => row['value'] === '"none"'));
+  if (!signedByAuthor) {
+    return names.some((row) => row['name'] === SHARE_AUTHOR_PREDICATE) && names.every((row) => row['value'] === toAgentDid(signer));
   }
-  const bySeal = new Set(proofs.map((row) => row['operation']));
-  return !names.some((row) => (
-    row['name'] === SHARE_AUTHOR_PREDICATE && row['value'] === toAgentDid(author) && !bySeal.has(row['operation'])
-  ));
+  if (names.length > 0 && names.every((row) => row['name'] === SHARE_CLAIMED_AUTHOR_PREDICATE)) {
+    const cameWithSync = !proofs.some((row) => row['value'] === '"none"');
+    if (cameWithSync && (!sameContent || samePublisher)) return isSignedLater(signedAt, operationAliases);
+    if (!sameContent) return true;
+  }
+  if (followsKnown) return true;
+  const proofOf = new Map(proofs.map((row) => [row['operation'], row['value']]));
+  return sameContent && !names.some((row) => {
+    const proof = proofOf.get(row['operation']);
+    return row['name'] === SHARE_AUTHOR_PREDICATE && (proof === undefined ? row['value'] === toAgentDid(author) : proof === '"signed"');
+  });
 }

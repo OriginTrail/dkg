@@ -30,6 +30,12 @@ export const MAX_REMOTE_SIGNER_TIMEOUT_MS = 600_000;
 const MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_SURFACED_TEXT = 300;
 const METHOD_NOT_FOUND = -32601;
+/**
+ * Requests that follow each other share a connection. One that was idle for a
+ * second is closed: a signer closes it, too, after some seconds, and a signing
+ * request that is sent at that very moment would be lost. It is never sent again.
+ */
+const CONNECTIONS: http.AgentOptions = { keepAlive: true, timeout: 1_000 };
 
 type Target =
   | { kind: 'url'; url: URL; secure: boolean }
@@ -67,13 +73,13 @@ export class RemoteSignerTransport {
       this.#target = { kind: 'url', url, secure };
       this.endpoint = `${url.protocol}//${url.host}`;
       this.#agent = secure
-        ? new https.Agent({ keepAlive: true })
-        : new http.Agent({ keepAlive: true });
+        ? new https.Agent(CONNECTIONS)
+        : new http.Agent(CONNECTIONS);
     } else {
       const socketPath = options.socketPath!.trim();
       this.#target = { kind: 'socket', socketPath };
       this.endpoint = `unix:${socketPath}`;
-      this.#agent = new http.Agent({ keepAlive: true });
+      this.#agent = new http.Agent(CONNECTIONS);
     }
     if (options.authToken !== undefined) {
       if (typeof options.authToken !== 'string' || !/^[\x21-\x7e]+$/.test(options.authToken)) {

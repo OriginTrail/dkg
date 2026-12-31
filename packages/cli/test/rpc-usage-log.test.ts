@@ -29,7 +29,7 @@ describe('formatRpcUsageLines — the Grafana-facing rpc_usage contract', () => 
     await governor.acquire('foreground');
     expect(source.drainRpcRequestGovernor?.().foregroundAdmitted).toBe(1);
     expect(source.drainRpcRequestGovernor?.().foregroundAdmitted).toBe(0);
-    expect(source.drainRpcReadBatching?.()).toMatchObject({ batches: 0, readsByLabel: {} });
+    expect(source.drainRpcReadBatching?.()).toEqual(expect.objectContaining({ batches: 0, readsByLabel: {} }));
     expect(createDaemonRpcTelemetrySource([]).drainRpcRequestGovernor).toBeUndefined();
   });
 

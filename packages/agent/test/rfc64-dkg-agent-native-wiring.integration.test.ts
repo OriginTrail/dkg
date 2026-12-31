@@ -3481,12 +3481,12 @@ ordinaryNativeWiringDescribe('RFC-64 DKGAgent production native catalog wiring',
     });
 
     for (const agent of [unified, deprecatedPublic]) {
-      expect((agent as any).config.rfc64CatalogExecutionPlan).toMatchObject({
+      expect((agent as any).config.rfc64CatalogExecutionPlan).toEqual(expect.objectContaining({
         killSwitchActive: false,
         responsibilityDefaultMode: 'legacy',
         contextGraphModes: {},
         track2ContextGraphs: [],
-      });
+      }));
     }
   });
 

@@ -102,6 +102,8 @@ async function buildUpdateBody(quads, privateQuads = [], legacyCuratedCg = '') {
 async function submitUpdate(body, wireSeal = body.precomputedUpdateAttestation) {
   const agentLike = {
     log: { info() {}, warn() {}, error() {}, debug() {} },
+    // An update waits for a clear of the graph's shares that has begun.
+    writeLocks: new Map(),
     chain: {
       getEvmChainId: async () => CHAIN_ID,
       getKnowledgeAssetsLifecycleAddress: async () => KAV_ADDRESS,

@@ -63,6 +63,15 @@ export function serializeResponderRowsWithinByteBudget(
   rows: readonly SyncRow[],
   maxBytes: number,
 ): string {
+  return serializedRowsWithin(rows, maxBytes).join('\n');
+}
+
+/** The rows which {@link serializeResponderRowsWithinByteBudget} puts into an answer. */
+export function responderRowsWithinByteBudget(rows: readonly SyncRow[], maxBytes: number): SyncRow[] {
+  return rows.slice(0, serializedRowsWithin(rows, maxBytes).length);
+}
+
+function serializedRowsWithin(rows: readonly SyncRow[], maxBytes: number): string[] {
   const safeMaxBytes = Math.max(1, Math.floor(maxBytes));
   const page: string[] = [];
   let bytes = 0;
@@ -74,5 +83,5 @@ export function serializeResponderRowsWithinByteBudget(
     bytes += rowBytes;
     if (bytes >= safeMaxBytes) break;
   }
-  return page.join('\n');
+  return page;
 }

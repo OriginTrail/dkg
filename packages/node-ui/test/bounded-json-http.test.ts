@@ -22,7 +22,8 @@ it.each([
   vi.stubGlobal('fetch', vi.fn(async () => new Response(body as string, { status: 503 })));
   const error = await getBoundedJson('/api/agent/identity').catch(value => value);
   expect(error).toBeInstanceOf(HttpError);
-  expect(error).toMatchObject({ status: 503, message, body: expected });
+  expect(error).toMatchObject({ status: 503, message });
+  expect(error.body).toEqual(expected);
   expect(vi.getTimerCount()).toBe(0);
 });
 

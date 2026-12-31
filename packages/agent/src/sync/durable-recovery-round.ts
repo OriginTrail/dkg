@@ -26,7 +26,7 @@ export interface DurableRecoveryRoundOutcome {
   readonly decision: DurableRecoveryRoundDecision;
 }
 
-/** One slice as its graph owner receives it: the round's outcome, and whether local admission let it start. */
+/** A round as a caller of the agent's `runGraphOwnedDurableRecoveryRound` receives it: also whether local admission let it start. */
 export interface DurableRecoverySlice extends DurableRecoveryRoundOutcome {
   readonly admission: DurableSyncAdmissionOutcome;
 }

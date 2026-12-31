@@ -57,6 +57,8 @@ export interface FakeSigner {
   calls(method: string): FakeSignerRequest[];
   /** Connections the signer currently has open. */
   openConnections(): Promise<number>;
+  /** All connections the signer has accepted so far. */
+  acceptedConnections(): number;
   close(): Promise<void>;
 }
 
@@ -131,6 +133,8 @@ export async function startFakeRemoteSigner(options: FakeSignerOptions): Promise
   const server: Server | HttpsServer = options.tls
     ? createHttpsServer({ cert: options.tls.cert, key: options.tls.key }, handle)
     : createServer(handle);
+  let accepted = 0;
+  server.on('connection', () => { accepted += 1; });
 
   if (options.socketPath) {
     await new Promise<void>((resolve) => server.listen(options.socketPath, resolve));
@@ -147,6 +151,7 @@ export async function startFakeRemoteSigner(options: FakeSignerOptions): Promise
     openConnections: () => new Promise<number>((resolve, reject) => {
       server.getConnections((err, count) => (err ? reject(err) : resolve(count)));
     }),
+    acceptedConnections: () => accepted,
     close: () => new Promise<void>((resolve) => {
       server.closeAllConnections();
       server.close(() => resolve());

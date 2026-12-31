@@ -33,6 +33,8 @@ interface ChainEventPollerLaneState {
   readonly catchUp: ChainEventLaneCatchUp;
   cursor: ChainEventCursorSnapshot;
   nextRunAtMs?: number;
+  /** When the lane may look into the local log again, ahead of `nextRunAtMs`. Unset after a failure. */
+  nextLogTurnAtMs?: number;
   failureBackoffMs?: number;
 }
 
@@ -50,6 +52,11 @@ interface ChainEventPollerLaneSchedule {
   eventTypes(): readonly string[];
   cursorPolicy(): ChainEventCursorPolicy;
   cadenceMs: number;
+  /**
+   * How often the lane looks into the local log between two turns at `cadenceMs`. Such a turn sends no request: it
+   * ends before it starts unless the log lends its horizon, reaches the head it last saw and holds every block to scan.
+   */
+  logCadenceMs?: number;
   /**
    * Highest block this lane may persist as scanned, when its dispatched events
    * left work that is not settled yet. The lane keeps scanning past it in
@@ -156,7 +163,7 @@ export class ChainEventLaneRunner {
     signal?.throwIfAborted();
 
     const now = this.clock();
-    const dueLanes = activeLanes.filter((lane) => this.laneDue(lane, now));
+    const dueLanes = activeLanes.filter((lane) => this.laneDue(lane, now) || now >= (lane.state.nextLogTurnAtMs ?? Infinity));
     if (dueLanes.length === 0) return false;
 
     let liveHeadRead: Promise<number | undefined> | undefined;
@@ -176,12 +183,17 @@ export class ChainEventLaneRunner {
     let leasedThisPoll = false;
     for (const lane of dueLanes) {
       signal?.throwIfAborted();
+      const isLogTurn = !this.laneDue(lane, now);
       const boundary = await this.eventScanBoundary(
         lane,
-        readLiveHead,
+        isLogTurn ? async () => undefined : readLiveHead,
         signal,
         this.cursorStore?.kind !== 'legacy' || !leasedThisPoll,
       );
+      if (isLogTurn && !this.logHoldsNextPage(lane, boundary.lease)) {
+        this.deferLogTurn(lane, now);
+        continue;
+      }
       if (boundary.lease !== undefined) leasedThisPoll = true;
       const result = await this.scanLane(lane, boundary, now, ctx, scans, signal);
       if (this.cursorStore?.kind === 'lane') {
@@ -266,6 +278,19 @@ export class ChainEventLaneRunner {
     }
     const liveHead = await readLiveHead();
     return { head: liveHead };
+  }
+
+  /** Whether a turn between two regular ones can be served from the local log alone. */
+  private logHoldsNextPage(lane: ChainEventPollerLaneRuntime, lease: EventScanHorizonLease | undefined): boolean {
+    return lease !== undefined
+      && (lease.blocksBehindHead ?? 0) <= 0
+      && lane.state.cursor.lastBlock <= lease.throughBlockNumber
+      && this.firstBlockToScan(lane, this.pageBlocks(true)) >= (lease.coveredFromBlock ?? 0);
+  }
+
+  /** The next look into the local log. The regular turn stays where it is. */
+  private deferLogTurn(lane: ChainEventPollerLaneRuntime, now: number): void {
+    lane.state.nextLogTurnAtMs = lane.spec.logCadenceMs === undefined ? undefined : now + lane.spec.logCadenceMs;
   }
 
   private pageBlocks(leased: boolean): number {
@@ -594,6 +619,9 @@ export class ChainEventLaneRunner {
             + 'scanning the range again next poll without repeating them',
         );
         this.applyLaneSchedule(lane, { kind: 'retry', now });
+      } else if (leaseExpired && !this.laneDue(lane, now)) {
+        // The log moved on during a turn between two regular ones: nothing was read, and nothing has failed.
+        this.deferLogTurn(lane, now);
       } else {
         // A busy store that refused background work is expected under load and
         // heals by itself; only a range it keeps holding up is an error.
@@ -701,7 +729,8 @@ export class ChainEventLaneRunner {
   ): ChainEventPollerLaneScanResult {
     this.restoreLaneState(result.lane.state, stateBefore);
     this.replayedEvents.delete(result.lane.spec.name);
-    this.applyLaneSchedule(result.lane, { kind: 'failure', now });
+    if (this.laneDue(result.lane, now)) this.applyLaneSchedule(result.lane, { kind: 'failure', now });
+    else this.deferLogTurn(result.lane, now);
     this.log.warn(
       ctx,
       `Poll lane ${result.lane.spec.name} lease expired before ${phase}; range will replay`,
@@ -727,11 +756,14 @@ export class ChainEventLaneRunner {
   ): void {
     state.cursor = previous.cursor;
     state.nextRunAtMs = previous.nextRunAtMs;
+    state.nextLogTurnAtMs = previous.nextLogTurnAtMs;
     state.failureBackoffMs = previous.failureBackoffMs;
   }
 
   private applyLaneSchedule(lane: ChainEventPollerLaneRuntime, outcome: ChainEventLaneScheduleOutcome): void {
     const state = lane.state;
+    if (outcome.kind === 'failure') state.nextLogTurnAtMs = undefined;
+    else this.deferLogTurn(lane, outcome.now);
     if (outcome.kind === 'noWork' || outcome.kind === 'retry') {
       state.nextRunAtMs = outcome.now + lane.spec.cadenceMs;
       return;

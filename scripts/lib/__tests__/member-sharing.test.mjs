@@ -210,6 +210,14 @@ test('the topology is judged from one reading of each node, with the diagnostics
   assert.deepEqual(judge({ 7: early }), ['node7 (owner) holds no connection to node9 (member2)']);
   assert.equal(settling({ 7: early }), true);
   assert.equal(settling({}), false, 'nothing is missing');
+  // The member can be the side that lists it late.
+  const memberEarly = { 9: [direct('peer-core2')] };
+  assert.deepEqual(judge(memberEarly), ['node9 (member2) holds no connection to node7 (owner)']);
+  assert.equal(settling(memberEarly), true);
+  // Two links can be opening at the same time, here one that the owner lists late and one that a member does.
+  const twoEarly = { 7: [relayed('peer-member2'), direct('peer-core1')], ...memberEarly };
+  assert.deepEqual(judge(twoEarly), ['node7 (owner) holds no connection to node8 (member1)', 'node9 (member2) holds no connection to node7 (owner)']);
+  assert.equal(settling(twoEarly), true);
   assert.equal(settling({ 7: early, 9: [direct('peer-core2')] }), false, 'neither side lists it');
   for (const unread of [{ 7: null }, { 7: early, 9: null }]) assert.equal(settling(unread), false, 'one side could not be read');
   assert.equal(settling({ 7: early, 9: [direct('peer-owner')] }), false, 'the other side reached it directly');

@@ -10,7 +10,7 @@ import {
   createOperationContext, encodeWorkspacePublishRequest, knowledgeAssetLayerGraphUri, type buildAuthorAttestationTypedData,
 } from '@origintrail-official/dkg-core';
 import { TripleStoreAsyncLiftPublisher, receivedShareAuthorRows, type AssertionFinalizeResult } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DKGAgent } from '../src/dkg-agent.js';
@@ -19,7 +19,9 @@ import { NamedKaRecoveryPendingLog } from '../src/named-ka-recovery-pending-log.
 import { applyPublishedNamedKaVmLifecycle } from '../src/named-ka-vm-lifecycle.js';
 import { signedWorkspaceShare } from '../../publisher/test/_helpers/rootless-workspace.js';
 import { makeTestKaNumberAllocator } from './_helpers/ka-allocator.js';
+import { openLaneStore } from './_helpers/lane-store.js';
 import { createPromotionAgentForTest } from './_helpers/promotion-agent.js';
+import { timerTurn } from './_helpers/timer-turn.js';
 
 const contextGraphId = 'share-beside-open-publish';
 const name = 'asset';
@@ -52,10 +54,11 @@ class Chain extends MockChainAdapter {
 }
 
 describe('a share of a version that this node publishes', () => {
-  let store: OxigraphStore;
+  let store: TripleStore;
+  let closeStore: () => Promise<unknown>;
   let chain: Chain;
-  beforeEach(() => { store = new OxigraphStore(); chain = new Chain(); });
-  afterEach(() => { vi.restoreAllMocks(); return store.close(); });
+  beforeEach(async () => { ({ store, close: closeStore } = await openLaneStore()); chain = new Chain(); });
+  afterEach(async () => { vi.restoreAllMocks(); await closeStore(); });
 
   /** The node holds B, its author's share, as a sync brings it: with the author as a claim. */
   async function nodeWithB() {
@@ -132,8 +135,20 @@ describe('a share of a version that this node publishes', () => {
   }
   const timesOut = (publish: Promise<unknown>) => expect(publish).rejects.toMatchObject({ code: 'RPC_TIMEOUT', txHash });
 
-  it('takes its place when nothing is open', async () => {
-    await expectCTaken(await nodeWithB());
+  /** The same node after a restart: nothing but the store is left. */
+  const restarted = (node: Node): Node => ({ ...node, agent: Object.assign(Object.create(Object.getPrototypeOf(node.agent)), node.agent, {
+    sharedMemoryHandler: undefined, writeLocks: new Map() }) as DKGAgent });
+
+  it('takes its place when nothing is open, which one read of the store says', async () => {
+    const node = await nodeWithB();
+    const asking = vi.spyOn(node.agent, 'isAnyPublishOpen');
+    await expectCTaken(node);
+    expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
+    expect(asking).toHaveBeenCalledTimes(2);
+
+    const query = vi.spyOn(store, 'query');
+    expect(await node.agent.isAnyPublishOpen(contextGraphId, node.sealed.kaUal)).toBe(false);
+    expect(query).toHaveBeenCalledOnce();
   });
 
   it('waits while the publish runs, and before its transaction is sent', async () => {
@@ -148,7 +163,7 @@ describe('a share of a version that this node publishes', () => {
     send();
     await publishing;
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
   });
 
@@ -163,29 +178,24 @@ describe('a share of a version that this node publishes', () => {
     vi.mocked(Date.now).mockRestore();
 
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
     await expectBRecorded(node);
   });
 
-  it('waits also as the next version, when it comes from another publisher', async () => {
+  // `peer` is where B comes from.
+  it.each(['another', 'the same'])('waits also as the next version of %s publisher, also when the transaction is mined and not recorded yet', async (which) => {
     const node = await nodeWithB();
+    const next = { version: '2', from: which === 'another' ? 'peer-two' : 'peer' };
     await timesOut(node.publish());
-
-    expect(await cArrives(node, { version: '2' })).toMatchObject(WAITS);
-    expect(await shared(node)).toBe('"B"');
+    expect(await cArrives(node, next)).toMatchObject(WAITS);
 
     chain.mine(node.sealed);
-    await settleUnconfirmedPublishes(node.agent);
+    expect(await cArrives(node, next)).toMatchObject(WAITS);
+    expect(await shared(node)).toBe('"B"');
+
+    await timerTurn(node.agent);
     await expectBRecorded(node);
-    expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
-    expect(await shared(node)).toBe('"C"');
-  });
-
-  it('takes its place as the next version of the same publisher', async () => {
-    const node = await nodeWithB();
-    await timesOut(node.publish());
-
-    expect(await cArrives(node, { version: '2', from: 'peer' })).toMatchObject(TAKEN);
+    expect(await cArrives(node, next)).toMatchObject(TAKEN);
     expect(await shared(node)).toBe('"C"');
   });
 
@@ -195,19 +205,21 @@ describe('a share of a version that this node publishes', () => {
     await expectCWaits(node);
 
     chain.answer = { status: 'reverted' };
-    await settleUnconfirmedPublishes(node.agent);
+    await timerTurn(node.agent);
 
     await expectCTaken(node);
   });
 
-  it('waits when the store does not say whether a transaction is open', async () => {
+  it.each([
+    ['fails', async (): Promise<never> => { throw new Error('no answer'); }],
+    ['gives no list', async () => ({ type: 'boolean', value: false }) as const],
+  ])('waits when the read of what is open %s', async (_what, answer) => {
     const node = await nodeWithB();
     const query = store.query.bind(store);
-    const failing = vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
-      if (text.includes(RECORDS)) throw new Error('no answer');
-      return query(text, options);
-    });
+    const failing = vi.spyOn(store, 'query').mockImplementation(async (text, options) => text.includes(RECORDS) ? answer() : query(text, options));
+    const warn = vi.spyOn(node.agent.log, 'warn');
     await expectCWaits(node);
+    expect(warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(`Cannot read whether a publish of ${node.sealed.kaUal} is open`));
     failing.mockRestore();
     await expectCTaken(node);
   });
@@ -250,6 +262,53 @@ describe('a share of a version that this node publishes', () => {
       await expectBRecorded(node);
     });
 
+    it('waits right after a start for the transaction of a job from before that', async () => {
+      const { node } = await sentJob();
+      await expectCWaits(restarted(node));
+    });
+
+    it('waits when the read of the jobs fails', async () => {
+      const { node } = await sentJob();
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementation(async (text, options) => {
+        if (options?.source === 'publisher.newContent.queuedJobs') throw new Error('no answer');
+        return query(text, options);
+      });
+      await expectCWaits(node);
+    });
+
+    it('takes its place while the job has sent nothing', async () => {
+      const node = await nodeWithB();
+      const queue = new TripleStoreAsyncLiftPublisher(store);
+      await queue.enqueueKnowledgeAssetVmPublish(await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name));
+      await expectCTaken(node);
+    });
+
+    it('holds back that asset only', async () => {
+      const { node } = await sentJob();
+      const ual = node.sealed.kaUal;
+      expect(await node.agent.isAnyPublishOpen(contextGraphId, ual)).toBe(true);
+      expect(await node.agent.isAnyPublishOpen(contextGraphId, ual.replace(/\d+$/, '99'))).toBe(false);
+    });
+
+    it('waits for the transaction when only the seal says which asset the job is for', async () => {
+      const { node } = await sentJob();
+      const lifecycle = await quadsOf(META, assertionLifecycleUri(contextGraphId, wallet.address, name));
+      await store.delete(lifecycle.filter(({ predicate }) => predicate.endsWith('/reservedUal')));
+      await expectCWaits(node);
+    });
+
+    it.each(['1', '2'])('sends nothing for B when C, as version %s, has taken its place after the content was read', async (version) => {
+      const node = await nodeWithB();
+      const request = await node.agent.resolveFinalizedAssertionVmPublishIntent(contextGraphId, name);
+      const quads = await quadsOf(knowledgeAssetLayerGraphUri(contextGraphId, MemoryLayer.SharedWorkingMemory, createGraphKnowledgeAssetScope(node.sealed.kaUal, 1)));
+      expect(await cArrives(node, { version })).toMatchObject(TAKEN);
+
+      await expect(node.agent.publishQueuedKnowledgeAssetVmPublish(request, { contextGraphId, quads } as never))
+        .rejects.toMatchObject({ code: 'PUBLISH_INTENT_STALE', message: expect.stringContaining('later share') });
+      expect(node.agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    });
+
     it('waits for at most 15 minutes, since a dropped transaction can stay open there for good', async () => {
       const { node } = await sentJob();
       const start = Date.now();
@@ -257,6 +316,141 @@ describe('a share of a version that this node publishes', () => {
       await expectCWaits(node);
       now.mockImplementation(() => start + 16 * MINUTE);
       await expectCTaken(node);
+    });
+  });
+
+  it('is written first when it was checked before the publish started, and then B is not published', async () => {
+    const node = await nodeWithB();
+    let isChecked = () => {};
+    const checked = new Promise<void>((resolve) => { isChecked = resolve; });
+    let write = () => {};
+    const mayBeWritten = new Promise<void>((resolve) => { write = resolve; });
+    vi.spyOn(node.agent, 'isAnyPublishOpen').mockImplementationOnce(async () => { isChecked(); await mayBeWritten; return false; });
+    const arriving = cArrives(node);
+    await checked;
+
+    const publishing = expect(node.publish()).rejects.toThrow();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    write();
+
+    expect(await arriving).toMatchObject(TAKEN);
+    await publishing;
+    expect(node.agent.publishFromSharedMemory).not.toHaveBeenCalled();
+    expect(await shared(node)).toBe('"C"');
+  });
+
+  it('takes its place once no endpoint has known the transaction for 15 minutes', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    const start = Date.now();
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => start + 14 * MINUTE);
+    chain.answer = { status: 'not-found' };
+    await timerTurn(node.agent);
+    await expectCWaits(node);
+
+    now.mockImplementation(() => start + 16 * MINUTE);
+    await expectCWaits(node);
+    // One that the chain still knows is awaited, whatever the last answer was.
+    await timerTurn(node.agent);
+    chain.answer = { status: 'pending-mempool' };
+    await timerTurn(node.agent);
+    await expectCWaits(node);
+    chain.answer = { status: 'not-found' };
+    await timerTurn(node.agent);
+
+    await expectCTaken(node);
+  });
+
+  it('takes its place once the chain has refused the transaction, also while the version of another node is still looked for', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    chain.answer = { status: 'reverted' };
+    let end = () => {};
+    const look = vi.spyOn(node.agent, 'recordVersionConfirmed').mockImplementation(() => new Promise<boolean>((resolve) => { end = () => resolve(true); }));
+    await settleUnconfirmedPublishes(node.agent);
+    await vi.waitFor(() => expect(look).toHaveBeenCalledOnce());
+    expect(await quadsOf(RECORDS)).not.toEqual([]);
+
+    await expectCTaken(node);
+
+    end();
+    await node.agent['workLifetime'].drain();
+    expect(await quadsOf(RECORDS)).toEqual([]);
+  });
+
+  it('gets an answer that says what it waits for', async () => {
+    const node = await nodeWithB();
+    await timesOut(node.publish());
+    expect(await cArrives(node)).toMatchObject({ reason: expect.stringMatching(/may apply once that is settled/) });
+  });
+
+  describe('at a curator that publishes the asset of a member', () => {
+    /** Of a member's share a curator keeps only these rows of its record. */
+    async function curatorWithB() {
+      const node = await nodeWithB();
+      const lifecycle = await quadsOf(META, assertionLifecycleUri(contextGraphId, wallet.address, name));
+      await store.delete(lifecycle.filter(({ predicate }) => !/\/(swmShareComplete|kaId|assertionName)$/.test(predicate)));
+      return node;
+    }
+    it('waits after the publish has ended without a result, also over a restart, until B is recorded from the chain', async () => {
+      const node = await curatorWithB();
+      await timesOut(node.publish());
+      await expectCWaits(node);
+      const again = restarted(node);
+      await expectCWaits(again);
+
+      chain.mine(node.sealed);
+      await timerTurn(again.agent);
+
+      await expectBRecorded(again);
+      expect(await quadsOf(RECORDS)).toEqual([]);
+      expect(await cArrives(again, { version: '2' })).toMatchObject(TAKEN);
+    });
+
+    it('takes its place after a restart once the chain has refused the transaction', async () => {
+      const node = await curatorWithB();
+      await timesOut(node.publish());
+      const again = restarted(node);
+      await expectCWaits(again);
+
+      chain.answer = { status: 'reverted' };
+      await timerTurn(again.agent);
+
+      await expectCTaken(again);
+    });
+
+    it('sends no second transaction when the publish is asked for again', async () => {
+      const node = await curatorWithB();
+      await timesOut(node.publish());
+      await timesOut(node.publish());
+      expect(node.agent.publishFromSharedMemory).toHaveBeenCalledOnce();
+
+      chain.mine(node.sealed);
+      expect(await node.publish()).toMatchObject({ status: 'confirmed', onChainResult: { txHash } });
+
+      expect(node.agent.publishFromSharedMemory).toHaveBeenCalledOnce();
+      await expectBRecorded(node);
+    });
+
+    it('waits when the store did not take the record of the transaction', async () => {
+      const node = await curatorWithB();
+      const insert = store.insert.bind(store);
+      vi.spyOn(store, 'insert').mockImplementation(async (quads, options) => {
+        if (quads.some(({ graph }) => graph === RECORDS)) throw new Error('not written');
+        return insert(quads, options);
+      });
+      vi.spyOn(node.agent['log'], 'warn');
+      await timesOut(node.publish());
+      await expectCWaits(node);
+      // It is tried once more after a second, and that fails as well.
+      await vi.waitFor(() => expect(node.agent['log'].warn).toHaveBeenCalledWith(expect.anything(), expect.stringContaining('kept in memory only')), { timeout: 5_000 });
+      await expectCWaits(node);
+      expect(await quadsOf(RECORDS)).toEqual([]);
+
+      chain.mine(node.sealed);
+      await timerTurn(node.agent);
+      await expectBRecorded(node);
+      expect(await cArrives(node, { version: '2' })).toMatchObject(TAKEN);
     });
   });
 

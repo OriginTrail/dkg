@@ -1,5 +1,6 @@
 import type { ShareCompletionEvidence } from './share-completion-evidence.js';
 import type { PublishOptions } from './publisher.js';
+import type { ShareStatementSigner } from './share-author-statement.js';
 import { validatePromoteRecoveryBinding, type PromoteRecoveryBinding } from './promote-recovery-binding.js';
 import type { WorkspaceAgentRecipientResolver, WorkspaceSenderKeyEncryptor } from './workspace-agent-recipients.js';
 import type { ConfirmWorkspaceGossipBeforeCommit, EncodedWorkspaceGossipPayload } from './workspace-gossip-payload.js';
@@ -43,6 +44,8 @@ export type PublisherAssertionPromoteOptions = {
   resolveWorkspaceRecipients?: WorkspaceAgentRecipientResolver;
   /** Promote-scoped Sender Key encryptor; defaults to the configured one. */
   encryptWorkspacePayload?: WorkspaceSenderKeyEncryptor;
+  /** Signs what the asset's author states about the share. Without it, or without an answer, the share goes out without a statement. */
+  signShareStatement?: ShareStatementSigner;
 };
 
 export type AssertionPromoteResult = {
