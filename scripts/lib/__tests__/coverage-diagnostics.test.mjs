@@ -8,6 +8,7 @@ import test from 'node:test';
 import { parse } from 'yaml';
 import { changedCoverage, CoverageShortfall } from '../../ci/check-coverage.mjs';
 import { describeCoverageFailure, presentCoverageFailure } from '../../ci/coverage-diagnostics.mjs';
+import { buildVitestJunitInvocation } from '../../ci/run-vitest-junit.mjs';
 import { preflight } from '../../ci/coverage-preflight.mjs';
 import { COVERAGE_JOBS } from '../ci-lanes.mjs';
 
@@ -115,4 +116,15 @@ test('preflight resolves the requested base, refreshes the package and refuses a
   assert.throws(() => preflight(['../foo'], { run, check }), /usage/);
   assert.throws(() => preflight(['storage'], { run: () => { throw new Error('vitest failed'); }, check }), /vitest failed/);
   assert.equal(calls.length, 3);
+});
+
+test('preflight prepares Prime Agent and shares collection arguments with CI without its reporters', () => {
+  const calls = [];
+  const name = 'adapter-prime-agent';
+  preflight([name], { run: (exe, args) => calls.push([exe, ...args]), check: () => {} });
+  const ci = buildVitestJunitInvocation(['--lane', name], { coverage: true });
+  assert.deepEqual(calls[0], [ci.command, '--dir', 'packages/' + name, 'run', 'build:extension']);
+  const reporters = ci.args.indexOf('--reporter=default');
+  assert.ok(reporters > 0);
+  assert.deepEqual(calls[1], [ci.command, '--dir', 'packages/' + name, ...ci.args.slice(2, reporters)]);
 });

@@ -59,9 +59,10 @@ GITHUB_RUN_ID="$RUN" GITHUB_SHA="$TESTED_SHA" GITHUB_RUN_ATTEMPT="$ATTEMPT" \
   node scripts/ci/summarize-failures.mjs "$current" "$history"
 ```
 
-The comparison checks earlier reports for the same package, file and test on
-another PR. Compare the assertions before diagnosing a flaky test. The summary
-ignores any command in downloaded artifacts. CI reads only the current run.
+The comparison checks earlier reports for the same package, file and full test
+title on another PR. Reports missing the full-title identifier are displayed
+without recurrence claims. Compare assertions before diagnosing a flaky test.
+The summary ignores commands in downloaded artifacts. CI reads only the current run.
 
 For a weekly check, sample first attempts, compare run creation time with the
 first diagnostic's `failedAt`, and count cancellations after ten minutes. Report

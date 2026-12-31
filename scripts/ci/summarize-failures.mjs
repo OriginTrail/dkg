@@ -31,6 +31,18 @@ export function readFailures(directory) {
 
 const safe = text => summaryText(text.slice(0, 360));
 
+function earlierFailingPrs(row, history) {
+  // Older records without full-title identity remain available for display.
+  if (!history || !row.pr || !row.file || !row.test || !row.titleId) return [];
+  const prs = new Set();
+  for (const other of history.reports) {
+    if (other.lane === row.lane && other.file === row.file && other.titleId === row.titleId
+      && other.test === row.test && other.pr && other.pr !== row.pr && other.runId !== row.runId
+      && Date.parse(other.failedAt) < Date.parse(row.failedAt)) prs.add(other.pr);
+  }
+  return [...prs];
+}
+
 export function failureSummary({ reports, invalid }, { runId, commit, attempt, history }) {
   if (!validRun({ runId, commit, attempt })) throw new Error('Expected run ID, full commit and attempt');
   const selected = reports.filter(row => row.runId === runId && row.commit === commit && row.attempt <= attempt)
@@ -50,14 +62,10 @@ export function failureSummary({ reports, invalid }, { runId, commit, attempt, h
       ? '\n' + safe(`seed ${row.seed}, path ${row.path}`) : '';
     lines.push(`[Attempt ${row.attempt}](${ref}) · ${row.attempt === attempt ? 'current' : 'earlier'}`,
       `<pre>${safe(name)}\n${safe(row.message)}${replay}</pre>`, '');
-    if (history && row.pr && row.test && row.file) {
-      const others = new Set(history.reports.filter(other => other.lane === row.lane
-        && other.file === row.file && other.test === row.test && other.pr && other.pr !== row.pr
-        && other.runId !== runId && Date.parse(other.failedAt) < Date.parse(row.failedAt)).map(other => other.pr));
-      if (others.size) lines.push('Same test also failed in the supplied history on ' +
-        [...others].slice(0, 8).map(pr => `[#${pr}](https://github.com/OriginTrail/dkg/pull/${pr})`).join(', ') +
-        '. Check the cause before retrying.', '');
-    }
+    const others = earlierFailingPrs(row, history);
+    if (others.length) lines.push('Same test also failed in the supplied history on ' +
+      others.slice(0, 8).map(pr => `[#${pr}](https://github.com/OriginTrail/dkg/pull/${pr})`).join(', ') +
+      '. Check the cause before retrying.', '');
   }
   if (selected.length > 12) lines.push(`See the artifacts for ${selected.length - 12} more reports.`, '');
   return lines.join('\n') + '\n';

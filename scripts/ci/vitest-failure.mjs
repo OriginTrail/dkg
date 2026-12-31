@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { annotationData, summaryText } from './github-diagnostics.mjs';
-import { fieldText, positiveInteger, propertyReplay, safeFile, validRunId, validSha } from './vitest-failure-record.mjs';
+import { packageVitest } from './package-vitest.mjs';
+import { fieldText, positiveInteger, propertyReplay, safeFile, testTitleId, validRunId, validSha } from './vitest-failure-record.mjs';
 
 function focusedPattern(file, test, originalTitle) {
   // Never run a truncated pattern or a property path against a whole suite.
@@ -22,7 +23,9 @@ function replay(invocation, { file, seed, path }, pattern, env) {
   if (!file && /^[a-z][a-z0-9-]{0,60}$/.test(env.GITHUB_JOB) && /^\d{1,3}$/.test(env.DKG_CI_ROW)) {
     return 'node scripts/ci/run-vitest-lanes.mjs --job ' + env.GITHUB_JOB + ' --row ' + env.DKG_CI_ROW;
   }
-  parts.push('pnpm --dir packages/' + invocation.laneName + ' exec vitest run');
+  // Replay is a POSIX shell command, even when collected on Windows.
+  const { command, args } = packageVitest('packages/' + invocation.laneName, { platform: 'linux' });
+  parts.push(command, ...args);
   if (safeFile(invocation.config)) parts.push('--config', invocation.config);
   if (file) parts.push(file);
   if (pattern) parts.push("-t '" + pattern + "'");
@@ -41,7 +44,7 @@ export function vitestFailure(invocation, failure, fallback, env = process.env) 
     commit: validSha(env.GITHUB_SHA) ? env.GITHUB_SHA : null,
     pr: positiveInteger(pr?.[1]), failedAt: new Date().toISOString(),
     file: safeFile(failure?.file) ? failure.file : null,
-    test: fieldText(failure?.test) || null,
+    test: fieldText(failure?.test) || null, titleId: testTitleId(failure?.test),
     message: fieldText(assertion || (message || body.trim()).split(/\r?\n|Counterexample:/)[0]) || fallback,
     ...propertyReplay(Number(property?.[1]), property?.[2]),
   };

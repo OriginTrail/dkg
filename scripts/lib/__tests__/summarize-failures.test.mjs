@@ -9,7 +9,7 @@ import { failureSummary, readFailures } from '../../ci/summarize-failures.mjs';
 
 const run = { runId: '52209735892', commit: 'a'.repeat(40), attempt: 1 };
 const row = {
-  ...run, lane: 'storage', file: 'test/read-graph-membership.test.ts', test: 'read-graph membership > equals the view route',
+  ...run, titleId: 'b'.repeat(64), lane: 'storage', file: 'test/read-graph-membership.test.ts', test: 'read-graph membership > equals the view route',
   seed: 18606, path: '1676:1:0:5', message: 'expected true to be false', pr: 123, failedAt: '2026-12-28T02:36:46.000Z',
 };
 const fixture = t => {
@@ -104,6 +104,34 @@ test('only earlier observations of the same package, file and test on a differen
   assert.doesNotMatch(text, /#10[1234]|#123/);
 });
 
+test('only identical full titles match across PRs when display text collides', t => {
+  const current = fixture(t), history = fixture(t);
+  const record = (title, pr) => ({
+    ...vitestFailure({ laneName: row.lane }, { file: row.file, test: title, message: row.message }, 'failed', {
+      GITHUB_RUN_ID: pr === row.pr ? run.runId : String(pr), GITHUB_SHA: run.commit, GITHUB_REF: 'refs/pull/' + pr + '/merge',
+    }),
+    failedAt: pr === row.pr ? row.failedAt : '2026-12-24T02:36:46Z',
+  });
+  const prefix = 'X'.repeat(360);
+  const first = record(prefix + ' case A', row.pr);
+  const second = record(prefix + ' case B', 101);
+  assert.equal(first.test, second.test);
+  assert.notEqual(first.titleId, second.titleId);
+  current.write(first);
+  const match = record(prefix + ' case A', 100);
+  history.write(match);
+  history.write(match);
+  history.write(second);
+  history.write({ ...match, pr: 102, titleId: undefined });
+  history.write({ ...match, pr: 103, titleId: '</pre><script>' });
+  current.write(record('parameter\nvalue', row.pr));
+  history.write(record('parameter value', 104));
+  const text = failureSummary(readFailures(current.dir), { ...run, history: readFailures(history.dir) });
+  assert.equal(text.match(/#100/g)?.length, 1);
+  assert.doesNotMatch(text, /#10[1234]|<script>|case A|case B/);
+  assert.ok(!text.includes(first.titleId));
+});
+
 test('malformed diagnostics, commands and markup cannot become trusted output', t => {
   const f = fixture(t);
   f.write({ ...row, message: '</pre><script>\n\u2028\u2029\u202e::error::hello', command: 'untrusted command' });
@@ -125,7 +153,9 @@ test('diagnostics run on failure and retries and cannot replace coverage verific
   assert.equal(download.with.pattern, 'failure-*-vitest-*');
   assert.match(summary.run, /summarize-failures\.mjs/);
   for (const step of [download, summary]) {
-    assert.match(step.if, /always\(\).*failure\(\).*github.run_attempt/);
+    // A failed first attempt and a successful retry both collect diagnostics.
+    // A successful first attempt skips the download and summary.
+    assert.equal(step.if, "always() && (failure() || github.run_attempt != '1')");
     assert.equal(step['continue-on-error'], true);
   }
   const merge = job.steps.find(step => step.run?.includes('merge-coverage.mjs'));

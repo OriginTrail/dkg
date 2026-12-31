@@ -5,19 +5,13 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspectJunitResults, JunitFailure } from '../lib/junit-results.mjs';
+import { packageVitest } from './package-vitest.mjs';
 import { singleLine } from './github-diagnostics.mjs';
 import { reportVitestFailure, vitestFailure } from './vitest-failure.mjs';
 import { coverageReceipt } from '../lib/coverage-artifacts.mjs';
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIRECTORY, '../..');
-
-// Collect all measurements even below the package floor. checkPackageCoverage
-// enforces the policy after a successful run (and shard merging in CI).
-export const VITEST_COVERAGE_ARGS = [
-  '--coverage', '--coverage.thresholds.lines=0', '--coverage.thresholds.functions=0',
-  '--coverage.thresholds.branches=0', '--coverage.thresholds.statements=0',
-];
 
 function repositoryPath(relativePath, optionName, root) {
   if (!relativePath || path.isAbsolute(relativePath)) {
@@ -85,22 +79,17 @@ export function buildVitestJunitInvocation(
     throw new Error('JUnit output must stay inside its package directory');
   }
 
+  const vitest = packageVitest(packageDirectory, { testArguments, coverage });
   return {
     coverage,
     config,
     laneName,
     shard,
-    command: process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm',
+    command: vitest.command,
     output,
     outputPath,
     args: [
-      '--dir',
-      packageDirectory,
-      'exec',
-      'vitest',
-      'run',
-      ...testArguments,
-      ...(coverage ? VITEST_COVERAGE_ARGS : []),
+      ...vitest.args,
       '--reporter=default',
       '--reporter=junit',
       `--outputFile.junit=${output}`,

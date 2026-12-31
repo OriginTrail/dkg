@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { PACKAGE_SHARD_COUNTS } from '../lib/ci-lanes.mjs';
 import { singleLine } from './github-diagnostics.mjs';
 
@@ -9,6 +10,9 @@ export const positiveInteger = value => validRunId(value) && positive(Number(val
 export const validRun = ({ runId, commit, attempt }) => validRunId(runId) && validSha(commit) && positive(attempt);
 
 export const fieldText = value => singleLine(value).trim().slice(0, 360);
+// Display text can be shortened or normalized. Compare the original JUnit
+// titles without putting unbounded parameters in the diagnostic artifact.
+export const testTitleId = title => title ? createHash('sha256').update(title).digest('hex') : null;
 export const safeFile = file => typeof file === 'string' && file.length <= 280
   && /^[a-zA-Z0-9_][\w./-]*\.[cm]?[jt]sx?$/.test(file) && !file.split('/').includes('..');
 
@@ -34,6 +38,7 @@ export function parseFailureRecord(row) {
   return {
     runId: row.runId, commit: row.commit, attempt: row.attempt, lane: row.lane, failedAt: row.failedAt,
     file: safeFile(row.file) ? row.file : null, test: fieldText(row.test) || null,
+    titleId: typeof row.titleId === 'string' && /^[a-f0-9]{64}$/.test(row.titleId) ? row.titleId : null,
     message: fieldText(row.message), pr: positive(row.pr) ? row.pr : null,
     ...propertyReplay(row.seed, row.path),
   };
