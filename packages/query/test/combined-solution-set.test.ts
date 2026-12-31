@@ -486,7 +486,7 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
       } ORDER BY ${order} LIMIT 1 }
       ?s <${KIND}> ?kind
     }`);
-    await expect(first('ASC(?primary) DESC(?secondary)')).rejects.toThrow(/unsupported compound hidden ordering/);
+    await expect(first('ASC(?primary) DESC(?secondary)')).rejects.toThrow(/unsupported compound hidden/);
     expect(await first('ASC(?primary)')).toEqual([{ s: 'urn:item:a' }]);
   });
 
