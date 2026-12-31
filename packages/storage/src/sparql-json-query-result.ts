@@ -121,10 +121,17 @@ export function parseSparqlJsonResponseText(text: string): unknown {
   }
 }
 
+// Blazegraph renders BNODE(STRUUID()) with a leading hyphen, which
+// cannot start an RDF blank-node label. Escape this exact generated form
+// and its already-prefixed equivalents so distinct IDs never coalesce.
+const blazegraphReader: ResponseDataReader = { ...parsedJsonReader };
+const generatedBlankNode = /^z*-bnode-func-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 /** Decode one complete successful ASK or SELECT response into the public store result. */
 export function decodeSparqlJsonQueryResult(
   text: string,
   expectedKind: 'ask' | 'select',
+  source?: 'blazegraph',
 ): QueryResult {
   const response = parseSparqlJsonResponseText(text);
   if (expectedKind === 'ask') {
@@ -154,7 +161,7 @@ export function decodeSparqlJsonQueryResult(
     }
     return Object.freeze({ type: 'boolean', value: record.boolean }) satisfies AskResult;
   }
-  const parsed = parseSelectResponse(response, parsedJsonReader);
+  const parsed = parseSelectResponse(response, source === 'blazegraph' ? blazegraphReader : parsedJsonReader);
   return Object.freeze({
     type: 'bindings',
     bindings: parsed.bindings,
@@ -270,6 +277,7 @@ function formatValidatedSparqlJsonTerm(input: unknown, rowIndex: number, variabl
   }
   if (type === 'bnode') {
     reader.exact(term, ['type', 'value'], label, malformed);
+    if (reader === blazegraphReader && generatedBlankNode.test(value)) return `_:z${value}`;
     if (
       !SPARQL_JSON_BLANK_NODE_LABEL.test(value)
       || value.endsWith('.')

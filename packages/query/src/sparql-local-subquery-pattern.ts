@@ -27,7 +27,7 @@ interface SelectLayout {
 }
 type SelectPlan = { volatile: boolean } & ({ kind: 'literal'; source: string } | SelectLayout & (
   | { kind: 'direct'; projection: string }
-  | { kind: 'once'; names: string[]; projection: string; sort: OriginSort }
+  | { kind: 'once'; names: string[]; projection: string; sort: OriginSort; labeledBlank?: SourceSpan }
   | { kind: 'page'; page: PageProjection; tieBreak: string }
 ));
 
@@ -61,6 +61,7 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   }
   // Only a standalone fresh identifier preserves the solution key.
   // Evaluate wrappers and conditionals before grouping by their result.
+  // readSparqlAssignment marks only zero-argument calls as standalone.
   const open = call - 1;
   if (open < entry.projectionTokenIndex || tokens[open]!.raw !== '(') return;
   const assignment = readSparqlAssignment(scope, open);
@@ -91,7 +92,8 @@ function localCalls(scope: PreparedSparqlQuery, select: ResolvedSelect) {
   const { entry, where } = select;
   const through = where?.closingTokenIndex ?? entry.endTokenIndex;
   const calls: number[] = [];
-  let volatile = false, child = 0;
+  let volatile = false, child = 0, blanks = 0;
+  let labeledBlank: SourceSpan | undefined;
   for (let i = entry.projectionTokenIndex; i < entry.endTokenIndex; i++) {
     const nested = children[child];
     if (nested && i === nested.entry.selectTokenIndex) {
@@ -102,9 +104,16 @@ function localCalls(scope: PreparedSparqlQuery, select: ResolvedSelect) {
     const kind = expressionCall(scope, i);
     if (kind !== 'fresh' && kind !== 'volatile') continue;
     volatile = true;
+    if (isSparqlKeyword(scope.prepared.tokens, i, 'BNODE')) {
+      blanks++;
+      const end = scope.structure.parentheses.matchingTokenIndexes[i + 1];
+      if (end !== undefined && end > i + 2 && i < through) {
+        labeledBlank = { start: scope.prepared.tokens[i]!.start, end: scope.prepared.tokens[end]!.end };
+      }
+    }
     if (i < through) calls.push(i);
   }
-  return { volatile, calls };
+  return { volatile, calls, labeledBlank: blanks === 1 ? labeledBlank : undefined };
 }
 
 function pageProjection(select: ResolvedSelect, deferred?: DeferredProjection): PageProjection {
@@ -203,34 +212,33 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
     const from = tokens[entry.selectTokenIndex]!.start, to = tokens[entry.endTokenIndex]!.start;
     const local = localCalls(scope, select);
     if (!where) return { kind: 'literal', source: source.slice(from, to), volatile: local.volatile };
-    // Single-pass grouping is leaf-only. A sliced parent with child
-    // operands necessarily copies them into both its winner and match.
-    const copiesChildren = willReplay || entry.sliceTokenIndex !== undefined;
-    const children = select.children.map(child => planOperand(child, copiesChildren));
-    const descendant = children.some(child => child.kind !== 'omit' && child.plan.volatile);
-    const volatile = local.volatile || descendant;
     const first = tokens[entry.projectionTokenIndex]!;
     const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
     const trailing = entry.valuesTokenIndex === undefined ? to : tokens[entry.valuesTokenIndex]!.start;
     const sliced = entry.sliceTokenIndex !== undefined;
     const slice = entry.sliceTokenIndex === undefined ? trailing : tokens[entry.sliceTokenIndex]!.start;
+    const names = select.outputs.map(output => output.source);
+    const projection = entry.wildcard ? names.join(' ') + ' ' : '';
+    const order = { start: closing.end, end: slice };
+    const deferred = sliced && local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
+    const sort = sliced && !willReplay && !select.children.length && names.length && !deferred
+      ? originSort(scope, select, order, allocate) : undefined;
+    const kind = !sliced ? 'direct' : sort ? 'once' : 'page';
+    const children = select.children.map(child => planOperand(child, willReplay || kind === 'page'));
+    const descendant = children.some(child => child.kind !== 'omit' && child.plan.volatile);
+    const volatile = local.volatile || descendant;
     const layout: SelectLayout = {
       head: { start: from, end: first.start },
       prefix: { start: entry.wildcard ? first.end : first.start, end: opening.end },
       body: { start: opening.end, end: closing.start, children },
       closing: { start: closing.start, end: closing.end },
-      order: { start: closing.end, end: slice },
+      order,
       slice: { start: slice, end: trailing },
       trailing: { start: trailing, end: to },
     };
-    const names = select.outputs.map(output => output.source);
-    const projection = entry.wildcard ? names.join(' ') + ' ' : '';
-    if (!sliced) return { ...layout, kind: 'direct', projection, volatile };
+    if (kind === 'direct') return { ...layout, kind, projection, volatile };
     if (descendant) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    const deferred = local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
-    const sort = !willReplay && !children.length && names.length && !deferred
-      ? originSort(scope, select, layout.order, allocate) : undefined;
-    if (sort) return { ...layout, kind: 'once', names, projection, sort, volatile };
+    if (sort) return { ...layout, kind: 'once', names, projection, sort, volatile, labeledBlank: local.labeledBlank };
     if (local.calls.length && !deferred && !willReplay) {
       throw new ScopedQueryViolationError(!children.length && names.length
         ? 'unsupported compound hidden ordering on a volatile nested page'
@@ -309,7 +317,16 @@ function renderLocalSubqueries(
       const outputs = names.join(' ');
       const origin = allocate('__dkgOrigin');
       const { bindings, aggregates, order } = sort;
-      const matches = part(plan.prefix) + ' ' + access.origins(part(plan.body), origin) + ' ' + part(plan.closing);
+      // Some stores intern BNODE(label) across all input solutions.
+      // Preserve argument errors and allocate once per occurrence. Multiple
+      // calls may share a label within a solution and must stay together.
+      const original = (span: SourceSpan) => {
+        const call = plan.labeledBlank;
+        if (!call || call.start < span.start || call.end > span.end) return part(span);
+        return source.slice(span.start, call.start) + `IF(isBlank(${part(call)}), BNODE(STRUUID()), (1 / 0))`
+          + source.slice(call.end, span.end);
+      };
+      const matches = original(plan.prefix) + ' ' + access.origins(original(plan.body), origin) + ' ' + part(plan.closing);
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
           { ${head}${origin} ${bindings} ${projection}${matches} ${trailing} }

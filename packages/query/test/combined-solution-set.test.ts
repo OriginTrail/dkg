@@ -562,6 +562,19 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await page(2)).toEqual([]);
   });
 
+  it('scopes BNODE labels to the original solutions before paging and joining siblings', async () => {
+    const page = (offset: number) => rows(`SELECT ?id ?side WHERE {
+      { SELECT DISTINCT (BNODE(?label) AS ?id) WHERE {
+        ?s <${SIZE}> ?size BIND("same" AS ?label)
+      } ORDER BY ?size LIMIT 2 OFFSET ${offset} }
+      { SELECT ?side WHERE { ?side <${SIZE}> ?v } }
+    } ORDER BY ?side`);
+    const both = await page(0);
+    expect(both.map(row => row.side)).toEqual(['urn:item:a', 'urn:item:b']);
+    expect(new Set(both.map(row => row.id)).size).toBe(2);
+    expect(await page(1)).toEqual([{ id: expect.any(String), side: 'urn:item:b' }]);
+  });
+
   it('assigns a generated ID once when the only page key is the unit', async () => {
     const text = `SELECT ?id WHERE {
       { SELECT (UUID() AS ?id) WHERE { <urn:item:b> <${NAME}> "b" } LIMIT 1 }
