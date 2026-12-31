@@ -16,6 +16,9 @@ export function inspectJunitResults(xml) {
   let suite;
   let current;
   let firstFailure;
+  // A sibling with the same display name can make a focused replay ambiguous.
+  // Include passed and skipped cases, even if they precede the failure.
+  const titlesByFile = new Map();
   let capture = false;
   const captureBody = text => {
     if (capture && firstFailure.body.length < 8192) firstFailure.body += text.slice(0, 8192 - firstFailure.body.length);
@@ -54,6 +57,8 @@ export function inspectJunitResults(xml) {
       if (stack.at(-1) !== 'testsuite' || current || !suite) throw new Error('testcase must belong to a testsuite');
       current = { file: attributes.file || attributes.classname || suite.name, test: attributes.name,
         skipped: false, failures: 0, errors: 0 };
+      if (!titlesByFile.has(current.file)) titlesByFile.set(current.file, []);
+      titlesByFile.get(current.file).push(current.test);
     }
     if (['skipped', 'failure', 'error'].includes(name)) {
       if (!current || stack.at(-1) !== 'testcase') throw new Error(`unexpected ${name} outside a testcase`);
@@ -90,7 +95,10 @@ export function inspectJunitResults(xml) {
   });
   parser.write(xml).close();
   // Only a complete, consistent document may supply reproduction details.
-  if (failures || errors) throw new JunitFailure(failures + errors, firstFailure);
+  if (failures || errors) {
+    firstFailure.fileTitles = titlesByFile.get(firstFailure.file);
+    throw new JunitFailure(failures + errors, firstFailure);
+  }
   const executedTests = cases - skipped;
   if (!executedTests) throw new Error('JUnit contains no executed tests');
   return { executedTests, skippedTests: skipped };

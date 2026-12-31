@@ -5,7 +5,9 @@ failed case in the JUnit report, including the assertion and the property seed a
 path when available. Review the replay command before using it. Run it from the
 repository root on the tested revision, with the job's Node version, dependencies,
 builds and local services. If the report was missing or malformed, start with the
-job logs. A broader replay may be the only option.
+job logs. If multiple cases in the report could match the same title filter,
+the command runs the file without applying the property seed and path. Use the
+reported values only after identifying the failing case.
 
 The coverage job collects up to 12 reports in attempt and report-time order. A
 rerun can replace the regular test and coverage artifacts while the original

@@ -84,7 +84,10 @@ test('a green retry shows the original failure without treating unrelated artifa
   assert.match(text, /Attempt 1.*earlier/);
   assert.match(text, /No test failure report for this attempt/);
   assert.match(text, /seed 18606, path 1676:1:0:5/);
-  assert.ok(text.indexOf(row.message) < text.indexOf('later report'));
+  const first = text.indexOf(row.message);
+  const later = text.indexOf('later report');
+  assert.ok(first >= 0 && later > first);
+  assert.ok(text.includes('https://github.com/OriginTrail/dkg/actions/runs/' + run.runId + '/attempts/1'));
   assert.doesNotMatch(text, /wrong workflow|wrong SHA|future/);
   assert.match(failureSummary(readFailures(f.dir + '-missing'), { ...run, attempt: 2 }), /First-attempt evidence is unavailable/);
 });
@@ -100,7 +103,10 @@ test('only earlier observations of the same package, file and test on a differen
   history.write({ ...old, pr: 104, failedAt: '2026-12-29T02:36:46Z' });
   history.write({ ...old, pr: row.pr });
   const text = failureSummary(readFailures(f.dir), { ...run, history: readFailures(history.dir) });
-  assert.match(text, /#100/);
+  assert.ok(text.includes('[#100](https://github.com/OriginTrail/dkg/pull/100)'));
+  const fork = failureSummary(readFailures(f.dir), { ...run, history: readFailures(history.dir), repository: 'example/dkg-fork' });
+  assert.ok(fork.includes('[#100](https://github.com/example/dkg-fork/pull/100)'));
+  assert.ok(fork.includes('https://github.com/example/dkg-fork/actions/runs/' + run.runId + '/attempts/1'));
   assert.doesNotMatch(text, /#10[1234]|#123/);
 });
 

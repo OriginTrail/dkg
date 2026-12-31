@@ -6,3 +6,12 @@ export const summaryText = value => singleLine(value)
   .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 export const annotationData = value => singleLine(value).replaceAll('%', '%25');
+
+export function repositoryUrl(repository) {
+  const name = typeof repository === 'string' && /^[\w-]+\/[\w.-]+$/.test(repository)
+    && !/^\.{1,2}$/.test(repository.split('/')[1]) ? repository : 'OriginTrail/dkg';
+  return 'https://github.com/' + name;
+}
+
+export const attemptUrl = (repository, runId, attempt) =>
+  repositoryUrl(repository) + '/actions/runs/' + runId + '/attempts/' + attempt;

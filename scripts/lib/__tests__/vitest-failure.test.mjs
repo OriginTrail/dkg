@@ -72,7 +72,7 @@ test('the first failed case shows a replay before coverage and a clean retry cle
   assert.match(title.replace(' > ', ' '), pattern);
   assert.doesNotMatch('different ' + title, pattern);
   assert.match(f.annotations[0], /^::error title=Vitest storage · attempt 1,file=packages\/storage\/test\/read-graph-membership.test.ts::/);
-  assert.match(f.summary(), /actions\/runs\/52209735892\/attempts\/1/);
+  assert.ok(f.summary().includes('https://github.com/OriginTrail/dkg/actions/runs/52209735892/attempts/1'));
   assert.ok(f.summary().includes(row.command));
   assert.doesNotMatch(f.summary(), /private input|later|second|--shard/);
   assert.equal(fs.existsSync(f.receipt), false);
@@ -82,6 +82,25 @@ test('the first failed case shows a replay before coverage and a clean retry cle
   assert.equal(fs.existsSync(f.report), false);
   assert.equal(fs.existsSync(f.receipt), false);
   assert.equal(f.annotations.length, 1);
+});
+
+test('a property replay falls back to the file for ambiguous names, including skipped cases', t => {
+  const f = fixture(t);
+  f.env.GITHUB_REPOSITORY = 'example/dkg-fork';
+  const literal = 'limits > x > y';
+  const sibling = 'limits > x y';
+  for (const [name, other] of [[literal, sibling], [sibling, literal], [literal, literal]]) {
+    const duplicate = '<testcase classname="' + file + '" name="' + other + '"><skipped/></testcase>';
+    const xml = failed.replaceAll('tests="2"', 'tests="3"').replace(title, name);
+    for (const report of [xml.replace('<testcase', duplicate + '<testcase'), xml.replace('</testsuite>', duplicate + '</testsuite>')]) {
+      assert.equal(f.run(report, { status: 1 }), 1);
+      const row = f.read();
+      assert.equal(row.command, 'pnpm --dir packages/storage exec vitest run ' + file);
+      assert.equal(row.seed, 18606);
+      assert.equal(row.path, '1676:1:0:5');
+    }
+  }
+  assert.ok(f.summary().includes('https://github.com/example/dkg-fork/actions/runs/52209735892/attempts/1'));
 });
 
 test('installed Vitest selects only the recorded storage case with the generated filter', t => {

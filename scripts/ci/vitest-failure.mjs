@@ -1,13 +1,27 @@
 import fs from 'node:fs';
-import { annotationData, summaryText } from './github-diagnostics.mjs';
+import { annotationData, attemptUrl, summaryText } from './github-diagnostics.mjs';
 import { packageVitest } from './package-vitest.mjs';
 import { fieldText, positiveInteger, propertyReplay, safeFile, testTitleId, validRunId, validSha } from './vitest-failure-record.mjs';
 
-function focusedPattern(file, test, originalTitle) {
+function focusedPattern(file, test, originalTitle, fileTitles) {
   // Never run a truncated pattern or a property path against a whole suite.
   if (!file || !test || test === file || test !== originalTitle) return null;
   // Vitest matches the space-joined hierarchy. JUnit uses " > " between
   // titles, but comparisons in a literal title can also contain it.
+  // Both "x > y" and "x y" can match this filter. If another case in the
+  // report could match, keep the seed for inspection but only replay the file.
+  const flatten = name => name.replace(/ >(?= )/g, '');
+  if (fileTitles) {
+    const wanted = flatten(test);
+    let found = false;
+    for (const name of fileTitles) {
+      if (typeof name !== 'string') return null;
+      if (flatten(name) !== wanted) continue;
+      if (found) return null;
+      found = true;
+    }
+    if (!found) return null;
+  }
   const pattern = test.split(' > ').map(title => title.replace(/[^a-zA-Z0-9 _-]/g,
     ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))).join(' (?:> )?');
   return '^' + pattern + '$';
@@ -48,7 +62,7 @@ export function vitestFailure(invocation, failure, fallback, env = process.env) 
     message: fieldText(assertion || (message || body.trim()).split(/\r?\n|Counterexample:/)[0]) || fallback,
     ...propertyReplay(Number(property?.[1]), property?.[2]),
   };
-  const pattern = focusedPattern(diagnostic.file, diagnostic.test, failure?.test);
+  const pattern = focusedPattern(diagnostic.file, diagnostic.test, failure?.test, failure?.fileTitles);
   return { ...diagnostic, command: replay(invocation, diagnostic, pattern, env) };
 }
 
@@ -56,8 +70,7 @@ export function reportVitestFailure(diagnostic, outputPath, env = process.env) {
   const { lane, shard, test, file, message, seed, path, command, runId, attempt } = diagnostic;
   const title = 'Vitest ' + lane + (shard === '0' ? '' : ' shard ' + shard) + ' · attempt ' + attempt;
   const details = [file, test, message, seed === null ? null : 'seed ' + seed + ', path ' + path].filter(Boolean);
-  const repository = /^[\w.-]+\/[\w.-]+$/.test(env.GITHUB_REPOSITORY) ? env.GITHUB_REPOSITORY : 'OriginTrail/dkg';
-  const link = runId ? ' [Run ' + runId + '](https://github.com/' + repository + '/actions/runs/' + runId + '/attempts/' + attempt + ')' : '';
+  const link = runId ? ' [Run ' + runId + '](' + attemptUrl(env.GITHUB_REPOSITORY, runId, attempt) + ')' : '';
   if (env.GITHUB_ACTIONS === 'true') {
     const target = file ? ',file=packages/' + lane + '/' + file : '';
     console.log('::error title=' + title + target + '::' + annotationData(details.join(' · ')));

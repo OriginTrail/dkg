@@ -4,7 +4,7 @@
 import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { summaryText } from './github-diagnostics.mjs';
+import { attemptUrl, repositoryUrl, summaryText } from './github-diagnostics.mjs';
 import { parseFailureRecord, validRun } from './vitest-failure-record.mjs';
 
 export function readFailures(directory) {
@@ -43,7 +43,7 @@ function earlierFailingPrs(row, history) {
   return [...prs];
 }
 
-export function failureSummary({ reports, invalid }, { runId, commit, attempt, history }) {
+export function failureSummary({ reports, invalid }, { runId, commit, attempt, history, repository }) {
   if (!validRun({ runId, commit, attempt })) throw new Error('Expected run ID, full commit and attempt');
   const selected = reports.filter(row => row.runId === runId && row.commit === commit && row.attempt <= attempt)
     .sort((a, b) => a.attempt - b.attempt || Date.parse(a.failedAt) - Date.parse(b.failedAt));
@@ -56,7 +56,7 @@ export function failureSummary({ reports, invalid }, { runId, commit, attempt, h
   if (!selected.some(row => row.attempt === attempt)) lines.push('No test failure report for this attempt. Check the job results.', '');
   if (history) lines.push(`Compared ${history.reports.length} historical reports. Ignored ${history.invalid} invalid reports.`, '');
   for (const row of selected.slice(0, 12)) {
-    const ref = `https://github.com/OriginTrail/dkg/actions/runs/${runId}/attempts/${row.attempt}`;
+    const ref = attemptUrl(repository, runId, row.attempt);
     const name = [row.lane, row.file, row.test].filter(Boolean).join(' / ');
     const replay = row.seed !== null
       ? '\n' + safe(`seed ${row.seed}, path ${row.path}`) : '';
@@ -64,7 +64,7 @@ export function failureSummary({ reports, invalid }, { runId, commit, attempt, h
       `<pre>${safe(name)}\n${safe(row.message)}${replay}</pre>`, '');
     const others = earlierFailingPrs(row, history);
     if (others.length) lines.push('Same test also failed in the supplied history on ' +
-      others.slice(0, 8).map(pr => `[#${pr}](https://github.com/OriginTrail/dkg/pull/${pr})`).join(', ') +
+      others.slice(0, 8).map(pr => `[#${pr}](${repositoryUrl(repository)}/pull/${pr})`).join(', ') +
       '. Check the cause before retrying.', '');
   }
   if (selected.length > 12) lines.push(`See the artifacts for ${selected.length - 12} more reports.`, '');
@@ -75,6 +75,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const [directory, historyDir, ...extra] = process.argv.slice(2);
   if (!directory || extra.length) throw new Error('Usage: summarize-failures.mjs DIRECTORY [HISTORY_DIRECTORY]');
   const summary = failureSummary(readFailures(directory), {
+    repository: process.env.GITHUB_REPOSITORY,
     runId: process.env.GITHUB_RUN_ID,
     commit: process.env.GITHUB_SHA,
     attempt: Number(process.env.GITHUB_RUN_ATTEMPT),

@@ -133,6 +133,8 @@ test('every shared JUnit runner job uploads convention-derived reports', () => {
   assert.equal(uploadAction.runs.steps.length, 2);
   const [upload, failures] = uploadAction.runs.steps;
   assert.equal(failures.uses, upload.uses);
+  assert.equal(failures['continue-on-error'], true);
+  assert.equal(upload['continue-on-error'] ?? false, false);
   assert.equal(failures.with.name, 'failure-${{ github.run_attempt }}-${{ inputs.artifact-name }}');
   assert.equal(failures.with.path, 'packages/*/test-results/*.failure.json');
   assert.equal(failures.if, `always() && hashFiles('${failures.with.path}') != ''`);
