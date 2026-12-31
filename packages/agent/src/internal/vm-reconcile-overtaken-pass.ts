@@ -52,7 +52,7 @@ export function askVmReconcileAgainAfterOvertakenPass(input: {
    * nothing to ask again.
    */
   readonly stillReconciled: () => boolean;
-  /** Park the graph: `VmReconcileSchedulingRuntime.deferForOvertakenPass`. */
+  /** Park the graph: `VmReconcileSchedulingRuntime.deferInterruptedPass`. */
   readonly defer: () => 'parked' | 'again' | undefined;
   readonly log: (level: 'info' | 'debug', message: string) => void;
 }): boolean {
