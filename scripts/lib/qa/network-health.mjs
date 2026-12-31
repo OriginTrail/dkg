@@ -3,6 +3,7 @@
 import { planJobs, rootScript, suitesFromManifest } from './devnet-suites.mjs';
 import { decodeResult } from './network-report.mjs';
 
+export const REPOSITORY = 'OriginTrail/dkg';
 // A test with the right name but a different command cannot demonstrate a repair.
 // A store-only Vitest -t filter in either the manifest or package.json can omit arrival and expiration.
 const repairs = new Map([
@@ -35,7 +36,7 @@ function status(row, job, commit, attempt) {
     || row.passed !== (kind === 'pass') || typeof row.note !== 'string') return 'invalid';
   if (job.network === 'none' ? row.stores !== 'no devnet' : !stores.every((s, i) => row.stores?.[`node${i + 1}`] === s)) return 'invalid';
   if (kind === 'skipped') return kind;
-  if (row.notRun > 0 || /not exercised/i.test(row.note)) return 'unexercised';
+  if (row.notRun > 0) return 'unexercised';
   return kind;
 }
 
@@ -137,7 +138,7 @@ export function review(observations) {
   return { current: { ...current, rows }, previous: nights.slice(1), fixes, proposal, verdict: pass ? 'PASS' : 'INVESTIGATE' };
 }
 
-const linkRun = id => `[${id}](https://github.com/OriginTrail/dkg/actions/runs/${id})`;
+const linkRun = id => `[${id}](https://github.com/${REPOSITORY}/actions/runs/${id})`;
 
 export function markdown({ current, previous, fixes, proposal, verdict }) {
   const { rows } = current;

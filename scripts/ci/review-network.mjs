@@ -4,9 +4,8 @@ import { appendFileSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DAYS, isSHA, markdown, observation, positive, review } from '../lib/qa/network-health.mjs';
+import { DAYS, REPOSITORY as repo, isSHA, markdown, observation, positive, review } from '../lib/qa/network-health.mjs';
 
-const repo = 'OriginTrail/dkg';
 const apiRoot = `repos/${repo}/`;
 const options = { timeout: 20_000, maxBuffer: 2 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] };
 const assert = (ok, message) => { if (!ok) throw new Error(message); };
@@ -92,8 +91,9 @@ export function scheduledReview({ parentId, attempt, child, result }, source = g
   const nights = [current];
   let history;
   try {
-    // Keep one extra record to detect a second dispatcher on the oldest qualifying date.
-    history = source.previous().filter(run => run.id !== parentId && run.created_at <= parent.created_at)
+    // A second dispatcher queued later on this same UTC date also invalidates
+    // the date. Keep one extra record to detect ties on the oldest night.
+    history = source.previous().filter(run => run.id !== parentId && run.created_at.slice(0, 10) <= current.link.date)
       .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, DAYS);
   } catch {
     nights.push({ error: 'Cannot load scheduled history', rows: [] });

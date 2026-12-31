@@ -146,6 +146,22 @@ test('partial and retried nights show the current result without claiming a reco
   }
 });
 
+test('a partial or retried night separates two genuine changes in outcome', () => {
+  for (const interrupt of [
+    f => { f.tables[2].rows = [row(f.tables[2])]; },
+    f => { f.children[2].run_attempt = 2; f.tables[2].rows.forEach(r => { r.attempt = 2; }); },
+  ]) {
+    const f = fixtures(4);
+    fail(row(f.tables[1]));
+    fail(row(f.tables[2]));
+    assert.equal(row(f.report().current).unstable, true);
+    interrupt(f);
+    const suite = row(f.report().current);
+    assert.equal(suite.trend, 'recovered');
+    assert.equal(suite.unstable, false);
+  }
+});
+
 test('health distinguishes numeric failures and node exits from absent or unknown results', () => {
   const f = fixtures(1);
   const entry = fail(row(f.tables[0]));
@@ -162,7 +178,6 @@ test('incomplete, stale, contradictory and duplicate rows never pass or advance 
   for (const [state, mutate] of [
     ['skipped', r => Object.assign(r, { passed: false, result: 'SKIPPED' })],
     ['unexercised', r => { r.notRun = 1; }],
-    ['unexercised', r => { fail(r).note = 'one or more cases not exercised'; }],
     ['interrupted', r => Object.assign(r, { passed: false, result: 'CANCELLED' })],
     ['invalid', r => { r.passed = false; }],
     ['invalid', r => { r.commit = 'c'.repeat(40); }],
@@ -187,6 +202,8 @@ test('incomplete, stale, contradictory and duplicate rows never pass or advance 
 test('a missing promotion overlap differs from an ordinary assertion failure on the same exit code', () => {
   const f = fixtures();
   const id = 'one-graph-promotion';
+  row(f.tables[0], id).note = 'earlier overlap not exercised, later attempt succeeded';
+  assert.equal(row(f.report().current, id).state, 'pass');
   const failed = fail(row(f.tables[0], id));
   assert.equal(row(f.report().current, id).state, 'fail');
   failed.notRun = 1;
@@ -255,6 +272,19 @@ test('scheduled changes compare adjacent UTC dates only, explicit candidate comp
     assert.equal(report.previous.some(n => n.id === 201), offset < 7);
     assert.equal(row(candidate(commit, 200, 201, f.source).current).trend, 'recovered');
   }
+});
+
+test('a later queued dispatcher on the current UTC date prevents a proposal', () => {
+  const f = fixtures();
+  assert.ok(f.report().proposal.length);
+  const later = { ...f.parents[0], id: 333, created_at: '2026-12-31T04:00:00Z', status: 'queued' };
+  f.parents.unshift(later);
+  const report = f.report();
+  assert.equal(report.current.error, 'Duplicate dispatchers');
+  assert.equal(report.verdict, 'INVESTIGATE');
+  assert.deepEqual(report.proposal, []);
+  later.created_at = '2027-01-01T02:23:00Z';
+  assert.ok(f.report().proposal.length);
 });
 
 test('missing UTC dates, manual dispatches, duplicate receipts and reruns cannot fill a seven-night window', () => {
