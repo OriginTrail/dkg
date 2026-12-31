@@ -618,10 +618,8 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
       && openingAuthorityCount < CATCHUP_MAX_CONCURRENT_PEER_SYNCS
       && isPlaneAuthority(walkPeers[openingAuthorityCount]!)
     ) openingAuthorityCount += 1;
-    const canStopEarly = CATCHUP_STOP_ON_PROOF && (
-      prepared.authoritativePeerId !== undefined
-      || authoritativeSharedMemoryPeerIds.size > 0
-    );
+    const hasPlaneAuthority = prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0;
+    const canStopEarly = CATCHUP_STOP_ON_PROOF && hasPlaneAuthority;
     const waveSizes = canStopEarly
       ? catchupWaveSizes(
         walkPeers.length,
@@ -631,6 +629,18 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           : CATCHUP_MAX_CONCURRENT_PEER_SYNCS,
       )
       : [walkPeers.length];
+    const waveProof = () => {
+      const proof = sharedRounds.preview();
+      return {
+        completed: (round: PeerRound) => {
+          const shared = sharedMemoryRound(round);
+          if (shared) proof.add(shared);
+        },
+        settlement: (queued: boolean) => !queued && proof.ready(
+          hasPlaneAuthority ? { answered: authorityAnswered.sharedMemory } : undefined,
+        ),
+      };
+    };
     for (const peers of catchupWalkWaves(slots, walkPeers, waveSizes, pass.mode, peer => canStopEarly && isPlaneAuthority(peer))) {
       // Pass 1 and the retry settle once the graph is proven and the peers still
       // answering have delivered no row; a continuation pass only fetches more.
@@ -643,14 +653,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           graceMs: stragglerGraceMs,
           // Whatever pass 1 proved, the retry is bounded: it stands aside once
           // its request has gone a grace unanswered.
-          settlement: (finished, queued) => {
-            if (pass.mode === 'retry') return true;
-            return !queued && sharedRounds.provenWith(
-              finished.flatMap((round) => sharedMemoryRound(round) ?? []),
-              prepared.authoritativePeerId !== undefined || authoritativeSharedMemoryPeerIds.size > 0
-                ? { answered: authorityAnswered.sharedMemory } : undefined,
-            );
-          },
+          ...(pass.mode === 'retry' ? { settlement: () => true } : waveProof()),
           quiet: (peerIds) => invoke<string[]>(
             'sharedMemoryPeersQuiet', request.contextGraphId, peerIds, jobStartedAtMs, stragglerGraceMs,
           ),
