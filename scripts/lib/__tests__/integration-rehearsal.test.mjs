@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join, posix } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { rehearsalSummary } from '../../ci/integration-rehearsal.mjs';
@@ -18,6 +18,25 @@ const commit = 'a'.repeat(40);
 const runner = 'packages/evm-module/scripts/run-ci-shard.sh';
 const suites = ['greenfield-10min', 'node-store-persistence', 'agent-restart-gossip'];
 const report = { stats: { tests: 1, passes: 1, pending: 0, failures: 0 }, tests: [{}], passes: [{}], pending: [], failures: [] };
+const empty = { stats: { tests: 0, passes: 0, pending: 0, failures: 0 }, tests: [], passes: [], pending: [], failures: [] };
+
+// A pattern download preserves one directory per artifact. A named download
+// places the files directly at the destination.
+function shardArtifact(shard, attempt) {
+  const upload = jobs.solidity.steps.find(s => s.uses?.startsWith('actions/upload-artifact@')).with;
+  const download = jobs.summary.steps.find(s => s.uses?.startsWith('actions/download-artifact@') && s.with.pattern).with;
+  const expand = text => text.replaceAll('${{ github.run_attempt }}', String(attempt))
+    .replaceAll('${{ matrix.shard }}', String(shard));
+  const name = expand(upload.name);
+  const file = expand(upload.path);
+  assert.equal(upload['if-no-files-found'], 'error');
+  assert.equal(name, `rehearsal-${attempt}-${shard}`);
+  assert.equal(expand(download.pattern), `rehearsal-${attempt}-*`);
+  assert.ok(posix.matchesGlob(name, expand(download.pattern)));
+  assert.equal(download['merge-multiple'] ?? false, false);
+  assert.equal(download.path, '${{ runner.temp }}/reports');
+  return { file, downloaded: join(name, basename(file)) };
+}
 
 function temporary(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dkg-rehearsal-'));
@@ -62,6 +81,10 @@ test('the rehearsal reuses the PR shards, RPC assertions and three required devn
   assert.ok(ci.jobs['ci-gate'].needs.includes('solidity-coverage'));
   assert.equal(jobs.transport.uses, './.github/workflows/chain-rpc-node26.yml');
   assert.equal(jobs.network.uses, './.github/workflows/network-tests.yml');
+  const network = jobs.summary.steps.find(s => s.uses?.startsWith('actions/download-artifact@') && s.with.name);
+  assert.equal(network.with.name, 'network-tests-table');
+  assert.equal(network.with.path, '${{ runner.temp }}/reports');
+  assert.equal(jobs.summary.steps.at(-1).run, 'node scripts/ci/integration-rehearsal.mjs "$RUNNER_TEMP/reports"');
   const plan = planJobs(readSuites(), { selection: jobs.network.with.suites });
   assert.deepEqual(plan.flatMap(job => job.suites), suites);
   assert.ok(plan.every(job => !job.advisory));
@@ -91,20 +114,35 @@ set -eu
 test "\${*:1:7}" = 'exec hardhat test --network hardhat --config hardhat.node.config.ts'
 shift 7
 printf '%s\\n' "$@" > selected
-if [[ -z "$OMIT" ]]; then
+if [[ "$MODE" != omit ]]; then
   mkdir -p test-results
-  echo '${JSON.stringify(report)}' > "$DKG_MOCHA_REPORT"
+  if [[ "$MODE" == empty ]]; then
+    echo '${JSON.stringify(empty)}' > "$DKG_MOCHA_REPORT"
+  else
+    echo '${JSON.stringify(report)}' > "$DKG_MOCHA_REPORT"
+  fi
 fi
 `, { mode: 0o755 });
-  const run = (i, omit = '') => spawnSync('bash', [runner, String(i)], {
-    cwd: root, env: { PATH: root + ':' + process.env.PATH, OMIT: omit }, encoding: 'utf8',
+  const run = (i, mode = '') => spawnSync('bash', [runner, String(i)], {
+    cwd: root, env: { PATH: root + ':' + process.env.PATH, MODE: mode }, encoding: 'utf8',
   });
+  const ciUpload = workflow('.github/workflows/ci.yml').jobs.solidity.steps
+    .find(s => s.uses?.startsWith('actions/upload-artifact@') && s.with.name.startsWith('solidity-tests-'));
   for (let i = 1; i <= 4; i++) {
     const result = run(i);
     assert.equal(result.status, 0, result.stderr);
+    const { file } = shardArtifact(i, 2);
+    assert.equal(file, `packages/evm-module/test-results/solidity-${i}.json`);
+    assert.deepEqual(JSON.parse(readFileSync(join(root, file), 'utf8')), report);
+    assert.ok(posix.matchesGlob(file, ciUpload.with.path));
     assert.deepEqual(readFileSync(join(pkg, 'selected'), 'utf8').trim().split('\n'), files.filter((_, n) => n % 4 === i - 1));
   }
-  assert.notEqual(run(1, 'yes').status, 0);
+  const missing = run(1, 'omit');
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /ENOENT.*solidity-1\.json/);
+  const invalid = run(1, 'empty');
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Mocha report has no verified passing tests/);
   assert.notEqual(run(5).status, 0);
 });
 
@@ -127,9 +165,8 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     return rehearsalSummary({ commit, head: commit, attempt: 2, needs, reports, now: 160, ...changes });
   };
   for (let i = 1; i <= 4; i++) {
-    const dir = join(reports, 'rehearsal-2-' + i);
-    mkdirSync(dir);
-    const file = join(dir, `solidity-${i}.json`);
+    const file = join(reports, shardArtifact(i, 2).downloaded);
+    mkdirSync(dirname(file));
     writeFileSync(file, JSON.stringify(report));
     if (i < 4) assert.equal(check().passed, false);
   }
@@ -162,7 +199,7 @@ test('only complete evidence from the same attempt and checkout can pass the sum
     assert.equal(check({}, altered).passed, false);
   }
   for (const shard of [1, 2, 3, 4]) {
-    const file = join(reports, `rehearsal-2-${shard}/solidity-${shard}.json`);
+    const file = join(reports, shardArtifact(shard, 2).downloaded);
     rmSync(file);
     assert.equal(check().passed, false);
     writeFileSync(file, JSON.stringify({ ...report, stats: { ...report.stats, failures: 1, passes: 0 }, failures: [{}], passes: [] }));

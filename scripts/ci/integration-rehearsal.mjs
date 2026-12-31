@@ -5,10 +5,18 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { validateNode26Evidence } from '../lib/ci-results.mjs';
-import { completeNetworkPass } from '../lib/qa/network-report.mjs';
 import { checkMochaReport } from './check-mocha-report.mjs';
 
 const suites = ['greenfield-10min', 'node-store-persistence', 'agent-restart-gossip'];
+
+// Each rehearsal suite owns a standalone job with all six backends configured.
+const backends = ['oxigraph-server', 'oxigraph-server', 'blazegraph', 'blazegraph', 'sparql-http', 'sparql-http'];
+function completeNetworkPass(row, { suite, commit, attempt }) {
+  return row?.id === suite && row.job === suite && row.commit === commit && row.attempt === attempt
+    && row.advisory === false && row.passed === true && row.notRun === 0
+    && row.problem === null && row.result === 'PASS'
+    && backends.every((backend, i) => row.stores?.[`node${i + 1}`] === backend);
+}
 
 export function rehearsalSummary({ commit, head, attempt, needs, reports, now }) {
   const rows = [];
