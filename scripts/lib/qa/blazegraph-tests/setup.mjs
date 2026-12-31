@@ -6,7 +6,7 @@ import { appendFileSync } from 'node:fs';
 import { afterAll, vi } from 'vitest';
 import { namespaceFor, state } from './namespaces.mjs';
 
-const { fetch, setImmediate: nextTurn } = globalThis;
+const { fetch, setImmediate: nextTurn, setTimeout: realTimeout } = globalThis;
 const { now } = Date;
 const began = now();
 
@@ -47,7 +47,28 @@ for (const name of ['advanceTimersToNextTimerAsync', 'runAllTimersAsync', 'runOn
 // that names no timers gets those that Vitest fakes by itself, without this one.
 const FAKED = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance', 'hrtime'];
 const useFakeTimers = vi.useFakeTimers;
-vi.useFakeTimers = (config) => useFakeTimers.call(vi, { ...config, toFake: config?.toFake ?? FAKED });
+vi.useFakeTimers = (config) => {
+  useFakeTimers.call(vi, { ...config, toFake: config?.toFake ?? FAKED });
+  keepHttpClientOnTime();
+  return vi;
+};
+
+/**
+ * Node's HTTP client times its requests and idle connections with the global `setTimeout`, which the built-in store never
+ * needs. Those timers keep to the real clock. Otherwise a test that moves the clock by minutes would end its requests, and
+ * one that counts the timers that are left would find these as well.
+ */
+function keepHttpClientOnTime() {
+  const faked = globalThis.setTimeout;
+  if (faked === realTimeout || faked.keepsHttpClientOnTime) return;
+  const mixed = function setTimeout(...args) {
+    const caller = new Error().stack?.split('\n')[2];
+    return (caller?.includes('node:internal/deps/undici') ? realTimeout : faked).apply(this, args);
+  };
+  globalThis.setTimeout = Object.defineProperties(mixed, {
+    ...Object.getOwnPropertyDescriptors(faked), keepsHttpClientOnTime: { value: true },
+  });
+}
 
 afterAll(async () => {
   const names = state.made.splice(0);

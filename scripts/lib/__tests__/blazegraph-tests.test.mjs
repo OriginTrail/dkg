@@ -163,7 +163,7 @@ const good = [{ machine: 1, control: true, files: { [A]: { first: tried(), names
 test('a night without anything new passes', () => {
   const { text, problems } = page(good, list({}, { 'packages/storage/test/oxigraph-*.test.ts': '' }));
   assert.deepEqual(problems, []);
-  assert.match(text, /Commit abc, server:1\. 2 files with 11 cases ran, 1 of them opened a store\. 1 file of the built-in store's own tests is left out\./);
+  assert.match(text, /Commit abc, server:1\. 2 files with 11 cases ran, 1 of them opened a store\. The list says which files are left out, and why\./);
   assert.match(text, /✅ Nothing new failed\./);
 });
 

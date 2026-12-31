@@ -72,7 +72,6 @@ const plain = (text) => text.replace(/[\r\n]+/g, ' ').replace(/[\\`|<>[\]*_]/g, 
 
 /** The page of a night. `problems` is empty when nothing new was found and everything ran. */
 export function nightPage({ commit, image, plan, machines, known }) {
-  const skipped = Object.keys(known.skip).length;
   const judged = new Map();
   const problems = [];
   const missing = [];
@@ -99,7 +98,7 @@ export function nightPage({ commit, image, plan, machines, known }) {
 
   const lines = ['# All test files on Blazegraph', '',
     `Commit ${commit}, ${image.split('@')[0]}. ${judged.size} files with ${cases} cases ran, ${withStore} of them opened a store. `
-      + `${plural(skipped, 'file')} of the built-in store's own tests ${skipped === 1 ? 'is' : 'are'} left out.`, '',
+      + 'The list says which files are left out, and why.', '',
     ...(problems.length ? problems.map((one) => `- ❌ ${one}`) : ['✅ Nothing new failed.'])];
   const section = (title, text, ones) => {
     if (!ones.length) return;

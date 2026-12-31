@@ -44,14 +44,6 @@ longer than all of its steps, because GitHub cancels a job there and the run wit
 hand, is in [`scripts/lib/qa/README.md`](../scripts/lib/qa/README.md#side-by-side-on-githubs-machines).
 PRs, protected pushes, merge groups and standard dispatches skip the suites.
 
-### All test files on Blazegraph
-
-The profile also runs all test files of the store-using packages with Blazegraph in place of the
-built-in store, on up to 20 machines
-([Tests on Blazegraph](../.github/workflows/blazegraph-tests.yml)). It only warns. Its page lists the
-cases that are red there and aren't on the list of known ones. How to read it is in
-[`scripts/lib/qa/README.md`](../scripts/lib/qa/README.md#all-test-files-on-blazegraph).
-
 ### Giving a suite a place
 
 `pnpm test:devnet:manifest` runs in every PR. It fails for a suite, a devnet script
@@ -79,6 +71,14 @@ that begins with `#!`. To give it a place in `devnet/suites.json`:
 Scheduled polling changes activate when `nightly-ci.yml` reaches `main`.
 Manually running the dispatcher from a candidate branch still targets
 `testnet-canary`. Use the command below to test the candidate's own CI jobs.
+
+### All test files on Blazegraph
+
+The profile also runs all test files of the store-using packages with Blazegraph in place of the
+built-in store, on up to 20 machines
+([Tests on Blazegraph](../.github/workflows/blazegraph-tests.yml)). It only warns. Its page lists the
+cases that are red there and aren't on the list of known ones. How to read it is in
+[`scripts/lib/qa/README.md`](../scripts/lib/qa/README.md#all-test-files-on-blazegraph).
 
 ## Candidate validation
 
