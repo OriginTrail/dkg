@@ -101,8 +101,8 @@ describe('fresh dynamic scoped query admission', () => {
       const query = vi.spyOn(store, 'query'), list = vi.spyOn(store, 'listGraphs');
       const result = await new DKGQueryEngine(store).query(QUERY, { ...OPTIONS, includeSharedMemory: true });
       expect(result.bindings.map(row => row.g).sort()).toEqual(graphs.sort());
-      // One catalog and the unchanged two caller executions for the combined route.
-      expect(query).toHaveBeenCalledTimes(3); expect(list).not.toHaveBeenCalled();
+      // One catalog and one caller execution: the query reads the same for both parts.
+      expect(query).toHaveBeenCalledTimes(2); expect(list).not.toHaveBeenCalled();
     } finally { await store.close(); }
   });
 
