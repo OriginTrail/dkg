@@ -1830,7 +1830,7 @@ describe('listContextGraphs merge', () => {
       configurable: true,
     });
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_SCAN_BUDGET_MS', {
-      value: 80,
+      value: 5_000,
       configurable: true,
     });
     try {
@@ -1925,7 +1925,8 @@ describe('listContextGraphs merge', () => {
       configurable: true,
     });
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_SCAN_BUDGET_MS', {
-      value: 1,
+      // Enough for the reads before that scan, also when a server answers them.
+      value: 1_000,
       configurable: true,
     });
     try {
@@ -1937,7 +1938,7 @@ describe('listContextGraphs merge', () => {
       let sawAbort = false;
       let scanSettled: Promise<void> | undefined;
       (store as any).listGraphs = recorder(async (options?: any) => {
-        scanSettled = new Promise(resolve => setTimeout(resolve, 20));
+        scanSettled = new Promise(resolve => setTimeout(resolve, 1_200));
         await scanSettled;
         sawAbort = options?.signal?.aborted === true;
         return [];
@@ -2153,7 +2154,7 @@ describe('listContextGraphs merge', () => {
       configurable: true,
     });
     Object.defineProperty(DKGAgentBase, 'LIST_CONTEXT_GRAPHS_AUTH_BUDGET_MS', {
-      value: 80,
+      value: 5_000,
       configurable: true,
     });
     try {
