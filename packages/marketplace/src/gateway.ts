@@ -95,7 +95,7 @@ import { budgetOf, callOutcome, SOFT_CEILING_PERCENT, type HeldReceipt, type Ope
 import { CallerGone, Turns, TurnsFull, type TurnLimits } from './gateway-turns.js';
 import type { AccessKeys } from './keys.js';
 import { serviceIdOf } from './offers.js';
-import { chatShape, type GatewayChatAnswer } from './gateway-chat.js';
+import { chatShape, hasUnsupportedMedia, type GatewayChatAnswer } from './gateway-chat.js';
 import { SellerTurns, askForPlace, largeSizeAt, noRoute, sellerTurn, sendLargeCall, serveMessage } from './gateway-large.js';
 import {
   epochEnding, fail, gone, isTooLong, tooLarge, tooManyTokens,
@@ -144,19 +144,6 @@ export const ISSUED_BEFORE_SECONDS = 30;
 /** The calls one seller may refuse or leave unanswered in an epoch before it is out of routing for the rest of it. */
 export const MAX_UNSETTLED_PER_SELLER = 8;
 const DEFAULT_MAX_TOKENS = 512;
-
-// Only a subset of a chat request reaches inferenceBodyFromWire. Do not silently drop
-// media alongside otherwise valid text and then reserve a paid text completion.
-function includesMedia(raw: unknown): boolean {
-  if (!raw || typeof raw !== 'object') return false;
-  const fields = raw as Record<string, unknown>;
-  const modes = fields.modalities;
-  if (modes != null && !(Array.isArray(modes) && modes.length === 1 && modes[0] === 'text')) return true;
-  return ['audio', 'input_audio', 'image', 'image_url', 'images', 'video', 'video_url', 'attachments'].some(key => {
-    const value = fields[key];
-    return value != null && !(Array.isArray(value) && value.length === 0);
-  });
-}
 
 export interface GatewayDeps {
   chain: MarketplaceChainAdapter;
@@ -444,7 +431,7 @@ export class Gateway {
     const invalid = (message: string) => fail(400, 'bad_request', message);
     if (typeof call?.model !== 'string' || call.model === '') return invalid('model is required');
     if (call.stream != null && typeof call.stream !== 'boolean') return invalid('stream must be a boolean');
-    if (includesMedia(call) || (Array.isArray(call.messages) && call.messages.some(includesMedia))) {
+    if (hasUnsupportedMedia(call)) {
       return invalid('This chat endpoint accepts text and tool calls only. Remove media inputs and output options.');
     }
     let body: InferenceBody;
