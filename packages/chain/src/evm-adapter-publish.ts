@@ -1,3 +1,6 @@
+import { isEvmBlockUnavailableError } from './evm-error-text.js';
+import { receiptFoundEarly } from './receipt-wait.js';
+import { decodeV9UpdateReceiptLog, decodeV10UpdateReceiptLog, type UpdateReceiptFacts } from './update-receipt-facts.js';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -9,15 +12,20 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
-import { EVMChainAdapterBase, decodeConvictionCostCovered } from './evm-adapter-base.js';
-import { numericChainIdOf } from './evm-adapter-storage-reads.js';
-import { ethers, Wallet, Contract } from 'ethers';
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
+import { EVMChainAdapterBase, decodeConvictionCostCovered, isHistoricalStateUnavailable, type EvmSigner } from './evm-adapter-base.js';
+import { ethers, Contract } from 'ethers';
+import { canonicalBlock, emittedBy, emptyView, sealedCreateStorages, storageAtReceipt, sealedUpdateHistory } from './sealed-recovery-storage.js';
+
+import { attributionEvidence, publishAttribution, type PublishAttribution } from './publish-attribution.js';
 import type {
   BatchMintParams,
   BatchMintResult,
+  CanonicalFinalizationReceipt,
   CanonicalFinalizationReceiptReadOptions,
   CanonicalFinalizationReceiptResolution,
   ChainReadOptions,
+  PublishReceiptReadOptions,
   FinalizedChainProofSnapshot,
   KAUpdateVerification,
   OnChainPublishResult,
@@ -29,18 +37,22 @@ import type {
   V10UpdateKAParams,
 } from './chain-adapter.js';
 import { publisherPublishPlanByteSize } from './chain-adapter.js';
-import { floorPublishTokenAmount, computeUpdateACKDigest, AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
-import {
-  resolveQuotedPublisherCandidatePricing,
-  type PublisherConvictionPlanReader,
-} from './publisher-plan.js';
-import { errorMessage } from './evm-adapter-errors.js';
+import { nameWalletShortForUpdate } from './publish-wallet-gas.js';
+import { beginUpdateBindingSession, resolvedUpdateAckDigest } from './evm-update-bindings.js';
+import { AUTHOR_SCHEME_VERSION_V1 } from '@origintrail-official/dkg-core';
+import { resolveQuotedPublisherCandidatePricing } from './publisher-plan.js';
+import { reconcilePublisherCandidateFunding, type PublisherPcaPricingEvidence } from './evm-publisher-funding.js';
+import { errorCode, errorMessage, isNoFundedPublisherWalletError } from './evm-adapter-errors.js';
+import { isRetryableRpcError } from './evm-adapter-rpc.js';
 import { isChainRpcTransportError } from './chain-rpc-transport-error.js';
-import {
-  confirmedStateBlockAtHead,
-} from './evm-adapter-constants.js';
+import { resolveEvmFinalityAnchorBlockV1 } from './evm-finality-anchor.js';
 
-type PublisherCandidatePlan = PublisherPublishPlan & { signer: Wallet; address: string };
+
+type PublisherCandidatePlan = PublisherPublishPlan & {
+  signer: EvmSigner;
+  address: string;
+  pcaPricing: PublisherPcaPricingEvidence;
+};
 
 /**
  * GH#2270 PR-3 r2 — does this error mean "that ERC-721 token does not exist"?
@@ -76,6 +88,34 @@ function isNonexistentTokenRevert(err: unknown): boolean {
     && NONEXISTENT_TOKEN_LEGACY_REASONS.has(e.reason.trim().toLowerCase());
 }
 
+/**
+ * The chain-proof snapshot's own fail-closed anchor verdict.
+ *
+ * Distinguishes "this endpoint cannot give me a usable anchor" — an EMPTY VIEW
+ * that must fail over — from a transport error or an abort, which the retry
+ * machinery classifies itself.
+ */
+interface ReceiptBinding {
+  sealedLifecycleAddress?: string;
+  /** The storage registered now emitted the receipt's event: no older state is needed to name it. */
+  registered?: boolean;
+  v9?: Contract;
+  v10?: Contract;
+  current(): boolean;
+}
+interface ReceiptStorageSource {
+  available: boolean;
+  resolve(receipt: ethers.TransactionReceipt): Promise<ReceiptBinding>;
+}
+
+class ChainProofAnchorUnavailableError extends Error {
+  override readonly name = 'ChainProofAnchorUnavailableError';
+}
+
+/** Do not expose the internal signer carried only for cursor advancement. */
+const withoutSigner = ({ publisherAddress, publishEpochs, tokenAmount, pcaCandidate }: PublisherCandidatePlan): PublisherPublishPlan =>
+  ({ publisherAddress, publishEpochs, tokenAmount, pcaCandidate });
+
 export class PublishMethods extends EVMChainAdapterBase {
   async resolvePublisherPublishPlan(
     request: PublisherPublishPlanRequest,
@@ -100,16 +140,8 @@ export class PublishMethods extends EVMChainAdapterBase {
     return (BigInt(ask) * publicByteSize * BigInt(epochs)) / 1024n;
   }
 
-  /**
-   * Optional typed bridge supplied by the conviction mixin in the concrete
-   * adapter assembly. Publish planning owns the policy that consumes it.
-   */
-  protected publisherConvictionPlanReader(): PublisherConvictionPlanReader | undefined {
-    return undefined;
-  }
-
   private async _publisherCandidatePlan(
-    signer: Wallet,
+    signer: EvmSigner,
     request: PublisherPublishPlanRequest,
     quote: (epochs: number, purpose: 'pca' | 'direct') => Promise<bigint>,
   ): Promise<PublisherCandidatePlan> {
@@ -137,7 +169,36 @@ export class PublishMethods extends EVMChainAdapterBase {
       publisherAddress: signer.address,
       publishEpochs: pricing.publishEpochs,
       tokenAmount: pricing.tokenAmount,
+      pcaCandidate: pricing.source === 'pca' ? pricing.pca : pricing.diagnostics.pcaCandidate,
+      pcaPricing: diagnostics?.pcaProbeError !== undefined && (
+        isRetryableRpcError(diagnostics.pcaProbeError)
+        || errorCode(diagnostics.pcaProbeError) === 'CALL_EXCEPTION'
+      )
+        ? { kind: 'unavailable', error: diagnostics.pcaProbeError }
+        : { kind: 'available' },
     };
+  }
+
+  /** Reconcile an earlier pricing probe with fresh, candidate-specific evidence.
+   * A failed planning read is not itself proof that the final funding read is
+   * unknown: the wallet may have no gas, no PCA, or a recovered PCA read. */
+  private async _selectFundedPublisherPlanOrThrow(
+    plans: PublisherCandidatePlan[],
+    request: PublisherPublishPlanRequest,
+    quote: (epochs: number, purpose: 'pca' | 'direct') => Promise<bigint>,
+  ): Promise<PublisherCandidatePlan> {
+    return reconcilePublisherCandidateFunding({
+      candidates: plans,
+      assess: (currentPlans) => this._assessFundedCandidates(currentPlans, (plan) => ({
+        kind: 'native+trac',
+        nativeFloorWei: this.minPublisherNativeWei,
+        tracFloorWei: this.minPublisherTracWei,
+        requiredTracWei: plan.tokenAmount,
+        pca: { kind: 'publish', epochs: plan.publishEpochs },
+      }), { preferIdle: false }),
+      reprice: (plan) => this._publisherCandidatePlan(plan.signer, request, quote),
+      conviction: () => this.publisherConvictionPlanReader(),
+    });
   }
 
   /**
@@ -173,22 +234,13 @@ export class PublishMethods extends EVMChainAdapterBase {
         request.publisherAddress,
       );
       const plan = await this._publisherCandidatePlan(signer, request, quote);
-      await this.selectFundedSignerOrThrow(
-        [signer],
-        {
-          kind: 'native+trac',
-          nativeFloorWei: this.minPublisherNativeWei,
-          tracFloorWei: this.minPublisherTracWei,
-          requiredTracWei: plan.tokenAmount,
-          pca: { kind: 'publish', epochs: plan.publishEpochs },
-        },
-        { preferIdle: false },
-      );
-      return {
-        publisherAddress: plan.publisherAddress,
-        publishEpochs: plan.publishEpochs,
-        tokenAmount: plan.tokenAmount,
-      };
+      try {
+        return withoutSigner(await this._selectFundedPublisherPlanOrThrow([plan], request, quote));
+      } catch (err) {
+        // Nobody configured this wallet, and nothing is confirmed yet: look at all of them.
+        if (!request.publisherAddressIsSuggestion || this.fundedWalletSelectionDisabled
+          || this.signerPool.length === 1 || !isNoFundedPublisherWalletError(err)) throw err;
+      }
     }
 
     const selectedPlan = await this._withSignerSelection(async (ordered) => {
@@ -201,24 +253,9 @@ export class PublishMethods extends EVMChainAdapterBase {
       for (const signer of authorized) {
         plans.push(await this._publisherCandidatePlan(signer, request, quote));
       }
-      return this._selectFundedCandidateOrThrow(
-        plans,
-        (plan) => ({
-          kind: 'native+trac',
-          nativeFloorWei: this.minPublisherNativeWei,
-          tracFloorWei: this.minPublisherTracWei,
-          requiredTracWei: plan.tokenAmount,
-          pca: { kind: 'publish', epochs: plan.publishEpochs },
-        }),
-        { preferIdle: false },
-      );
+      return this._selectFundedPublisherPlanOrThrow(plans, request, quote);
     });
-    // Do not expose the internal Wallet carried only for cursor advancement.
-    return {
-      publisherAddress: selectedPlan.publisherAddress,
-      publishEpochs: selectedPlan.publishEpochs,
-      tokenAmount: selectedPlan.tokenAmount,
-    };
+    return withoutSigner(selectedPlan);
   }
 
   // =====================================================================
@@ -338,165 +375,133 @@ export class PublishMethods extends EVMChainAdapterBase {
     txHash: string,
     batchId: bigint,
     publisherAddress: string,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<KAUpdateVerification> {
-    await this.init();
-    if (!this.contracts.knowledgeAssetsStorage && !this.contracts.knowledgeAssetStorage) {
-      return { verified: false };
-    }
-
+    const source = await this.receiptSource(options);
+    if (!source.available) return { verified: false };
     try {
-      const receipt = await this.getTransactionReceiptWithFailover(txHash, {
-        signal: options.signal,
-      });
-      if (!receipt || receipt.status !== 1) return { verified: false };
-
-      let onChainMerkleRoot: Uint8Array | undefined;
-
-      // V9: KnowledgeBatchUpdated on KnowledgeAssetsStorage
-      if (!onChainMerkleRoot && this.contracts.knowledgeAssetsStorage) {
-        const storage = this.contracts.knowledgeAssetsStorage;
-        const storageAddress = (await storage.getAddress()).toLowerCase();
-        for (const log of receipt.logs) {
-          if (log.address.toLowerCase() !== storageAddress) continue;
-          try {
-            const parsed = storage.interface.parseLog({ topics: [...log.topics], data: log.data });
-            if (parsed?.name === 'KnowledgeBatchUpdated' && BigInt(parsed.args.batchId) === batchId) {
-              onChainMerkleRoot = ethers.getBytes(parsed.args.newMerkleRoot);
-              break;
-            }
-          } catch { /* parse failure — skip */ }
-        }
-      }
-
-      // V10: KnowledgeAssetUpdated on DKGKnowledgeAssets
-      if (!onChainMerkleRoot && this.contracts.knowledgeAssetStorage) {
-        const kas = this.contracts.knowledgeAssetStorage;
-        const kcsAddress = (await kas.getAddress()).toLowerCase();
-        for (const log of receipt.logs) {
-          if (log.address.toLowerCase() !== kcsAddress) continue;
-          try {
-            const parsed = kas.interface.parseLog({ topics: [...log.topics], data: log.data });
-            if (
-              (parsed?.name === 'KnowledgeAssetUpdated' ||
-                parsed?.name === 'KnowledgeAssetUpdated') &&
-              BigInt(parsed.args.id) === batchId
-            ) {
-              onChainMerkleRoot = ethers.getBytes(parsed.args.merkleRoot);
-              break;
-            }
-          } catch { /* parse failure — skip */ }
-        }
-      }
-
-      if (!onChainMerkleRoot) return { verified: false };
-
-      // Read the V10 root history at the receipt block, not latest. Besides
-      // producing the post-update assertion index, this prevents a later
-      // update by another publisher from making verification of this older,
-      // otherwise-valid transaction fail. The block tag excludes future
-      // blocks; matching the event root selects this update when the block
-      // contains multiple updates for the same KA.
-      let onChainPublisher: string | undefined;
-      let merkleRootCount: bigint | undefined;
-      if (this.contracts.knowledgeAssetStorage) {
-        try {
-          const roots = await this.readContractWithOptions(
-            this.contracts.knowledgeAssetStorage,
-            'kas.getMerkleRootsAtUpdateBlock',
-            'getMerkleRoots',
-            [batchId, { blockTag: receipt.blockNumber }],
-            { signal: options.signal },
-          ) as Array<{ publisher?: string; merkleRoot?: string } | readonly unknown[]>;
-          // r17 (3814893084) / r28 (🔴 3821721213) — the register entries carry no transaction
-          // hash, so a (publisher, root) match is the only link back to this receipt. r17 counted
-          // those matches across the WHOLE register, which is the asset's entire history as of
-          // this block — not this block's writes. An A -> B -> A history by one publisher in three
-          // SEPARATE blocks therefore produced two matches for A, dropped the position, and left
-          // the third update permanently held: the exact case this PR exists to settle, made
-          // unrecoverable by its own ambiguity guard.
-          //
-          // Ambiguity is a property of the RECEIPT'S BLOCK. Entries written before it cannot be
-          // this transaction's, so the pre-block count marks where its candidates begin, and only
-          // matches at or after that boundary compete. A genuinely ambiguous same-block pair still
-          // drops the position; a historical repeat no longer can.
-          let preBlockCount = 0;
-          if (receipt.blockNumber > 0) {
-            const before = await this.readContractWithOptions(
-              this.contracts.knowledgeAssetStorage,
-              'kas.getMerkleRootsBeforeUpdateBlock',
-              'getMerkleRoots',
-              [batchId, { blockTag: receipt.blockNumber - 1 }],
-              { signal: options.signal },
-            ) as ReadonlyArray<unknown>;
-            preBlockCount = before.length;
-          }
-          const entryAt = (i: number) => {
-            const root = roots[i] as { publisher?: string; merkleRoot?: string };
-            return {
-              publisher: root.publisher ?? String((root as readonly unknown[])[0] ?? ''),
-              merkleRoot: root.merkleRoot ?? String((root as readonly unknown[])[1] ?? ''),
-            };
-          };
-          const isOurs = (i: number) => {
-            const e = entryAt(i);
-            return e.publisher.toLowerCase() === publisherAddress.toLowerCase()
-              && e.merkleRoot.toLowerCase() === ethers.hexlify(onChainMerkleRoot).toLowerCase();
-          };
-          // `verified` still asks the whole register: the root IS ours somewhere in this asset's
-          // history, which is what authenticates the receipt. Only the POSITION is restricted to
-          // this block's candidates.
-          let matchedIndex = -1;
-          for (let i = roots.length - 1; i >= 0; i--) {
-            if (isOurs(i)) { matchedIndex = i; onChainPublisher = entryAt(i).publisher; break; }
-          }
-          if (matchedIndex < 0) {
-            return { verified: false };
-          }
-          let blockMatchIndex = -1;
-          let blockMatchCount = 0;
-          for (let i = preBlockCount; i < roots.length; i += 1) {
-            if (!isOurs(i)) continue;
-            if (blockMatchCount === 0) blockMatchIndex = i;
-            blockMatchCount += 1;
-          }
-          merkleRootCount = blockMatchCount === 1 ? BigInt(blockMatchIndex + 1) : undefined;
-        } catch (error) {
-          if (isChainRpcTransportError(error)) throw error;
-          // A latest-state fallback can authenticate a historical receipt with
-          // a different publisher/root after a later update. V10 verification
-          // therefore fails closed when the receipt-block view is unavailable.
-          return { verified: false };
-        }
-      }
-      if (
-        !this.contracts.knowledgeAssetStorage
-        && (!onChainPublisher || onChainPublisher === ethers.ZeroAddress)
-        && this.contracts.knowledgeAssetsStorage
-      ) {
-        try {
-          onChainPublisher = await this.readContract(
-            this.contracts.knowledgeAssetsStorage, 'kasV9.getBatchPublisher',
-            'getBatchPublisher', batchId,
-          );
-        } catch { /* not found in V9 storage */ }
-      }
-      if (!onChainPublisher || onChainPublisher.toLowerCase() !== publisherAddress.toLowerCase()) {
-        return { verified: false };
-      }
-
-      return {
-        verified: true,
-        onChainMerkleRoot,
-        blockNumber: receipt.blockNumber,
-        blockHash: receipt.blockHash,
-        txIndex: receipt.index,
-        merkleRootCount,
-      };
+      const receipt = await this.getTransactionReceiptWithFailover(txHash, { signal: options.signal });
+      if (!receipt) return { verified: false, receiptPending: true };
+      if (receipt.status !== 1) return { verified: false };
+      const binding = await source.resolve(receipt);
+      const facts = await this.firstMatchingUpdateReceiptFacts(receipt, batchId, binding);
+      return facts ? await this.authenticateUpdateReceipt(receipt, facts, publisherAddress, options, binding) : { verified: false };
     } catch (error) {
       if (isChainRpcTransportError(error)) throw error;
       return { verified: false };
     }
+  }
+
+  /** The legacy verifier preserves V9-first matching for the requested asset. */
+  private async firstMatchingUpdateReceiptFacts(receipt: ethers.TransactionReceipt, kaId: bigint, { v9, v10 }: ReceiptBinding): Promise<UpdateReceiptFacts | null> {
+    if (v9) {
+      const address = await v9.getAddress();
+      for (const log of receipt.logs) {
+        const facts = decodeV9UpdateReceiptLog(log, v9, address);
+        if (facts?.kaId === kaId) return facts;
+      }
+    }
+    if (v10) {
+      const address = await v10.getAddress();
+      for (const log of receipt.logs) {
+        const facts = decodeV10UpdateReceiptLog(log, v10, address);
+        if (facts?.kaId === kaId) return facts;
+      }
+    }
+    return null;
+  }
+
+  /** Authenticate already-decoded facts against this receipt's history without refetching it. */
+  private async authenticateUpdateReceipt(
+    receipt: ethers.TransactionReceipt,
+    facts: UpdateReceiptFacts,
+    publisherAddress: string,
+    options: ChainReadOptions, { v10: storage, v9, current, sealedLifecycleAddress, registered = false }: ReceiptBinding,
+  ): Promise<KAUpdateVerification> {
+    const batchId = facts.kaId;
+    const onChainMerkleRoot = facts.merkleRoot;
+    // Read root history at the receipt block. Later updates cannot authenticate this one.
+    let onChainPublisher: string | undefined;
+    let merkleRootCount: bigint | undefined;
+    if (storage) {
+      try {
+        const history = sealedLifecycleAddress === undefined ? undefined : await this.readProviderRetryingNull(
+          'sealed update history', provider => sealedUpdateHistory(provider, this.hubAddress,
+            receipt, sealedLifecycleAddress, String(storage.target), batchId, registered), { signal: options.signal });
+        if (history === null) return { verified: false };
+        const roots = (history?.roots ?? await this.readContractWithOptions(
+          storage, 'kas.getMerkleRootsAtUpdateBlock', 'getMerkleRoots',
+          [batchId, { blockTag: receipt.blockNumber }], { signal: options.signal },
+        )) as Array<{ publisher?: string; merkleRoot?: string } | readonly unknown[]>;
+        // Only matching entries written within this block can be ambiguous.
+        const preBlockCount = history?.preBlockCount ?? (receipt.blockNumber > 0 ? (await this.readContractWithOptions(
+          storage, 'kas.getMerkleRootsBeforeUpdateBlock', 'getMerkleRoots',
+          [batchId, { blockTag: receipt.blockNumber - 1 }], { signal: options.signal },
+        ) as ReadonlyArray<unknown>).length : 0);
+        const entryAt = (i: number) => {
+          const root = roots[i] as { publisher?: string; merkleRoot?: string };
+          return {
+            publisher: root.publisher ?? String((root as readonly unknown[])[0] ?? ''),
+            merkleRoot: root.merkleRoot ?? String((root as readonly unknown[])[1] ?? ''),
+          };
+        };
+        const isOurs = (i: number) => {
+          const e = entryAt(i);
+          return e.publisher.toLowerCase() === publisherAddress.toLowerCase()
+            && e.merkleRoot.toLowerCase() === ethers.hexlify(onChainMerkleRoot).toLowerCase();
+        };
+        // `verified` still asks the whole register: the root IS ours somewhere in this asset's
+        // history, which is what authenticates the receipt. Only the POSITION is restricted to
+        // this block's candidates.
+        let matchedIndex = -1;
+        for (let i = roots.length - 1; i >= 0; i--) {
+          if (isOurs(i)) { matchedIndex = i; onChainPublisher = entryAt(i).publisher; break; }
+        }
+        if (matchedIndex < 0) {
+          return { verified: false };
+        }
+        let blockMatchIndex = -1;
+        let blockMatchCount = 0;
+        for (let i = preBlockCount; i < roots.length; i += 1) {
+          if (!isOurs(i)) continue;
+          if (blockMatchCount === 0) blockMatchIndex = i;
+          blockMatchCount += 1;
+        }
+        merkleRootCount = blockMatchCount === 1 ? BigInt(blockMatchIndex + 1) : undefined;
+      } catch (error) {
+        if (isChainRpcTransportError(error)) throw error;
+        // A latest-state fallback can authenticate a historical receipt with
+        // a different publisher/root after a later update. V10 verification
+        // therefore fails closed when the receipt-block view is unavailable.
+        // An endpoint that has the receipt but not its block yet is only behind.
+        return isEvmBlockUnavailableError(error) ? { verified: false, receiptPending: true } : { verified: false };
+      }
+    }
+    if (
+      !storage
+      && (!onChainPublisher || onChainPublisher === ethers.ZeroAddress)
+      && v9
+    ) {
+      try {
+        onChainPublisher = await this.readContract(
+          v9, 'kasV9.getBatchPublisher',
+          'getBatchPublisher', batchId,
+        );
+      } catch { /* not found in V9 storage */ }
+    }
+    if (!current() || !onChainPublisher || onChainPublisher.toLowerCase() !== publisherAddress.toLowerCase()) {
+      return { verified: false };
+    }
+
+    return {
+      verified: true,
+      ...(facts.version === 10 ? { knowledgeAssetsContract: facts.knowledgeAssetsContract } : {}),
+      onChainMerkleRoot,
+      blockNumber: receipt.blockNumber,
+      blockHash: receipt.blockHash,
+      txIndex: receipt.index,
+      merkleRootCount, ...(facts.authorAddress ? { authorAddress: facts.authorAddress } : {}),
+    };
   }
 
   async getRequiredPublishTokenAmount(publicByteSize: bigint, epochs: number): Promise<bigint> {
@@ -531,14 +536,14 @@ export class PublishMethods extends EVMChainAdapterBase {
 
   async resolvePublishByTxHash(
     txHash: string,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<OnChainPublishResult | null> {
-    await this.init();
+    const source = await this.receiptSource(options);
 
     try {
       // Projection: receipt-only, one RPC round trip. Every non-confirmed state is discarded
       // here anyway, so this surface never pays for the transaction-presence lookup.
-      const { receipt, publish } = await this.readPublishReceipt(txHash, options);
+      const { receipt, publish } = await this.readPublishReceipt(txHash, options, source);
       return receipt && receipt.status === 1 ? publish : null;
     } catch (err: any) {
       const msg = err?.message ?? '';
@@ -573,11 +578,11 @@ export class PublishMethods extends EVMChainAdapterBase {
    */
   async resolvePublishTransaction(
     txHash: string,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<PublishTransactionResolution> {
-    await this.init();
+    const source = await this.receiptSource(options);
 
-    const { receipt, publish } = await this.readPublishReceipt(txHash, options);
+    const { receipt, publish } = await this.readPublishReceipt(txHash, options, source);
     if (receipt) {
       if (!(await this.isReceiptBlockFinalAndCanonical(receipt, options))) {
         // Mined but not yet at the operator-selected confirmation depth: a pending shape of
@@ -585,7 +590,13 @@ export class PublishMethods extends EVMChainAdapterBase {
         return { status: 'pending-awaiting-confirmation' };
       }
       if (receipt.status !== 1) return { status: 'reverted' };
-      return publish ? { status: 'confirmed', publish } : { status: 'unrecognized' };
+      if (!publish) return { status: 'unrecognized' };
+      const canonicalReceipt = this.projectCanonicalFinalizationReceipt(receipt, publish);
+      return {
+        status: 'confirmed',
+        publish,
+        ...(canonicalReceipt ? { canonicalReceipt } : {}),
+      };
     }
     // The SECOND step, paid only on this surface and only when there is no receipt — it is what
     // separates a transaction the node is holding from one it has never seen.
@@ -602,12 +613,8 @@ export class PublishMethods extends EVMChainAdapterBase {
    * larger value pins `latest - confirmations + 1`. This keeps found-transaction
    * proof and missing-transaction proof on one explicit finality policy.
    *
-   * Everything happens inside ONE `readProvider` callback, so all three reads — the finalized
-   * block identity, the account nonce and the minted state — are served by the SAME endpoint, and
-   * the two state reads are pinned to that block's NUMBER rather than re-evaluating `finalized`
-   * (which can advance between calls). A transport failure inside the callback fails over to the
-   * next endpoint as a whole, so a snapshot is never spliced across two providers; if no endpoint
-   * can produce the pinned pair the answer is `null`, and the caller holds.
+   * A provider supplies an entire snapshot. On sealed reads, bracket the
+   * number-pinned evidence with uncached checks of the canonical block hash.
    *
    * The minted classification (PR #2300 r1 — private to the adapter now; the public
    * `isKnowledgeAssetMinted` it came from is deleted): ERC-721 `ownerOf` REVERTS for an unminted
@@ -619,10 +626,11 @@ export class PublishMethods extends EVMChainAdapterBase {
    * one flaky read on an otherwise healthy endpoint block a provable release.
    */
   async readFinalizedChainProofSnapshot(
-    params: { address: string; kaId: bigint },
+    params: { address: string; kaId: bigint; lifecycleAddress?: string },
     options: ChainReadOptions = {},
   ): Promise<FinalizedChainProofSnapshot | null> {
-    await this.init();
+    const sealed = params.lifecycleAddress !== undefined;
+    if (!sealed) await this.init();
     try {
       // `readProviderRetryingNull`, not `readProvider`: an endpoint that cannot serve the
       // configured confirmation-depth block is an EMPTY VIEW, so the whole pinned snapshot moves
@@ -631,33 +639,29 @@ export class PublishMethods extends EVMChainAdapterBase {
       return await this.readProviderRetryingNull(
         'confirmation-depth chain-proof snapshot',
         async (provider) => {
-          // r19 (🔴 3816490449) — the endpoint's IDENTITY, before any of its facts are believed.
-          // This snapshot authorizes release-by-absence, so a wrong-chain RPC reporting a spent
-          // nonce and an unminted KA id fabricates exactly the conjunction that requeues a job —
-          // and the original transaction can then mine alongside the replacement. r17 closed this
-          // for the version snapshot and did not sweep the sibling readers, which is the whole
-          // reason it is still open here. Note the shared static-mode validator cannot serve:
-          // it returns early under `staticNetwork: false`, the mode this fan-out runs in.
-          // A mismatch is an EMPTY VIEW, not a verdict, so failover reaches a correct endpoint.
-          const expectedChainId = numericChainIdOf(this.chainId);
-          if (expectedChainId !== undefined) {
-            const network = await provider.getNetwork();
-            if (BigInt(network.chainId) !== expectedChainId) return null;
-          }
-          const latestBlockNumber = await provider.getBlockNumber();
-          const proofBlockNumber = confirmedStateBlockAtHead(
-            latestBlockNumber,
-            this.finalityConfirmations,
-          );
-          if (proofBlockNumber === null) return null;
-          const block = await provider.getBlock(proofBlockNumber);
-          if (!block || !block.hash) return null;
+          // Reject a provider that answers at another height before combining any evidence.
+          const block = await resolveEvmFinalityAnchorBlockV1({
+            finalityConfirmations: this.finalityConfirmations,
+            readHead: () => provider.getBlock('latest'),
+            readBlockAt: (anchorBlockNumber) => provider.getBlock(anchorBlockNumber),
+            unavailable: (detail) => new ChainProofAnchorUnavailableError(
+              `chain-proof snapshot anchor: ${detail}`,
+            ),
+          }).catch((error: unknown) => {
+            if (error instanceof ChainProofAnchorUnavailableError) return null;
+            throw error;
+          });
+          if (block === null) return null;
           const accountNonce = await provider.getTransactionCount(params.address, block.number);
+          if (sealed && !await canonicalBlock(provider, block.number, block.hash)) return null;
           let kaMinted: boolean | null = null;
-          const storage = this.contracts.knowledgeAssetStorage;
-          if (storage) {
+          const registered = this.contracts.knowledgeAssetStorage;
+          const storages = params.lifecycleAddress === undefined ? registered ? [registered] : []
+            : await sealedCreateStorages(provider, block.number, params.lifecycleAddress, () => this.sealedStorageAt(provider, block.number));
+          if (storages === null) return null;
+          for (const storage of storages) {
             try {
-              const owner: string = await this.rebindContract(storage as Contract, provider)
+              const owner: string = await this.rebindContract(storage, provider)
                 .ownerOf(params.kaId, { blockTag: block.number });
               // r21 (🔴 3816664734) — a SUCCESSFUL zero-address owner is not proof of absence.
               // A compliant ERC721 reverts for a nonexistent token; a zero owner means the
@@ -666,20 +670,21 @@ export class PublishMethods extends EVMChainAdapterBase {
               const ownerAddress = ethers.getAddress(owner);
               kaMinted = ownerAddress === ethers.ZeroAddress ? null : true;
             } catch (err) {
-              // A revert (CALL_EXCEPTION) or a decode failure (BAD_DATA) is a CHAIN answer for
-              // this endpoint and classifies in place. Anything else — NETWORK_ERROR, a timeout,
-              // a bare fetch failure — is an absence of information about THIS endpoint, so it
-              // RETHROWS and the whole pinned snapshot fails over to the next one; swallowing it
-              // as `null` would let one flaky read on an otherwise healthy endpoint block a
-              // provable release, and no fallback here can splice (the snapshot restarts whole).
+              // A chain answer classifies locally. Transport failures restart the whole snapshot,
+              // and so does an endpoint which does not hold the state of this block.
+              if (isHistoricalStateUnavailable(err)) return null;
               const code = (err as { code?: unknown })?.code;
               if (code !== 'CALL_EXCEPTION' && code !== 'BAD_DATA') throw err;
               kaMinted = isNonexistentTokenRevert(err) ? false : null;
             }
+            // Absence counts only when every storage reports it.
+            if (kaMinted !== false) break;
           }
+          // An answer about the token that says neither: another endpoint may know.
+          if (sealed && (kaMinted === null || !await canonicalBlock(provider, block.number, block.hash))) return null;
           return { blockNumber: block.number, blockHash: block.hash, accountNonce, kaMinted };
         },
-        { signal: options.signal },
+        { signal: options.signal, snapshotIdentity: { chainId: this.chainId, sealed } },
       );
     } catch {
       return null;
@@ -688,11 +693,6 @@ export class PublishMethods extends EVMChainAdapterBase {
 
   /**
    * GH#2270 PR-3 r2 — the ONE receipt read the three publish-resolution surfaces project from.
-   *
-   * They had drifted into three separate walks of the same data: two shared a helper, the canonical
-   * one re-implemented the receipt fetch, the status check and the V10/V9 parse fallthrough
-   * inline. Three copies of "what does this receipt say about a publish" is three places for the
-   * V9 fallback, or the meaning of `status !== 1`, to be updated in two.
    *
    * What it returns is deliberately RAW: the receipt as fetched, plus the parsed publish when one
    * could be read. Every judgement — is a missing receipt an absence, does a mismatched block hash
@@ -705,11 +705,12 @@ export class PublishMethods extends EVMChainAdapterBase {
    */
   private async readPublishReceipt(
     txHash: string,
-    options: ChainReadOptions,
+    options: PublishReceiptReadOptions, source: ReceiptStorageSource,
     logLabel?: string,
   ): Promise<{
     receipt: ethers.TransactionReceipt | null;
     publish: OnChainPublishResult | null;
+    binding?: ReceiptBinding;
   }> {
     const receipt = await this.getTransactionReceiptWithFailover(txHash, {
       signal: options.signal,
@@ -717,26 +718,88 @@ export class PublishMethods extends EVMChainAdapterBase {
     });
     if (!receipt || receipt.status !== 1) return { receipt, publish: null };
 
-    const v10 = this.contracts.knowledgeAssetStorage
-      ? await this.parseV10PublishReceipt(receipt, options)
-      : null;
-    if (v10) return { receipt, publish: v10 };
+    const binding = await source.resolve(receipt);
+    const facts = (binding.v10 ? this.decodeV10PublishReceipt(receipt, binding.v10) : null)
+      ?? (binding.v9 ? this.decodeV9PublishReceipt(receipt, binding.v9) : null);
+    const publish = facts ? await this.enrichPublishReceipt(receipt, facts, options) : null;
+    return { receipt, binding, publish: binding.current() ? publish : null };
+  }
 
-    const v9 = this.contracts.knowledgeAssetsStorage
-      ? await this.parseV9PublishReceipt(receipt, options)
-      : null;
-    return { receipt, publish: v9 };
+  private async receiptSource(options: PublishReceiptReadOptions): Promise<ReceiptStorageSource> {
+    const lifecycle = options.sealedLifecycleAddress;
+    if (lifecycle !== undefined) return {
+      available: true,
+      resolve: async receipt => {
+        const label = 'Hub.getAssetStorageAddress(DKGKnowledgeAssets)';
+        const known = this.contracts.knowledgeAssetStorage;
+        const registered = emittedBy(receipt, lifecycle, known) ? known : await this.readProviderRetryingNull(label,
+          provider => this.sealedStorageAt(provider, 'latest').catch(emptyView), { signal: options.signal });
+        if (emittedBy(receipt, lifecycle, registered)) {
+          return { sealedLifecycleAddress: lifecycle, registered: true, v10: registered, current: () => true };
+        }
+        const v10 = await this.readProviderRetryingNull(label,
+          provider => storageAtReceipt(provider, this.hubAddress, receipt, lifecycle), { signal: options.signal });
+        return { sealedLifecycleAddress: lifecycle, v10: v10 ?? undefined, current: () => true };
+      },
+    };
+    await this.init();
+    const { knowledgeAssetsStorage: v9, knowledgeAssetStorage: v10 } = this.contracts;
+    const current = () => v9 === this.contracts.knowledgeAssetsStorage && v10 === this.contracts.knowledgeAssetStorage;
+    return { available: !!(v9 || v10), resolve: async () => ({ v9, v10, current }) };
+  }
+
+  /**
+   * Project the strict recovery receipt from the exact receipt/publish pair a
+   * caller already read. This is deliberately pure: the caller owns the live
+   * canonicality/finality gate, and an incomplete projection simply leaves
+   * the existing canonical-receipt fallback in place.
+   */
+  private projectCanonicalFinalizationReceipt(
+    receipt: ethers.TransactionReceipt,
+    parsedPublish: Pick<OnChainPublishResult, 'merkleRoot' | 'publisherAddress' | 'authorAddress'
+      | 'batchId' | 'kaId' | 'startKAId' | 'endKAId' | 'knowledgeAssetsContract'>,
+  ): CanonicalFinalizationReceipt | null {
+    if (
+      !parsedPublish.merkleRoot
+      || !parsedPublish.publisherAddress
+      || !Number.isSafeInteger(receipt.index)
+      || receipt.index < 0
+      || !receipt.blockHash
+    ) {
+      return null;
+    }
+    const kaId = parsedPublish.kaId ?? parsedPublish.batchId;
+    const startKAId = parsedPublish.startKAId ?? kaId;
+    const endKAId = parsedPublish.endKAId ?? kaId;
+    return {
+      txHash: receipt.hash,
+      blockNumber: receipt.blockNumber,
+      blockHash: receipt.blockHash,
+      txIndex: receipt.index,
+      merkleRoot: parsedPublish.merkleRoot,
+      publisherAddress: parsedPublish.publisherAddress,
+      ...(parsedPublish.authorAddress
+        ? { authorAddress: parsedPublish.authorAddress }
+        : {}),
+      batchId: parsedPublish.batchId,
+      kaId,
+      startKAId,
+      endKAId,
+      ...(parsedPublish.knowledgeAssetsContract
+        ? { knowledgeAssetsContract: parsedPublish.knowledgeAssetsContract }
+        : {}),
+    };
   }
 
   async resolveCanonicalFinalizationReceipt(
     txHash: string,
     options: CanonicalFinalizationReceiptReadOptions = {},
   ): Promise<CanonicalFinalizationReceiptResolution> {
-    await this.init();
-    const { receipt, publish: parsedPublish } = await this.readPublishReceipt(
+    const source = await this.receiptSource(options);
+    const { receipt, binding, publish: parsedPublish } = await this.readPublishReceipt(
       txHash,
       options,
-      'canonical finalization receipt',
+      source, 'canonical finalization receipt',
     );
     if (!receipt) {
       const transaction = await this.getTransactionWithFailover(txHash, options);
@@ -752,48 +815,68 @@ export class PublishMethods extends EVMChainAdapterBase {
       return { status: 'reorged' };
     }
 
-    const legacyPublish = parsedPublish;
-    if (
-      !legacyPublish
-      || !legacyPublish.merkleRoot
-      || !legacyPublish.publisherAddress
-      || !Number.isSafeInteger(receipt.index)
-      || receipt.index < 0
-      || !receipt.blockHash
-    ) {
-      return { status: 'rejected' };
+    if (!binding?.current()) return { status: 'rejected' };
+    const storage = binding.v10;
+    const updates = !parsedPublish && options.includeKnowledgeAssetUpdates === true && storage
+      ? receipt.logs.flatMap(log => { const facts = decodeV10UpdateReceiptLog(log, storage, String(storage.target)); return facts ? [facts] : []; }) : [];
+    const updateFacts = updates.length === 1 ? updates[0] : null;
+    const confirmation = parsedPublish ?? (updateFacts ? { batchId: updateFacts.kaId, kaId: updateFacts.kaId,
+      startKAId: updateFacts.kaId, endKAId: updateFacts.kaId,
+      merkleRoot: updateFacts.merkleRoot, authorAddress: updateFacts.authorAddress,
+      publisherAddress: receipt.from, knowledgeAssetsContract: updateFacts.knowledgeAssetsContract } : null);
+    if (!confirmation) return { status: 'rejected' };
+    const canonicalReceipt = this.projectCanonicalFinalizationReceipt(receipt, confirmation);
+    if (canonicalReceipt && updateFacts) {
+      const update = await this.authenticateUpdateReceipt(receipt, updateFacts, canonicalReceipt.publisherAddress, options, binding);
+      if (!update.verified || update.merkleRootCount === undefined || update.merkleRootCount <= 1n
+        || !binding.current()) return { status: 'rejected' };
+      // The existing verifier excludes prior blocks and refuses same-block duplicate matches.
+      // A latest count or repeated author signature cannot bind this receipt to its version.
+      canonicalReceipt.assertionVersion = update.merkleRootCount;
+      await this.getFinalizedBlockTimestamp(receipt.blockNumber, receipt.blockHash, options);
     }
-    const kaId = legacyPublish.kaId ?? legacyPublish.batchId;
-    const startKAId = legacyPublish.startKAId ?? kaId;
-    const endKAId = legacyPublish.endKAId ?? kaId;
-    return {
-      status: 'confirmed',
-      receipt: {
-        txHash: receipt.hash,
-        blockNumber: receipt.blockNumber,
-        blockHash: receipt.blockHash,
-        txIndex: receipt.index,
-        merkleRoot: legacyPublish.merkleRoot,
-        publisherAddress: legacyPublish.publisherAddress,
-        ...(legacyPublish.authorAddress
-          ? { authorAddress: legacyPublish.authorAddress }
-          : {}),
-        batchId: legacyPublish.batchId,
-        kaId,
-        startKAId,
-        endKAId,
-        ...(legacyPublish.knowledgeAssetsContract
-          ? { knowledgeAssetsContract: legacyPublish.knowledgeAssetsContract }
-          : {}),
-      },
-    };
+    return canonicalReceipt
+      ? { status: 'confirmed', receipt: canonicalReceipt }
+      : { status: 'rejected' };
+  }
+
+  /** Optional facts about a mined publish: reads which fail leave them unknown, never the publish. */
+  async readPublishAttribution(result: OnChainPublishResult): Promise<PublishAttribution | undefined> {
+    const { convictionCostCovered: cost, attributionInput: input, blockNumber } = result;
+    if (!cost || !input) return undefined;
+    const { identityStorage, dkgPublishingConvictionNFT: nft } = this.contracts;
+    const multicall3 = identityStorage && nft && this.backgroundReadBatching.knownMulticall3();
+    const shortcut = multicall3 && { multicall3, identityStorage: String(identityStorage.target), convictionNft: String(nft.target) };
+    // Null comes from an endpoint which is still behind the block: the next one is asked.
+    const evidence = await this.readProviderRetryingNull('publish.attribution', provider =>
+      attributionEvidence(provider, this.hubAddress, { blockNumber, blockHash: input.blockHash }, input.signerWallet, cost.accountId, shortcut),
+    { skipPreferred: true, deadlineMs: Date.now() + 2_000 }).catch(() => null);
+    return publishAttribution(input.signerWallet, input.publisherNodeIdentityId, cost, evidence);
+  }
+
+  /** Apply header-read policy once, outside either event-format decoder. */
+  private async enrichPublishReceipt(
+    receipt: Pick<ethers.TransactionReceipt, 'blockNumber' | 'blockHash'>,
+    facts: Omit<OnChainPublishResult, 'blockTimestamp'>,
+    options: PublishReceiptReadOptions,
+  ): Promise<OnChainPublishResult> {
+    const blockTimestamp = options.skipBlockTimestamp === true ? 0
+      : await this.getFinalizedBlockTimestamp(receipt.blockNumber, receipt.blockHash, options);
+    return { ...facts, blockTimestamp };
   }
 
   async parseV10PublishReceipt(
     receipt: NonNullable<Awaited<ReturnType<typeof this.provider.getTransactionReceipt>>>,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<OnChainPublishResult | null> {
-    const kas = this.contracts.knowledgeAssetStorage;
+    const facts = this.decodeV10PublishReceipt(receipt, this.contracts.knowledgeAssetStorage);
+    return facts ? this.enrichPublishReceipt(receipt, facts, options) : null;
+  }
+
+  private decodeV10PublishReceipt(
+    receipt: NonNullable<Awaited<ReturnType<typeof this.provider.getTransactionReceipt>>>,
+    kas: Contract | undefined,
+  ): Omit<OnChainPublishResult, 'blockTimestamp'> | null {
     if (!kas) return null;
 
     let kaId = 0n;
@@ -836,7 +919,6 @@ export class PublishMethods extends EVMChainAdapterBase {
       publisherAddress = receipt.from ?? authorAddress ?? '';
     }
 
-    const blockTimestamp = await this.getBlockTimestamp(receipt.blockNumber, options);
     const convictionCostCovered = decodeConvictionCostCovered(receipt.logs);
 
     return {
@@ -849,7 +931,6 @@ export class PublishMethods extends EVMChainAdapterBase {
       txHash: receipt.hash,
       blockNumber: receipt.blockNumber,
       txIndex: receipt.index,
-      blockTimestamp,
       publisherAddress,
       authorAddress,
       ...(convictionCostCovered ? { convictionCostCovered } : {}),
@@ -858,9 +939,15 @@ export class PublishMethods extends EVMChainAdapterBase {
 
   async parseV9PublishReceipt(
     receipt: NonNullable<Awaited<ReturnType<typeof this.provider.getTransactionReceipt>>>,
-    options: ChainReadOptions = {},
+    options: PublishReceiptReadOptions = {},
   ): Promise<OnChainPublishResult | null> {
-    const storage = this.contracts.knowledgeAssetsStorage;
+    const facts = this.decodeV9PublishReceipt(receipt, this.contracts.knowledgeAssetsStorage);
+    return facts ? this.enrichPublishReceipt(receipt, facts, options) : null;
+  }
+
+  private decodeV9PublishReceipt(
+    receipt: ethers.TransactionReceipt, storage: Contract | undefined,
+  ): Omit<OnChainPublishResult, 'blockTimestamp'> | null {
     if (!storage) return null;
 
     let batchId = 0n;
@@ -896,7 +983,6 @@ export class PublishMethods extends EVMChainAdapterBase {
 
     if (!foundBatchCreated) return null;
 
-    const blockTimestamp = await this.getBlockTimestamp(receipt.blockNumber, options);
 
     return {
       batchId,
@@ -906,7 +992,6 @@ export class PublishMethods extends EVMChainAdapterBase {
       txHash: receipt.hash,
       blockNumber: receipt.blockNumber,
       txIndex: receipt.index,
-      blockTimestamp,
       publisherAddress,
     };
   }
@@ -975,16 +1060,11 @@ export class PublishMethods extends EVMChainAdapterBase {
 
     let currentEpoch = 0n;
     const needsGrowthSizing = params.newByteSize > currentByteSize;
-    if (needsGrowthSizing && !this.contracts.chronos) {
-      throw new Error(
-        'Chronos contract binding required for byte-size growth update tokenAmount sizing',
-      );
-    }
-    if (this.contracts.chronos) {
+    if (needsGrowthSizing) {
       try {
-        currentEpoch = BigInt(await this.readContract(
-          this.contracts.chronos, 'chronos.getCurrentEpoch', 'getCurrentEpoch',
-        ));
+        // Growth sizing is the only path that needs the epoch. The shared
+        // helper owns lazy Chronos resolution when init has not bound it yet.
+        currentEpoch = await this.getCurrentEpoch();
       } catch (err) {
         throw new Error(
           `Failed to read Chronos currentEpoch for update tokenAmount sizing: ${(err as Error).message}`,
@@ -1018,9 +1098,12 @@ export class PublishMethods extends EVMChainAdapterBase {
     const minimumTokenAmount = params.currentTokenAmount + growthCost;
     const baseTokenAmount = params.userProvidedNewTokenAmount ?? minimumTokenAmount;
     const raw = baseTokenAmount > minimumTokenAmount ? baseTokenAmount : minimumTokenAmount;
-    // Match computeUpdateACKDigest()'s floorPublishTokenAmount so ACK signatures
-    // and the on-chain submission bind the same newTokenAmount wire value.
-    return floorPublishTokenAmount(raw);
+    // Metadata-only updates carry the existing total, including a legacy zero.
+    // Keep the uint256 boundary that the publish-floor helper also enforced.
+    if (raw < 0n || raw > ethers.MaxUint256) {
+      throw new Error(`tokenAmount must fit in uint256, got: ${raw}`);
+    }
+    return raw;
   }
 
   /**
@@ -1044,6 +1127,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     newCatalogLeafCount?: number;
   }): Promise<Uint8Array> {
     await this.init();
+    const session = beginUpdateBindingSession(() => this.hubBindingGeneration);
     if (!this.contracts.knowledgeAssetsLifecycle) {
       throw new Error('KnowledgeAssetsLifecycle contract not deployed');
     }
@@ -1070,9 +1154,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (this.contracts.contextGraphStorage) {
       try {
         contextGraphId = BigInt(
-          await this.readContract(
-            this.contracts.contextGraphStorage, 'cgStorage.kaToContextGraph',
-            'kaToContextGraph', params.kaId,
+          await this.readContractView(
+            { contract: this.contracts.contextGraphStorage, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
+            [params.kaId],
           ),
         );
       } catch { /* use 0 */ }
@@ -1088,25 +1172,9 @@ export class PublishMethods extends EVMChainAdapterBase {
       } catch { /* use 0 */ }
     }
 
-    const burnIds = params.burnTokenIds ?? [];
-    const catalogRoot = params.newCatalogRoot ?? new Uint8Array(32);
-    const catalogCount = BigInt(params.newCatalogLeafCount ?? 0);
-
-    return computeUpdateACKDigest(
-      evmChainId,
-      kav10Address,
-      contextGraphId,
-      params.kaId,
-      preUpdateMerkleRootCount,
-      params.newMerkleRoot,
-      params.newByteSize,
-      newTokenAmount,
-      params.mintAmount ?? 0n,
-      burnIds,
-      BigInt(params.newMerkleLeafCount),
-      catalogRoot,
-      catalogCount,
-    );
+    return resolvedUpdateAckDigest(session, params, {
+      evmChainId, kav10Address, contextGraphId, preUpdateMerkleRootCount, newTokenAmount,
+    });
   }
 
   /**
@@ -1135,6 +1203,7 @@ export class PublishMethods extends EVMChainAdapterBase {
     burnTokenIds: bigint[];
   }> {
     await this.init();
+    const session = beginUpdateBindingSession(() => this.hubBindingGeneration);
 
     const kas = this.contracts.knowledgeAssetStorage;
 
@@ -1142,9 +1211,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     if (this.contracts.contextGraphStorage) {
       try {
         contextGraphId = BigInt(
-          await this.readContract(
-            this.contracts.contextGraphStorage, 'cgStorage.kaToContextGraph',
-            'kaToContextGraph', params.kaId,
+          await this.readContractView(
+            { contract: this.contracts.contextGraphStorage, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
+            [params.kaId],
           ),
         );
       } catch { /* use 0 */ }
@@ -1168,6 +1237,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       userProvidedNewTokenAmount: params.userProvidedNewTokenAmount,
     });
 
+    session.assertCurrent();
     return {
       contextGraphId,
       preUpdateMerkleRootCount,
@@ -1179,19 +1249,21 @@ export class PublishMethods extends EVMChainAdapterBase {
 
   async updateKnowledgeCollectionV10(params: V10UpdateKAParams): Promise<TxResult> {
     await this.init();
+    const session = beginUpdateBindingSession(() => this.hubBindingGeneration);
 
     if (!this.contracts.knowledgeAssetsLifecycle) {
       throw new Error('KnowledgeAssetsLifecycle contract not deployed — cannot update via V10 path.');
     }
 
-    let signer: Wallet | undefined;
+    let signer: EvmSigner | undefined;
 
     // Look up the on-chain publisher to select the correct signer.
     const kas = this.contracts.knowledgeAssetStorage;
     if (kas) {
       try {
-        const onChainPublisher: string = await this.readContract(
-          kas, 'kas.getLatestMerkleRootPublisher', 'getLatestMerkleRootPublisher', params.kaId,
+        const onChainPublisher: string = await this.readContractView(
+          { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootPublisher },
+          [params.kaId],
         );
         if (onChainPublisher && onChainPublisher !== ethers.ZeroAddress) {
           signer = this.signerPool.find(
@@ -1234,13 +1306,12 @@ export class PublishMethods extends EVMChainAdapterBase {
     // exact marginal growth cost so the validator's expected-cost branch is
     // satisfied without overshooting.
     //
-    // The old `floorPublishTokenAmount` clamp is applied INSIDE
-    // `computeUpdateNewTokenAmount` (see r5 in #833) so the ACK digest and the
-    // tx submission below bind the same wire value. Any caller passing a
+    // Both the ACK digest and transaction bind the exact cumulative amount
+    // resolved by `computeUpdateNewTokenAmount`. Any caller passing a
     // `boundNewTokenAmount` for an ACK already-signed digest is honoured here
     // to keep digest-bound updates byte-identical to what the signer saw —
     // this is the path the publisher uses (it pre-resolves the digest fields
-    // via `getUpdateAckDigestFields`, has peers sign that floored value, then
+    // via `getUpdateAckDigestFields`, has peers sign that resolved value, then
     // pins the tx to it here so the collected ACK signatures verify on-chain).
     const newTokenAmount = params.boundNewTokenAmount ?? await this.computeUpdateNewTokenAmount({
       kaId: params.kaId,
@@ -1254,8 +1325,9 @@ export class PublishMethods extends EVMChainAdapterBase {
     let contextGraphId = 0n;
     if (contextGraphStorage) {
       try {
-        contextGraphId = BigInt(await this.readContract(
-          contextGraphStorage, 'cgStorage.kaToContextGraph', 'kaToContextGraph', params.kaId,
+        contextGraphId = BigInt(await this.readContractView(
+          { contract: contextGraphStorage, ...BATCHABLE_CONTRACT_VIEWS.kaToContextGraph },
+          [params.kaId],
         ));
       } catch { /* use 0 */ }
     }
@@ -1279,19 +1351,11 @@ export class PublishMethods extends EVMChainAdapterBase {
     // `publisherNodeR`/`publisherNodeVS` — `publisherNodeIdentityId`
     // remains as a self-claimed attribution target only.
 
+    session.assertCurrent();
     let ackSigs = params.ackSignatures ?? [];
     if (ackSigs.length === 0) {
-      const ackDigest = await this.computeV10UpdateAckDigest({
-        kaId: params.kaId,
-        newMerkleRoot: params.newMerkleRoot,
-        newByteSize: params.newByteSize,
-        newMerkleLeafCount: params.newMerkleLeafCount ?? 0,
-        mintAmount: params.mintAmount !== undefined ? BigInt(params.mintAmount) : undefined,
-        burnTokenIds: burnIds,
-        newTokenAmount: params.newTokenAmount,
-        boundNewTokenAmount: newTokenAmount,
-        newCatalogRoot: params.newCatalogRoot,
-        newCatalogLeafCount: params.newCatalogLeafCount,
+      const ackDigest = resolvedUpdateAckDigest(session, params, {
+        evmChainId, kav10Address, contextGraphId, preUpdateMerkleRootCount, newTokenAmount,
       });
       const raw = ethers.Signature.from(await signer.signMessage(ackDigest));
       ackSigs = [{ identityId, r: ethers.getBytes(raw.r), vs: ethers.getBytes(raw.yParityAndS) }];
@@ -1364,6 +1428,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       'update',
       params.onBroadcast,
       async (ctx) => {
+        session.assertCurrent();
         // #953: approve INSIDE the per-wallet lock (it sends its own tx on
         // `signer`) so a concurrent same-wallet update/publish can't race on
         // the approve nonce.
@@ -1375,7 +1440,8 @@ export class PublishMethods extends EVMChainAdapterBase {
           false,
           ctx.sendContractTransaction,
         );
-        return this.populateAndSignV10WithAllowanceRecovery(
+        session.assertCurrent();
+        const prepared = await this.prepareV10WithAllowanceRecovery(
           signer,
           ka as Contract,
           'update',
@@ -1385,6 +1451,8 @@ export class PublishMethods extends EVMChainAdapterBase {
           'approve V10 update TRAC (forced re-approve, #888)',
           ctx.sendContractTransaction,
         );
+        session.assertCurrent();
+        return this.signPreparedTransaction(prepared);
       },
       (preBroadcastTxHash) => {
         throw new Error(
@@ -1393,7 +1461,8 @@ export class PublishMethods extends EVMChainAdapterBase {
         );
       },
       params.onBroadcastAccepted,
-    );
+      params.onBeforeReplacementBroadcast,
+    ).catch((err: unknown) => { throw nameWalletShortForUpdate(err, signer.address); });
 
     return {
       hash: receipt.hash,
@@ -1401,6 +1470,7 @@ export class PublishMethods extends EVMChainAdapterBase {
       txIndex: receipt.index,
       success: receipt.status === 1,
       publisherAddress: signer.address,
+      ...receiptFoundEarly(receipt),
     };
   }
 }

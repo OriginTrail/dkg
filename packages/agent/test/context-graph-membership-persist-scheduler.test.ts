@@ -25,7 +25,9 @@ describe('ContextGraphMembershipPersistScheduler', () => {
     expect(scheduler.status()).toMatchObject({ lanes: 1, active: 1, pending: 1 });
 
     releaseActive();
-    await Promise.all([active, ...pending]);
+    expect(await Promise.all([active, ...pending])).toEqual([
+      'applied', ...Array(999).fill('superseded'), 'applied',
+    ]);
     expect(executed).toEqual([0, 1_000]);
     expect(scheduler.status()).toEqual({ closed: false, lanes: 0, active: 0, pending: 0 });
   });
@@ -50,8 +52,30 @@ describe('ContextGraphMembershipPersistScheduler', () => {
 
     releaseA();
     releaseB();
-    await Promise.all([activeA, activeB, strictA1, strictA2]);
+    expect(await Promise.all([activeA, activeB, strictA1, strictA2]))
+      .toEqual(['applied', 'applied', 'applied', 'applied']);
     expect(executed.filter((item) => item.startsWith('a'))).toEqual(['a0', 'a1', 'a2']);
+  });
+
+  it('keeps strict writes pending until applied and propagates the original failure', async () => {
+    const scheduler = new ContextGraphMembershipPersistScheduler();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const active = scheduler.enqueue('key', () => gate);
+    const failure = new Error('write failed');
+    const strict = scheduler.enqueue('key', async () => { throw failure; }, { strict: true });
+    const strictSettled = vi.fn();
+    const rejection = strict.catch((error) => { strictSettled(); return error; });
+    const displacedWrite = vi.fn(async () => undefined);
+    const displaced = scheduler.enqueue('key', displacedWrite);
+    const latest = scheduler.enqueue('key', async () => undefined);
+    await expect(displaced).resolves.toBe('superseded');
+    expect(displacedWrite).not.toHaveBeenCalled();
+    expect(strictSettled).not.toHaveBeenCalled();
+    release();
+    await expect(active).resolves.toBe('applied');
+    await expect(rejection).resolves.toBe(failure);
+    await expect(latest).resolves.toBe('applied');
   });
 
   it('closes admission and drains physical writes before resolving', async () => {
@@ -72,8 +96,11 @@ describe('ContextGraphMembershipPersistScheduler', () => {
     expect(drainSettled).not.toHaveBeenCalled();
 
     release();
-    await Promise.all([write, drained]);
+    expect(await write).toBe('applied');
+    await drained;
     expect(drainSettled).toHaveBeenCalledOnce();
     expect(scheduler.status()).toEqual({ closed: true, lanes: 0, active: 0, pending: 0 });
+    scheduler.reopen();
+    await expect(scheduler.enqueue('key', async () => undefined)).resolves.toBe('applied');
   });
 });

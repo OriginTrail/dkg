@@ -2,20 +2,17 @@ import { Worker } from 'node:worker_threads';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import {
-  authoritativeSyncPeerId,
-  classifyDurableProgress,
+  authoritativeSyncPeerId, SharedMemoryRequestScope,
   normalizeDurableSyncResult,
   normalizeSyncAdmissionSource,
   type DKGAgent,
-  type CatchupPassDecisionReason,
-  type DurableProgressSummary,
-  type DurableProgressClassification,
+  type SwmCatchupDiagnostics,
   type DurableSyncDiagnostics,
   type DurableSyncResult,
-  type SwmSnapshotCoverage,
+  type SharedMemorySyncResult,
   type SyncPeerResolution,
 } from '@origintrail-official/dkg-agent';
-import { PROTOCOL_SYNC, createOperationContext } from '@origintrail-official/dkg-core';
+import { advertisesSyncProtocol, createOperationContext, workerThreadEnv } from '@origintrail-official/dkg-core';
 
 const SYNC_PROTOCOL_CHECK_ATTEMPTS = 3;
 const SYNC_PROTOCOL_CHECK_DELAY_MS = 500;
@@ -23,7 +20,29 @@ const DURABLE_CATCHUP_PHASE_HEADROOM_MS = 1_000;
 const MIN_DURABLE_CATCHUP_PHASE_BUDGET_MS = 1_000;
 const DURABLE_CATCHUP_SETTLEMENT_GRACE_MS = 30_000;
 
+import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import { catalogOwnsDurablePlane, type CatchupPlanesNotAttempted } from './catchup-durable-lane.js';
+import { catchupPeersQuietForGrace, catchupPeersThatDeliveredRows } from './catchup-straggler-settle.js';
+import {
+  SelectedLaneActivationWait,
+  SelectedLaneCoverage, dispatchSelectedCatchup,
+} from './catchup-selected-lane.js';
+
+export {
+  addCatchupPlaneEvidence,
+  catchupPeerPlaneEvidence,
+  catchupPlaneCompletedWithoutFailure,
+  catchupPlaneProvenByAuthorityHostedEmpty,
+  catchupPlaneProvenByData,
+  catchupPlaneProvenBySelectedScope,
+  catchupPlaneProvenByUnanimousEmpty,
+  catchupPlaneReady,
+} from './catchup-proof.js';
+export type { CatchupPhaseProgress, CatchupPlaneCompletionEvidence, CatchupPlaneRoundDiagnostics } from './catchup-proof.js';
+
 export interface CatchupJobResult {
+  /** This run declined at least one selected SWM call because its lane was inactive. */
+  selectedLaneFoundInactive?: true;
   connectedPeers: number;
   totalPeers?: number;
   selectedPeers?: number;
@@ -67,6 +86,8 @@ export interface CatchupJobResult {
     durable: CatchupPlaneCompletionEvidence & { verifiedPrivateOnlyPeers: number };
     sharedMemory: CatchupPlaneCompletionEvidence;
   };
+  /** Requested planes no peer was asked for; see `CatchupPlanesNotAttempted`. */
+  planesNotAttempted?: CatchupPlanesNotAttempted;
   diagnostics?: {
     noProtocolPeers: number;
     durable: {
@@ -93,51 +114,7 @@ export interface CatchupJobResult {
        * `catchupPlaneProvenByUnanimousEmpty`. */
       authorityUnanswered?: boolean;
     };
-    sharedMemory: {
-      fetchedMetaTriples: number;
-      fetchedDataTriples: number;
-      insertedMetaTriples: number;
-      insertedDataTriples: number;
-      bytesReceived: number;
-      resumedPhases: number;
-      timedOutPhases: number;
-      completedPhases: number;
-      checkpointAdvances: number;
-      emptyResponses: number;
-      droppedDataTriples: number;
-      failedPeers: number;
-      failedPhases: number;
-      deferredBackpressure: number;
-      deniedPhases?: number;
-      /** A resolvable curator never cleanly answered this plane; see
-       * `catchupPlaneProvenByUnanimousEmpty`. */
-      authorityUnanswered?: boolean;
-      /**
-       * Public-SWM snapshot coverage for this graph, selected WHOLE from one
-       * peer round by `selectSwmSnapshotCoverage`. The counts, the peer they
-       * are attributed to and the missing sample are never mixed across peers.
-       */
-      swmCoverage?: SwmSnapshotCoverage;
-      /** Plane-neutral evidence that local admission yielded. */
-      localYield?: true;
-      /** Snapshot phases left incomplete specifically by a local yield; zero on clean results. */
-      snapshotPlaneIncomplete: number;
-      /** Extra passes over the peer set beyond the first. */
-      continuationPasses: number;
-      /**
-       * Why the bounded repeat stopped, as the policy's own closed union — so a
-       * new reason cannot reach the terminal message unnoticed.
-       */
-      continuationStopReason?: CatchupPassDecisionReason;
-      /**
-       * `bytesReceived` split into its replay half (metadata + aggregate data,
-       * which every pass re-fetches in full) and its useful half (snapshot
-       * content), so the cost of repeating the walk stays measurable instead of
-       * being merged into one scalar. The two sum to `bytesReceived`.
-       */
-      replayPhaseBytesReceived: number;
-      snapshotPhaseBytesReceived: number;
-    };
+    sharedMemory: SwmCatchupDiagnostics;
   };
 }
 
@@ -148,9 +125,38 @@ export interface CatchupRunRequest {
   graphOwnedDurableRecovery?: boolean;
 }
 
-export interface CatchupPhaseProgress extends DurableProgressSummary {
-  bytesReceived?: number;
-  emptyResponses?: number;
+/**
+ * Durable RPCs carry DurableSyncResult directly. This tag is SWM-only.
+ */
+export type CatchupPlaneNotAttemptedReason = 'selected-lane-refused';
+
+/**
+ * A plane the host declined to run. Neither reason is an answer from the peer,
+ * so the worker records the plane as not attempted: never as a response and
+ * never as a transport failure.
+ */
+export interface CatchupPlaneNotAttempted {
+  readonly kind: 'catchup-plane-not-attempted';
+  readonly reason: CatchupPlaneNotAttemptedReason;
+  readonly selectedLaneFoundInactive?: true;
+}
+
+/** The host explicitly switched a selected request to the agent's legacy SWM lane. */
+export interface CatchupLegacySharedMemoryFallback {
+  readonly kind: 'legacy-shared-memory-fallback';
+  readonly shared: SharedMemorySyncResult;
+}
+
+export function isCatchupPlaneNotAttempted(value: unknown): value is CatchupPlaneNotAttempted {
+  return typeof value === 'object'
+    && value !== null
+    && (value as { kind?: unknown }).kind === 'catchup-plane-not-attempted';
+}
+
+function catchupPlaneNotAttempted(
+  reason: CatchupPlaneNotAttemptedReason,
+): CatchupPlaneNotAttempted {
+  return { kind: 'catchup-plane-not-attempted', reason };
 }
 
 export type DurableLegDiagnostics = DurableSyncDiagnostics
@@ -301,7 +307,7 @@ async function awaitDetailedDurableSettlement<T>(
  */
 export function summarizeDurableLeg(result: DurableSyncResult): DurableLegSummary {
   const normalized = normalizeDurableSyncResult(result);
-  const { insertedTriples, complete, ...diagnostics } = normalized;
+  const { insertedTriples, complete, notAttempted: _skipped, ...diagnostics } = normalized;
   const failureReasons = [
     ['failedPeers', diagnostics.failedPeers],
     ['failedPhases', diagnostics.failedPhases],
@@ -536,467 +542,21 @@ export function classifyDurableCatchupRequest(
   };
 }
 
-export function catchupPlaneCompletedWithoutFailure(
-  progress: CatchupPhaseProgress | null | undefined,
-  complete?: boolean,
-): boolean {
-  return classifyDurableProgress(progress, { complete }).completedWithoutFailure;
-}
-
-/** Per-plane clean-completion evidence accumulated across the peers this run contacted. */
-export interface CatchupPlaneCompletionEvidence {
-  verifiedDataPeers: number;
-  /** Peers that cleanly verified one or more V2 KAs with no public triples. */
-  verifiedPrivateOnlyPeers?: number;
-  /**
-   * RFC-64 providers whose selected public-SWM scope reached its explicit
-   * terminal boundary. Unlike an ordinary peer's empty response, this is a
-   * graph-complete proof tied to the accepted provider policy.
-   */
-  selectedScopeCompletePeers?: number;
-  emptyPeers: number;
-  /**
-   * The metadata-resolved curator cleanly completed this plane while hosting
-   * the graph and carrying no data at all. See
-   * {@link catchupPlaneProvenByUnanimousEmpty}.
-   */
-  authorityEmptyPeers?: number;
-  /**
-   * Peers that ANSWERED this plane but whose round did not complete cleanly.
-   *
-   * Every other field here records what a peer proved. This one records what a
-   * peer left unresolved, and it exists because the absence of a peer from the
-   * positive counters is ambiguous: `catchupPeerPlaneEvidence` returns an
-   * all-zero record for an incomplete round, so a peer that answered EMPTY but
-   * did not finish paging is indistinguishable from a peer that was never
-   * contacted. That ambiguity is invisible to the round diagnostics too — an
-   * explicit `complete: false` is not a transport failure, so it never reaches
-   * `failedPeers`.
-   *
-   * Without it, a round of one clean-empty peer plus one incomplete-empty peer
-   * reads as unanimously empty. Pure transport failures are deliberately NOT
-   * counted here: an unreachable stranger is already `failedPeers`, and folding
-   * it in would pin legitimately empty graphs in a retry loop on a lossy
-   * network.
-   */
-  incompleteResponders?: number;
-}
-
-/** The aggregate per-plane counters a whole-round verdict is allowed to consult. */
-export interface CatchupPlaneRoundDiagnostics {
-  fetchedMetaTriples?: number;
-  fetchedDataTriples?: number;
-  emptyResponses?: number;
-  /** Peers that returned `_meta` and no data; durable-only. */
-  metaOnlyResponses?: number;
-  failedPeers?: number;
-  failedPhases?: number;
-  timedOutPhases?: number;
-  deniedPhases?: number;
-  deferredBackpressure?: number;
-  /** Durable-only integrity rejections; the shared-memory plane never sets them. */
-  dataRejectedMissingMeta?: number;
-  rejectedKcs?: number;
-  /**
-   * A metadata-resolved curator WAS selected for this walk and did not cleanly
-   * answer this plane — it transport-failed, timed out, was denied, or never got
-   * contacted. Distinct from `failedPeers`, which counts any unreachable peer.
-   */
-  authorityUnanswered?: boolean;
-}
-
-/**
- * Reduce ONE peer's plane result to the evidence a round accumulates from it.
- *
- * This is the single definition of what a peer's round contributes, so the
- * walk's stop condition and the readiness classifier cannot drift: the walk
- * feeds one peer's evidence to {@link catchupPlaneProvenByData}, and readiness
- * feeds the summed evidence to the same predicate. Adding a new verified-content
- * signal therefore has exactly one place to change.
- *
- * A plane that did not complete cleanly contributes nothing at all.
- */
-export function catchupPeerPlaneEvidence(
-  plane:
-    | (CatchupPhaseProgress & { emptyResponses?: number; fetchedDataTriples?: number })
-    | null
-    | undefined,
-  options: {
-    /**
-     * Which plane this result came from. REQUIRED, and deliberately not
-     * defaulted: the strongest thing this function can say — hosted-empty
-     * evidence — is true on the durable plane and false on shared memory, so a
-     * defaulted `plane` would let a shared-memory call site silently take the
-     * durable branch. Only a test would notice, and the whole point is that a
-     * mistake here settles a plane nobody proved.
-     */
-    plane: 'durable' | 'shared-memory';
-    /** Durable lifecycle state; selected SWM supplies its own typed equivalent. */
-    complete?: boolean;
-    /**
-     * Lane-specific clean-completion verdict when raw diagnostics deliberately
-     * retain superseded failures. Selected SWM is the current producer: its
-     * freshness classifier resolves bounded historical yields while preserving
-     * those counters for telemetry.
-     */
-    completedWithoutFailure?: boolean;
-    fromAuthority?: boolean;
-  },
-): CatchupPlaneCompletionEvidence {
-  const none = {
-    verifiedDataPeers: 0,
-    verifiedPrivateOnlyPeers: 0,
-    emptyPeers: 0,
-    authorityEmptyPeers: 0,
-  };
-  if (!plane) return none;
-  if (!(options.completedWithoutFailure
-    ?? catchupPlaneCompletedWithoutFailure(plane, options.complete))) {
-    // The peer answered and its round was not clean. A pure transport failure is
-    // NOT that: we never heard from it, it is already counted in `failedPeers`,
-    // and treating unreachable strangers as unresolved evidence would stop a
-    // genuinely empty graph from ever settling on a lossy network.
-    const answeredButUnresolved = (plane.failedPeers ?? 0) === 0;
-    return answeredButUnresolved ? { ...none, incompleteResponders: 1 } : none;
-  }
-  // "The host says there is nothing here." Only the curator can say it: a
-  // response is content-free either by being wire-empty or by carrying nothing
-  // but `_meta`, and only the metadata-resolved curator's silence about data
-  // means the graph has none. Any other peer's identical answer just means that
-  // peer does not have it.
-  const carriedNoData = (plane.insertedDataTriples ?? 0) === 0
-    && (plane.fetchedDataTriples ?? 0) === 0;
-  // Whose emptiness counts, and on which plane.
-  //
-  // DURABLE: the Context Graph is the curator's. `<cg>/_meta` carries its own
-  // definition triples, so a curator serving them proves it hosts the graph, and
-  // a curator with no data means the graph has none. Both wire-empty and
-  // metadata-only rounds are hosted-empty evidence there.
-  //
-  // SHARED MEMORY: nobody's emptiness counts, not even the curator's. SWM is a
-  // per-agent-address layered union (`<swm>/<addr>/<number>`) contributed by many
-  // members, so a curator holding no SWM rows says nothing about the members'
-  // layers — it does not own them. Letting it settle the plane skipped peers that
-  // held valid rows and could report `sharedMemoryVerified` with
-  // `sharedMemorySynced: 0`. An empty SWM plane is still provable, but only as a
-  // WHOLE-ROUND verdict once every peer has answered, which is what
-  // `catchupPlaneProvenByUnanimousEmpty` is for.
-  //
-  // Verified DATA from the curator still settles either plane. That is the
-  // tradeoff this PR states openly — a peer's `complete` flag proves only its own
-  // manifest, and the background reconciler remains the convergence mechanism —
-  // and it is what keeps the amplification fixed for an SWM-heavy graph, which
-  // issue #2006 measured at 122,705 fetched triples on the shared plane alone.
-  const answered = options.plane !== 'shared-memory'
-    && ((plane.emptyResponses ?? 0) > 0
-      || (plane.metaOnlyResponses ?? 0) > 0
-      || (plane.insertedMetaTriples ?? 0) > 0);
-  return {
-    verifiedDataPeers: (plane.insertedDataTriples ?? 0) > 0 ? 1 : 0,
-    verifiedPrivateOnlyPeers: (plane.verifiedPrivateOnlyResponses ?? 0) > 0 ? 1 : 0,
-    emptyPeers: (plane.emptyResponses ?? 0) > 0 ? 1 : 0,
-    authorityEmptyPeers: options.fromAuthority && carriedNoData && answered ? 1 : 0,
-  };
-}
-
-/** Fold one peer's evidence into the running per-plane totals. */
-export function addCatchupPlaneEvidence(
-  total: CatchupPlaneCompletionEvidence,
-  peer: CatchupPlaneCompletionEvidence,
-): void {
-  total.verifiedDataPeers += peer.verifiedDataPeers;
-  if (peer.verifiedPrivateOnlyPeers) {
-    total.verifiedPrivateOnlyPeers = (total.verifiedPrivateOnlyPeers ?? 0)
-      + peer.verifiedPrivateOnlyPeers;
-  }
-  if (peer.selectedScopeCompletePeers) {
-    total.selectedScopeCompletePeers = (total.selectedScopeCompletePeers ?? 0)
-      + peer.selectedScopeCompletePeers;
-  }
-  total.emptyPeers += peer.emptyPeers;
-  if (peer.authorityEmptyPeers) {
-    total.authorityEmptyPeers = (total.authorityEmptyPeers ?? 0) + peer.authorityEmptyPeers;
-  }
-  if (peer.incompleteResponders) {
-    total.incompleteResponders = (total.incompleteResponders ?? 0) + peer.incompleteResponders;
-  }
-}
-
-/**
- * Positive proof: some peer cleanly completed this plane while carrying
- * cryptographically verified content. This is the only evidence strong enough
- * to stop contacting further peers mid-run, because it is the only evidence a
- * single peer can produce on its own.
- */
-export function catchupPlaneProvenByData(
-  completion: CatchupPlaneCompletionEvidence | undefined,
-): boolean {
-  return (completion?.verifiedDataPeers ?? 0) > 0
-    || (completion?.verifiedPrivateOnlyPeers ?? 0) > 0;
-}
-
-/**
- * Positive RFC-64 proof: an explicitly selected graph-complete SWM provider
- * reached the terminal boundary of the accepted public scope.
- *
- * This stays separate from `verifiedDataPeers`: a repeat run may prove the
- * exact same already-materialized scope while inserting zero new triples, and
- * calling that "verified data received" would corrupt the transfer telemetry.
- */
-export function catchupPlaneProvenBySelectedScope(
-  completion: CatchupPlaneCompletionEvidence | undefined,
-): boolean {
-  return (completion?.selectedScopeCompletePeers ?? 0) > 0;
-}
-
-/**
- * Does any signal in this round rule out an empty verdict outright?
- *
- * Shared by BOTH empty-proof modes below, because these are not "a peer that
- * failed" — they are evidence about the graph's contents that no peer's silence
- * can outrank.
- */
-function emptyVerdictContradicted(
-  completion: CatchupPlaneCompletionEvidence | undefined,
-  diagnostics: CatchupPlaneRoundDiagnostics | undefined,
-): boolean {
-  // Verified content, obviously.
-  if (catchupPlaneProvenByData(completion)) return true;
-  // Data that arrived and was rejected. A peer SERVED CONTENT for this graph
-  // which then failed verification, so content exists even though we could not
-  // keep it. `classifyDurableProgress` already treats these as blocking
-  // failures per peer; this is the same rule applied to the round.
-  if ((diagnostics?.dataRejectedMissingMeta ?? 0) > 0
-    || (diagnostics?.rejectedKcs ?? 0) > 0) return true;
-  // Data fetched anywhere in the round, whoever fetched it.
-  return (diagnostics?.fetchedDataTriples ?? 0) > 0;
-}
-
-/**
- * Proof mode 1 — the CURATOR hosts the graph and it holds nothing.
- *
- * A registered public graph that really is empty still carries definition
- * triples in its own `<cg>/_meta`, so the peer hosting it answers
- * metadata-only, never wire-empty, and could never satisfy the whole-round rule
- * below. Its curator saying so is the only evidence such a graph can produce.
- *
- * Scoped to the metadata-resolved curator and nothing else. Any OTHER peer's
- * metadata-only round is the commonest state on the network — a member that has
- * `_meta` but has not synced the data yet — and accepting it would resettle
- * issue #2006's exact failure as `done` with zero Knowledge Assets.
- *
- * Another peer merely failing part-way cannot contradict the curator; another
- * peer producing CONTENT can, and that is what {@link emptyVerdictContradicted}
- * checks — it means the curator's view is behind the network's.
- */
-export function catchupPlaneProvenByAuthorityHostedEmpty(
-  completion: CatchupPlaneCompletionEvidence | undefined,
-  diagnostics: CatchupPlaneRoundDiagnostics | undefined,
-  options: { isPrivate: boolean },
-): boolean {
-  // Private planes stay proof-by-content only: an authorized-but-filtered
-  // response is indistinguishable from an empty one on this side of the wire.
-  if (options.isPrivate) return false;
-  if ((completion?.authorityEmptyPeers ?? 0) === 0) return false;
-  return !emptyVerdictContradicted(completion, diagnostics);
-}
-
-/**
- * Proof mode 2 — a whole round in which nobody had anything.
- *
- * A peer that has never heard of a Context Graph and a peer that hosts an empty
- * one are byte-identical on the wire: an unknown CG has no access policy, so the
- * responder authorizes the request and its CG-scoped queries simply return zero
- * rows. The requester only reports `emptyResponses` when BOTH phase payloads are
- * empty (`sync-verify-worker-impl.ts`), so an empty response can never carry
- * hosting evidence — there is no per-peer signal that could distinguish the two.
- *
- * Emptiness is therefore a verdict over the whole round: some peer completed
- * cleanly empty, nobody delivered any graph CONTENT, and no peer engaged and
- * then failed part-way. That exact shape — 122,705 data triples fetched and
- * five failed phases, with five unrelated peers answering empty — is what
- * settled issue #2006's run as `done` with 1 KA out of 40, and either clause
- * kills it on its own.
- *
- * `metaOnlyResponses` also kills it. A non-curator that returned `_meta` and no
- * data is the ambiguous case this rule cannot resolve — the requester itself
- * logs "peer may have empty or pruned data graph" — and without the curator
- * present there is nothing to resolve it against. When the curator IS present,
- * proof mode 1 has already settled the plane, so voiding here costs the
- * legitimately-empty graph nothing.
- *
- * The verdict IS voided when the round had a resolvable curator that never
- * cleanly answered (`authorityUnanswered`). The peer best placed to know is the
- * one we failed to hear from, so "nobody had anything" is not established — the
- * round is incomplete, not empty. That closes issue #2006's own symptom in its
- * sharpest form: the walk puts a resolvable curator alone in wave 1, so when the
- * curator transport-fails the walk moves on to strangers, one answers empty, and
- * 40 Knowledge Assets get reported as zero.
- *
- * Scoped to the AUTHORITY rather than to `failedPeers`, and the difference is
- * load-bearing. `failedPeers` counts any unreachable peer, so voiding on it would
- * also kill the verdict when NO curator is resolvable at all — the state where
- * the hosted-empty backstop structurally cannot fire — leaving a legitimately
- * empty public graph pinned at `unreachable` by a single unreachable stranger.
- * That is the liveness failure this rule was originally written to avoid, and it
- * is still worth avoiding; it is only the curator's silence that is decisive.
- *
- * Two counters are deliberately NOT consulted:
- *
- * - `failedPeers`. A transport failure to a peer we never heard from, which on a
- *   live testnet can be most of the connected set. An unreachable STRANGER is
- *   evidence of nothing; an unreachable CURATOR is, and has its own signal above.
- * - `fetchedMetaTriples`. A raw triple count, not a per-peer verdict: a delta
- *   sync legitimately carries the whole metadata phase with nothing newer than
- *   the watermark, and the requester deliberately does NOT flag that as
- *   metadata-only. Voiding on the raw count would make a legitimately empty
- *   public graph permanently unreadable rather than merely unproven.
- * - `failedPeers`. That is a transport failure to a peer we never heard from —
- *   on a live testnet a majority of connected peers can be unreachable — and an
- *   unreachable stranger is evidence of nothing. A peer that DID engage and
- *   then failed shows up in `failedPhases` / `timedOutPhases` / `deniedPhases`
- *   / `deferredBackpressure`, all of which do void the verdict.
- *
- * Residual, unchanged from before this rule existed: if the only host is
- * unreachable while another peer answers cleanly empty, the round still reads
- * as empty. Readiness is re-derived on the next catch-up.
- */
-export function catchupPlaneProvenByUnanimousEmpty(
-  completion: CatchupPlaneCompletionEvidence | undefined,
-  diagnostics: CatchupPlaneRoundDiagnostics | undefined,
-  options: { isPrivate: boolean },
-): boolean {
-  // Empty or metadata-only responses have never been able to prove that a
-  // private graph is fully synchronized; that stays unchanged.
-  if (options.isPrivate) return false;
-  if (emptyVerdictContradicted(completion, diagnostics)) return false;
-  // A non-curator that has `_meta` and no data cannot tell "the graph is empty"
-  // from "I have not synced it yet". See the note above.
-  if ((diagnostics?.metaOnlyResponses ?? 0) > 0) return false;
-  // A peer that answered but did not finish paging leaves the round unresolved:
-  // "nobody had anything" cannot be concluded while somebody's answer is still
-  // half-delivered. This is not covered by the phase counters below — an
-  // explicit `complete: false` is neither a failure nor a timeout — and it is
-  // the one shape that survives `catchupPeerPlaneEvidence` erasing the peer to
-  // an all-zero record.
-  if ((completion?.incompleteResponders ?? 0) > 0) return false;
-  // Completion evidence is PER-PEER and says explicitly whether that peer's
-  // round was clean; `diagnostics.emptyResponses` is a raw aggregate that counts
-  // an empty payload even when the peer's round was NOT complete. Where the
-  // runner supplied completion evidence it is the whole truth for this plane, so
-  // the aggregate must not re-admit a response the per-peer view already
-  // excluded — otherwise an explicitly incomplete empty result proves the plane
-  // ready. The aggregate is a fallback for legacy callers that carry no
-  // completion evidence at all, never a second chance for callers that do.
-  const cleanEmptyObserved = completion !== undefined
-    ? (completion.emptyPeers ?? 0) > 0
-    : (diagnostics?.emptyResponses ?? 0) > 0;
-  if (!cleanEmptyObserved) return false;
-  // The one peer whose silence is decisive. See the note above for why this is
-  // scoped to the curator rather than to `failedPeers`.
-  if (diagnostics?.authorityUnanswered) return false;
-  return (diagnostics?.failedPhases ?? 0) === 0
-    && (diagnostics?.timedOutPhases ?? 0) === 0
-    && (diagnostics?.deniedPhases ?? 0) === 0
-    && (diagnostics?.deferredBackpressure ?? 0) === 0;
-}
-
-/**
- * Canonical readiness proof for one catch-up plane: verified content, the
- * curator's hosted-empty word, or a whole round in which nobody had anything —
- * in that order of strength.
- *
- * The peer walk stops early only on {@link catchupPlaneProvenByData} or the
- * curator's own round, so whenever this falls through to the unanimous-empty
- * branch the full peer set really was walked and the "nobody saw anything"
- * denominator is meaningful.
- */
-export function catchupPlaneReady(
-  completion: CatchupPlaneCompletionEvidence | undefined,
-  diagnostics: CatchupPlaneRoundDiagnostics | undefined,
-  options: { isPrivate: boolean },
-): boolean {
-  return catchupPlaneProvenByData(completion)
-    || catchupPlaneProvenBySelectedScope(completion)
-    || catchupPlaneProvenByAuthorityHostedEmpty(completion, diagnostics, options)
-    || catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
-}
-
-export function catchupPeerSucceeded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-  peerDenied: boolean,
-  durableComplete?: boolean,
-  sharedCompletion?: {
-    progress: DurableProgressClassification;
-    /** This lane requires an explicit terminal boundary, not just clean I/O. */
-    terminalBoundaryRequired: boolean;
-  },
-): boolean {
-  const durableProgress = classifyDurableProgress(durable, { complete: durableComplete });
-  const sharedProgress = shared
-    ? sharedCompletion?.progress ?? classifyDurableProgress(shared)
-    : null;
-  if (
-    !catchupPeerResponded(durable, shared)
-    || peerDenied
-    || durableProgress.denied
-    || Boolean(sharedProgress?.denied)
-  ) return false;
-  if (durableProgress.deferredByBackpressure || sharedProgress?.deferredByBackpressure) return false;
-  const peerTransportFailed = durableProgress.transportFailed || Boolean(sharedProgress?.transportFailed);
-  if (peerTransportFailed) return false;
-  const peerPhaseFailed = durableProgress.phaseFailed || Boolean(sharedProgress?.phaseFailed);
-  if (peerPhaseFailed) return false;
-  if (durableProgress.integrityRejected || sharedProgress?.integrityRejected) return false;
-  if (sharedCompletion?.terminalBoundaryRequired
-    && !sharedCompletion.progress.completedWithoutFailure) return false;
-  const peerMadeProgress = durableProgress.madeReadinessProgress
-    || Boolean(sharedProgress?.madeReadinessProgress);
-  const peerMetadataOnly = !peerMadeProgress
-    && (durableProgress.hasMetadataEvidence || Boolean(sharedProgress?.hasMetadataEvidence));
-  const peerTimedOut = durableProgress.timedOut || Boolean(sharedProgress?.timedOut);
-  return !peerTimedOut && (peerMadeProgress || !peerMetadataOnly);
-}
-
-export function catchupPeerResponded(
-  durable: CatchupPhaseProgress | null | undefined,
-  shared: CatchupPhaseProgress | null | undefined,
-): boolean {
-  // A plane the walk deliberately skipped (already proven by an earlier peer)
-  // is absent, not silent: it must not be read as this peer having answered.
-  const phaseResponded = (phase: CatchupPhaseProgress | null | undefined): boolean => {
-    if (!phase) return false;
-    const progress = classifyDurableProgress(phase);
-    if (progress.transportFailed) return false;
-    if (!progress.deferredByBackpressure) return true;
-    return (phase.bytesReceived ?? 0) > 0
-      || (phase.completedPhases ?? 0) > 0
-      || (phase.emptyResponses ?? 0) > 0
-      || (phase.insertedMetaTriples ?? 0) > 0
-      || (phase.insertedDataTriples ?? phase.insertedTriples ?? 0) > 0;
-  };
-  return phaseResponded(durable) || phaseResponded(shared);
-}
-
 export interface CatchupRunner {
   run(request: CatchupRunRequest): Promise<CatchupJobResult>;
   close(): Promise<void>;
 }
 
 type PendingRun = {
+  contextGraphId: string;
+  scopes: Map<string, SharedMemoryRequestScope>;
   resolve: (value: CatchupJobResult) => void;
-  reject: (error: Error) => void;
-};
-
-type PendingInvoke = {
-  resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 };
 
 type WorkerMessage =
   | { type: 'run-result'; runId: number; result?: CatchupJobResult; error?: string }
-  | { type: 'invoke'; invokeId: number; method: string; args: unknown[] };
+  | { type: 'invoke'; runId?: number; invokeId: number; method: string; args: unknown[] };
 
 export function createCatchupRunner(agent: DKGAgent): CatchupRunner {
   return new WorkerCatchupRunner(agent);
@@ -1012,7 +572,7 @@ async function waitForSyncProtocolFromPeerProtocols(
 ): Promise<boolean> {
   for (let attempt = 0; attempt < SYNC_PROTOCOL_CHECK_ATTEMPTS; attempt += 1) {
     const protocols: string[] = await getPeerProtocols(peerId).catch((): string[] => []);
-    if (protocols.includes(PROTOCOL_SYNC)) {
+    if (advertisesSyncProtocol(protocols)) {
       return true;
     }
     if (attempt < SYNC_PROTOCOL_CHECK_ATTEMPTS - 1) {
@@ -1026,15 +586,20 @@ class WorkerCatchupRunner implements CatchupRunner {
   private readonly worker: Worker;
   private nextRunId = 0;
   private readonly pendingRuns = new Map<number, PendingRun>();
-  /** Set once the worker dies; every later run fails fast instead of hanging. */
-  private workerFailure: Error | undefined;
+  /** First terminal cause also cancels pending bridge invocations. */
+  private readonly lifetime = new AbortController();
+  private readonly selectedLaneWait = new SelectedLaneActivationWait(this.lifetime.signal, undefined, undefined, message => {
+    (this.agent as any).log?.info?.(createOperationContext('sync'), message);
+  });
+  private readonly selectedLaneCoverage = new SelectedLaneCoverage();
 
   constructor(private readonly agent: DKGAgent) {
     const jsWorkerUrl = new URL('./catchup-runner-worker-impl.js', import.meta.url);
     const tsWorkerUrl = new URL('./catchup-runner-worker-impl.ts', import.meta.url);
     const workerUrl = existsSync(fileURLToPath(jsWorkerUrl)) ? jsWorkerUrl : tsWorkerUrl;
-    this.worker = new Worker(fileURLToPath(workerUrl));
+    this.worker = new Worker(fileURLToPath(workerUrl), { env: workerThreadEnv() });
     this.worker.on('message', (message: WorkerMessage) => {
+      if (this.lifetime.signal.aborted) return;
       if (message.type === 'run-result') {
         const pending = this.pendingRuns.get(message.runId);
         if (!pending) return;
@@ -1065,17 +630,18 @@ class WorkerCatchupRunner implements CatchupRunner {
 
   /** Latch the terminal failure and settle everything waiting on the worker. */
   private fail(error: Error): void {
-    this.workerFailure ??= error;
+    if (this.lifetime.signal.aborted) return;
+    this.lifetime.abort(error);
     const pending = [...this.pendingRuns.values()];
     this.pendingRuns.clear();
     for (const run of pending) run.reject(error);
   }
 
   run(request: CatchupRunRequest): Promise<CatchupJobResult> {
-    if (this.workerFailure) return Promise.reject(this.workerFailure);
+    if (this.lifetime.signal.aborted) return Promise.reject(this.lifetime.signal.reason);
     const runId = this.nextRunId++;
-    return new Promise<CatchupJobResult>((resolve, reject) => {
-      this.pendingRuns.set(runId, { resolve, reject });
+    const job = new Promise<CatchupJobResult>((resolve, reject) => {
+      this.pendingRuns.set(runId, { resolve, reject, contextGraphId: request.contextGraphId, scopes: new Map() });
       this.worker.postMessage({
         type: 'run',
         runId,
@@ -1086,17 +652,33 @@ class WorkerCatchupRunner implements CatchupRunner {
         },
       });
     });
+    if (!request.includeSharedMemory) return job;
+    // The job owns what its selected calls learn about the graph: the record
+    // exists from here until the job settles, done or failed.
+    this.selectedLaneCoverage.begin(request.contextGraphId);
+    return job.finally(() => this.selectedLaneCoverage.end(request.contextGraphId));
   }
 
   async close(): Promise<void> {
+    this.fail(new Error('Catch-up worker exited on close before the run completed'));
     await this.worker.terminate();
   }
 
   private async handleInvoke(message: Extract<WorkerMessage, { type: 'invoke' }>): Promise<void> {
+    const { signal } = this.lifetime;
+    if (signal.aborted) return;
     try {
-      const result = await this.invokeAgent(message.method, message.args);
-      this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
+      const { method, args, runId } = message;
+      const pending = runId === undefined ? undefined : this.pendingRuns.get(runId);
+      const invoke = () => this.invokeAgent(method, args, runId);
+      // One scope per admission. During a local retry delay the previous
+      // request has ended and cannot qualify the next call as quiet.
+      const scope = pending && method === 'syncSharedMemory' ? new SharedMemoryRequestScope() : undefined;
+      if (scope && pending) pending.scopes.set(args[0] as string, scope);
+      const result = await (scope ? scope.run(invoke) : invoke());
+      if (!signal.aborted) this.worker.postMessage({ type: 'invoke-result', invokeId: message.invokeId, result });
     } catch (error) {
+      if (signal.aborted) return;
       this.worker.postMessage({
         type: 'invoke-result',
         invokeId: message.invokeId,
@@ -1105,12 +687,29 @@ class WorkerCatchupRunner implements CatchupRunner {
     }
   }
 
-  private async invokeAgent(method: string, args: unknown[]): Promise<unknown> {
+  private async invokeAgent(method: string, args: unknown[], runId?: number): Promise<unknown> {
     const agent = this.agent as any;
+    const pending = runId === undefined ? undefined : this.pendingRuns.get(runId);
     switch (method) {
+      case 'settleCatchup': {
+        // The worker offers its final result after all asynchronous bookkeeping.
+        // Check and commit in this host turn. If rows arrived in transit, the
+        // worker still owns the rounds and can fold their actual outcomes.
+        if (!pending || runId === undefined) throw new Error('Catch-up run is no longer pending');
+        const [result, peers, started] = args as [CatchupJobResult, string[], number];
+        const delivered = catchupPeersThatDeliveredRows(agent, pending.contextGraphId, peers, started);
+        if (delivered.length === 0) {
+          this.pendingRuns.delete(runId);
+          pending.resolve(result);
+        }
+        return delivered;
+      }
       case 'prepareCatchup': {
         const [contextGraphId, includeSharedMemory = true] = args as [string, boolean?];
+        if (includeSharedMemory) this.selectedLaneWait.begin(contextGraphId);
         const isPrivateContextGraph = await agent.isPrivateContextGraph(contextGraphId);
+        // Only the owner's peer serves a private graph's shared memory: find it first.
+        if (isPrivateContextGraph && includeSharedMemory) await agent.connectPrivateGraphOwner?.(contextGraphId);
         // ONE resolution, two notions. Ranking uses whatever peer is available;
         // letting one peer's answer stand for the whole graph requires the
         // stricter notion, because a join-approval bootstrap hint is
@@ -1154,10 +753,18 @@ class WorkerCatchupRunner implements CatchupRunner {
         ]);
         await agent.primeCatchupConnections();
 
+        // The agent's own admission predicate, the one the in-process catch-up
+        // selects from, never a copy of it: a still-open connection to a peer
+        // that failed the network-identity proof (another DKG network's relay,
+        // say) must not become a sync peer, and filtering here also keeps it out
+        // of the prioritized curator/SWM-provider slots below. The daemon's
+        // agent is always this package's DKGAgent, so there is no fallback: an
+        // agent without the predicate fails the preparation instead of handing
+        // every live connection to selection.
+        const admittedPeers = await this.agent.listAdmittedConnectedPeers(createOperationContext('sync'));
+
         const selectedPeerIds = agent.selectCatchupPeers(
-          [...new Map(
-            agent.node.libp2p.getConnections().map((connection: any) => [connection.remotePeer.toString(), connection.remotePeer]),
-          ).values()],
+          admittedPeers,
           preferredPeerId,
           isPrivateContextGraph,
         ).map((peer: { toString(): string }) => peer.toString());
@@ -1192,7 +799,7 @@ class WorkerCatchupRunner implements CatchupRunner {
         const [peerId, contextGraphId, priority, source] = args as [
           string, string, number | undefined, unknown,
         ];
-        return agent.syncFromPeerDetailed(
+        const result = await agent.syncFromPeerDetailed(
           peerId,
           [contextGraphId],
           undefined,
@@ -1209,13 +816,12 @@ class WorkerCatchupRunner implements CatchupRunner {
             ),
           },
         );
+        return result;
       }
       case 'syncDurableRecovery': {
         const [peerId, contextGraphId] = args as [string, string];
-        const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, {
-          candidatePeerIds: [peerId],
-          candidatesAreSyncCapable: true,
-        });
+        const options = { candidatePeerIds: [peerId], candidatesAreSyncCapable: true, callerWaits: true };
+        const recovery = await this.agent.syncDurableRecoveryContextGraph(contextGraphId, options);
         return recovery.result;
       }
       case 'syncSharedMemory': {
@@ -1228,28 +834,20 @@ class WorkerCatchupRunner implements CatchupRunner {
             typeof source === 'string' ? source : undefined,
           ),
         };
-        // One bridge operation owns producer selection. The Worker supplies a
-        // closed boolean, and only literal `true` may enter the selected lane;
-        // malformed structured-clone values retain ordinary behavior.
-        if (selected === true) {
-          return agent.syncSelectedSharedMemoryFromPeerDetailed(
-            peerId,
-            [contextGraphId],
-            {
-              ...admission,
-              selectedSwmPriority: true,
-              requestedScope: {
-                kind: 'selected-public',
-                targets: [{ contextGraphId, lane: 'selected-public' }],
-              },
-            },
-          );
+        if (selected !== true) return this.agent.syncSharedMemoryFromPeerDetailed(peerId, [contextGraphId], admission);
+        const outcome = await dispatchSelectedCatchup({
+          graph: contextGraphId, agent: this.agent, peerId, admission,
+          signal: this.lifetime.signal, activation: this.selectedLaneWait, coverage: this.selectedLaneCoverage,
+        });
+        switch (outcome.kind) {
+          case 'selected-shared-memory':
+          case 'legacy-shared-memory-fallback': return outcome;
+          case 'lease-refused': return this.selectedLaneNotAttempted(contextGraphId, 'refused by its RFC-64 recovery lease');
+          case 'inactive': return {
+            ...this.selectedLaneNotAttempted(contextGraphId, 'has no active RFC-64 public policy'),
+            selectedLaneFoundInactive: true,
+          } satisfies CatchupPlaneNotAttempted;
         }
-        return agent.syncSharedMemoryFromPeerDetailed(
-          peerId,
-          [contextGraphId],
-          admission,
-        );
       }
       case 'logCatchupPass': {
         // The pass loop runs inside the Worker, which has no logger of its own,
@@ -1270,9 +868,29 @@ class WorkerCatchupRunner implements CatchupRunner {
         // false-ready window before the route can reject that partial result.
         return null;
       }
+      case 'catalogOwnsDurablePlane':
+        // Asked once, after a walk whose durable requests were all refused.
+        return catalogOwnsDurablePlane(agent, (args as [string])[0]);
+      case 'sharedMemoryPeersDelivered':
+        return catchupPeersThatDeliveredRows(agent, ...(args as [string, string[], number]));
+      case 'sharedMemoryPeersQuiet':
+        if (!pending) return [];
+        return catchupPeersQuietForGrace(agent, ...(args as [string, string[], number, number]), pending.scopes);
       default:
         throw new Error(`Unknown catch-up worker invoke method: ${method}`);
     }
+  }
+
+  /** The selected SWM lane cannot run for this graph on this call. */
+  private selectedLaneNotAttempted(
+    contextGraphId: string,
+    cause: string,
+  ): CatchupPlaneNotAttempted {
+    (this.agent as any).log?.debug?.(
+      createOperationContext('sync'),
+      `Catch-up for "${contextGraphId}": selected SWM lane ${cause}; not attempted`,
+    );
+    return catchupPlaneNotAttempted('selected-lane-refused');
   }
 }
 
@@ -1283,7 +901,7 @@ class InlineCatchupRunner implements CatchupRunner {
     return this.agent.syncContextGraphFromConnectedPeers(request.contextGraphId, {
       includeSharedMemory: request.includeSharedMemory,
       mode: 'foreground',
-    }) as Promise<CatchupJobResult>;
+    });
   }
 
   async close(): Promise<void> {

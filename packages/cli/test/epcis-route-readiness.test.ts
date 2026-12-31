@@ -1,6 +1,11 @@
+import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import type { ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
+import { contextGraphDataUri, contextGraphPrivateUri, contextGraphSharedMemoryUri, contextGraphSubGraphPrivateUri, contextGraphSubGraphUri, contextGraphVerifiableMemoryUri } from '@origintrail-official/dkg-core';
+import { DKGQueryEngine, type QueryOptions } from '@origintrail-official/dkg-query';
+import { OxigraphStore, StoreOperationTimeoutError, StoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
+import { createPromoteRetryableFailure, SubGraphLookupUnavailableError } from '@origintrail-official/dkg-publisher';
 import { handleEpcisRoutes } from '../src/daemon/routes/epcis.js';
 import { createRequestActor, type RequestContext, type RequestContextInputFields } from '../src/daemon/routes/context.js';
 import { resolveRfc64PublicCatalogActivation, resolveRfc64PublicCatalogActivationChainIdentityV1 } from '../src/config.js';
@@ -51,7 +56,7 @@ const VALID_OBJECT_EVENT_DOC = {
 };
 
 function createResponse() {
-  const response = {
+  const response = Object.assign(new EventEmitter(), {
     statusCode: 0,
     headers: undefined as Record<string, string> | undefined,
     body: '',
@@ -66,7 +71,7 @@ function createResponse() {
       this.writableEnded = true;
       return this;
     },
-  };
+  });
   return response;
 }
 
@@ -235,6 +240,46 @@ describe('EPCIS async capture publisher readiness', () => {
     });
   });
 
+  /** A capture that `publishAsync` refuses before it writes anything; what comes later is in epcis-capture-write-stages. */
+  async function captureFailingWith(failure: unknown) {
+    const ctx = createContext({
+      req: createRequest({ epcisDocument: VALID_OBJECT_EVENT_DOC }),
+      agent: { publishAsync: async () => { throw failure; } } as unknown as RequestContext['agent'],
+      publisherState: readyPublisherState(),
+    });
+    await handleEpcisRoutes(ctx);
+    const { headers } = ctx.res as unknown as { headers?: Record<string, string> };
+    return { status: ctx.res.statusCode, retryAfter: headers?.['Retry-After'], body: responseBody(ctx) };
+  }
+
+  it.each([
+    ['a busy store', new StoreSchedulerBusyError('queue_full', 'normal', 'insert'), '1'],
+    ['a store operation past its deadline', new StoreOperationTimeoutError({ backend: 'blazegraph', operation: 'insert', outcome: 'indeterminate', storeOperation: 'insert' }), '1'],
+    ['a sub-graph still being looked up', new SubGraphLookupUnavailableError('epcis-test', 'events'), '30'],
+    ['a share prerequisite that could not be read', createPromoteRetryableFailure(new Error('recipient authority unavailable')), '1'],
+    ['a graph authority that could not be read', Object.assign(new Error('authority circuit is open'), { code: 'CONTEXT_GRAPH_AUTHORITY_UNAVAILABLE', reason: 'authority-circuit-open' }), '1'],
+  ])('says that a capture refused by %s can be sent again', async (_case, failure, retryAfter) => {
+    const answer = await captureFailingWith(failure);
+
+    expect(answer.status).toBe(503);
+    expect(answer.body).toEqual({ error: 'EnqueueFailed', message: failure.message, retryable: true });
+    expect(answer.retryAfter).toBe(retryAfter);
+  });
+
+  it('takes whole web addresses out of the message of a refused capture', async () => {
+    const answer = await captureFailingWith(new Error('no answer from https://rpc.example/v2/SECRET-API-KEY, giving up'));
+
+    expect(answer.body['message']).toBe('no answer from [rpc], giving up');
+  });
+
+  it('promises no retry for a capture that failed for an unknown reason', async () => {
+    const answer = await captureFailingWith(new Error('something broke'));
+
+    expect(answer.status).toBe(503);
+    expect(answer.body).toEqual({ error: 'EnqueueFailed', message: 'something broke' });
+    expect(answer.retryAfter).toBeUndefined();
+  });
+
   it('stamps the AUTHENTICATED submitter as the admission owner, and the client cannot forge it', async () => {
     // 3825614158 — an EPCIS capture reaches the same async publisher queue as the daemon's
     // knowledge-assets route, and this PR made admission ownership the sole authorization for the
@@ -304,7 +349,7 @@ describe('EPCIS async capture publisher readiness', () => {
         content: { private: expect.any(Array) },
         // 3825614158 — the authenticated submitter is stamped as the admission owner on every
         // capture, beside the client's publish options.
-        opts: { accessPolicy: 'allowList', allowedPeers: ['peer-a'], admittedByAgentAddress: '0x0' },
+        opts: { accessPolicy: 'allowList', allowedPeers: ['peer-a'], admittedByAgentAddress: '0x0', onContentWrite: expect.any(Function) },
       },
     ]);
   });
@@ -334,7 +379,7 @@ describe('EPCIS async capture publisher readiness', () => {
       {
         contextGraphId: 'per-request-cg',
         content: { private: expect.any(Array) },
-        opts: { subGraphName: 'research', admittedByAgentAddress: '0x0' },
+        opts: { subGraphName: 'research', admittedByAgentAddress: '0x0', onContentWrite: expect.any(Function) },
       },
     ]);
   });
@@ -451,6 +496,9 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
   function captureSparql(): { agent: RequestContext['agent']; calls: Array<{ sparql: string; opts: unknown }> } {
     const calls: Array<{ sparql: string; opts: unknown }> = [];
     const agent = {
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', source: 'registered-chain', reason: 'chain-participant', metadataBootstrap: 'forbidden',
+      }),
       query: async (sparql: string, opts: unknown) => {
         calls.push({ sparql, opts });
         return { bindings: [] };
@@ -469,10 +517,10 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:epcis-test>');
     // The EPCIS events query references the CG's `<cg>/_private` partition, so
-    // the route must opt into private-graph access via `includePrivate: true`;
+    // the route must opt into private-graph access via `includePrivate`;
     // otherwise the query engine's scope guard rejects it (see #789 follow-up:
     // packages/query/test/scoped-private-graph.test.ts).
-    expect(calls[0].opts).toEqual({ contextGraphId: 'epcis-test', includePrivate: true });
+    expect(calls[0].opts).toEqual({ contextGraphId: 'epcis-test', includePrivate: 'root-graph' });
   });
 
   it('per-request contextGraphId overrides config and reaches the SPARQL builder', async () => {
@@ -485,7 +533,7 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:epcis-test>');
-    expect(calls[0].opts).toEqual({ contextGraphId: 'per-request-cg', includePrivate: true });
+    expect(calls[0].opts).toEqual({ contextGraphId: 'per-request-cg', includePrivate: 'root-graph' });
   });
 
   it('per-request subGraphName reaches the SPARQL builder for both public and private graphs', async () => {
@@ -505,8 +553,8 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
     // An earlier expectation against `<cg>/context/<sub>` (contextGraphDataUri's
     // 2-arg form) read from a graph URI the publisher never populates.
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research/_private>');
-    expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:per-request-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:per-request-cg/research/_private>');
+    expect(calls[0].sparql).not.toContain('<did:dkg:context-graph:per-request-cg/_private>');
     expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:per-request-cg/context/research>');
   });
 
@@ -521,8 +569,80 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
 
     expect(ctx.res.statusCode).toBe(200);
     expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research/_shared_memory>');
-    expect(calls[0].sparql).toContain('GRAPH <did:dkg:context-graph:per-request-cg/research/_private>');
-    expect(calls[0].sparql).not.toContain('GRAPH <did:dkg:context-graph:per-request-cg/_private>');
+    expect(calls[0].sparql).toContain('?dataGraph = <did:dkg:context-graph:per-request-cg/research/_private>');
+    expect(calls[0].sparql).not.toContain('<did:dkg:context-graph:per-request-cg/_private>');
+  });
+
+  const PAGED_CG = 'per-request-cg';
+  const PAGED_AUTHOR = '0x2222222222222222222222222222222222222222';
+  const storedEvent = (day: number, graph: string, subject = `urn:event:${day}`): Quad[] => [
+    ['http://www.w3.org/1999/02/22-rdf-syntax-ns#type', 'https://gs1.github.io/EPCIS/ObjectEvent'],
+    ['http://dkg.io/ontology/epcisEventType', 'https://gs1.github.io/EPCIS/ObjectEvent'],
+    ['https://gs1.github.io/EPCIS/eventTime', `"2024-03-0${day}T08:00:00Z"`],
+    ['https://gs1.github.io/EPCIS/action', '"ADD"'],
+  ].map(([predicate, object]) => ({ subject, predicate, object, graph }));
+
+  /** Follow the next links through the route and the real query engine. A page is its [eventTime, action] pairs. */
+  async function readPages(quads: Quad[], scope = ''): Promise<{ pages: unknown[]; queries: number }> {
+    const store = new OxigraphStore();
+    const engine = new DKGQueryEngine(store);
+    let queries = 0;
+    const agent = {
+      ...captureSparql().agent,
+      query: (sparql: string, { callerAgentAddress: _caller, ...opts }: QueryOptions & { callerAgentAddress?: string }) => {
+        queries++;
+        return engine.query(sparql, opts);
+      },
+    } as unknown as RequestContext['agent'];
+    try {
+      await store.insert(quads);
+      const pages: unknown[] = [];
+      let next: string | undefined = `/api/epcis/events?contextGraphId=${PAGED_CG}&perPage=2${scope}`;
+      while (next && pages.length < 5) {
+        const ctx = createGetContext(next, { agent });
+        next = undefined;
+        Object.assign(ctx.res, { setHeader: (_header: string, link: string) => { next = link.slice(link.indexOf('/api/'), link.indexOf('>')); } });
+        await handleEpcisRoutes(ctx);
+        expect(ctx.res.statusCode, JSON.stringify(responseBody(ctx))).toBe(200);
+        const body = responseBody(ctx) as { epcisBody: { queryResults: { resultsBody: { eventList: Array<Record<string, unknown>> } } } };
+        pages.push(body.epcisBody.queryResults.resultsBody.eventList.map(({ eventTime, action }) => [eventTime, action]));
+      }
+      return { pages, queries };
+    } finally {
+      await store.close();
+    }
+  }
+  const pagesOfDays = (...pages: number[][]) => pages.map((days) => days.map((day) => [`2024-03-0${day}T08:00:00Z`, 'ADD']));
+
+  it.each([
+    ['finalized data', '', contextGraphDataUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG), contextGraphVerifiableMemoryUri(PAGED_CG, PAGED_AUTHOR)],
+    ['shared memory', '&finalized=false', contextGraphSharedMemoryUri(PAGED_CG), contextGraphPrivateUri(PAGED_CG),
+      `${contextGraphSharedMemoryUri(PAGED_CG)}/${PAGED_AUTHOR}`],
+    ['a sub-graph', '&subGraphName=research', contextGraphSubGraphUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research'),
+      contextGraphVerifiableMemoryUri(PAGED_CG, PAGED_AUTHOR, 'research')],
+    ['shared memory of a sub-graph', '&subGraphName=research&finalized=false',
+      contextGraphSharedMemoryUri(PAGED_CG, 'research'), contextGraphSubGraphPrivateUri(PAGED_CG, 'research'),
+      `${contextGraphSharedMemoryUri(PAGED_CG, 'research')}/${PAGED_AUTHOR}`],
+  ])('pages events from %s through the scoped query engine', async (_name, scope, publicGraph, privateGraph, assetGraphs) => {
+    const { pages, queries } = await readPages([
+      // Two events from before every asset had a graph of its own, and two later ones.
+      ...[1, 4].flatMap((day) => storedEvent(day, publicGraph)),
+      ...[2, 5].flatMap((day) => storedEvent(day, `${assetGraphs}/${day}`)),
+      ...storedEvent(3, privateGraph),
+      { subject: 'urn:event:3', predicate: 'http://dkg.io/ontology/privateDataAnchor', object: '"true"', graph: publicGraph },
+    ], scope);
+    expect(pages).toEqual(pagesOfDays([5, 4], [3, 2], [1]));
+    // Each page is found by one query and read by another, and the engine accepts both.
+    expect(queries).toBe(6);
+  });
+
+  it('pages an event whose IRI the query engine refuses in a query text', async () => {
+    const graph = contextGraphDataUri(PAGED_CG);
+    const { pages } = await readPages([
+      ...[1, 2, 4].flatMap((day) => storedEvent(day, graph)),
+      ...storedEvent(3, graph, 'did:dkg:context-graph:example/_~read/state'),
+    ]);
+    expect(pages).toEqual(pagesOfDays([4, 3], [2, 1]));
   });
 
   it('returns 400 InvalidContent when neither query nor config supplies a contextGraphId', async () => {
@@ -575,5 +695,32 @@ describe('EPCIS events query route — per-request CG + sub-graph', () => {
 
     expect(ctx.res.statusCode).toBe(400);
     expect(calls).toHaveLength(0);
+  });
+});
+
+describe('EPCIS capture status', () => {
+  it('answers a failed capture with a short reason, also when the stored one is long', async () => {
+    const stored = `send failed at https://rpc.example/v2/SECRET-API-KEY: ${'refused; '.repeat(80)}`;
+    const url = new URL('http://127.0.0.1/api/epcis/capture/capture-1');
+    const ctx = createContext({
+      req: createGetRequest(url.pathname),
+      url,
+      path: url.pathname,
+      publisherControl: {
+        getStatus: async () => ({
+          status: 'failed',
+          timestamps: { acceptedAt: 1_000 },
+          failure: { code: 'rpc_unavailable', message: stored },
+        }),
+      } as unknown as RequestContext['publisherControl'],
+    });
+
+    await handleEpcisRoutes(ctx);
+
+    expect(ctx.res.statusCode).toBe(200);
+    const body = responseBody(ctx);
+    expect(body).toMatchObject({ captureID: 'capture-1', state: 'failed', finalizedAt: null });
+    expect(String(body['error'])).toMatch(/^send failed at rpc\.example: refused; .*…$/);
+    expect(String(body['error']).length).toBeLessThanOrEqual(512);
   });
 });

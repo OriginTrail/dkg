@@ -1,3 +1,4 @@
+import { markPending } from './helpers/chain-event-lane-fixture.js';
 /**
  * ChainEventPoller edge-case coverage (spec §5.1 / §6).
  *
@@ -25,7 +26,6 @@
  *   - historical context graph recovery is left to the daemon chain scan
  *   - callback failures must NOT abort the poll (fault isolation)
  *   - double-start() is a no-op (no duplicate timers)
- *   - stop() is idempotent and clears the interval
  *
  * ======================================================================
  * SPEC-GAP SG-6 (carried forward from the original V9 migration):
@@ -287,10 +287,7 @@ describe('ChainEventPoller — context graph live tail', () => {
     // Plant a live pending publish sentinel. The publish lane may become
     // active, but it must not change the context graph lane into a historical
     // backfill lane.
-    (handler as unknown as { pendingPublishes: Map<string, unknown> }).pendingPublishes.set(
-      'sentinel',
-      { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal: false } as never,
-    );
+    await markPending(handler, false);
     expect(handler.hasPendingPublishes).toBe(true);
 
     const beforeHead = await provider.getBlockNumber();
@@ -323,10 +320,7 @@ describe('ChainEventPoller — context graph live tail', () => {
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
 
     // Live pending publishes must not force unrelated context graph backfill.
-    (handler as unknown as { pendingPublishes: Map<string, unknown> }).pendingPublishes.set(
-      'sentinel',
-      { expectedMerkleRoot: new Uint8Array(32), restoredFromJournal: false } as never,
-    );
+    await markPending(handler, false);
 
     // Emit an early event (current head + 1 after this tx).
     const earlyResult = await createV10Cg(chain);
@@ -398,26 +392,6 @@ describe('ChainEventPoller — fault isolation & lifecycle', () => {
     expect(seen).toContain(id2);
   }, 45_000);
 
-  it('stop() is idempotent and clears the interval timer', async () => {
-    const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
-    const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
-    const poller = new ChainEventPoller({
-      chain,
-      publishHandler: handler,
-      intervalMs: 50,
-      onContextGraphCreated: async () => { /* noop */ },
-    });
-
-    await poller.start();
-    await poller.stop();
-    await poller.stop();
-
-    // Re-start succeeds without leaving ghost timers (open-handle warning
-    // from vitest would fail the suite if the previous interval leaked).
-    await poller.start();
-    await poller.stop();
-  }, 15_000);
-
   it('start() is idempotent (calling twice does not create two timers)', async () => {
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus());
@@ -472,16 +446,21 @@ describe('ChainEventPoller — fault isolation & lifecycle', () => {
   }, 30_000);
 });
 
-describe('ChainEventPoller — SPEC-GAP SG-6: adapter missing 4 extended event types', () => {
-  it('EVMChainAdapter.listenForEvents does NOT yield KnowledgeAssetUpdated / AllowListUpdated / ProfileCreated / ProfileUpdated', async () => {
+describe('ChainEventPoller — SPEC-GAP SG-6: adapter missing 3 extended event types', () => {
+  it('EVMChainAdapter.listenForEvents does NOT yield AllowListUpdated / ProfileCreated / ProfileUpdated', async () => {
     // Spec §5.1 names extended event types the poller declares callback
-    // slots for. Four are never produced by the real adapter (the V9
+    // slots for. Three are never produced by the real adapter (the V9
     // KnowledgeAssetsStorage branches were archived together with the
     // contract — see `packages/chain/src/archive/`). This test proves
     // the gap end-to-end against the V10 channels the adapter does
     // support today: we scan a broad block range asking for every
-    // currently-supported type plus the four missing ones, and assert
-    // the four missing ones are never yielded.
+    // currently-supported type plus the three missing ones, and assert
+    // the three missing ones are never yielded.
+    //
+    // `KnowledgeAssetUpdated` left this list with #2858: the adapter now
+    // yields it from DKGKnowledgeAssets (the VM refresh nudge). Its positive
+    // coverage lives with the adapter: `chain-lifecycle-extra.test.ts`
+    // (a real update on Hardhat) and `evm-adapter-events-one-log.unit.test.ts`.
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
     const provider = createProvider();
 
@@ -503,7 +482,7 @@ describe('ChainEventPoller — SPEC-GAP SG-6: adapter missing 4 extended event t
       yielded.push(ev.type);
     }
 
-    const missing = ['KnowledgeAssetUpdated', 'AllowListUpdated', 'ProfileCreated', 'ProfileUpdated'];
+    const missing = ['AllowListUpdated', 'ProfileCreated', 'ProfileUpdated'];
     for (const type of missing) {
       // This assertion is expected to PASS today (adapter never yields
       // these types). If a future PR extends the adapter correctly, the

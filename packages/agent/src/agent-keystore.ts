@@ -14,6 +14,7 @@
 
 import { ethers } from 'ethers';
 import { randomBytes, createHash } from 'node:crypto';
+import { withKeyedLocks } from '@origintrail-official/dkg-publisher';
 import {
   WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
   computeWorkspaceAgentEncryptionKeyProofPayload,
@@ -23,6 +24,9 @@ import {
   generateWorkspaceRecipientEncryptionKey,
   workspaceAgentEncryptionKeyId,
 } from '@origintrail-official/dkg-core';
+import { agentKeyWallet } from './author-signer.js';
+import { readAgentKeystoreFile, AgentKeystoreReadError, validKeystoreEntry } from './agent-keystore-file.js';
+import { PrivateFileReplacedError, writePrivateJson } from './private-json-file.js';
 
 /**
  * One workspace X25519 encryption key registered to a DKG agent.
@@ -42,6 +46,10 @@ export interface WorkspaceEncryptionKeyEntry {
   createdAt: string;
   revokedAt?: string;
   revocationProof?: string;
+  custodyAuthorization?: {
+    enrollment: import('./encryption-key-enrollment.js').EncryptionKeyEnrollment;
+    custodyProof: string;
+  };
 }
 
 /**
@@ -52,6 +60,8 @@ export interface WorkspaceEncryptionKeyEntry {
  * a daemon binary rolled back to v1 can still read the default key.
  */
 export interface KeystoreEntry {
+  /** Exists only until the first RDF write is acknowledged. */
+  pendingRegistration?: Pick<AgentKeyRecord, 'name' | 'framework' | 'mode' | 'publicKey' | 'createdAt'>;
   authToken?: string;
   privateKey?: string;
   workspaceEncryptionKeys?: WorkspaceEncryptionKeyEntry[];
@@ -104,23 +114,140 @@ export function hashAgentToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
 
+/** The agent keystore of a node's data directory. */
+export function agentKeystorePath(dataDir: string): string {
+  return `${dataDir}/agent-keystore.json`;
+}
+
+/** Missing files are empty; unreadable or malformed preserved files fail closed. */
+export async function readAgentKeystore(path: string): Promise<Record<string, KeystoreEntry>> {
+  return readAgentKeystoreFile(path);
+}
+
+/**
+ * Refuse a keystore that holds the private key of one of `payerAddresses`,
+ * the accounts an external signer pays from: a payer never signs as an
+ * agent, and a node that signs through an external signer must not sign with
+ * a payer key itself. A node that used local wallets keeps its former
+ * operational key here as its first agent's key, so turning that wallet into
+ * a payer is caught before any agent loads. Entries without a key pass.
+ */
+export function assertKeystoreHoldsNoPayerKey(
+  keystore: Readonly<Record<string, KeystoreEntry>>,
+  payerAddresses: readonly string[],
+  keystorePath: string,
+): void {
+  const payers = new Set(payerAddresses.map((address) => address.toLowerCase()));
+  for (const [entryAddress, entry] of Object.entries(keystore)) {
+    const privateKey = entry?.privateKey;
+    if (typeof privateKey !== 'string' || privateKey === '') continue;
+    let address = entryAddress;
+    try {
+      address = agentKeyWallet(privateKey).address;
+    } catch {
+      // A key that does not parse is checked by the address it is filed under.
+    }
+    if (!payers.has(address.toLowerCase())) continue;
+    throw new Error(
+      `${keystorePath} holds the private key of ${address}, which the external signer serves as a payer account, ` +
+        'and a payer never signs as an agent. To keep it only as a payer, delete its entry from that file: the agent ' +
+        'stays registered without a key, and author work then needs the token of an agent whose author key the ' +
+        'external signer holds. To keep it as a local agent instead, stop serving it as a payer (chain.signer.addresses).',
+    );
+  }
+}
+
+/** One lock per keystore file. */
+const keystoreWriteLocks = new Map<string, Promise<void>>();
+
+/**
+ * Add or replace `address`'s entry in the keystore file at `path`. The writes
+ * to one file run one at a time, so concurrent registrations never drop each
+ * other's entries in the read-modify-write. Each write replaces the whole file
+ * atomically and owner-only ({@link writePrivateJson}), so a failed write or a
+ * crash leaves the previous keystore whole, never a torn one that would stop
+ * the next start.
+ */
+export function writeKeystoreEntry(path: string, address: string, entry: KeystoreEntry): Promise<void> {
+  return withKeyedLocks(keystoreWriteLocks, [path], async () => {
+    const existing = await readAgentKeystore(path);
+    const prior = existing[address.toLowerCase()];
+    // A rotation or revocation can follow a failed registration before restart.
+    if (!entry.pendingRegistration && prior?.pendingRegistration && prior.authToken === entry.authToken) {
+      entry = { ...entry, pendingRegistration: prior.pendingRegistration };
+    }
+    if (!validKeystoreEntry(entry)) throw new Error('Cannot save invalid agent credentials or registration metadata');
+    existing[address.toLowerCase()] = entry;
+    await writePrivateJson(path, existing);
+  });
+}
+
+export async function acknowledgeAgentRegistration(path: string, record: AgentKeyRecord): Promise<void> {
+  await withKeyedLocks(keystoreWriteLocks, [path], async () => {
+    const existing = await readAgentKeystore(path);
+    const entry = existing[record.agentAddress.toLowerCase()];
+    if (!entry?.pendingRegistration || entry.authToken !== record.authToken) return;
+    delete entry.pendingRegistration;
+    await writePrivateJson(path, existing);
+  });
+}
+
+const credentialMutations = new WeakMap<object, Map<string, Promise<void>>>();
+/** Protect a single identity through RDF persistence. New registrations also reserve the unique name. */
+export function withAgentCredentialMutation<T>(
+  owner: object, address: string, mutate: () => Promise<T>, registrationName?: string,
+): Promise<T> {
+  let locks = credentialMutations.get(owner);
+  if (!locks) { locks = new Map(); credentialMutations.set(owner, locks); }
+  const keys = ['address:' + address.toLowerCase()];
+  if (registrationName !== undefined) keys.push('name:' + registrationName);
+  return withKeyedLocks(locks, keys, mutate);
+}
+
+/** A credential save is strict, including a sync failure after replacement. */
+export async function saveAgentRecord(ksPath: string | null, record: AgentKeyRecord, registration = false): Promise<void> {
+  if (!ksPath) throw new Error('Durable keystore is required');
+  const defaultActive = activeWorkspaceEncryptionKeys(record)[0];
+  const { name, framework, mode, publicKey, createdAt } = record;
+  await writeKeystoreEntry(ksPath, record.agentAddress, {
+    ...(registration ? { pendingRegistration: { name, framework, mode, publicKey, createdAt } } : {}),
+    authToken: record.authToken,
+    ...(record.privateKey ? { privateKey: record.privateKey } : {}),
+    ...(record.workspaceEncryptionKeys.length
+      ? { workspaceEncryptionKeys: record.workspaceEncryptionKeys.map((k) => ({ ...k })) }
+      : {}),
+    ...(defaultActive?.encryptionKeyAlgorithm ? { encryptionKeyAlgorithm: defaultActive.encryptionKeyAlgorithm } : {}),
+    ...(defaultActive?.publicEncryptionKey ? { publicEncryptionKey: defaultActive.publicEncryptionKey } : {}),
+    ...(defaultActive?.privateEncryptionKey ? { privateEncryptionKey: defaultActive.privateEncryptionKey } : {}),
+    ...(defaultActive?.encryptionKeyProof ? { encryptionKeyProof: defaultActive.encryptionKeyProof } : {}),
+  });
+}
+
+/** A legacy migration can be deferred, but must not replace the RDF token after a failed save. */
+export async function trySaveAgentRecord(ksPath: string | null, record: AgentKeyRecord): Promise<boolean> {
+  if (!ksPath) return false;
+  try {
+    await saveAgentRecord(ksPath, record);
+    return true;
+  } catch (error) {
+    if (error instanceof AgentKeystoreReadError || error instanceof PrivateFileReplacedError) throw error;
+    return false;
+  }
+}
+
+/** Throws when `name` is already the name of one of `agents` (agent names are unique on a node). */
+export function assertAgentNameFree(agents: Iterable<AgentKeyRecord>, name: string): void {
+  for (const existing of agents) {
+    if (existing.name === name) throw new Error(`Agent name "${name}" already registered on this node`);
+  }
+}
+
 /**
  * Generate a custodial agent keypair.
  * Returns the full key material (private key included).
  */
 export function generateCustodialAgent(name: string, framework?: string): AgentKeyRecord {
-  const wallet = ethers.Wallet.createRandom();
-  const record: AgentKeyRecord = {
-    agentAddress: wallet.address,
-    publicKey: wallet.signingKey.publicKey,
-    privateKey: wallet.privateKey,
-    workspaceEncryptionKeys: [],
-    name,
-    framework,
-    mode: 'custodial',
-    authToken: generateAgentToken(),
-    createdAt: new Date().toISOString(),
-  };
+  const record = createCustodialAgentRecord(ethers.Wallet.createRandom().privateKey, name, framework);
   mintCustodialWorkspaceEncryptionKey(record);
   return record;
 }
@@ -166,20 +293,23 @@ export function agentFromPrivateKey(
   name: string,
   framework?: string,
 ): AgentKeyRecord {
-  const wallet = new ethers.Wallet(privateKey);
-  const record: AgentKeyRecord = {
+  const record = createCustodialAgentRecord(privateKey, name, framework);
+  mintCustodialWorkspaceEncryptionKey(record);
+  return record;
+}
+
+/** Shared wallet-derived identity; restoring credentials must not mint new secrets. */
+export function createCustodialAgentRecord(
+  privateKey: string, name: string, framework?: string, authToken = generateAgentToken(), createdAt = new Date().toISOString(),
+): AgentKeyRecord {
+  const wallet = agentKeyWallet(privateKey);
+  return {
     agentAddress: wallet.address,
     publicKey: wallet.signingKey.publicKey,
     privateKey,
     workspaceEncryptionKeys: [],
-    name,
-    framework,
-    mode: 'custodial',
-    authToken: generateAgentToken(),
-    createdAt: new Date().toISOString(),
+    name, framework, mode: 'custodial', authToken, createdAt,
   };
-  mintCustodialWorkspaceEncryptionKey(record);
-  return record;
 }
 
 /**
@@ -247,6 +377,23 @@ export function revokeCustodialWorkspaceEncryptionKey(
   return entry;
 }
 
+/** Validate a signed revocation without changing the record or its default key. */
+export function assertWorkspaceEncryptionKeyRevocation(
+  agentAddress: string, entry: WorkspaceEncryptionKeyEntry, revokedAt: string, revocationProof: string,
+): void {
+  const publicKeyBytes = decodeWorkspaceEncryptionKey(entry.publicEncryptionKey);
+  const payload = computeWorkspaceAgentEncryptionKeyRevocationPayload({
+    agentAddress: ethers.getAddress(agentAddress),
+    encryptionKeyAlgorithm: WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
+    publicKeyBytes,
+    revokedAt,
+  });
+  const recovered = ethers.verifyMessage(payload, revocationProof);
+  if (recovered.toLowerCase() !== agentAddress.toLowerCase()) {
+    throw new Error(`Revocation proof for ${entry.encryptionKeyId} did not recover agent address ${agentAddress}`);
+  }
+}
+
 /**
  * Attach a pre-computed wallet-signed revocation to an existing entry (used by
  * self-sovereign agents whose wallet lives outside this node). Verifies the
@@ -262,17 +409,7 @@ export function attachRevocationToWorkspaceEncryptionKey(
   if (!entry) {
     throw new Error(`Encryption key ${keyId} not found for agent ${record.agentAddress}`);
   }
-  const publicKeyBytes = decodeWorkspaceEncryptionKey(entry.publicEncryptionKey);
-  const payload = computeWorkspaceAgentEncryptionKeyRevocationPayload({
-    agentAddress: ethers.getAddress(record.agentAddress),
-    encryptionKeyAlgorithm: WORKSPACE_AGENT_ENCRYPTION_KEY_ALGORITHM_X25519,
-    publicKeyBytes,
-    revokedAt,
-  });
-  const recovered = ethers.verifyMessage(payload, revocationProof);
-  if (recovered.toLowerCase() !== record.agentAddress.toLowerCase()) {
-    throw new Error(`Revocation proof for ${keyId} did not recover agent address ${record.agentAddress}`);
-  }
+  assertWorkspaceEncryptionKeyRevocation(record.agentAddress, entry, revokedAt, revocationProof);
   entry.revokedAt = revokedAt;
   entry.revocationProof = revocationProof;
   refreshDefaultEncryptionKeyView(record);

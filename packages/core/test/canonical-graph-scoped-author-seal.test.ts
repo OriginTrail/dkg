@@ -1,13 +1,14 @@
 import { describe, expect, it } from 'vitest';
 
 import * as coreBarrel from '../src/index.js';
-import { ASSERTION_SEAL_PREDICATES } from '../src/assertion-seal.js';
+import { ASSERTION_SEAL_PREDICATES, parseGraphScopedAssertionSealCandidate } from '../src/assertion-seal.js';
 import {
   MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1,
   CanonicalGraphScopedAuthorSealError,
   assertCanonicalGraphScopedAuthorSealCoordinateV1,
   assertCanonicalGraphScopedAuthorSealV1,
   canonicalizeCanonicalGraphScopedAuthorSealBytesV1,
+  canonicalGraphScopedAuthorSealFromAssertionSealV1,
   canonicalizeCanonicalGraphScopedAuthorSealV1,
   canonicalizeAuthorSealStoreRoundTripRowV1,
   classifyCanonicalGraphScopedAuthorSealRowsV1,
@@ -177,7 +178,7 @@ describe('CanonicalGraphScopedAuthorSealV1 bytes and projection', () => {
 });
 
 describe('CanonicalGraphScopedAuthorSealV1 typed store inverse', () => {
-  it('normalizes backend-neutral terms, decodes in any order, and calls #1780 once', () => {
+  it('normalizes backend-neutral terms and preserves the #1780 candidate contract', () => {
     const projected = projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, COORDINATE);
     const storeRows = toStoreRows(projected).reverse();
     const decoded = decodeCanonicalGraphScopedAuthorSealRowsV1(storeRows, COORDINATE);
@@ -200,6 +201,42 @@ describe('CanonicalGraphScopedAuthorSealV1 typed store inverse', () => {
       publicTripleCount: 12977,
       privateTripleCount: 0,
     });
+  });
+
+  it.each([
+    { subGraphName: null, privateContent: false },
+    { subGraphName: null, privateContent: true },
+    { subGraphName: 'reports', privateContent: false },
+    { subGraphName: 'reports', privateContent: true },
+  ])('classifies the same seal through typed rows and deployed RDF: %j', ({ subGraphName, privateContent }) => {
+    const coordinate = { ...COORDINATE, subGraphName };
+    assertCanonicalGraphScopedAuthorSealCoordinateV1(coordinate);
+    const payload = validatedPayload({ ...PAYLOAD, ...(privateContent ? {
+      privateTripleCount: '1', privateMerkleRoot: `0x${'bb'.repeat(32)}`,
+    } : {}) });
+    const rows = projectCanonicalGraphScopedAuthorSealRowsV1(payload, coordinate);
+    const deployed = parseGraphScopedAssertionSealCandidate(rows, rows[0].subject);
+    expect(deployed).toBeDefined();
+    expect(canonicalGraphScopedAuthorSealFromAssertionSealV1(deployed!.seal)).toStrictEqual(payload);
+    expect(classifyCanonicalGraphScopedAuthorSealRowsV1(toStoreRows(rows), coordinate).candidate)
+      .toStrictEqual(deployed);
+  });
+
+  it('refuses incomplete deployed seals and malformed fixed-width signature fields', () => {
+    const rows = projectCanonicalGraphScopedAuthorSealRowsV1(PAYLOAD, COORDINATE);
+    const seal = classifyCanonicalGraphScopedAuthorSealRowsV1(toStoreRows(rows), COORDINATE).candidate.seal;
+    for (const field of ['reservedKaId', 'kaUal', 'assertionVersion', 'publicTripleCount', 'privateTripleCount'] as const) {
+      expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, [field]: undefined }))
+        .toThrow(/canonical-seal-schema/);
+    }
+    expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, contentScopeVersion: 1 }))
+      .toThrow(/canonical-seal-schema/);
+    expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, authorSchemeVersion: 2 }))
+      .toThrow(/canonical-seal-schema/);
+    for (const field of ['merkleRoot', 'authorAttestationR', 'authorAttestationVS', 'privateMerkleRoot'] as const) {
+      expect(() => canonicalGraphScopedAuthorSealFromAssertionSealV1({ ...seal, [field]: new Uint8Array(31) }))
+        .toThrow(/canonical-seal-scalar/);
+    }
   });
 
   it('canonicalizes EIP-55 checksummed store addresses to the lowercase seal', () => {
@@ -504,6 +541,9 @@ describe('CanonicalGraphScopedAuthorSealV1 hostile payload rejection', () => {
     )).toThrow(/canonical-seal-schema/);
     expect(() => parseCanonicalGraphScopedAuthorSealV1(
       '{'.padEnd(MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1 + 1, 'x'),
+    )).toThrow(/canonical-seal-too-large/);
+    expect(() => parseCanonicalGraphScopedAuthorSealV1(
+      new Uint8Array(MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1 + 1),
     )).toThrow(/canonical-seal-too-large/);
     expectInvalid({
       kaUal: `did:dkg:${'n'.repeat(MAX_CANONICAL_GRAPH_SCOPED_AUTHOR_SEAL_BYTES_V1)}/${AUTHOR}/7`,

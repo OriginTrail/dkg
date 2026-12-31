@@ -127,7 +127,9 @@ describe('endpoint-stickiness carve-outs: tip-sensitive reads pass skipPreferred
     // eslint-disable-next-line no-empty
     for await (const _ of a.listenForEvents({ eventTypes: ['KnowledgeBatchCreated'], fromBlock: 0 })) { void _; }
     expect(readContractWith.calls).toHaveLength(1);
-    expect(readContractWith.calls[0][3]).toMatchObject({ policy: 'wideLogScan', skipPreferred: true });
+    // Uncapped per attempt: each physical eth_getLogs of the (possibly split)
+    // range carries the wide-scan deadline itself.
+    expect(readContractWith.calls[0][3]).toMatchObject({ policy: 'durablePagedLogScan', skipPreferred: true });
   });
 });
 
@@ -139,7 +141,6 @@ describe('getBlockTimestamp: a null (unimported) receipt block fails over instea
     const a: any = new EVMChainAdapter(minimalConfig());
     a.initialized = true;
     a.init = async () => { a.initialized = true; };
-    a.ensureConfiguredStaticChainIdValidated = async () => {};
     a.providers = [p0, p1];
     a.rpcUrls = ['https://primary.example', 'https://backup.example'];
     return a;
@@ -245,7 +246,6 @@ describe('PCA proxy nullable lookups fail over on null instead of returning a la
     const a: any = new EVMChainAdapter(minimalConfig());
     a.initialized = true;
     a.init = async () => { a.initialized = true; };
-    a.ensureConfiguredStaticChainIdValidated = async () => {};
     a.providers = [p0, p1];
     a.rpcUrls = ['https://primary.example', 'https://backup.example'];
     return a;

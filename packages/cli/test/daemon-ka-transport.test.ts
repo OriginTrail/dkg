@@ -5,7 +5,7 @@
 // call, so a route regression would not be caught by the helper unit test alone.
 // Driven in-process via handleKnowledgeAssetsRoutes with a stub agent — no
 // daemon / storage / native deps.
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 vi.mock('@origintrail-official/dkg-publisher', () => import('../../publisher/src/index.js'));
 import { ChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import {
@@ -17,6 +17,15 @@ import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-asse
 import { handleMemoryRoutes } from '../src/daemon/routes/memory.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
+
+import { withDurableShareOwner } from './_helpers/durable-share-owner.js';
+import { daemonState } from '../src/daemon/state.js';
+import type { OxigraphStore } from '@origintrail-official/dkg-storage';
+const shareStores: OxigraphStore[] = [];
+afterEach(async () => {
+  daemonState.promoteWorkerAvailable = false;
+  await Promise.all(shareStores.splice(0).map(store => store.close()));
+});
 
 function fakeRes() {
   const res: any = { statusCode: 0, body: '', headers: {} };
@@ -81,7 +90,7 @@ const ACCEPT_PROBE = {
   callerAuthorized: true,
 };
 function publishAgent(extra: Record<string, unknown>) {
-  return { probeContextGraphWritePreflight: async () => ACCEPT_PROBE, ...extra };
+  return withDurableShareOwner({ probeContextGraphWritePreflight: async () => ACCEPT_PROBE, ...extra }, shareStores);
 }
 
 const STORE_FAILURE_CASES = [
@@ -109,13 +118,13 @@ const STORE_FAILURE_CASES = [
 
 function expectStoreUnavailableResponse(
   res: ReturnType<typeof fakeRes>,
-  expected: { code: string; outcome: string },
+  expected: { code: string; outcome: string; retryable?: boolean },
 ): void {
   expect(res.statusCode).toBe(503);
   expect(res.headers['Retry-After']).toBe('1');
   expect(JSON.parse(res.body)).toMatchObject({
     code: expected.code,
-    retryable: true,
+    retryable: expected.retryable ?? true,
     outcome: expected.outcome,
   });
 }
@@ -166,6 +175,119 @@ function batchRejectionAgent(extra: Record<string, unknown> = {}) {
 }
 
 describe('knowledge-assets publish routes — transport-status mapping (#1329)', () => {
+  it('uses the locked create disposition when sealing wins after the pre-read', async () => {
+    let historyCalls = 0;
+    const agent = publishAgent({
+      assertion: {
+        history: async () => (++historyCalls === 1 ? null : { status: 'wm-sealed' }),
+        create: async (_cg: string, _name: string, opts: any) => {
+          opts.onDisposition('sealed-noop');
+          return 'urn:test:sealed-assertion';
+        },
+      },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'concurrently-sealed',
+    });
+
+    await done;
+    expect(res.statusCode).toBe(201);
+    expect(JSON.parse(res.body)).toMatchObject({
+      assertionUri: 'urn:test:sealed-assertion',
+      alreadyExists: true,
+      status: 'wm-sealed',
+    });
+    expect(historyCalls).toBe(2);
+  });
+
+  it('answers draft-open when the create opened a draft under a name that still had an older status', async () => {
+    const agent = publishAgent({
+      assertion: {
+        history: async () => ({ status: 'wm-sealed' }),
+        create: async (_cg: string, _name: string, opts: any) => {
+          opts.onDisposition('created');
+          return 'urn:test:reopened-assertion';
+        },
+      },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'half-freed',
+    });
+
+    await done;
+    expect(res.statusCode).toBe(201);
+    expect(JSON.parse(res.body)).toMatchObject({ assertionUri: 'urn:test:reopened-assertion', status: 'draft-open' });
+  });
+
+  it('fails closed when a concurrent sealed no-op cannot be read back', async () => {
+    const agent = publishAgent({
+      assertion: {
+        history: async () => null,
+        create: async (_cg: string, _name: string, opts: any) => {
+          opts.onDisposition('sealed-noop');
+          return 'urn:test:sealed-assertion';
+        },
+      },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'unreadable-concurrent-seal',
+    });
+
+    await done;
+    expect(res.statusCode).toBe(500);
+    expect(JSON.parse(res.body).error).toContain('was not readable as sealed');
+  });
+
+  it('maps create recovery and sealed-write guards to actionable conflicts', async () => {
+    const recoveryError = Object.assign(new Error('resume interrupted sharing'), {
+      code: 'KA_PROMOTE_RECOVERY_REQUIRED',
+    });
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const createAgent = publishAgent({
+        assertion: {
+          history: async () => null,
+          create: async () => { throw recoveryError; },
+        },
+      });
+      const create = runKaCtx('POST', '/api/knowledge-assets', createAgent, {
+        contextGraphId: 'cg-1', name: 'interrupted-share',
+      });
+      await create.done;
+      expect(create.res.statusCode).toBe(409);
+      expect(JSON.parse(create.res.body)).toMatchObject({
+        code: 'KA_PROMOTE_RECOVERY_REQUIRED',
+        retryAction: 'resume_existing_knowledge_asset',
+        retryKnowledgeAssetName: 'interrupted-share',
+      });
+      expect(stderr).toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
+
+    const sealedError = Object.assign(new Error('already finalized'), {
+      code: 'KA_ASSERTION_ALREADY_FINALIZED',
+    });
+    const writeAgent = publishAgent({
+      assertion: {
+        history: async () => ({ status: 'wm-sealed' }),
+        write: async () => { throw sealedError; },
+      },
+    });
+    const write = runKaCtx(
+      'POST',
+      '/api/knowledge-assets/sealed/wm/write',
+      writeAgent,
+      {
+        contextGraphId: 'cg-1',
+        quads: [{ subject: 'http://s', predicate: 'http://p', object: '"o"' }],
+      },
+    );
+    await write.done;
+    expect(write.res.statusCode).toBe(409);
+    expect(JSON.parse(write.res.body).code).toBe('KA_ASSERTION_ALREADY_FINALIZED');
+  });
+
   it('does not serve KA batch-rejection endpoints from memory routes', async () => {
     const { res, done } = runMemoryCtx(
       'POST',
@@ -271,7 +393,8 @@ describe('knowledge-assets publish routes — transport-status mapping (#1329)',
       );
 
       await done;
-      expectStoreUnavailableResponse(res, { code, outcome });
+      expectStoreUnavailableResponse(res, { code, outcome, retryable: outcome !== 'indeterminate' });
+      if (outcome === 'indeterminate') expect(JSON.parse(res.body)).toMatchObject({ recoveryState: 'inspection-required', recoveryJobId: expect.any(String) });
       expect(JSON.parse(res.body)).toMatchObject({
         created: true,
         name: 'partial-swm',
@@ -318,6 +441,44 @@ describe('knowledge-assets publish routes — transport-status mapping (#1329)',
         retryKnowledgeAssetName: 'partial-vm',
       });
     });
+  });
+
+  it.each([true, false])('includes confirmed PCA attribution next to the cost on an atomic create and publish (readable=%s)', async readable => {
+    const signerWallet = '0x0000000000000000000000000000000000000001';
+    const publishAttribution = {
+      signerWallet, signerNodeIdentityId: '11', publisherNodeIdentityId: '11', pcaAccountId: '77',
+      pcaPrimaryNode: '22', allocationNode: '22', allocationStatus: 'designated', publisherDiffersFromPrimary: true,
+    };
+    const convictionCostCovered = {
+      accountId: 77n, epoch: 9, baseCost: 1000n, discountedCost: 700n, drawnFromEpoch: 500n, drawnFromTopUp: 200n,
+    };
+    const onChainResult = { txHash: '0xabc', convictionCostCovered };
+    const asked: unknown[] = [];
+    let recorded = false;
+    const agent = publishAgent({
+      assertion: {
+        history: async () => null,
+        create: async () => {},
+        write: async () => {},
+        finalize: async () => ({ merkleRoot: new Uint8Array(32), authorAddress: signerWallet }),
+      },
+      publishFromFinalizedAssertion: async () => { recorded = true; return { status: 'confirmed', kaId: '42', onChainResult }; },
+      chain: { readPublishAttribution: async (result: unknown) => {
+        asked.push([recorded, result]);
+        if (!readable) throw new Error('no endpoint');
+        return publishAttribution;
+      } },
+    });
+    const { res, done } = runKaCtx('POST', '/api/knowledge-assets', agent, {
+      contextGraphId: 'cg-1', name: 'funded', alsoPublishVm: true,
+      quads: [{ subject: 'http://s', predicate: 'http://p', object: '"o"' }],
+    });
+    await done;
+    expect(res.statusCode).toBe(201);
+    const body = JSON.parse(res.body);
+    expect(body).toMatchObject({ status: 'vm-confirmed', txHash: '0xabc', convictionCostCovered: { accountId: '77', discountedCost: '700' } });
+    expect(body.publishAttribution).toEqual(readable ? publishAttribution : undefined);
+    expect(asked).toEqual([[true, onChainResult]]);
   });
 
   it('preserves partial-create context for a replay-safe SWM store timeout', async () => {

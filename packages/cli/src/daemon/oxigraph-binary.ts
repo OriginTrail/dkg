@@ -52,6 +52,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 /** Pinned Oxigraph release. Bump deliberately (re-pin checksums below). */
 export const OXIGRAPH_VERSION = '0.5.8';
@@ -259,8 +260,10 @@ export interface ResolveOxigraphBinaryOptions {
   platform?: NodeJS.Platform;
   arch?: string;
   log?: (msg: string) => void;
-  /** Download timeout in ms. Default 120_000 (binaries are ~20 MB). */
+  /** Download timeout in ms, for all tries together. Default 120_000 (binaries are ~20 MB). */
   timeoutMs?: number;
+  /** The pauses before another try of a failed download, in ms. Default one second, then five. */
+  retryPausesMs?: readonly number[];
   /** System executable `--version` deadline. Default 5_000. */
   versionProbeTimeoutMs?: number;
   io?: Partial<OxigraphBinaryIo>;
@@ -331,6 +334,48 @@ async function resolveSystemOxigraphOnPath(
   return null;
 }
 
+/** One request for the release: its bytes, or why there are none and whether the same request may work later. */
+async function requestBinary(
+  url: string, fetchFrom: OxigraphBinaryIo['fetch'], signal: AbortSignal,
+): Promise<Uint8Array | { readonly failure: unknown; readonly mayPass: boolean }> {
+  let res: Response;
+  try {
+    res = await fetchFrom(url, { redirect: 'follow', signal });
+    if (res.ok) return new Uint8Array(await res.arrayBuffer());
+  } catch (failure) {
+    return { failure, mayPass: true };
+  }
+  // Nobody reads the page that comes with a failure: free the connection.
+  await res.body?.cancel().catch(() => undefined);
+  return {
+    failure: new Error(`Failed to download Oxigraph binary from ${url}: HTTP ${res.status} ${res.statusText}`),
+    mayPass: res.status >= 500 || res.status === 429,
+  };
+}
+
+/**
+ * Download a pinned release. A node that has none yet cannot start without it,
+ * so a server that is busy or a connection that breaks off is asked again. An
+ * answer that will not change, such as a missing file, ends the download.
+ */
+async function downloadBinary(
+  url: string,
+  fetchFrom: OxigraphBinaryIo['fetch'],
+  { signal, retryPausesMs, log }: {
+    signal: AbortSignal; retryPausesMs: readonly number[]; log: (msg: string) => void;
+  },
+): Promise<Uint8Array> {
+  for (let tries = 0; ; tries += 1) {
+    const answer = await requestBinary(url, fetchFrom, signal);
+    if (answer instanceof Uint8Array) return answer;
+    const { failure, mayPass } = answer;
+    const pauseMs = retryPausesMs[tries];
+    if (!mayPass || pauseMs === undefined || signal.aborted) throw failure;
+    log(`${failure instanceof Error ? failure.message : String(failure)}; trying again in ${pauseMs / 1_000} s…`);
+    await sleep(pauseMs, undefined, { signal }).catch(() => { throw failure; });
+  }
+}
+
 /**
  * Resolve the executable plus the version metadata required for launch
  * capabilities. Pinned assets carry their pinned version; PATH fallbacks are
@@ -394,16 +439,11 @@ export async function resolveOxigraphBinary(
 
   await io.mkdir(opts.cacheDir, { recursive: true });
   log(`Downloading Oxigraph ${OXIGRAPH_VERSION} (${resolved.asset})…`);
-  const res = await io.fetch(resolved.url, {
-    redirect: 'follow',
+  const bytes = await downloadBinary(resolved.url, io.fetch, {
     signal: AbortSignal.timeout(opts.timeoutMs ?? 120_000),
+    retryPausesMs: opts.retryPausesMs ?? [1_000, 5_000],
+    log,
   });
-  if (!res.ok) {
-    throw new Error(
-      `Failed to download Oxigraph binary from ${resolved.url}: HTTP ${res.status} ${res.statusText}`,
-    );
-  }
-  const bytes = new Uint8Array(await res.arrayBuffer());
   const digest = sha256Hex(bytes);
   if (digest !== resolved.sha256) {
     throw new Error(
@@ -426,4 +466,46 @@ export async function resolveOxigraphBinary(
   await io.rename(tmp, target);
   log(`Oxigraph ${OXIGRAPH_VERSION} binary verified and installed at ${target}`);
   return { path: target, source: 'bundled', version: OXIGRAPH_VERSION };
+}
+
+/**
+ * The Oxigraph binaries this node runs or ran, as the orphan reclaim may
+ * recognise them: exact binaries, and pinned release files in the managed
+ * cache, the same sources resolution takes a binary from. Nothing else in
+ * those directories counts.
+ */
+export interface OxigraphBinaryLocations {
+  /** Exact binaries: the one resolution selected, and the operator's `oxigraph` on PATH. */
+  readonly exact: readonly string[];
+  /**
+   * The managed cache, where a file counts only as a pinned release
+   * (`isPinnedOxigraphFile`): the versions earlier releases downloaded.
+   */
+  readonly cacheDir: string | null;
+}
+
+/**
+ * Whether `fileName` is a pinned Oxigraph release as the managed cache names
+ * them (`oxigraph-v<version>`, `.exe` on Windows).
+ */
+export function isPinnedOxigraphFile(fileName: string): boolean {
+  return /^oxigraph-v\d+\.\d+\.\d+(?:\.exe)?$/.test(fileName);
+}
+
+/**
+ * The locations for a resolved binary. An orphan from an earlier release may
+ * run whichever binary that release resolved. The PATH lookup is skipped
+ * when resolution already selected the PATH binary.
+ */
+export async function oxigraphBinaryLocations(
+  selected: ResolvedOxigraphBinary,
+  opts: { cacheDir: string; platform?: NodeJS.Platform; io?: Partial<OxigraphBinaryIo> },
+): Promise<OxigraphBinaryLocations> {
+  const pathBinary = selected.source === 'system'
+    ? selected.path
+    : await resolveSystemOxigraphOnPath({ ...defaultIo(), ...opts.io }, opts.platform ?? process.platform);
+  return {
+    exact: [...new Set([selected.path, ...(pathBinary ? [pathBinary] : [])])],
+    cacheDir: opts.cacheDir,
+  };
 }

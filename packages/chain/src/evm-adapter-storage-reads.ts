@@ -9,42 +9,123 @@
  * via applyMixins(); see evm-adapter.ts for the assembly.
  */
 
+import { BATCHABLE_CONTRACT_VIEWS } from './evm-contract-view.js';
+import { loadAbi } from './evm-adapter-abi.js';
 import { EVMChainAdapterBase } from './evm-adapter-base.js';
 import { Contract, ethers, type JsonRpcProvider } from 'ethers';
-import type { ChainReadOptions, KnowledgeAssetUpdateContext } from './chain-adapter.js';
+import type {
+  ChainReadOptions,
+  KnowledgeAssetUpdateContext,
+  KnowledgeAssetVersionSnapshot,
+} from './chain-adapter.js';
 import {
   decodeKnowledgeAssetMerkleRootCount,
 } from './evm-knowledge-asset-update-context.js';
+import {
+  decodeKnowledgeAssetChainViews, knowledgeAssetChainViewCalls, MAX_KNOWLEDGE_ASSETS_PER_CHAIN_VIEWS_READ,
+  type KnowledgeAssetChainViews, type KnowledgeAssetChainViewsReader,
+} from './evm-knowledge-asset-chain-views.js';
 import { confirmedStateBlockAtHead } from './evm-adapter-constants.js';
+import {
+  KnowledgeAssetVersionSnapshotTrace,
+  type KnowledgeAssetVersionSnapshotReadOptions,
+} from './ka-version-snapshot-report.js';
 import { isContractViewRetryable } from './rpc-failover-client.js';
-import { readAllProvidersWithTransientRetry } from './rpc-provider-poll.js';
+import { readFirstProviderWithTransientRetry } from './rpc-provider-fallback.js';
+import { readRpcTuple } from './rpc-read-lifecycle.js';
+import { SealedEndpointMismatch } from './validated-rpc-endpoint.js';
+import { activeRpcRequestAbortSignal, activeRpcRequestContext } from './rpc-request-transport.js';
+import { withRpcUsageConsumer } from './rpc-usage.js';
 
-/** One in-place retry per endpoint for transient transport blips in the unanimity poll. */
+/** One in-place retry per endpoint for transient transport blips before fallback. */
 const VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS = 250;
 
-/**
- * The numeric chain id this adapter is configured for, parsed from ids like `evm:31337`. Returns
- * undefined for a configuration that names no numeric chain, where no comparison is possible.
- */
-/**
- * r17 (3814893080) / r19 (3816490449) — EXPORTED so every pinned-snapshot reader can perform the
- * same check. `ensureConfiguredStaticChainIdValidated` is a no-op under `staticNetwork: false`,
- * which is the mode these fan-outs run in, so each reader must compare the endpoint's chain id
- * itself. Sharing the parse is what keeps the two readers from drifting apart again.
- */
-export function numericChainIdOf(chainId: string | undefined): bigint | undefined {
-  if (!chainId) return undefined;
-  const tail = chainId.includes(':') ? chainId.split(':').pop() : chainId;
-  if (!tail || !/^[0-9]+$/.test(tail)) return undefined;
-  try {
-    const numeric = BigInt(tail);
-    return numeric > 0n ? numeric : undefined;
-  } catch {
-    return undefined;
+export { numericChainIdOf } from './configured-chain-id.js';
+
+type StorageIdentity = { kind: 'receipt'; address: string } | { kind: 'live'; address: string; generation: number };
+
+function storageFields(identity: StorageIdentity) {
+  return { knowledgeAssetStorageAddress: identity.address, ...(identity.kind === 'receipt'
+    ? { receiptPinned: true as const } : { knowledgeAssetStorageGeneration: identity.generation }) };
+}
+
+function storageIdentity(snapshot: KnowledgeAssetVersionSnapshot): StorageIdentity | undefined {
+  const raw = snapshot.knowledgeAssetStorageAddress;
+  if (typeof raw !== 'string' || !ethers.isAddress(raw)) return;
+  const address = ethers.getAddress(raw).toLowerCase();
+  const generation = snapshot.knowledgeAssetStorageGeneration;
+  if (snapshot.receiptPinned === true && generation === undefined) return { kind: 'receipt', address };
+  if (snapshot.receiptPinned === undefined && typeof generation === 'number' && Number.isSafeInteger(generation) && generation >= 0) {
+    return { kind: 'live', address, generation };
   }
 }
 
-export class StorageReadMethods extends EVMChainAdapterBase {
+function sameStorage(a: StorageIdentity, b: StorageIdentity) {
+  return a.address === b.address && (a.kind === 'receipt' ? b.kind === 'receipt' : b.kind === 'live' && a.generation === b.generation);
+}
+
+export class StorageReadMethods extends EVMChainAdapterBase implements KnowledgeAssetChainViewsReader {
+  /** Select one binding lifetime for both snapshot acquisition and its currency check. */
+  private async snapshotStoragePolicy(receiptStorageAddress?: string) {
+    if (receiptStorageAddress !== undefined) {
+      // A lifecycle can still point at A while its Hub is already advertising B.
+      // The receipt proves which history to query, independently of the live cache.
+      const address = ethers.getAddress(receiptStorageAddress).toLowerCase();
+      return {
+        identity: { kind: 'receipt' as const, address },
+        current: () => address !== ethers.ZeroAddress,
+        at: (provider: JsonRpcProvider) => new Contract(address, loadAbi('DKGKnowledgeAssets'), provider),
+      };
+    }
+    await this.init();
+    const kas = this.contracts.knowledgeAssetStorage;
+    const address = this.knowledgeAssetStorageBindingAddress(kas);
+    if (!kas || !address) return null;
+    const generation = this.knowledgeAssetStorageBindingGeneration;
+    return {
+      identity: { kind: 'live' as const, address, generation },
+      current: () => this.knowledgeAssetStorageBindingIsCurrent(kas, address, generation),
+      at: (provider: JsonRpcProvider) => this.rebindContract(kas, provider),
+    };
+  }
+
+  /** Preserve the first usable confirmed header, even if its hash is no longer current. */
+  private async snapshotBlock(provider: JsonRpcProvider, signal: AbortSignal,
+    step: (name: 'chain-id' | 'head-block' | 'pinned-block') => void = () => {}) {
+    step('chain-id');
+    try { await this.validatedRpcEndpoint(provider).providerForRequest({ chainId: this.chainId, sealed: false }); }
+    catch (error) {
+      if (error instanceof SealedEndpointMismatch) return null;
+      throw error;
+    }
+    signal.throwIfAborted();
+    step('head-block');
+    const head = await withRpcUsageConsumer(
+      'getBlock',
+      () => provider.getBlock('latest'),
+    );
+    signal.throwIfAborted();
+    if (head === null || !Number.isSafeInteger(head.number) || head.number < 0) return null;
+    step('pinned-block');
+    const blockNumber = confirmedStateBlockAtHead(
+      head.number,
+      this.finalityConfirmations,
+    );
+    if (blockNumber === null) return null;
+    const block = blockNumber === head.number
+      ? head
+      : await withRpcUsageConsumer(
+          'getBlock',
+          () => provider.getBlock(blockNumber),
+        );
+    signal.throwIfAborted();
+    if (block === null
+      || block.number !== blockNumber
+      || typeof block.hash !== 'string'
+      || !ethers.isHexString(block.hash, 32)) return null;
+    return { blockNumber, blockHash: block.hash.toLowerCase() };
+  }
+
   // =====================================================================
   // KC views (V10 DKGKnowledgeAssets + ContextGraphStorage)
   // =====================================================================
@@ -63,10 +144,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getLatestMerkleRoot(kaId: bigint, options: ChainReadOptions = {}): Promise<Uint8Array> {
     await this.init();
     const kas = this.requireKCStorage();
-    const rootHex: string = await this.readContractWithOptions(
-      kas,
-      'kas.getLatestMerkleRoot',
-      'getLatestMerkleRoot',
+    const rootHex: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRoot },
       [kaId],
       { signal: options.signal },
     );
@@ -85,114 +164,135 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getMerkleRootCount(kaId: bigint, options: ChainReadOptions = {}): Promise<bigint> {
     await this.init();
     const kas = this.requireKCStorage();
-    const context = await this.readContractWithOptions(
-      kas,
-      'kas.getKnowledgeAssetUpdateContext',
-      'getKnowledgeAssetUpdateContext',
+    const context = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getKnowledgeAssetUpdateContext },
       [kaId],
       { signal: options.signal },
     );
     return decodeKnowledgeAssetMerkleRootCount(context, kaId);
   }
 
+  /** See {@link KnowledgeAssetChainViewsReader}. Background work only, like every shared read. */
+  async readKnowledgeAssetChainViews(
+    kaIds: readonly bigint[],
+    options: ChainReadOptions = {},
+  ): Promise<ReadonlyMap<bigint, KnowledgeAssetChainViews> | undefined> {
+    // A sealed recovery reads the graph of an asset in its own way.
+    if (activeRpcRequestContext().recoveryLifecycle !== undefined) return undefined;
+    await this.init();
+    const contracts = { knowledgeAssets: this.requireKCStorage(), contextGraphs: this.requireContextGraphStorage() };
+    const asked = kaIds.slice(0, MAX_KNOWLEDGE_ASSETS_PER_CHAIN_VIEWS_READ);
+    const results = await this.backgroundReadBatching.aggregateAtBlock(
+      () => knowledgeAssetChainViewCalls(contracts, asked),
+      undefined,
+      (multicall3, request) => this.readContractWith(multicall3, 'kas.chainViews aggregate3', request,
+        { signal: options.signal, policy: 'watchdogPointRead' }),
+    );
+    return results && decodeKnowledgeAssetChainViews(contracts, asked, results);
+  }
+
   /**
-   * GH#2270 PR #2300 r8 — see {@link ChainAdapter.readKnowledgeAssetVersionSnapshot}. Both reads
-   * happen inside ONE `readProvider` callback and carry the SAME pinned block number, so the root
-   * and the count can never come from endpoints at different heights; an endpoint that cannot
-   * produce the pair yields nothing and the whole snapshot moves to the next one.
-   */
-  /**
-   * GH#2270 PR #2300 — see {@link ChainAdapter.readKnowledgeAssetVersionSnapshot}.
-   *
-   * Every read for ONE endpoint happens at the SAME pinned block, so a view can never mix a root
-   * with a count, an author or a publisher from a different height — that mixture is what let an
-   * old transaction in an A -> B -> A history read as current. And because a healthy endpoint can
-   * still be BEHIND, every configured endpoint is asked and the MOST ADVANCED complete view wins
-   * (r11): first-success ordering would have re-introduced the same staleness through a different
-   * door. An endpoint that cannot produce a complete view simply does not compete.
+   * Read root, count and attribution from one endpoint at one pinned block.
+   * Configured RPCs are ordered fallbacks (GH#3098): a complete primary view
+   * returns immediately, without requiring unused backups to answer. Currency
+   * is relative to that selected endpoint; caller receipt/version floors remain
+   * necessary when an endpoint is behind known evidence.
    */
   async readKnowledgeAssetVersionSnapshot(
     kaId: bigint,
-    options: ChainReadOptions = {},
-  ): Promise<{
-    latestRoot: string;
-    rootCount: bigint;
-    latestAuthor: string;
-    latestPublisher: string;
-    blockNumber: number;
-  } | null> {
-    await this.init();
-    const kas = this.contracts.knowledgeAssetStorage;
-    if (!kas) return null;
-    const readOne = async (provider: JsonRpcProvider) => {
-      // r15 (3814317260) / r17 (3814893080) — every endpoint must prove it is THIS chain before its
-      // view is eligible, because the poll trusts the most advanced answer and an accidentally
-      // configured wrong-chain RPC would otherwise supply the durable version decision.
-      //
-      // The shared `ensureConfiguredStaticChainIdValidated` is NOT sufficient here: it returns
-      // immediately when no static chain id is configured, which is exactly the supported
-      // `staticNetwork: false` mode — so relying on it alone made this check a no-op in the mode
-      // most deployments use. The identity is therefore compared explicitly, against the chain id
-      // this adapter was configured with, on every endpoint.
-      await this.ensureConfiguredStaticChainIdValidated(provider);
-      const expectedChainId = numericChainIdOf(this.chainId);
-      if (expectedChainId !== undefined) {
-        const network = await provider.getNetwork();
-        if (BigInt(network.chainId) !== expectedChainId) return null;
-      }
-      if (options.signal?.aborted) return null;
-      // Use the same operator-selected confirmation depth as the receipt proof. The receipt block
-      // itself is confirmation 1, so finalityConfirmations=1 pins this coherent version view to
-      // the current head. Larger values pin head-depth+1. Using the RPC-specific `finalized` tag
-      // here made one-block receipt finality ineffective because named-KA recovery still waited
-      // many minutes for the endpoint's consensus finality marker to advance.
-      const latestBlockNumber = await provider.getBlockNumber();
-      if (!Number.isSafeInteger(latestBlockNumber) || latestBlockNumber < 0) return null;
-      const blockNumber = confirmedStateBlockAtHead(
-        latestBlockNumber,
-        this.finalityConfirmations,
-      );
-      if (blockNumber === null) return null;
-      const bound = this.rebindContract(kas as Contract, provider);
+    options: KnowledgeAssetVersionSnapshotReadOptions = {},
+  ): Promise<KnowledgeAssetVersionSnapshot | null> {
+    if (options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return null;
+    const bindingPolicy = await this.snapshotStoragePolicy(options.receiptStorageAddress);
+    if (options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return null;
+    // Observation only (see ka-version-snapshot-report.ts): `unavailable` and `noView` return
+    // the same `null` and `established` the same view; the trace keeps which endpoint failed.
+    const callerSignal = activeRpcRequestAbortSignal();
+    const trace = new KnowledgeAssetVersionSnapshotTrace(this.providers, this.rpcUrls, {
+      onUnavailable: options.onUnavailable,
+      cancelled: () => options.signal?.aborted === true || callerSignal?.aborted === true,
+    });
+    if (!bindingPolicy) return trace.unavailable('no-storage-contract');
+    const readOne = trace.observe(async (provider: JsonRpcProvider, signal: AbortSignal, step) => {
+      signal.throwIfAborted();
+      if (!bindingPolicy.current()) return null;
+      const pinned = await this.snapshotBlock(provider, signal, step);
+      if (!pinned) return null;
+      const { blockNumber, blockHash } = pinned;
+      step('pinned-read');
+      const bound = bindingPolicy.at(provider);
       const at = { blockTag: blockNumber };
-      const [latestRoot, context, latestAuthor, latestPublisher] = await Promise.all([
-        bound.getLatestMerkleRoot(kaId, at) as Promise<string>,
-        bound.getKnowledgeAssetUpdateContext(kaId, at),
-        bound.getLatestMerkleRootAuthor(kaId, at) as Promise<string>,
-        bound.getLatestMerkleRootPublisher(kaId, at) as Promise<string>,
+      const [latestRoot, context, latestAuthor, latestPublisher] = await readRpcTuple([
+        () => bound.getLatestMerkleRoot(kaId, at) as Promise<string>,
+        () => bound.getKnowledgeAssetUpdateContext(kaId, at),
+        () => bound.getLatestMerkleRootAuthor(kaId, at) as Promise<string>,
+        () => bound.getLatestMerkleRootPublisher(kaId, at) as Promise<string>,
       ]);
+      signal.throwIfAborted();
       if (!latestRoot || !latestAuthor || !latestPublisher) return null;
+      step('storage-binding');
+      if (!bindingPolicy.current()) return null;
       return {
+        knowledgeAssetId: kaId,
         latestRoot,
         rootCount: decodeKnowledgeAssetMerkleRootCount(context, kaId),
         latestAuthor,
         latestPublisher,
         blockNumber,
+        blockHash,
+        ...storageFields(bindingPolicy.identity),
       };
-    };
-    // r14 (3814017390) / r3 (3880005809) — endpoint retry, cancellation, and settlement are the
-    // TRANSPORT layer's job: `readAllProvidersWithTransientRetry` polls every endpoint in
-    // parallel, gives each ONE in-place retry for transient failures (deterministic
-    // classifications like CALL_EXCEPTION disqualify with no second ask — re-asking cannot
-    // change their answer), and completes on abort rather than waiting out a stalled endpoint.
-    // This method keeps only what is domain: the per-endpoint pinned read above, and the
-    // unanimity decision below — r12's rule keeps its exact meaning ("every configured endpoint
-    // reports a complete view"), judged over the retried answers.
-    const settled = await readAllProvidersWithTransientRetry(this.providers, readOne, {
+    });
+    const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
       retryDelayMs: VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS,
       isRetryable: isContractViewRetryable,
       signal: options.signal,
     });
-    if (!settled) return null;
-    const views = settled.flatMap((view) => (view ? [view] : []));
-    // r12 (3813506086) — the poll must be UNANIMOUS. Taking the highest block among the endpoints
-    // that happened to answer does not establish currency: the endpoint whose read failed is
-    // exactly the one that might have been ahead, so a stale-but-complete view would win and an
-    // old transaction would materialize as current. Anything less than every configured endpoint
-    // reporting a complete view is "cannot establish", and the caller must defer rather than
-    // decide — recovery retries on the next tick, and the operator's by-id clear remains.
-    if (views.length !== this.providers.length) return null;
-    return views.reduce((best, view) => (view.blockNumber > best.blockNumber ? view : best));
+    if (!view || options.signal?.aborted || activeRpcRequestAbortSignal()?.aborted) return trace.noView();
+    return bindingPolicy.current() ? trace.established(view) : trace.unavailable('storage-binding-changed');
+  }
+
+  async knowledgeAssetVersionSnapshotIsCurrent(
+    kaId: bigint,
+    snapshot: KnowledgeAssetVersionSnapshot,
+    options: KnowledgeAssetVersionSnapshotReadOptions = {},
+  ): Promise<boolean> {
+    options.signal?.throwIfAborted();
+    activeRpcRequestAbortSignal()?.throwIfAborted();
+    const snapshotBlockHash = snapshot.blockHash;
+    const binding = storageIdentity(snapshot);
+    if (snapshot.knowledgeAssetId !== kaId
+      || !Number.isSafeInteger(snapshot.blockNumber)
+      || snapshot.blockNumber < 0
+      || typeof snapshotBlockHash !== 'string'
+      || !ethers.isHexString(snapshotBlockHash, 32)
+      || !binding) return false;
+
+    const bindingPolicy = await this.snapshotStoragePolicy(options.receiptStorageAddress);
+    options.signal?.throwIfAborted();
+    activeRpcRequestAbortSignal()?.throwIfAborted();
+    if (!bindingPolicy || !sameStorage(binding, bindingPolicy.identity)) return false;
+    const current = bindingPolicy.current;
+    if (!current()) return false;
+
+    const readOne = async (provider: JsonRpcProvider, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      if (!current()) return null;
+      return this.snapshotBlock(provider, signal);
+    };
+    const view = await readFirstProviderWithTransientRetry(this.providers, readOne, {
+      retryDelayMs: VERSION_SNAPSHOT_TRANSIENT_RETRY_DELAY_MS,
+      isRetryable: isContractViewRetryable,
+      signal: options.signal,
+    });
+    options.signal?.throwIfAborted();
+    activeRpcRequestAbortSignal()?.throwIfAborted();
+    if (!view) return false;
+    // A usable primary header that differs is a negative verdict, not a reason
+    // to search the fallbacks for an endpoint matching an older snapshot.
+    return view.blockNumber === snapshot.blockNumber
+      && view.blockHash === snapshotBlockHash.toLowerCase()
+      && current();
   }
 
   async getMerkleLeafCount(kaId: bigint): Promise<number> {
@@ -228,10 +328,8 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   ): Promise<string> {
     await this.init();
     const kas = this.requireKCStorage();
-    const publisher: string = await this.readContractWithOptions(
-      kas,
-      'kas.getLatestMerkleRootPublisher',
-      'getLatestMerkleRootPublisher',
+    const publisher: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootPublisher },
       [kaId],
       { signal: options.signal },
     );
@@ -241,9 +339,17 @@ export class StorageReadMethods extends EVMChainAdapterBase {
   async getLatestMerkleRootAuthor(kaId: bigint): Promise<string> {
     await this.init();
     const kas = this.requireKCStorage();
-    const author: string = await this.readContract(
-      kas, 'kas.getLatestMerkleRootAuthor', 'getLatestMerkleRootAuthor', kaId,
+    const author: string = await this.readContractView(
+      { contract: kas, ...BATCHABLE_CONTRACT_VIEWS.getLatestMerkleRootAuthor },
+      [kaId],
     );
     return author;
+  }
+
+  async getKnowledgeAssetVersionAuthor(kaId: bigint, version: bigint): Promise<string> {
+    await this.init();
+    return this.readContract<string>(
+      this.requireKCStorage(), 'kas.getMerkleRootAuthorByIndex', 'getMerkleRootAuthorByIndex', kaId, version - 1n,
+    );
   }
 }

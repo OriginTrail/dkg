@@ -1,5 +1,6 @@
 import { test, expect } from '../fixtures/base.js';
 import { sel } from '../helpers/selectors.js';
+import { PRIMARY_CG } from '../helpers/real-node.js';
 
 test.describe('Header', () => {
   test.beforeEach(async ({ shell, page }) => {
@@ -7,9 +8,10 @@ test.describe('Header', () => {
     await page.locator('.v10-header-meta').waitFor({ state: 'visible', timeout: 10_000 });
   });
 
-  test('displays DKG logo with v10 version badge', async ({ header }) => {
+  test('displays the OriginTrail logo', async ({ header }) => {
     await expect(header.logo).toBeVisible();
-    await expect(header.version).toHaveText('v10');
+    await expect(header.logo).toHaveAttribute('aria-label', 'OriginTrail');
+    await expect(header.logoText.locator('svg')).toBeVisible();
   });
 
   test('shows agent name', async ({ header }) => {
@@ -19,36 +21,26 @@ test.describe('Header', () => {
     expect(name!.length).toBeGreaterThan(0);
   });
 
-  test('shows green sync status dot', async ({ header }) => {
-    await expect(header.statusDot).toBeVisible();
+  test('shows the node status', async ({ header }) => {
+    await expect(header.status).toBeVisible();
   });
 
-  test('status dot reports a sync state (online/offline class)', async ({ header }) => {
-    // `synced` can legitimately be either state on the devnet depending on
-    // sync/tip timing, so the durable assertion is "the dot reports SOMETHING"
-    // — the online/offline class pair must be exhaustive — not "the daemon is
-    // synced", which depends on transient sync state.
-    await expect(header.statusDot).toBeVisible();
-    const cls = await header.statusDot.evaluate((el) => el.className);
-    expect(cls).toMatch(/\b(online|offline)\b/);
+  test('status says what the node reports: its peer connections', async ({ header }) => {
+    // A single-node devnet has no peers, so assert the union, not one state.
+    await expect(header.status).toHaveText(/^(Connected|No peers)$/, { timeout: 5_000 });
   });
 
-  test('displays a sync status text (synced or syncing)', async ({ page }) => {
-    // Same rationale as above — the single-node devnet may show either
-    // state. Assert the union, not a specific token.
-    await expect(page.getByText(/^(synced|syncing)$/)).toBeVisible();
-  });
-
-  test('displays peer count with number and label', async ({ header, page }) => {
-    // The durable invariant here is that the field renders WITH a numeric value
-    // (parseable to >= 0) — a non-finite / missing peer count is the regression
-    // this catches. The stronger ">1 peer on the 3-node devnet" assertion lives
-    // in peer-connectivity.spec.ts; this test stays count-agnostic on purpose.
-    await page.locator('.v10-header-meta').waitFor({ state: 'visible', timeout: 5_000 });
-    await page.getByText(/\d+ peer/).waitFor({ state: 'visible', timeout: 5_000 });
-    const peers = await header.getPeerCount();
-    expect(Number.isFinite(peers)).toBe(true);
-    expect(peers).toBeGreaterThanOrEqual(0);
+  test('shows the peer count only while connected', async ({ header, page }) => {
+    // The stronger ">1 peer on the 3-node devnet" assertion lives in
+    // peer-connectivity.spec.ts; this test stays count-agnostic on purpose.
+    await expect(header.status).toHaveText(/^(Connected|No peers)$/, { timeout: 5_000 });
+    const peerCount = page.locator('.v10-header-meta').getByText(/\d+ peers?$/);
+    if ((await header.status.textContent()) === 'Connected') {
+      await expect(peerCount).toBeVisible();
+      expect(await header.getPeerCount()).toBeGreaterThan(0);
+    } else {
+      await expect(peerCount).toHaveCount(0);
+    }
   });
 
   test('notification badge renders only when there are unread notifs', async ({ header, page }) => {
@@ -120,21 +112,28 @@ test.describe('Header', () => {
     await expect(page.locator('.v10-notif-pane-title')).toHaveText(/notifications/i);
   });
 
-  test('notification items have timestamps when present', async ({ header, page }) => {
-    // formatNotificationTimestamp() emits one of four shapes depending
-    // on age: same-day "h:mm AM/PM", "Yesterday h:mm AM/PM",
-    // "<weekday> h:mm AM/PM", or "Mon D, YYYY h:mm AM/PM". The legacy
-    // assertion required seconds (`h:mm:ss`) which the helper has never
-    // produced. Match the union of the four real shapes — and accept
-    // 0 items, since a fresh browser context starts with no notifs.
+  test('notification items have timestamps', async ({ shell, header, page }) => {
+    // formatNotificationTimestamp() emits one of four shapes depending on age: same-day
+    // "h:mm AM/PM", "Yesterday h:mm AM/PM", "<weekday> h:mm AM/PM", or "Mon D, YYYY, h:mm AM/PM".
+    // A fresh node has no notification, so the feed is prepared: one from now, one from last year.
+    const entry = (id: number, ts: number) => ({
+      type: 'join_approved', id, ts, read: 0, contextGraphId: PRIMARY_CG, meta: { contextGraphName: PRIMARY_CG },
+    });
+    const now = Date.now();
+    await page.route('**/api/notifications', (route) => route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        notifications: [entry(1, now), entry(2, now - 365 * 24 * 60 * 60_000)], badgeCount: 2,
+      }),
+    }));
+    await shell.goto();
     await header.openNotifications();
     const times = page.locator('.v10-notif-time');
-    const count = await times.count();
-    if (count === 0) return;
-    const firstTime = (await times.first().textContent())?.trim() ?? '';
-    expect(firstTime).toMatch(
-      /^(?:Yesterday\s+|[A-Za-z]{3}\s+|[A-Za-z]{3}\s+\d{1,2},\s+\d{4}\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)$/,
-    );
+    await expect(times).toHaveCount(2, { timeout: 15_000 });
+    // "Yesterday" only if midnight passes between the two lines above.
+    await expect(times.first()).toHaveText(/^(?:Yesterday\s+)?\d{1,2}:\d{2}\s*(?:AM|PM)$/);
+    await expect(times.last()).toHaveText(/^[A-Za-z]{3}\s+\d{1,2},\s+\d{4},?\s+\d{1,2}:\d{2}\s*(?:AM|PM)$/);
   });
 
   test('clicking notification bell again closes the dropdown', async ({ header }) => {

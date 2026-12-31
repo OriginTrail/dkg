@@ -3,6 +3,7 @@ import {
   createCapturedWorkspaceGossipPayload,
   createResolveCurrentWorkspaceGossipPayload,
   parseEncodedWorkspaceGossipPayload,
+  withWorkspaceGossipEnvelope,
 } from '../src/workspace-gossip-payload.js';
 
 describe('workspace gossip payload', () => {
@@ -11,12 +12,38 @@ describe('workspace gossip payload', () => {
     const payload = createResolveCurrentWorkspaceGossipPayload(message);
     const parsed = parseEncodedWorkspaceGossipPayload(payload);
 
-    expect(payload).toEqual({ message, fanout: { kind: 'resolve-current' } });
+    expect(payload).toEqual({ message, fanout: { kind: 'resolve-current' }, scope: { kind: 'unknown' } });
     expect(payload.message).toBe(message);
     expect(parsed.message).toBe(message);
     expect(parsed).not.toBe(payload);
     expect(Object.isFrozen(payload)).toBe(true);
     expect(Object.isFrozen(payload.fanout)).toBe(true);
+  });
+
+  it.each([null, 'reports'])('preserves scope %s through capture, envelope preparation and parsing', (subGraphName) => {
+    const scope = { kind: 'known' as const, subGraphName };
+    const bytes = new Uint8Array([1, 2, 3]);
+    const payloads = [createResolveCurrentWorkspaceGossipPayload(bytes, scope),
+      createCapturedWorkspaceGossipPayload(bytes, { source: 'agent-roster', members: [], complete: true }, scope)];
+    scope.subGraphName = 'changed';
+    for (const payload of payloads) {
+      const parsed = parseEncodedWorkspaceGossipPayload(withWorkspaceGossipEnvelope(payload, bytes));
+      expect(parsed.scope).toEqual({ kind: 'known', subGraphName });
+      expect(Object.isFrozen(parsed.scope)).toBe(true);
+      expect(parsed.message).toBe(bytes);
+    }
+  });
+
+  it.each([null, {}, { kind: 'known' }, { kind: 'known', subGraphName: 3 },
+    { kind: 'known', subGraphName: '../escape' }, { kind: 'other' }])('refuses malformed scope %o', (scope) => {
+    expect(() => parseEncodedWorkspaceGossipPayload({
+      message: new Uint8Array([1]), fanout: { kind: 'resolve-current' }, scope,
+    })).toThrow();
+  });
+
+  it('marks payloads from old producers as explicitly unknown', () => {
+    expect(parseEncodedWorkspaceGossipPayload({ message: new Uint8Array([1]),
+      fanout: { kind: 'resolve-current' } }).scope).toEqual({ kind: 'unknown' });
   });
 
   it('owns and freezes captured metadata while retaining zero-copy message bytes', () => {
@@ -109,5 +136,28 @@ describe('workspace gossip payload', () => {
     expect(() => parseEncodedWorkspaceGossipPayload(value)).toThrow(
       /requires a complete captured fan-out snapshot/,
     );
+  });
+
+  it('carries a prepared envelope with its payload across the publish seam, as bytes only', () => {
+    const message = new Uint8Array([1, 2, 3]);
+    const envelope = new Uint8Array([4, 5, 6]);
+    const captured = createCapturedWorkspaceGossipPayload(message, {
+      source: 'agent-roster',
+      members: ['12D3KooWDCuLesNUYHGEUY5ksEsfJGbShbZ9ep2Pu7uqCNGvgwnb'],
+      complete: true,
+    });
+    const prepared = withWorkspaceGossipEnvelope(captured, envelope);
+    expect(prepared).toEqual({ message, fanout: captured.fanout, scope: captured.scope, envelope });
+    expect(Object.isFrozen(prepared)).toBe(true);
+    const parsed = parseEncodedWorkspaceGossipPayload(prepared);
+    expect(parsed.envelope).toBe(envelope);
+    expect(parsed.message).toBe(message);
+    expect(parsed.fanout).toEqual(captured.fanout);
+
+    // A payload that was not prepared stays without one.
+    const plain = createResolveCurrentWorkspaceGossipPayload(message);
+    expect('envelope' in parseEncodedWorkspaceGossipPayload(plain)).toBe(false);
+    expect(() => parseEncodedWorkspaceGossipPayload({ ...plain, envelope: 'signed' }))
+      .toThrow(/prepared envelope to be bytes/);
   });
 });

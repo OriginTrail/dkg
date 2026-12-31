@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
+import { vi, describe, it, expect, beforeEach, afterEach, mkdtemp, rm, readFile, tmpdir, join, existsSync, ExtractionPipelineRegistry, autoPartition, findReservedSubjectPrefix, FileStore, parseBoundary, extractFromMarkdown, contextGraphAssertionUri, contextGraphMetaUri, assertionLifecycleUri, ImportFileRouteError, makeMockAgent, workingMemoryGraph, getDataGraphQuads, BOUNDARY, CRLF, buildMultipart, type ExtractionPipeline, type ExtractionInput, type ConverterOutput, type ExtractionStatusRecord, type CapturedQuad, type MockAgent } from './import-file-test-helpers';
 import { runImportFileOrchestration } from './import-file-orchestration.shared';
 
-describe('import-file orchestration — happy paths', () => {
+describe('import-file route — happy paths', () => {
 
     let tmpDir: string;
 
@@ -367,9 +367,9 @@ describe('import-file orchestration — happy paths', () => {
         agentAddress: agent.peerId,
         subGraphName: 'decisions',
       });
-      // Sub-graph routing: data-graph quads land in the sub-graph's assertion
-      // graph URI (which embeds `decisions`), not the CG root assertion URI.
-      const subGraphAssertionGraph = contextGraphAssertionUri('cg', agent.peerId, 'decision-1', 'decisions');
+      // Sub-graph routing: data-graph quads land in the sub-graph's
+      // working-memory graph (which embeds `decisions`), not the CG root's.
+      const subGraphAssertionGraph = workingMemoryGraph(agent, 'cg', 'decision-1', 'decisions');
       const subGraphDataQuads = agent.insertedQuads.filter(q => q.graph === subGraphAssertionGraph);
       expect(subGraphDataQuads.length).toBeGreaterThan(0);
     });
@@ -381,21 +381,21 @@ describe('import-file orchestration — happy paths', () => {
         { kind: 'file', name: 'file', filename: 'doc.md', contentType: 'text/markdown', content: Buffer.from('# Title\n\nBody.\n', 'utf-8') },
       ]);
 
-      let observedInProgress = false;
+      const setRecord = vi.spyOn(status, 'set');
       const result = await runImportFileOrchestration({
         agent, fileStore, extractionRegistry: registry, extractionStatus: status,
         multipartBody: body, boundary: BOUNDARY, assertionName: 'in-progress-doc',
-        async onInProgress(assertionUri, record) {
-          observedInProgress = true;
-          expect(assertionUri).toBe(contextGraphAssertionUri('cg', agent.peerId, 'in-progress-doc'));
-          expect(record.status).toBe('in_progress');
-          expect(record.completedAt).toBeUndefined();
-          expect(status.get(assertionUri)?.status).toBe('in_progress');
-        },
       });
 
-      expect(observedInProgress).toBe(true);
-      expect(status.get(result.assertionUri)?.status).toBe('completed');
+      const records = setRecord.mock.calls.map(([, record]) => record);
+      expect(records.length).toBeGreaterThan(1);
+      const terminal = records.pop();
+      for (const record of records) {
+        expect(record.status).toBe('in_progress');
+        expect(record.completedAt).toBeUndefined();
+      }
+      expect(terminal?.status).toBe('completed');
+      expect(setRecord.mock.calls.every(([assertionUri]) => assertionUri === result.assertionUri)).toBe(true);
     });
 
 
@@ -531,7 +531,11 @@ describe('import-file orchestration — happy paths', () => {
       await expect(runImportFileOrchestration({
         agent, fileStore, extractionRegistry: registry, extractionStatus: status,
         multipartBody: body, boundary: BOUNDARY, assertionName: 'unregistered-preflight',
-      })).rejects.toThrow('has not been registered');
+      })).rejects.toMatchObject({
+        statusCode: 400,
+        message: expect.stringContaining('has not been registered'),
+        body: { code: 'SUB_GRAPH_NOT_FOUND' },
+      });
 
       expect(existsSync(fileStore.directory)).toBe(false);
     });

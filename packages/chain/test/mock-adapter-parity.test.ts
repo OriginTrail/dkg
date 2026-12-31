@@ -68,15 +68,45 @@ const EVM_METHODS = collectMethodNames(EVMChainAdapter);
 const MOCK_METHODS = collectMethodNames(MockChainAdapter);
 const NO_CHAIN_METHODS = collectMethodNames(NoChainAdapter);
 
-// Normal protected prototype methods that are deliberately outside the
+// Normal protected/private prototype methods that are deliberately outside the
 // ChainAdapter API. Keeping this boundary explicit prevents production method
 // shape from being chosen merely to evade the runtime parity audit.
 const EVM_INTERNAL_METHODS = new Set<string>([
+  'readContractView',
   'getContextGraphNameHashResolver',
   // Shared protected transport dispatcher behind the two public browser-wallet
   // RPC capabilities. MockChainAdapter mirrors those public methods directly;
   // it has no provider pool or failover plumbing to dispatch through.
   'requestBrowserWalletRpc',
+  // Pure receipt projection behind the public canonical-finalization reader.
+  // The mock implements that public reader directly from its in-memory event
+  // state and has no ethers TransactionReceipt to project.
+  'projectCanonicalFinalizationReceipt',
+  // TS-private receipt facts/history beneath the verifier and confirmation reader.
+  // TypeScript erases private visibility on the prototype; the mock implements
+  // the public capabilities from its event state without ethers logs or root history.
+  // Sealed reads resolve a Hub storage contract at the receipt block.
+  // These private/protected bindings have no offline contract handle to mirror.
+  'receiptSource',
+  'sealedStorageAt',
+  'snapshotBlock', // Private endpoint check and confirmed header read.
+  'snapshotStoragePolicy', // Private binding policy for version reads.
+  'firstMatchingUpdateReceiptFacts',
+  'authenticateUpdateReceipt',
+  // Physical EVM contract-binding and one-log generation fences. These are
+  // protected implementation details rather than ChainAdapter capabilities;
+  // the mock has neither Hub-bound contract handles nor a persisted one-log.
+  'knowledgeAssetStorageBindingAddress',
+  'knowledgeAssetStorageBindingIsCurrent',
+  'chainEventLogBindingIsCurrent',
+  // Protected readers behind the public Random Sampling availability
+  // capability. MockChainAdapter mirrors that public capability directly from
+  // its in-memory membership state and has no contract handle to bind.
+  'readRandomSamplingLifecycleMembership',
+  'contractBindingAddress',
+  // TS-private read of the marketplace's `BuyerAdded` events, behind the public `listBuyerAccounts` and
+  // `grantDigest`. The mock answers both from its in-memory grants and has no event logs to page through.
+  'buyerGrants',
 ]);
 
 // Methods that are *intentionally* absent from the mock or from NoChainAdapter.
@@ -86,6 +116,16 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // Pure EVM bookkeeping surfaces that the mock has no reason to emulate.
   'getContract',            // resolves a Contract from the Hub — not applicable off-chain
   'getBlockNumber',         // the mock exposes its own block counter differently (advanceBlock)
+  // `getFinalityConfirmations` reports the depth THIS adapter resolved from
+  // `chain.finalityConfirmations` so callers holding a pre-built adapter stop
+  // re-deriving it from a `chainConfig` that may be ignored. It is optional on
+  // the ChainAdapter interface precisely so an adapter with no chain has NO
+  // OPINION: the mock returning a number here would override the operator's
+  // configured value in mock mode rather than deferring to it.
+  'getFinalityConfirmations',
+  // Optional scan reuse is an explicit capability. Without a stable source epoch,
+  // the mock keeps independent event reads; it must not invent EVM binding evidence.
+  'getEventScanSourceId',
   'getProvider',            // returns a JsonRpcProvider; mock has none
   'getReadProvider',        // @deprecated bare-primary accessor; mock has no RPC provider
   'getSignerAddress',       // mock exposes `signerAddress` as a field
@@ -94,7 +134,39 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'resolvePublisherPublishPlan', // EVM signer-pool planning; mock has one signerAddress
   'signMessageAs',          // pool-specific wallet-key signing; mock has no adapter-held private keys
   'getOperationalPrivateKey', // mock has no wallet keys
+  'operationalSigning',     // optional; absent, an adapter is taken to sign with local wallets, as the mock's do
+  // #3591 — the async publisher's claim gate reads a refused wallet's balances through this. The
+  // mock holds no wallet balances; the publisher's reader treats the absent method as unreadable,
+  // which never keeps a wallet out.
+  'readPublisherWalletBalances',
   'getRequiredPublishTokenAmount', // TODO: missing on mock, cross-check below
+  // Optional: the asset count out of the persisted one-log, with the block it is true for. The
+  // mock keeps no such log; without the method its callers read `getContextGraphKCCount`.
+  'getIndexedContextGraphKCCount',
+  // Optional: reads who a conviction account's allocation went to, for a publish result that carries
+  // `convictionCostCovered`. The mock's results never do; the routes leave the field out without it.
+  'readPublishAttribution',
+  // Optional: the views of several assets in one Multicall3 request. The mock sends no requests that
+  // could be shared; without the method its callers read one asset at a time.
+  'readKnowledgeAssetChainViews',
+  // Optional: who signed an earlier version. The mock keeps only an asset's latest version; without
+  // the method its callers go by the author named in the UAL.
+  'getKnowledgeAssetVersionAuthor',
+  // Snapshot reuse requires a finalized block hash plus the exact physical
+  // DKGKnowledgeAssets address and binding generation. Mock snapshots
+  // intentionally carry none of that EVM evidence, so absence preserves the
+  // caller's live-read path instead of manufacturing a true lease.
+  'knowledgeAssetVersionSnapshotIsCurrent',
+  // Optional finalized snapshot capability requires a canonical block hash and
+  // deployment addresses. Fixtures opt in explicitly; the mock must not invent evidence.
+  'readPublicGraphSnapshot',
+  // Optional: whether the transaction of a registration can still be mined, from the wallet's count
+  // at a finalized block. The mock mines at once and signs nothing. Without the method a pending
+  // registration stays pending, so the mock never says that a second one may be sent.
+  'readFinalizedRegistryPastNonce',
+  // Optional, too, for the same reason: the mock never loses a registration that it could send again.
+  'resendContextGraphRegistration',
+  'pricedForNow',
   // TypeScript `private` is erased at runtime; these are adapter-internal
   // helpers that survived into the prototype and are not part of the
   // ChainAdapter contract. They must remain EVM-only.
@@ -110,6 +182,11 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // The public ChainAdapter method remains `getKnowledgeAssetUpdateContext`,
   // which MockChainAdapter implements and the parity suite still requires.
   'readKnowledgeAssetUpdateContext',
+  // One-log contract-binding guard used only by EVM KA reads. It compares the
+  // current Hub-resolved ContextGraphStorage address with the persisted log
+  // binding before the public read either folds rows or falls back live. The
+  // mock has neither Hub rotation nor a persisted chain-event log to model.
+  'knowledgeAssetsFromLogFor',
   'resolveFundedPublisherPublishPlan', // protected EVM pool/PCA planning state machine
   'publisherConvictionPlanReader', // protected typed bridge from publish planning to the conviction mixin
   // Dispatcher Phase 3/4 selector seam + RS send plumbing — TS-protected
@@ -121,6 +198,9 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'isWalletFundable',
   'nextRandomSamplingSigner',
   'sendRandomSamplingTx',
+  // The stale-eligibility self-heal shared by the RS send and the marketplace
+  // receipt batch: TS-protected, the same category as the two above.
+  'sendFromRegisteredSigner',
   // Funding-aware publish wallet selection internals (native+TRAC balance
   // reads, the fundability gate, the cache, and the insufficient-funds error
   // enrichment). EVM-only — the mock has no provider/ERC-20 balance surface
@@ -135,6 +215,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'poolHasFundableSigner',
   'enrichInsufficientPublisherFundsError',
   'looksLikeFundsRevert',
+  // Which wallet sends a publish when the chosen one is short of gas: the mock has one wallet and no balances.
+  'noteShortWallet',
+  'nextPublishWallet',
+  'nativeFloorFor',
   'walletKeyHash',
   'hasAdminPurpose',
   'hasOperationalPurpose',
@@ -148,8 +232,12 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'readHubContractAddress',
   'init',
   'initContracts',          // TS-private: init() body extracted so RPC-exhaustion can be wrapped as RPC_ENDPOINTS_EXHAUSTED
+  // TS-private: re-arms the initialization concurrent callers share, on a
+  // Hub rotation. The mock has no Hub bindings to initialize.
+  'rearmInit',
   'requireV9',
   'getBlockTimestamp',
+  'getFinalizedBlockTimestamp',
   // TS-private half of the EVM sign/broadcast/receipt split. The mock has no
   // raw RPC transport or signed-transaction acceptance boundary to emulate.
   'broadcastSignedTransactionWithRetries',
@@ -157,13 +245,17 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'getTransactionReceiptWithFailover',
   'getTransactionWithFailover',
   'waitForReceiptWithFailover',
-  'signPopulatedTransaction',
+  // Protected same-nonce speed-up behind that receipt wait; the mock mines
+  // nothing it could re-price.
+  'createStuckTransactionRecovery',
+  'prepareSignerTransaction',
+  'signPreparedTransaction',
   // #1336 read-facade + populate plumbing: the chain-concept read facades over
   // the `RpcFailoverClient` transport — `readContract` (string-method point read),
   // `readContractWithOptions` (the cancellable string-method variant),
   // `readContractWith` (policy/classifier-bearing contract read), and the raw
   // `readProvider` — plus the event-log scan wrapper, the contract rebind helper,
-  // and the populate+sign-across-providers delegator. Protected EVM-only helpers
+  // and the prepare-across-providers delegator. Protected EVM-only helpers
   // over `this.providers[]` (the mock has no RPC provider pool), not ChainAdapter
   // contract methods — same category as the write-failover helpers above.
   'readContract',
@@ -174,9 +266,8 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'readProviderRetryingNull',
   'queryFilterWithFailover',
   'rebindContract',
-  'populateAndSignAcrossProviders',
+  'prepareAcrossProviders',
   'sendSignedTransactionAndWait',
-  'sendPopulatedTransaction',
   'sendContractTransaction',
   // TS-private / protected write-serialization plumbing. The EVM adapter uses
   // this scope to expose an unlocked sender only while the per-wallet serializer
@@ -190,6 +281,12 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // All three PUBLIC surfaces are mirrored on the mock; this is EVM receipt plumbing over
   // `getTransactionReceiptWithFailover` — same category as the two parse helpers above.
   'readPublishReceipt',
+  // TS-private header-timestamp policy shared by the two publish-receipt parsers above
+  // (`skipBlockTimestamp`: 0 for a caller that never reads it, else the finalized header read).
+  // EVM receipt plumbing — the mock builds its publish results without a block header.
+  'enrichPublishReceipt',
+  'decodeV10PublishReceipt',
+  'decodeV9PublishReceipt',
   // TS-private V10 TRAC-allowance helper backing publish/update. Encodes
   // the `chain.approvalPolicy` dispatch and the `transferFrom(..., 1n)`
   // floor; the mock has no ERC-20 allowance surface to mirror.
@@ -198,10 +295,10 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // forced re-approve retry on a stale-RPC `TooLowAllowance` revert; the
   // mock has no ERC-20 allowance surface to mirror.
   'confirmAllowanceVisible',
-  // TS-private populate+sign helper with shared stale-allowance recovery
+  // TS-private preparation helper with shared stale-allowance recovery
   // (#888) backing both V10 write paths (publish + update); the mock has no
   // populate/gas-estimation surface to mirror.
-  'populateAndSignV10WithAllowanceRecovery',
+  'prepareV10WithAllowanceRecovery',
   // TS-private shared dispatch for the two V10 write paths (#953). Serializes
   // the populate→sign→broadcast→confirm nonce window per operational wallet
   // via KeyedSerializer. The mock has no nonce/broadcast surface to mirror —
@@ -246,6 +343,13 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'requireConvictionNFT',
   'pcaWrite',
   'pcaWriteAndInvalidate',
+  // The send behind the marketplace writes (evm-adapter-marketplace.ts): the
+  // wallet `opts.from`, the Hub self-heal retry and the revert decoding. The
+  // writes it sends are mirrored on MockChainAdapter (mock-adapter-marketplace.ts).
+  'marketplaceSend',
+  // Behind that one and a receipt batch's send: the hooks around the signature;
+  // and the time of an extension's block, read for its epoch.
+  'sendRecorded', 'epochPaidIn',
   // Identity read-cache helpers are EVM-only: the mock's identity registry is
   // in-memory and its writes are already immediately visible.
   'invalidateIdentityStorageBinding',
@@ -263,7 +367,7 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // round-trips to cache in the first place; a no-op shim would just
   // pad parity for no behavioural reason.
   'invalidatePublishPreflightCache',
-  'ensureConfiguredStaticChainIdValidated',
+  'validatedRpcEndpoint',
   // #820 (RFC-39 ciphertext/immutable ACK binding): EVM-only surfaces.
   //  - `computeV10UpdateAckDigest` mirrors the on-chain
   //    `KnowledgeAssetsLifecycle._executeUpdateCore` ACK-digest packing for
@@ -301,6 +405,11 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // is an in-memory scan with no chain, deploy block, or eth_getCode to resolve.
   'resolveKaStorageDeployBlock',
   'resolveContractDeployBlock',
+  // probe-free accessor over the same immutable deploy-block cache — EVM-only.
+  'resolveContractDeployBlockNumber',
+  // the same lookup, saying whether it pinned the block or fell back to genesis
+  // (the authority index reader's lower bound) — EVM-only, same rationale.
+  'resolveContractDeployBlockLookup',
   'resolveLogScanHead',
   // companion retry-wrapper for the deploy-block binary search's historical
   // eth_getCode probes — EVM-only, same rationale as resolveKaStorageDeployBlock.
@@ -321,6 +430,49 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // both methods per-test. EVM-only — same family as the on-chain-derived
   // helpers above.
   'verifyContractSignature',
+  // The node's ONE chain log, and the four helpers that build, key, rebuild and
+  // read it. None of the five is on the `ChainAdapter` interface, so the CH-8
+  // hazard this list exists for — a mock-mode user flipping `chain.type` to
+  // `evm` and hitting "method not implemented" — cannot reach them.
+  //
+  // That claim is the entire justification for exempting them, and it is not a
+  // claim this file can check: `ChainAdapter` is a type. It is CHECKED, as a
+  // build gate, by `type-tests/one-log-internals-off-chain-adapter.ts`, which
+  // fails compilation the moment any of the five is promoted onto the
+  // interface — keep the two name lists in step. Why each is off it:
+  // `chainEventLogRows` and
+  // `chainIndexContract` are TS-`private`, `startChainIndexRuntime` and
+  // `rebuildChainIndexRuntimeOnRotation` are `protected`, and they appear in
+  // this audit only because TS visibility is erased at runtime (same category as
+  // `nextSigner` / `resolveContract` above). `attachChainEventLog` is public on
+  // the concrete EVM class but absent from the interface, its only non-test
+  // callers are inside `evm-adapter-base.ts` itself, and its parameter is a
+  // `ChainEventLogBinding` — an object only `createEvmChainIndexRuntime` builds,
+  // out of resolved Hub bindings, `ethers.Interface`s and one failover
+  // transport.
+  //
+  // THE DESIGN CALL — does a mock chain adapter have a one-log? No, and not
+  // because the mock stubs things: because of what the log IS. It is ONE per
+  // node, built only for the adapter handed a `ChainEventLogStore`
+  // (`evm-chain-index-runtime.ts`), and it exists solely so each event reader
+  // stops running its own `queryFilter` against a real RPC endpoint. The mock
+  // has no endpoint and no `queryFilter` — `listenForEvents` serves from
+  // in-process arrays and its blocks come from an internal `advanceBlock()`
+  // counter — so there is no RPC cost for an index to remove and nothing to
+  // index. Mirroring these would hand the mock a no-op claiming a log it does
+  // not have, which is a WORSE parity story than the honest absence: the log's
+  // whole contract is "this read cost zero chain RPC, provably", and a mock
+  // stub can prove nothing. EVM-only, like the Hub plumbing it is built from.
+  'chainEventLogRows',
+  'attachChainEventLog',
+  'startChainIndexRuntime',
+  'chainIndexContract',
+  'rebuildChainIndexRuntimeOnRotation',
+  // Optional public borrower of that same one-log boundary. Omitting it is
+  // deliberate: event polling against the mock already scans its in-process
+  // array without RPC, and a no-op lease would claim a generation the mock
+  // does not possess. Callers retain their existing fallback path.
+  'acquireEventScanHorizonLease',
 ]);
 
 const NO_CHAIN_EXEMPT_FROM_EVM = new Set<string>([
@@ -391,6 +543,12 @@ describe('MockChainAdapter API parity with EVMChainAdapter [CH-8]', () => {
     expect(MOCK_METHODS.has('getContextGraphNameHashResolver')).toBe(false);
     expect(Object.hasOwn(evm, 'getContextGraphNameHashResolver')).toBe(false);
     expect(typeof (evm as any).getContextGraphNameHashResolver).toBe('function');
+  });
+
+  it('does not leak the shared receipt-finality decision onto either adapter prototype', () => {
+    expect(EVM_METHODS.has('readFinalCanonicalReceiptBlock')).toBe(false);
+    expect(EVM_INTERNAL_METHODS.has('readFinalCanonicalReceiptBlock')).toBe(false);
+    expect(MOCK_METHODS.has('readFinalCanonicalReceiptBlock')).toBe(false);
   });
 
   it('does not leak the authority revision operation onto the adapter prototype', () => {

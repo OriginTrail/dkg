@@ -1,0 +1,247 @@
+/**
+ * The real stack behind `openclaw-persist-turn.e2e.test.ts`: a real `DKGAgent`
+ * (real libp2p, real Oxigraph store, `MockChainAdapter` for the chain) backs the
+ * daemon's real chat-memory stack (`buildChatMemoryStack`, the same wiring
+ * `runDaemonInner` uses), and the real OpenClaw, Hermes and Prime Agent route
+ * handlers and the dashboard's chat-history handler (`handleNodeUIRequest`,
+ * which serves `GET /api/memory/sessions[/:id[/graph-delta]]`) sit behind a real
+ * `http.Server`. Nothing under test is mocked.
+ *
+ * `createPersistTurnFixture()` only builds the fixture; `start()` boots it and
+ * `stop()` tears it down, so the suite keeps its own `beforeAll`/`afterAll`
+ * (one agent start for the whole file) and the helpers below (`persistTurn`,
+ * `listed`, `single`, `graphDelta`, `select`, `footprint`) are closures over the
+ * running instance, valid between `start()` and `stop()`.
+ */
+import { randomUUID } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
+import { expect } from 'vitest';
+import { MockChainAdapter } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
+import {
+  AGENT_CONTEXT_GRAPH,
+  CHAT_TURNS_ASSERTION,
+  type ChatMemoryManager,
+} from '@origintrail-official/dkg-node-ui';
+import { buildChatMemoryStack, resolveMemoryAgentAddress } from '../../src/daemon.js';
+import { primeAgentDkgSessionId } from '../../src/daemon/prime-agent.js';
+import { lexicalTerm, readChatTurnFootprint, summarizeGraphDelta } from './chat-turn-footprint.js';
+import { scopedSubject } from './legacy-chat-turn.js';
+import { dispatchDaemonRequest } from '../../src/daemon/dispatch-daemon-request.js';
+import { requestAuthentication } from './request-authentication.js';
+
+export const PERSIST_TURN = '/api/openclaw-channel/persist-turn';
+
+export interface PersistResponse {
+  status: number;
+  body: { ok?: boolean; duplicate?: boolean; transitioned?: boolean; turnId?: string; sessionId?: string; error?: string };
+}
+
+export type HistoryMessage = { author: string; text: string };
+
+/** The answer of `GET /api/memory/sessions/:id/graph-delta`. */
+export interface GraphDeltaResponse {
+  mode: string;
+  reason?: string;
+  watermark: {
+    baseTurnId: string | null;
+    previousTurnId: string | null;
+    appliedTurnId: string | null;
+    latestTurnId: string | null;
+    turnIndex: number;
+    turnCount: number;
+  };
+  triples: Array<{ subject: string; predicate: string; object: string }>;
+}
+
+export const USER_TEXT = 'what is a knowledge asset?';
+export const ASSISTANT_TEXT = 'A knowledge asset is a verifiable unit of knowledge.';
+
+/** A persist-turn payload; `turnId: undefined` leaves the field out, `overrides` replace any other. */
+export const turn = (sessionId: string, turnId: string | undefined, overrides: Record<string, unknown> = {}) => ({
+  sessionId,
+  userMessage: USER_TEXT,
+  assistantReply: ASSISTANT_TEXT,
+  ...(turnId === undefined ? {} : { turnId }),
+  ...overrides,
+});
+
+/**
+ * The three local-agent channels persist through one owner, so the same
+ * `(sessionId, turnId)` contract has to hold behind each of their routes.
+ * `storeSessionId` is the session id the chat store sees for a caller's id, and
+ * `echoesSession` says whether the route names it in its response (Prime Agent
+ * does, and prefixes it).
+ */
+export const CHANNELS = [
+  {
+    name: 'OpenClaw',
+    path: PERSIST_TURN,
+    newSession: () => `openclaw:e2e:${randomUUID()}`,
+    storeSessionId: (sessionId: string) => sessionId,
+    echoesSession: false,
+  },
+  {
+    name: 'Hermes',
+    path: '/api/hermes-channel/persist-turn',
+    newSession: () => `hermes:e2e:${randomUUID()}`,
+    storeSessionId: (sessionId: string) => sessionId,
+    echoesSession: false,
+  },
+  {
+    name: 'Prime Agent',
+    path: '/api/prime-agent-channel/persist-turn',
+    newSession: () => `e2e-${randomUUID()}`,
+    storeSessionId: primeAgentDkgSessionId,
+    echoesSession: true,
+  },
+] as const;
+
+export type Channel = (typeof CHANNELS)[number];
+
+export function createPersistTurnFixture() {
+  let agent: DKGAgent;
+  let memoryManager: ChatMemoryManager;
+  let agentAddress: string;
+  const identities = new Map<string, string>();
+  let server: Server | undefined;
+  let baseUrl: string;
+
+  /** Boot the agent, the chat-memory stack and the route server. A failed start stops the agent again. */
+  async function start(): Promise<void> {
+    agent = await DKGAgent.create({
+      name: 'OpenClawPersistTurnE2E',
+      listenHost: '127.0.0.1',
+      nodeRole: 'edge',
+      chainAdapter: new MockChainAdapter(),
+      rfc64CatalogActivation: { enabled: false },
+    });
+    try {
+      await agent.start();
+
+      agentAddress = resolveMemoryAgentAddress(agent);
+      ({ manager: memoryManager } = buildChatMemoryStack({
+        agent,
+        emitMemoryGraphChanged: () => {},
+        llmConfig: { apiKey: '' },
+        agentAddress,
+      }));
+
+      server = createServer(async (req, res) => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        const caller = identities.get(req.headers.authorization ?? '');
+        const authentication = caller ? requestAuthentication({ kind: 'agent', agentAddress: caller })
+          : requestAuthentication({ kind: 'nodeOperator' });
+        await dispatchDaemonRequest({
+          req, res, agent, authentication, memoryManager, dashDb: {},
+          config: { name: 'openclaw-persist-turn-e2e', apiPort: 0, listenPort: 0, nodeRole: 'edge' },
+          bridgeAuthToken: 'bridge-token',
+          extractionStatus: new Map(),
+        } as any, { url, staticDir: '.' });
+      });
+      await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('route server did not bind');
+      baseUrl = `http://127.0.0.1:${address.port}`;
+    } catch (error) {
+      await stop();
+      throw error;
+    }
+  }
+
+  async function stop(): Promise<void> {
+    const open = server;
+    await new Promise<void>((resolve) => (open ? open.close(() => resolve()) : resolve()));
+    await agent?.stop().catch(() => {});
+  }
+
+  /** POST one turn the way the OpenClaw adapter's `DkgClient.storeChatTurn` does. */
+  async function persistTurn(payload: Record<string, unknown>, path = PERSIST_TURN, caller?: string): Promise<PersistResponse> {
+    const response = await fetch(`${baseUrl}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(caller ? asAgent(caller) : {}) },
+      body: JSON.stringify(payload),
+    });
+    return { status: response.status, body: await response.json() as PersistResponse['body'] };
+  }
+
+  function asAgent(address: string) {
+    const authorization = `Bearer ${randomUUID()}`;
+    identities.set(authorization, address);
+    return { authorization };
+  }
+
+  function historyAs(address: string) {
+    const headers = asAgent(address);
+    return <T>(path: string) => getJson<T>(path, headers);
+  }
+
+  async function getJson<T>(path: string, headers?: Record<string, string>): Promise<T> {
+    const response = await fetch(`${baseUrl}${path}`, { headers });
+    const body = await response.text();
+    expect(response.status, `GET ${path}: ${body.slice(0, 300)}`).toBe(200);
+    return JSON.parse(body) as T;
+  }
+
+  /** The session as `GET /api/memory/sessions` lists it. */
+  async function listed(sessionId: string): Promise<HistoryMessage[] | undefined> {
+    const { sessions } = await getJson<{ sessions: Array<{ session: string; messages: HistoryMessage[] }> }>('/api/memory/sessions?limit=100');
+    return sessions.find((entry) => entry.session === sessionId)?.messages.map(({ author, text }) => ({ author, text }));
+  }
+
+  /** The session as `GET /api/memory/sessions/:id` returns it. */
+  async function single(sessionId: string): Promise<HistoryMessage[]> {
+    const { messages } = await getJson<{ messages: HistoryMessage[] }>(`/api/memory/sessions/${encodeURIComponent(sessionId)}`);
+    return messages.map(({ author, text }) => ({ author, text }));
+  }
+
+  /** The turn as `GET /api/memory/sessions/:id/graph-delta?turnId=` returns it. */
+  async function graphDelta(sessionId: string, turnId: string, baseTurnId?: string): Promise<GraphDeltaResponse> {
+    const query = `turnId=${encodeURIComponent(turnId)}${baseTurnId ? `&baseTurnId=${encodeURIComponent(baseTurnId)}` : ''}`;
+    return await getJson<GraphDeltaResponse>(`/api/memory/sessions/${encodeURIComponent(sessionId)}/graph-delta?${query}`);
+  }
+
+  /** Complete a turn `pending` -> `stored` behind `channel`, then read its graph delta over HTTP. */
+  async function completedTurnDelta(channel: Channel) {
+    const sessionId = channel.storeSessionId(channel.newSession());
+    const turnId = `turn-${randomUUID()}`;
+    const post = (overrides: Record<string, unknown>) => persistTurn(turn(sessionId, turnId, overrides), channel.path);
+    await post({ assistantReply: 'working on it', persistenceState: 'pending' });
+    await post({ assistantReply: 'the final answer', persistenceState: 'stored' });
+    return { subject: scopedSubject(sessionId, turnId), delta: summarizeGraphDelta(await graphDelta(sessionId, turnId)) };
+  }
+
+  /** One SELECT against the chat-turns Working Memory assertion. */
+  async function select(sparql: string): Promise<Array<Record<string, string>>> {
+    const result = await agent.query(sparql, {
+      contextGraphId: AGENT_CONTEXT_GRAPH,
+      view: 'working-memory',
+      agentAddress,
+      assertionName: CHAT_TURNS_ASSERTION,
+    });
+    return (result.bindings ?? []) as Array<Record<string, string>>;
+  }
+
+  /** Everything one `(sessionId, turnId)` left in the chat-turns assertion. */
+  const footprint = (sessionId: string, turnId: string) => readChatTurnFootprint(select, lexicalTerm, sessionId, turnId);
+
+  return {
+    historyAs,
+    start,
+    stop,
+    persistTurn,
+    getJson,
+    listed,
+    single,
+    graphDelta,
+    completedTurnDelta,
+    select,
+    footprint,
+    /** The running instance's parts, for a suite that reads or writes the store itself. */
+    get agent() { return agent; },
+    get memoryManager() { return memoryManager; },
+    get agentAddress() { return agentAddress; },
+  };
+}
+
+export type PersistTurnFixture = ReturnType<typeof createPersistTurnFixture>;

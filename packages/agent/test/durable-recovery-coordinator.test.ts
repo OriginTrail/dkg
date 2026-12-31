@@ -1,3 +1,4 @@
+import { accountDurableRecoveryAction, type MutableDurableRecoveryPeerHealth } from '../src/sync/durable-recovery-peer-health.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DurableRecoveryCoordinator,
@@ -63,6 +64,52 @@ describe('DurableRecoveryCoordinator', () => {
       manifestDigest: MANIFEST_A,
       runOwner: async () => 2,
     })).resolves.toBe(2);
+  });
+
+  it('releases both owner indexes before an immediate retry and leaves that retry owned through the old finalizer', async () => {
+    const coordinator = new DurableRecoveryCoordinator<number>();
+    const held = deferred<number>();
+    let retry!: Promise<number>;
+    const settled = vi.fn(() => {
+      retry = coordinator.join({ contextGraphId: 'cg', manifestDigest: MANIFEST_A, runOwner: () => held.promise });
+    });
+    try {
+      const first = coordinator.join({
+        contextGraphId: 'cg',
+        runOwner: async owner => {
+          owner.bindManifest(MANIFEST_A);
+          owner.settle();
+          owner.settle();
+          expect(settled).toHaveBeenCalledTimes(1);
+          expect(() => owner.bindManifest(MANIFEST_B)).toThrow('after the durable recovery owner settled');
+          return 1;
+        },
+        onOwnerSettled: settled,
+      });
+      await expect(first).resolves.toBe(1);
+      const duplicate = vi.fn(async () => 3);
+      const joined = coordinator.join({ contextGraphId: 'cg', manifestDigest: MANIFEST_A, runOwner: duplicate });
+      expect(joined).toBe(retry);
+      held.resolve(2);
+      await expect(joined).resolves.toBe(2);
+      expect(duplicate).not.toHaveBeenCalled();
+      expect(settled).toHaveBeenCalledTimes(1);
+    } finally { held.resolve(2); await retry; }
+  });
+
+  it('settles an exceptional owner once and permits a retry from the settlement callback', async () => {
+    const coordinator = new DurableRecoveryCoordinator<number>();
+    const failure = new Error('slice failed');
+    let retry!: Promise<number>;
+    const settled = vi.fn(() => {
+      retry = coordinator.join({ contextGraphId: 'cg', manifestDigest: MANIFEST_A, runOwner: async () => 2 });
+    });
+    await expect(coordinator.join({
+      contextGraphId: 'cg', manifestDigest: MANIFEST_A,
+      runOwner: async () => { throw failure; }, onOwnerSettled: settled,
+    })).rejects.toBe(failure);
+    await expect(retry).resolves.toBe(2);
+    expect(settled).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -186,4 +233,25 @@ describe('durable recovery peer ranking', () => {
       candidate('new', { manifestDigest: MANIFEST_B, offset: 100, updatedAtMs: 10 }),
     ])).toBe(MANIFEST_B);
   });
+});
+
+
+it('preserves partial penalties, retry neutrality, terminal decay and peer ranking', () => {
+  const health = (): MutableDurableRecoveryPeerHealth => ({ attempts: 8, successfulSlices: 0, recentTimeouts: 4, recentTransportResets: 4 });
+  const row = health();
+  {
+    accountDurableRecoveryAction(row, 'partial-progress', { timedOutPhases: 2, failedPeers: 1 }, 100);
+    expect(row).toMatchObject({ successfulSlices: 1, recentTimeouts: 5, recentTransportResets: 5 });
+    accountDurableRecoveryAction(row, 'unchanged', { timedOutPhases: 2, failedPeers: 1 }, 200);
+    expect(row).toMatchObject({ successfulSlices: 1, recentTimeouts: 5, recentTransportResets: 5, lastSuccessfulTransportAtMs: 100 });
+    accountDurableRecoveryAction(row, 'failure', { timedOutPhases: 1, failedPeers: 1 }, 300);
+    accountDurableRecoveryAction(row, 'success', { timedOutPhases: 1, failedPeers: 1 }, 400);
+    accountDurableRecoveryAction(row, 'terminal', { timedOutPhases: 1, failedPeers: 1 }, 500);
+  }
+  expect(row).toEqual({ attempts: 8, successfulSlices: 3, recentTimeouts: 4, recentTransportResets: 4, lastSuccessfulTransportAtMs: 500 });
+  const candidates = [
+    { peer: 'older', peerId: 'older', discoveryRank: 0, health: { ...row, lastSuccessfulTransportAtMs: 400 } },
+    { peer: 'recovered', peerId: 'recovered', discoveryRank: 1, health: row },
+  ];
+  expect(rankDurableRecoveryPeers(candidates).map(row => row.peerId)).toEqual(['recovered', 'older']);
 });

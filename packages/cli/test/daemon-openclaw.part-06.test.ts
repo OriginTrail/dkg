@@ -35,6 +35,7 @@ import {
 import { handleOpenclawRoutes } from '../src/daemon/routes/openclaw.js';
 import { mergeOpenClawConfig, type AdapterEntryConfig } from '@origintrail-official/dkg-adapter-openclaw';
 import type { DkgConfig } from '../src/config.js';
+import { requestAuthentication } from './_helpers/request-authentication.js';
 
 // Default entryConfig fixture matching the shape `runSetup` builds at
 // Step 5 — same values setup writes into plugins.entries.adapter-openclaw.config.
@@ -123,6 +124,7 @@ function makeOpenClawRouteContext(
       bridgeAuthToken: 'bridge-token',
       extractionStatus: new Map(),
       path,
+      authentication: requestAuthentication({ kind: 'nodeOperator' }),
       requestAgentAddress: '0x0000000000000000000000000000000000000001',
     } as any,
     res,
@@ -335,7 +337,8 @@ describe('OpenClaw channel routing helpers', () => {
         'http://bridge.local:9301/health',
         'http://gateway.local:3030/api/dkg-channel/health',
       ]);
-      expect(requested[0].headers).toMatchObject({
+      // The bridge here is on another host, so the node-operator token is not sent to it.
+      expect(requested[0].headers ?? {}).not.toMatchObject({
         'x-dkg-bridge-token': 'bridge-token',
       });
       expect(requested[1].headers ?? {}).not.toMatchObject({

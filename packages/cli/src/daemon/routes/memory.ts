@@ -1,3 +1,6 @@
+import { buildMemoryTurnIdentity, memoryTurnToQuads, writeMemoryTurnAssertion } from '../memory-turn.js';
+import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
+import { respondSubGraphRefusal } from './knowledge-assets-error-mapping.js';
 // daemon/routes/memory.ts
 //
 // Route handlers for shared-memory / workspace write + publish + conditional-write, memory turn/search.
@@ -17,7 +20,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   appendFile,
   chmod,
@@ -55,15 +58,28 @@ const daemonRequire = createRequire(import.meta.url);
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
-import { enrichEvmError, MockChainAdapter } from '@origintrail-official/dkg-chain';
+import {
+  CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES,
+  enrichEvmError,
+  MockChainAdapter,
+} from '@origintrail-official/dkg-chain';
 import {
   DKGAgent,
-  classifySwmCatchupPeerOutcome,
-  createSwmCatchupPeerSelector,
   loadOpWallets,
+  swmCatchupOwnerPeerIds,
 } from '@origintrail-official/dkg-agent';
-import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateContextGraphId, isSafeIri, contextGraphSharedMemoryUri, contextGraphMetaUri, escapeSparqlLiteral, PROTOCOL_SYNC } from '@origintrail-official/dkg-core';
+import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateContextGraphId, isSafeIri, contextGraphSharedMemoryUri, contextGraphMetaUri, advertisesSyncProtocol } from '@origintrail-official/dkg-core';
+import { retrieveMemorySearch } from "./memory-search-retrieval.js";
 import { buildAutoRegisterFailureBody } from "./shared-assertion-helpers.js";
+import { handleSharedMemoryHostCatchupRoute } from './shared-memory-host-catchup.js';
+import {
+  askPeerForSharedMemory,
+  recordSwmCatchupPeerOutcome,
+  swmCatchupPeerSelector,
+  swmMemberHint,
+  swmNobodyAskedHint,
+  uniquePeerIds,
+} from './shared-memory-catchup-peers.js';
 import {
   DashboardDB,
   MetricsCollector,
@@ -123,7 +139,7 @@ import {
   type DurableCatchupLegState,
   type DurableLegDiagnostics,
 } from '../../catchup-runner.js';
-import { authenticatedAgentAddress, loadTokens, httpAuthGuard } from '../../auth.js';
+import { loadTokens, httpAuthGuard } from '../../auth.js';
 import { recordAssertionActivity } from '../activity-notification.js';
 import { ExtractionPipelineRegistry } from '@origintrail-official/dkg-core';
 import { MarkItDownConverter, isMarkItDownAvailable, extractFromMarkdown, extractWithLlm } from '../../extraction/index.js';
@@ -206,8 +222,6 @@ import {
 } from '../manifest.js';
 import {
   resolveNameToPeerId,
-  isWritableQuad,
-  validateQuadObjectTerms,
   validateWritableQuadLiteralSizes,
   oversizedRdfLiteralResponseBody,
   jsonResponse,
@@ -342,7 +356,7 @@ import {
   refreshLocalAgentIntegrationFromUi,
 } from '../local-agents.js';
 
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
 import { authorizeAgentScopedAuthorClaim, isSameAgentAddress } from './shared-assertion-helpers.js';
 
 /**
@@ -439,57 +453,6 @@ function decodeReservedKaId(val: unknown): bigint | undefined {
   return n;
 }
 
-const swmCatchupPeerSelector = createSwmCatchupPeerSelector();
-
-type SwmCatchupDetailedResult = {
-  localYield?: true;
-  localYieldFailedPhases?: number;
-  insertedTriples: number;
-  fetchedDataTriples?: number;
-  fetchedMetaTriples?: number;
-  deniedPhases?: number;
-  failedPeers?: number;
-  failedPhases?: number;
-  timedOutPhases?: number;
-  backoffWorthyFailures?: number;
-};
-
-function swmCatchupResultFromInserted(insertedTriples: number): SwmCatchupDetailedResult {
-  return { insertedTriples };
-}
-
-function swmCatchupOutcomeInput(result: SwmCatchupDetailedResult, errorMessage?: string) {
-  return {
-    // Preserve the agent's symbol-keyed internal cause model through this
-    // in-process edge. JSON responses still expose only the legacy fields.
-    ...result,
-    errorMessage,
-  };
-}
-
-function recordSwmCatchupPeerOutcome(
-  contextGraphId: string,
-  peerId: string,
-  result: SwmCatchupDetailedResult,
-  errorMessage?: string,
-): void {
-  const outcome = classifySwmCatchupPeerOutcome(
-    swmCatchupOutcomeInput(result, errorMessage),
-  );
-  if (outcome) swmCatchupPeerSelector.record(contextGraphId, peerId, outcome);
-}
-
-function uniquePeerIds(peerIds: readonly string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const peerId of peerIds) {
-    if (!peerId || seen.has(peerId)) continue;
-    seen.add(peerId);
-    out.push(peerId);
-  }
-  return out;
-}
-
 export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
   const {
     req,
@@ -518,12 +481,12 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     apiPortRef,
     url,
     path,
-    requestAgentAddress,
-    authentication,
     emitMemoryGraphChanged,
     emitNotification,
   } = ctx;
-  const writePreflightCallerAgentAddress = authenticatedAgentAddress(authentication);
+  const actor = actorFromRequestContext(ctx);
+  const { authentication, effectiveAgentAddress: requestAgentAddress } = actor;
+  const writePreflightCallerAgentAddress = actor.authenticatedAgentAddress;
   const writePreflightContextGraphOpts = {
     callerAgentAddress: writePreflightCallerAgentAddress,
     allowLocalExactFallback: !writePreflightCallerAgentAddress,
@@ -642,7 +605,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       if (!check) {
         check = Promise.resolve()
           .then(() => agent.getPeerProtocols(peerId))
-          .then((protocols) => protocols.includes(PROTOCOL_SYNC))
+          .then((protocols) => advertisesSyncProtocol(protocols))
           .catch(() => undefined);
         protocolChecks.set(peerId, check);
       }
@@ -655,6 +618,21 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         return await agent.canUseSharedMemoryForContextGraph(cgId);
       } catch {
         return true;
+      }
+    };
+    const usesSelectedPublicCatalogRecovery = async (cgId: string): Promise<boolean> => {
+      try {
+        if (await agent.isPrivateContextGraph(cgId)) return false;
+        const authority = agent.resolveRfc64CatalogReceiverAuthorityV1(cgId);
+        return authority.active
+          && authority.mode === 'catalog'
+          && authority.reconciliationLane === 'catalog-apply'
+          && !authority.killSwitchActive;
+      } catch {
+        // Older/compatibility agents do not expose RFC-64 receiver authority.
+        // Preserve their ordinary catch-up behavior rather than guessing that
+        // an arbitrary public graph belongs to the selected catalog lane.
+        return false;
       }
     };
     const unsupportedPeersForContextGraph = async (cgId: string, peers: readonly string[]): Promise<Set<string>> => {
@@ -719,21 +697,28 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       durableComplete?: boolean;
       durableDiagnostics?: DurableLegDiagnostics;
       swmError?: string;
+      /** Why the peer was not asked; answered as `swmError` when nobody was. */
+      swmNotAsked?: string;
       durableError?: string;
       error?: string;
     };
     type PerCgLeg = {
       contextGraphId: string;
       perPeer: PerPeerLeg[];
+      /** True when RFC-64 owns this public graph's complete ROOT recovery. */
+      selectedPublicCatalog?: boolean;
       /** Graph-owner outcome used for terminal request classification. */
       durableAttempts?: DurableCatchupAttempt[];
       insertedTriples: number;
       durableInsertedTriples: number;
     };
     const perCgLegs: PerCgLeg[] = [];
+    const hints: string[] = [];
     for (const cgId of cgIds) {
       const canUseSharedMemory = includeSharedMemory
         && await canUseSharedMemoryForContextGraph(cgId);
+      const selectedPublicCatalog = canUseSharedMemory
+        && await usesSelectedPublicCatalogRecovery(cgId);
       if (!canUseSharedMemory && !includeDurable) {
         perCgLegs.push({
           contextGraphId: cgId,
@@ -743,24 +728,40 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         });
         continue;
       }
+      // The owner's peer serves a private graph's whole shared memory: find it before the peers are chosen. A peer the caller
+      // names is asked without that when this node knows it as the owner's, or as a member's, which brings proven shares only.
+      const namesOwner = canUseSharedMemory && !!peerIdParam && !!(await privateCuratorPeersForContextGraph(cgId))?.includes(peerIdParam);
+      const namedMember = canUseSharedMemory && !!peerIdParam && !namesOwner && await agent.isMemberPeerOf?.(cgId, peerIdParam) === true;
+      if (canUseSharedMemory && !namesOwner && !namedMember) {
+        await withTimeout(Promise.resolve(agent.connectPrivateGraphOwner?.(cgId)), PER_PEER_SWM_BUDGET_MS, `Owner lookup for ${cgId}`)
+          .catch((err: any) => console.warn(`[shared-memory] catch-up goes on without the owner's peer: ${err?.message ?? String(err)}`));
+      }
+      if (canUseSharedMemory && peerIdParam) await agent.takeNamedOwnerPeer?.(cgId, peerIdParam);
       const baseCandidatePeers = await candidatePeersForContextGraph(cgId);
-      // An explicit peerId is an operator-directed bounded probe. libp2p's
-      // identify-backed peerStore can lag a live connection, so an absent
-      // protocol advertisement must not suppress the wire negotiation the
-      // operator requested. Default peer enumeration remains conservative and
-      // filters peers that are known not to advertise the current sync wire.
+      // An explicit peerId is an operator-directed bounded probe. libp2p's identify-backed peerStore can lag a live
+      // connection, so an absent protocol advertisement must not suppress the wire negotiation the operator requested.
+      // Default peer enumeration remains conservative and filters peers known not to advertise the current sync wire.
       const unsupportedPeers = peerIdParam
         ? new Set<string>()
         : await unsupportedPeersForContextGraph(cgId, baseCandidatePeers);
       const privateCuratorPeerIds = await privateCuratorPeersForContextGraph(cgId);
-      const swmSelectedPeers = canUseSharedMemory
+      const swmSelectedPeers = namedMember ? [peerIdParam] : canUseSharedMemory
         ? swmCatchupPeerSelector.select({
             contextGraphId: cgId,
             candidatePeers: baseCandidatePeers,
             unsupportedPeers,
             privateCuratorPeerIds,
+            ownerPeerIds: await swmCatchupOwnerPeerIds(agent, cgId),
           }).selectedPeers
         : [];
+      // An empty list stands for the owner's own node, which asks nobody.
+      if (canUseSharedMemory && swmSelectedPeers.length === 0 && (privateCuratorPeerIds
+        ? privateCuratorPeerIds.length > 0
+        : await agent.isPrivateContextGraph(cgId).catch(() => false))) {
+        hints.push(swmNobodyAskedHint({
+          contextGraphId: cgId, namedPeerId: peerIdParam, ownerPeerIds: privateCuratorPeerIds, connectedPeerIds: connectedPeerIds(),
+        }));
+      }
       const durableSelectedPeers = includeDurable
         ? uniquePeerIds(baseCandidatePeers).filter((peerId) => !unsupportedPeers.has(peerId))
         : [];
@@ -778,7 +779,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
         ? (agent as any).syncDurableRecoveryContextGraph(cgId, {
             candidatePeerIds: durableSelectedPeers,
             restrictToCandidatePeerIds: true,
-            candidatesAreSyncCapable: true,
+            candidatesAreSyncCapable: true, callerWaits: true,
           })
         : undefined;
       const directSelectedPeers = coordinatedDurablePromise
@@ -793,17 +794,19 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
           let durableDiagnostics: DurableLegDiagnostics | undefined;
           let durableFailureReasons: DurableCatchupFailureReason[] | undefined;
           let swmError: string | undefined;
+          let swmNotAsked: string | undefined;
           let durableError: string | undefined;
           if (swmSelected.has(candidate)) {
             try {
               const syncResult = await withTimeout(
-                typeof (agent as any).syncSharedMemoryFromPeerDetailed === 'function'
-                  ? (agent as any).syncSharedMemoryFromPeerDetailed(candidate, [cgId])
-                  : agent.syncSharedMemoryFromPeer(candidate, [cgId]).then(swmCatchupResultFromInserted),
+                askPeerForSharedMemory(agent, candidate, cgId, namedMember ? 'member' : selectedPublicCatalog ? 'selected-public' : 'ordinary'),
                 PER_PEER_SWM_BUDGET_MS,
                 `SWM catchup from ${candidate} for ${cgId}`,
-              ) as SwmCatchupDetailedResult;
+              );
               swm = Number(syncResult.insertedTriples ?? 0);
+              swmNotAsked = syncResult.notAsked;
+              swmError = syncResult.memberError;
+              hints.push(...swmMemberHint(cgId, candidate, syncResult));
               recordSwmCatchupPeerOutcome(
                 cgId,
                 candidate,
@@ -846,12 +849,15 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
             durableComplete,
             durableDiagnostics,
             swmError,
+            swmNotAsked,
             durableError,
           } as PerPeerLeg;
         }),
       );
+      const nobodyAsked = settled.every((s) => s.status === 'fulfilled' && s.value.swmNotAsked !== undefined);
       const perPeer: PerPeerLeg[] = settled.map((s, idx) => {
         if (s.status === 'fulfilled') {
+          const swmError = s.value.swmError ?? (nobodyAsked ? s.value.swmNotAsked : undefined);
           return {
             peerId: directSelectedPeers[idx],
             insertedTriples: s.value.insertedTriples,
@@ -859,7 +865,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
             ...(s.value.durableState ? { durableState: s.value.durableState } : {}),
             ...(s.value.durableComplete !== undefined ? { durableComplete: s.value.durableComplete } : {}),
             ...(s.value.durableDiagnostics ? { durableDiagnostics: s.value.durableDiagnostics } : {}),
-            ...(s.value.swmError ? { swmError: s.value.swmError } : {}),
+            ...(swmError ? { swmError } : {}),
             ...(s.value.durableError ? { durableError: s.value.durableError } : {}),
           };
         }
@@ -938,6 +944,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       perCgLegs.push({
         contextGraphId: cgId,
         perPeer,
+        ...(selectedPublicCatalog ? { selectedPublicCatalog: true } : {}),
         ...(durableAttempts ? { durableAttempts } : {}),
         insertedTriples: perPeer.reduce((sum, p) => sum + p.insertedTriples, 0),
         durableInsertedTriples: coordinatedDurableInsertedTriples
@@ -974,7 +981,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     const hostCatchup: HostCatchupLeg[] = [];
     if (hostCatchupOpted && hostCatchupSupported) {
       for (const cg of perCgLegs) {
-        if (cg.insertedTriples > 0) continue;
+        if (cg.insertedTriples > 0 || cg.selectedPublicCatalog === true) continue;
         try {
           const peerResults = await (agent as any).catchupSwmFromConnectedHosts(cg.contextGraphId, {
             peers: peerIdParam ? [peerIdParam] : undefined,
@@ -1079,6 +1086,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       ...(durableOutcome.errorBody ?? {}),
       contextGraphIds: cgIds,
       peersAttempted: perPeerAggregate.size,
+      ...(hints.length > 0 ? { hint: hints.join(' ') } : {}),
       includeSharedMemory,
       includeDurable,
       ...(durableOutcome.complete !== undefined ? { durableComplete: durableOutcome.complete } : {}),
@@ -1109,56 +1117,8 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     });
   }
 
-  // OT-RFC-38 LU-6 -- dedicated host-catchup endpoint.
-  //
-  // POST /api/shared-memory/host-catchup
-  // Body: { contextGraphId: string, peerId?: string, sinceSeqno?: number, maxRounds?: number }
-  //
-  // Pulls opaque ciphertext envelopes from cores that have been
-  // hosting the curated CG's SWM substrate and re-applies each
-  // through the local agent so the existing Sender-Key decrypt
-  // path runs verbatim. Distinct from the "fallback" leg embedded
-  // in /catchup above -- exposed so operators can debug host
-  // hosting independently (e.g. to confirm a specific core has
-  // stored ciphertext for a CG).
-  if (req.method === 'POST' && path === '/api/shared-memory/host-catchup') {
-    const body = await readBody(req, SMALL_BODY_BYTES);
-    const parsed = safeParseJson(body, res);
-    if (!parsed) return;
-    if (typeof parsed.contextGraphId !== 'string' || !parsed.contextGraphId.trim()) {
-      return jsonResponse(res, 400, { error: 'Missing or invalid "contextGraphId"' });
-    }
-    const cgId = parsed.contextGraphId.trim();
-    const peerIdParam = typeof parsed.peerId === 'string' ? parsed.peerId.trim() : undefined;
-    const sinceSeqno = typeof parsed.sinceSeqno === 'number' && parsed.sinceSeqno >= 0 ? Math.floor(parsed.sinceSeqno) : 0;
-    const maxRounds = typeof parsed.maxRounds === 'number' && parsed.maxRounds > 0 ? Math.min(64, Math.floor(parsed.maxRounds)) : 8;
-    if (typeof (agent as any).catchupSwmFromConnectedHosts !== 'function') {
-      return jsonResponse(res, 501, { error: 'Host-catchup is not supported on this agent build' });
-    }
-    try {
-      const peerResults = await (agent as any).catchupSwmFromConnectedHosts(cgId, {
-        peers: peerIdParam ? [peerIdParam] : undefined,
-        sinceSeqno,
-        maxRounds,
-      });
-      // Codex PR #610 R2: report triples (`appliedTriples`) as the
-      // user-facing total; keep envelope count alongside as
-      // `appliedEnvelopes` for diagnostics. Same fix as the
-      // `/catchup` fallback leg above.
-      const appliedTotal = peerResults.reduce((sum: number, r: any) => sum + (r.appliedTriples ?? 0), 0);
-      const appliedEnvelopes = peerResults.reduce((sum: number, r: any) => sum + (r.applied ?? 0), 0);
-      const fetchedTotal = peerResults.reduce((sum: number, r: any) => sum + (r.fetched ?? 0), 0);
-      return jsonResponse(res, 200, {
-        contextGraphId: cgId,
-        peers: peerResults,
-        appliedTotal,
-        appliedEnvelopes,
-        fetchedTotal,
-      });
-    } catch (err: any) {
-      return jsonResponse(res, 500, { error: err?.message ?? String(err) });
-    }
-  }
+  // OT-RFC-38 LU-6 -- POST /api/shared-memory/host-catchup (see the module for the contract).
+  if (await handleSharedMemoryHostCatchupRoute(ctx)) return;
 
   // OT-RFC-38 LU-6 -- host-mode store diagnostics.
   // GET /api/shared-memory/host-mode/stats
@@ -1521,17 +1481,10 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     }
     const fileUri = `urn:dkg:file:${fileEntry.keccak256}`;
 
-    const turnIdentity = {
-      contextGraphId: resolvedContextGraphId,
-      subGraphName: subGraphName ?? null,
-      sessionUri: sessionUri ?? null,
-      turnId: effectiveTurnId,
-      fileHash: fileEntry.keccak256,
-      agent: requestAgentAddress,
-    };
-    const turnDigest = createHash('sha256').update(JSON.stringify(turnIdentity)).digest('hex');
-    const assertionName = `turn-${turnDigest.slice(0, 32)}`;
-    const turnUri = `did:dkg:context-graph:${resolvedContextGraphId}/turn/${assertionName}`;
+    const { assertionName, turnUri } = buildMemoryTurnIdentity({
+      contextGraphId: resolvedContextGraphId, subGraphName, sessionUri, effectiveTurnId,
+      fileHash: fileEntry.keccak256, agentAddress: requestAgentAddress,
+    });
 
     // 2. Run structural extraction
     let extractResult;
@@ -1560,108 +1513,26 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
       }
     }
 
-    // 4. Build assertion quads. assertion.write stamps the lifecycle WM graph.
-    const assertionGraphPlaceholder = '';
-    const quads: Array<{ subject: string; predicate: string; object: string; graph: string }> = [];
-
-    // Content triples from structural extraction
-    for (const t of extractResult.triples) {
-      quads.push({ ...t, graph: assertionGraphPlaceholder });
-    }
-    // Source-file linkage from extractor (rows 1 + 3)
-    for (const t of extractResult.sourceFileLinkage) {
-      quads.push({ ...t, graph: assertionGraphPlaceholder });
-    }
-    // Semantic triples (if any)
-    for (const t of semanticTriples) {
-      quads.push({ ...t, graph: assertionGraphPlaceholder });
-    }
-
-    // Ensure the turn is typed as a ConversationTurn
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
-      object: 'http://schema.org/ConversationTurn',
-      graph: assertionGraphPlaceholder,
+    const quads = memoryTurnToQuads({
+      markdown, turnUri, effectiveTurnId, agentDid, now, sessionUri, extractResult, semanticTriples,
     });
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/name',
-      object: JSON.stringify(`Conversation turn ${effectiveTurnId}`),
-      graph: assertionGraphPlaceholder,
-    });
-    // Persist the markdown body so the UI can display turn content
-    // without fetching the source file separately
-    const truncatedBody = markdown.length > 2000 ? markdown.slice(0, 2000) + '...' : markdown;
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/description',
-      object: JSON.stringify(truncatedBody),
-      graph: assertionGraphPlaceholder,
-    });
-    // Source content type
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://dkg.io/ontology/sourceContentType',
-      object: JSON.stringify('text/markdown'),
-      graph: assertionGraphPlaceholder,
-    });
-    // Agent attribution
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/agent',
-      object: agentDid,
-      graph: assertionGraphPlaceholder,
-    });
-    // Timestamp
-    quads.push({
-      subject: turnUri,
-      predicate: 'http://schema.org/dateCreated',
-      object: `"${now}"^^<http://www.w3.org/2001/XMLSchema#dateTime>`,
-      graph: assertionGraphPlaceholder,
-    });
-
-    // Session linking (if session URI provided)
-    if (sessionUri && typeof sessionUri === 'string') {
-      quads.push({
-        subject: turnUri,
-        predicate: 'http://schema.org/isPartOf',
-        object: sessionUri,
-        graph: assertionGraphPlaceholder,
-      });
-      quads.push({
-        subject: sessionUri,
-        predicate: 'http://schema.org/hasPart',
-        object: turnUri,
-        graph: assertionGraphPlaceholder,
-      });
-    }
 
     const literalSize = validateWritableQuadLiteralSizes("quads", quads);
     if (!literalSize.ok) return jsonResponse(res, 400, literalSize.body);
 
     // 5. Write to WM through the named knowledge asset lifecycle.
     let targetGraph: string;
-    const assertionWriteOptions = {
-      ...(subGraphName ? { subGraphName } : {}),
-      ...(writePreflightCallerAgentAddress ? { agentAddress: writePreflightCallerAgentAddress } : {}),
-    };
     try {
-      targetGraph = await agent.assertion.create(
-        resolvedContextGraphId,
-        assertionName,
-        Object.keys(assertionWriteOptions).length > 0 ? assertionWriteOptions : undefined,
-      );
-      await agent.assertion.write(
-        resolvedContextGraphId,
-        assertionName,
-        quads,
-        Object.keys(assertionWriteOptions).length > 0 ? assertionWriteOptions : undefined,
-      );
+      targetGraph = await writeMemoryTurnAssertion(agent.assertion, {
+        contextGraphId: resolvedContextGraphId, assertionName, quads, subGraphName,
+        agentAddress: writePreflightCallerAgentAddress,
+      }, { store: agent.store, hash: fileEntry.keccak256, agentAddress: requestAgentAddress });
     } catch (err: any) {
       if (err?.code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
+      // A sub-graph this node does not know (#3293).
+      if (respondSubGraphRefusal(res, err)) return;
       return jsonResponse(res, 500, { error: `Failed to write turn to ${targetLayer}: ${err.message}` });
     }
     emitMemoryGraphChanged?.({
@@ -1685,6 +1556,7 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
           entityUri: turnUri,
           contextGraphId: resolvedContextGraphId,
           memoryLayer: targetLayer,
+          agentAddress: actor.effectiveAgentAddress,
           model: embeddingProvider.model,
           snippet,
           label: extractResult.subjectIri,
@@ -1726,7 +1598,8 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     }
     if (!validateRequiredContextGraphId(contextGraphId, res)) return;
 
-    const resultLimit = typeof rawLimit === 'number' && rawLimit > 0 ? Math.min(rawLimit, 100) : 20;
+    const resultLimit = typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0
+      ? Math.max(1, Math.min(Math.floor(rawLimit), 100)) : 20;
     const requestedLayers = Array.isArray(parsed.memoryLayers)
       ? parsed.memoryLayers
       : ['wm', 'swm', 'vm'];
@@ -1736,122 +1609,60 @@ export async function handleMemoryRoutes(ctx: RequestContext): Promise<void> {
     }
     const memoryLayers = [...new Set(requestedLayers)] as Array<'wm' | 'swm' | 'vm'>;
 
-    const results: Array<{
-      entityUri: string;
-      label: string | null;
-      sources: string[];
-      similarity: number | null;
-      sourceFile: string | null;
-      snippet: string | null;
-      memoryLayer: string | null;
-    }> = [];
-    const seen = new Map<string, number>();
-
-    // Fan-out 1: Vector search
-    if (embeddingProvider) {
-      try {
-        const queryEmbedding = await embeddingProvider.embed(query);
-        const vectorResults = await vectorStore.search(queryEmbedding, {
-          contextGraphId,
-          memoryLayers,
-          limit: resultLimit,
-          minSimilarity: 0.3,
-        });
-        for (const vr of vectorResults) {
-          const idx = results.length;
-          seen.set(vr.entityUri, idx);
-          results.push({
-            entityUri: vr.entityUri,
-            label: vr.label,
-            sources: ['vector'],
-            similarity: Math.round(vr.similarity * 1000) / 1000,
-            sourceFile: vr.sourceUri,
-            snippet: vr.snippet,
-            memoryLayer: vr.memoryLayer,
-          });
-        }
-      } catch {
-        // Vector search failure is non-fatal
+    // ── Read authority ────────────────────────────────────────────────
+    // `contextGraphId` arrives from the request body and
+    // `validateRequiredContextGraphId` only checks its SHAPE, so without this
+    // gate any holder of a valid token — including an agent-scoped token whose
+    // agent is in no roster for this CG — could name a private context graph
+    // and have both fan-outs below serve its content back:
+    //
+    //   - fan-out 1 queries the vector store, whose rows are filtered by
+    //     `context_graph_id` in SQL (see `VectorStore.search`) — so the CG the
+    //     caller names IS the CG whose embeddings, labels and snippets are
+    //     ranked and returned,
+    //   - fan-out 2 queries the memory-layer views for that CG. It now runs
+    //     through `DKGAgent.query`, which applies its own
+    //     `canReadContextGraph` check — but that check resolves per VIEW
+    //     call and returns an empty result rather than a status, so the
+    //     explicit gate here is what turns a refusal into a 403 and what
+    //     also covers the vector fan-out above.
+    //
+    // This resolves the FULL authority decision rather than the
+    // `canReadContextGraph` boolean, because the boolean collapses three
+    // outcomes into two and loses the one fact an agent-scoped caller needs:
+    // WHY the read was allowed.
+    const callerAgentAddress = actor.authenticatedAgentAddress;
+    const isNodeAdmin = authentication.principal.kind === 'nodeOperator';
+    if (!(await requireContextGraphReadAuthority(ctx, contextGraphId, CG_AUTH_RPC_SITES.memorySearch))) return;
+    const unavailableLayers: Array<{ layer: 'swm'; reason: 'read-authority' }> = [];
+    if (!isNodeAdmin) {
+      // Shared memory carries a SECOND gate. `DKGAgent.query` requires
+      // `canUseSharedMemoryForContextGraph` — which additionally demands
+      // confirmed SWM metadata — for any shared-memory-targeting read
+      // (`dkg-agent-query.ts`). Reading `_shared_memory` graphs under
+      // `canReadContextGraph` alone would leave this route measurably more
+      // permissive than `/api/query` for that layer. Drop the layer rather
+      // than failing the whole request: that matches the engine's own
+      // empty-result semantics for an SWM denial, and the other requested
+      // layers remain legitimately readable.
+      if (
+        memoryLayers.includes('swm')
+        && !(await agent.canUseSharedMemoryForContextGraph(contextGraphId, { callerAgentAddress }))
+      ) {
+        const idx = memoryLayers.indexOf('swm');
+        if (idx >= 0) memoryLayers.splice(idx, 1);
+        unavailableLayers.push({ layer: 'swm', reason: 'read-authority' });
       }
     }
 
-    // Fan-out 2: SPARQL text search (scoped to the requested CG + layers).
-    // escapeSparqlLiteral escapes backslashes, quotes, and CR/LF/TAB per the
-    // SPARQL STRING_LITERAL2 grammar -- a simple `replace(/"/g, '\\"')` would
-    // still allow `\` to escape the closing quote and break out of the literal.
-    const escapedQuery = escapeSparqlLiteral(query.toLowerCase());
-    const cgUri = `did:dkg:context-graph:${contextGraphId}`;
-    const graphFilters = memoryLayers.map((l) => {
-      if (l === 'wm') {
-        return `(STRSTARTS(STR(?g), "${cgUri}/_working_memory") || STRSTARTS(STR(?g), "${cgUri}/assertion/"))`;
-      }
-      if (l === 'swm') return `STRSTARTS(STR(?g), "${cgUri}/_shared_memory")`;
-      // #1096: VM graphs live under `/_verifiable_memory/<id>` (see
-      // contextGraphVerifiableMemoryUri in dkg-core). The pre-rc.16
-      // "_verified" prefix matched nothing, so memory layer "vm" could
-      // never return SPARQL hits.
-      return `STRSTARTS(STR(?g), "${cgUri}/_verifiable_memory")`;
-    }).join(' || ') || 'false';
-    try {
-      // #1096: accept both http:// and https:// schema.org forms -- real
-      // payloads overwhelmingly use https://schema.org, which the previous
-      // http-only property path silently excluded.
-      const sparqlResult = await agent.store.query(`
-        SELECT DISTINCT ?entity ?name ?desc WHERE {
-          GRAPH ?g {
-            ?entity <http://schema.org/name>|<https://schema.org/name>|<http://www.w3.org/2000/01/rdf-schema#label> ?name .
-            OPTIONAL { ?entity <http://schema.org/description>|<https://schema.org/description> ?desc }
-          }
-          FILTER(${graphFilters})
-          FILTER(
-            CONTAINS(LCASE(STR(?name)), "${escapedQuery}")
-            || (BOUND(?desc) && CONTAINS(LCASE(STR(?desc)), "${escapedQuery}"))
-          )
-        }
-        LIMIT ${resultLimit}
-      `);
-      if (sparqlResult.type === 'bindings') {
-        for (const binding of sparqlResult.bindings) {
-          const uri = binding.entity;
-          const label = binding.name ?? null;
-          const snippet = binding.desc ?? null;
-          if (seen.has(uri)) {
-            const idx = seen.get(uri)!;
-            if (!results[idx].sources.includes('sparql')) {
-              results[idx].sources.push('sparql');
-            }
-          } else {
-            const idx = results.length;
-            seen.set(uri, idx);
-            results.push({
-              entityUri: uri,
-              label,
-              sources: ['sparql'],
-              similarity: null,
-              sourceFile: null,
-              snippet,
-              memoryLayer: null,
-            });
-          }
-        }
-      }
-    } catch {
-      // SPARQL search failure is non-fatal
-    }
-
-    // Sort: vector-matched results first (by similarity), then SPARQL-only
-    results.sort((a, b) => {
-      if (a.similarity !== null && b.similarity !== null) return b.similarity - a.similarity;
-      if (a.similarity !== null) return -1;
-      if (b.similarity !== null) return 1;
-      return 0;
-    });
+    const results = await retrieveMemorySearch(ctx, actor, { query, contextGraphId, memoryLayers, resultLimit });
 
     return jsonResponse(res, 200, {
       query,
       contextGraphId,
       resultCount: results.length,
-      results: results.slice(0, resultLimit),
+      results,
+      unavailableLayers,
     });
   }
 

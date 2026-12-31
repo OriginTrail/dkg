@@ -3,6 +3,7 @@ status: current
 version: v10
 audience: human+agent
 doc_type: architecture
+description: "Technical reference for how DKG nodes send messages to each other, with the delivery, retry and queue limits that operators can change."
 ---
 
 # Universal Messenger

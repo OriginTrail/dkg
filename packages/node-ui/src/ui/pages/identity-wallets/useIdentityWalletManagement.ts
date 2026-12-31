@@ -38,6 +38,7 @@ export interface CompletedIdentityWalletAction {
 export type IdentityWalletQueryState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
+  | { status: 'forbidden' }
   | {
       status: 'unavailable';
       reason: 'operational-wallets' | 'identity-contracts';
@@ -191,9 +192,10 @@ function useIdentityWalletQuery(): {
 } {
   const request = useFetch(fetchIdentityWalletQuery, [], 0);
   const state = useMemo<IdentityWalletQueryState>(() => {
+    if (request.forbidden) return { status: 'forbidden' };
     if (request.error) return { status: 'error', message: request.error };
     return request.data ?? { status: 'loading' };
-  }, [request.data, request.error]);
+  }, [request.data, request.error, request.forbidden]);
   return { state, refresh: request.refresh };
 }
 
@@ -230,11 +232,18 @@ function useIdentityWalletMutations({
       dispatch({ type: 'failed', message: 'This node does not have an on-chain identity profile.' });
       return;
     }
+    if (!bootstrap) {
+      dispatch({
+        type: 'failed',
+        message: 'This version of the node can’t manage identity wallets. Upgrade the node and reload the page.',
+      });
+      return;
+    }
     dispatch({ type: 'signing', action, address });
     try {
       const result = await dispatchIdentityWalletAction(
         {
-          bootstrap: bootstrap ?? undefined,
+          bootstrap,
           onProgress: (event) => {
             if (event.state === 'submitted' && event.txHash) {
               dispatch({ type: 'submitted', action, address, txHash: event.txHash });

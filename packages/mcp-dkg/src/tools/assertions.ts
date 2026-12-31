@@ -22,8 +22,10 @@ import {
 } from '@origintrail-official/dkg-rdf-utils';
 import { z } from 'zod';
 import type { DkgClient } from '../client.js';
-import { DkgHttpError } from '../client.js';
+import { DkgHttpError, DkgOutcomeUnknownError } from '../client.js';
 import type { DkgConfig } from '../config.js';
+import { describePartialPublish } from '../knowledge-asset-publish-outcome.js';
+import { describeCompletedShare, describeFailedOneShotShare, describeUnfinishedOneShotShare } from '../knowledge-asset-share.js';
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './context-graph-description.js';
 
 type ToolResult = {
@@ -39,6 +41,14 @@ const errResult = (text: string): ToolResult => ({
 
 const formatError = (e: unknown): string =>
   e instanceof Error ? e.message : String(e);
+
+/**
+ * A long Knowledge Asset mutation timed out client-side after reaching the
+ * daemon. It may still complete and a blind retry can 409, so it is reported
+ * as a non-error result that points at dkg_knowledge_asset_history.
+ */
+const outcomeUnknownResult = (e: unknown, operation: string): ToolResult | undefined =>
+  e instanceof DkgOutcomeUnknownError ? ok(`${operation}: ${e.message}`) : undefined;
 
 // #1116 share-outcome warnings. These three constants + the classifier below are
 // duplicated byte-identical across the MCP, OpenClaw, and Hermes adapters. There
@@ -185,9 +195,10 @@ export function registerAssertionTools(
       inputSchema: {
         name: z
           .string()
-          .refine((n) => validateAssertionName(n).valid, (n) => ({
-            message: validateAssertionName(n).reason ?? 'Invalid assertion name',
-          }))
+          .superRefine((name, ctx) => {
+            const result = validateAssertionName(name);
+            if (!result.valid) ctx.addIssue({ code: 'custom', message: result.reason ?? 'Invalid assertion name' });
+          })
           .describe('Assertion name. Any IRI-safe name up to 256 chars (e.g. "session-2026-04-30", "My_Asset.v2") — no "/", whitespace, or <>"{}|^`\\ characters.'),
         // [D3] optional one-shot quads. Same triple shape as dkg_knowledge_asset_write:
         // subjects/predicates are URIs (angle brackets tolerated + stripped); objects are
@@ -322,15 +333,10 @@ export function registerAssertionTools(
 
         const shareError = errors.find((e) => e?.phase === 'swm-share');
         if (share && (shareError || publishReady === false)) {
-          // Create + seal landed, but the requested SWM share did NOT — the asset is a
-          // sealed private WM draft, NOT publish-ready. Surface as an error so the agent
-          // doesn't publish an asset that never reached Shared Working Memory.
-          return errResult(
-            `Created and sealed knowledge asset '${name}' in '${pid}' (${kaQuads.length} quad(s)), ` +
-            `but the opt-in Shared Working Memory share FAILED${shareError?.error ? `: ${shareError.error}` : ''}. ` +
-            `The asset did NOT reach Shared Working Memory and is NOT publish-ready — do not publish yet; ` +
-            `retry the share with dkg_knowledge_asset_share, then publish.\n\n${jsonBlock}`,
-          );
+          // Create + seal landed, but the call that asked for the SWM share failed. Surface
+          // as an error, with a sentence that fits `recoveryState`: the asset is a sealed
+          // private WM draft, unless the share's job has completed all the same.
+          return errResult(`${describeFailedOneShotShare(name, pid, kaQuads.length, shareError?.error, r)}\n\n${jsonBlock}`);
         }
 
         const landed = share
@@ -344,6 +350,10 @@ export function registerAssertionTools(
           `${next}\n\n${jsonBlock}`,
         );
       } catch (e) {
+        const unknown = outcomeUnknownResult(e, `Create of knowledge asset '${name}' (project '${pid}')`);
+        if (unknown) return unknown;
+        const unfinished = describeUnfinishedOneShotShare(name, pid, e instanceof DkgHttpError ? e.body : undefined);
+        if (unfinished) return (unfinished.running ? ok : errResult)(unfinished.text);
         return errResult(`Failed to create knowledge asset: ${formatError(e)}`);
       }
     },
@@ -532,11 +542,10 @@ export function registerAssertionTools(
             `${warning}`,
           );
         }
-        return ok(
-          `Shared complete knowledge asset '${name}' (project '${pid}') to SWM ` +
-          `(sealed:true, publish-ready).`,
-        );
+        return ok(describeCompletedShare(name, pid, result));
       } catch (e) {
+        const unknown = outcomeUnknownResult(e, `Share of knowledge asset '${name}' (project '${pid}')`);
+        if (unknown) return unknown;
         // #1116: a default (sealing) share that cannot seal fails CLOSED — the
         // daemon returns 409 UNSEALED_SHARE_BLOCKED with a recovery hint and WM
         // preserved. Older daemons recommend retired skipSeal/SWM-write modes;
@@ -665,25 +674,10 @@ export function registerAssertionTools(
           publishEpochs,
           publisherNodeIdentityIdOverride,
         });
-        // CONTRACT §1 Stage5 / §7: vm/publish returns HTTP 207 (treated as success
-        // by DkgClient.request, which only throws on !res.ok) when the KA minted
-        // on-chain but the context-graph binding FAILED — `contextGraphError` is
-        // present in the body. The UAL/kaId are valid and the asset IS published
-        // on-chain, so this is NOT a hard failure and must NOT be reported as full
-        // success — but the agent must NOT re-publish: a confirmed publish clears
-        // SWM, so a retry 409s VM_PUBLISH_PRECONDITION (and never re-binds the CG).
-        // The CG-binding retry is an operator/daemon concern.
-        const contextGraphError = (result as Record<string, unknown>).contextGraphError;
-        if (typeof contextGraphError === 'string' && contextGraphError.length > 0) {
-          return ok(
-            `PARTIAL publish of knowledge asset '${name}' (project '${pid}'): the asset IS published ` +
-            `on-chain (the UAL/kaId below are valid and final) — only the context-graph binding FAILED ` +
-            `(${contextGraphError}). Do NOT re-publish: the asset is already minted, the publish cleared ` +
-            `Shared Working Memory, and a retry will fail the VM precondition without re-binding the context ` +
-            `graph. Surface this to the operator to re-attempt the context-graph binding.` +
-            `\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\``,
-          );
-        }
+        // A 207 (which DkgClient.request takes as success) is published on-chain
+        // with one later step missing: neither a failure nor a full success.
+        const partial = describePartialPublish(name, pid, result as Record<string, unknown>);
+        if (partial) return ok(`${partial}\n\n\`\`\`json\n${JSON.stringify(result, null, 2)}\n\`\`\``);
         return ok(
           `Published knowledge asset '${name}' (project '${pid}') to Verifiable Memory:\n\n\`\`\`json\n${JSON.stringify(
             result,
@@ -692,6 +686,8 @@ export function registerAssertionTools(
           )}\n\`\`\``,
         );
       } catch (e) {
+        const unknown = outcomeUnknownResult(e, `Publish of knowledge asset '${name}' (project '${pid}')`);
+        if (unknown) return unknown;
         return errResult(`Failed to publish knowledge asset: ${formatError(e)}`);
       }
     },
@@ -755,8 +751,8 @@ export function registerAssertionTools(
     {
       title: 'Discard Knowledge Asset Draft',
       description:
-        'Discard a Working Memory draft without sharing it. Idempotent — ' +
-        'no-op on a missing draft. Use before re-writing an asset ' +
+        'Discard a Working Memory draft without sharing it. Errors (404) ' +
+        'if there is no draft of that name. Use before re-writing an asset ' +
         'whose name you want to keep stable but whose contents you want to ' +
         '*replace* rather than *merge*.',
       inputSchema: {
@@ -1051,6 +1047,8 @@ export function registerAssertionTools(
           .join('\n');
         return ok(lines);
       } catch (e) {
+        const unknown = outcomeUnknownResult(e, `Import of '${fileName}' into knowledge asset '${name}' (project '${pid}')`);
+        if (unknown) return unknown;
         return errResult(`Failed to import file: ${formatError(e)}`);
       }
     },

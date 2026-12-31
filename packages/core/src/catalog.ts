@@ -10,6 +10,7 @@
 // plaintext to the public sink, while only the data is fed to the curated
 // encryptor. This partition is the seam that separates them.
 
+import { contextGraphDataUri } from './constants.js';
 import { DKG_ONTOLOGY } from './genesis.js';
 import type { CatalogTriple } from './crypto/v10-merkle.js';
 
@@ -121,6 +122,28 @@ export function partitionCatalogQuads<Q extends CatalogQuadLike>(
     }
   }
   return { catalogQuads, otherQuads };
+}
+
+/**
+ * What keeps these quads from being the catalog of the Context Graph with one
+ * of these ids (its on-chain id or its name), or undefined. A catalog is
+ * exactly one partition ({@link partitionCatalogQuads}): every quad on the
+ * graph's own DID, one subject throughout, only catalog predicates, and
+ * `rdf:type` only with a catalog class. Every way that takes a catalog from
+ * another node applies this before it stores it.
+ */
+export function catalogPartitionProblem(
+  quads: readonly CatalogQuadLike[],
+  contextGraphIds: readonly string[],
+): string | undefined {
+  const subject = quads[0]?.subject;
+  if (subject === undefined || !contextGraphIds.some((id) => contextGraphDataUri(id) === subject)) {
+    return "subject is not this Context Graph's DID";
+  }
+  const { otherQuads } = partitionCatalogQuads(quads, subject);
+  if (otherQuads.length === 0) return undefined;
+  return `carries ${otherQuads.length} quad(s) outside the catalog partition ` +
+    '(another subject, a non-catalog predicate, or a non-catalog rdf:type)';
 }
 
 /**

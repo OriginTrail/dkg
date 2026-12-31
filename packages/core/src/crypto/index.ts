@@ -55,6 +55,7 @@ export { hexToBytes } from './oracle-verify.js';
 
 export {
   computeACKDigest,
+  computeVerifyApprovalDigest,
   computePublishACKDigest,
   computeUpdateACKDigest,
   computePublishPublisherDigest,
@@ -80,6 +81,7 @@ export {
   WORKSPACE_X25519_KEY_BYTES,
   WORKSPACE_ENCRYPTION_NONCE_BYTES,
   generateWorkspaceRecipientEncryptionKey,
+  deriveWorkspaceEncryptionPublicKey,
   encryptWorkspacePayload,
   decryptWorkspacePayload,
   assertSupportedEncryptedWorkspaceEnvelope,
@@ -98,6 +100,7 @@ export {
 export {
   SWM_SENDER_KEY_CHAIN_KEY_BYTES,
   SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT,
+  SWM_SENDER_KEY_MESSAGE_GAP_LIMIT,
   generateSwmSenderChainKey,
   generateSwmSenderEpochId,
   computeSwmSenderKeyMembershipHash,

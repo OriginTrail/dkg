@@ -4,9 +4,12 @@ import {
   buildQueryCatalogWrite,
   QUERY_CATALOG_READ_CAPABILITIES,
   QUERY_CATALOG_SCHEMA_VERSION,
+  queryCatalogProfileUri,
 } from '@origintrail-official/dkg-core/query-catalog';
 import { StoreSchedulerBusyError, type Quad } from '@origintrail-official/dkg-storage';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
 import { handleMemoryRoutes } from '../src/daemon/routes/memory.js';
+import { readContextGraphQueryCatalogBindings } from '../src/daemon/query-catalog-service.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
 
@@ -41,6 +44,7 @@ interface FakeCatalogAgentOptions {
   layerBindings?: Partial<Record<string, Array<Record<string, unknown>>>>;
   legacyBindings?: Array<Record<string, unknown>>;
   layerError?: Error;
+  viewErrors?: Partial<Record<string, Error>>;
   legacyError?: Error;
 }
 
@@ -49,7 +53,8 @@ function fakeCatalogAgent(options: FakeCatalogAgentOptions = {}) {
   const assertions = new Map<string, Quad[]>();
   const assertionGraphs = new Map<string, string>();
   const query = vi.fn(async (_sparql: string, queryOptions?: Record<string, unknown>) => {
-    if (options.layerError) throw options.layerError;
+    const viewError = options.viewErrors?.[String(queryOptions?.view)] ?? options.layerError;
+    if (viewError) throw viewError;
     return {
       bindings: options.layerBindings?.[String(queryOptions?.view)] ?? [],
     };
@@ -96,7 +101,9 @@ function fakeCatalogAgent(options: FakeCatalogAgentOptions = {}) {
       accessPolicy: 'private' as const,
     })),
     resolveAgentByToken: vi.fn(() => undefined),
-    canReadContextGraph: vi.fn(async () => true),
+    resolveContextGraphReadAuthority: vi.fn(async (): Promise<import('@origintrail-official/dkg-agent').ContextGraphReadAuthorityDecision> => ({
+      outcome: 'allowed', grantScope: 'caller', source: 'registered-chain', reason: 'chain-participant', metadataBootstrap: 'forbidden',
+    })),
     _test: { assertions, assertionGraphs, registered },
   };
 }
@@ -190,10 +197,33 @@ function writeContext(
 }
 
 describe('/api/profile/query-catalog/read', () => {
+  it('filters one catalog before every layer read and safely encodes its identity', async () => {
+    const agent = fakeCatalogAgent();
+    const slug = 'current"> } ?x ?y ?z { #';
+    const {context,response}=requestContext('/api/profile/query-catalog/read',{contextGraphId:CONTEXT_GRAPH_ID,catalogSlug:slug},agent);
+    await handleMemoryRoutes(context);
+    expect(response.statusCode).toBe(200);
+    const pattern=`VALUES ?catalog { <${queryCatalogProfileUri(CONTEXT_GRAPH_ID,'catalog',slug)}> }`;
+    for(const [sparql,options] of agent.query.mock.calls){
+      expect(sparql).toContain(pattern);expect(options).toMatchObject({contextGraphId:CONTEXT_GRAPH_ID,subGraphName:'meta'});
+    }
+    expect(agent.query).toHaveBeenCalledTimes(3);
+    expect(agent.store.query.mock.calls[0][0]).toContain(pattern);
+  });
+
+  it('rejects invalid catalog filters without querying data', async () => {
+    for(const catalogSlug of ['',42,'x'.repeat(513)]){
+      const agent=fakeCatalogAgent();const {context,response}=requestContext('/api/profile/query-catalog/read',{contextGraphId:CONTEXT_GRAPH_ID,catalogSlug},agent);
+      await handleMemoryRoutes(context);expect(response.statusCode).toBe(400);
+      expect(agent.query).not.toHaveBeenCalled();expect(agent.store.query).not.toHaveBeenCalled();
+    }
+  });
   it('denies an agent-scoped private catalog read before querying any graph', async () => {
     const agent = fakeCatalogAgent();
     agent.resolveAgentByToken.mockReturnValue('0x1111111111111111111111111111111111111111');
-    agent.canReadContextGraph.mockResolvedValue(false);
+    agent.resolveContextGraphReadAuthority.mockResolvedValue({
+      outcome: 'denied', grantScope: 'none', source: 'registered-chain', reason: 'agent-not-in-chain-roster', metadataBootstrap: 'forbidden',
+    });
     const { context, response } = readContext(agent);
     context.requestAgentAddress = '0x1111111111111111111111111111111111111111';
     context.authentication = requestAuthentication({
@@ -206,9 +236,10 @@ describe('/api/profile/query-catalog/read', () => {
     await handleMemoryRoutes(context);
 
     expect(response.statusCode).toBe(403);
-    expect(agent.canReadContextGraph).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, {
+    expect(agent.resolveContextGraphReadAuthority).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, expect.objectContaining({
       callerAgentAddress: '0x1111111111111111111111111111111111111111',
-    });
+      signal: expect.any(AbortSignal),
+    }));
     expect(agent.query).not.toHaveBeenCalled();
     expect(agent.store.query).not.toHaveBeenCalled();
   });
@@ -216,7 +247,9 @@ describe('/api/profile/query-catalog/read', () => {
   it('keeps an auth-disabled agent principal behind the private-graph ACL', async () => {
     const agentAddress = '0x1111111111111111111111111111111111111111';
     const agent = fakeCatalogAgent();
-    agent.canReadContextGraph.mockResolvedValue(false);
+    agent.resolveContextGraphReadAuthority.mockResolvedValue({
+      outcome: 'denied', grantScope: 'none', source: 'registered-chain', reason: 'agent-not-in-chain-roster', metadataBootstrap: 'forbidden',
+    });
     const { context, response } = readContext(agent);
     context.authentication = requestAuthentication({
       kind: 'agent',
@@ -228,16 +261,18 @@ describe('/api/profile/query-catalog/read', () => {
     await handleMemoryRoutes(context);
 
     expect(response.statusCode).toBe(403);
-    expect(agent.canReadContextGraph).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, {
-      callerAgentAddress: agentAddress,
-    });
+    expect(agent.resolveContextGraphReadAuthority).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, expect.objectContaining({
+      callerAgentAddress: agentAddress, signal: expect.any(AbortSignal),
+    }));
     expect(agent.query).not.toHaveBeenCalled();
     expect(agent.store.query).not.toHaveBeenCalled();
   });
 
   it('reads the registered meta subgraph through all Context Graph layers', async () => {
     const agent = fakeCatalogAgent();
-    agent.canReadContextGraph.mockResolvedValue(false);
+    agent.resolveContextGraphReadAuthority.mockResolvedValue({
+      outcome: 'denied', grantScope: 'none', source: 'registered-chain', reason: 'agent-not-in-chain-roster', metadataBootstrap: 'forbidden',
+    });
     const { context, response } = readContext(agent);
     context.authentication = requestAuthentication({ kind: 'nodeOperator', token: 'node-admin-token' });
     context.validTokens = new Set(['node-admin-token']);
@@ -245,7 +280,7 @@ describe('/api/profile/query-catalog/read', () => {
     await handleMemoryRoutes(context);
 
     expect(response.statusCode).toBe(200);
-    expect(agent.canReadContextGraph).not.toHaveBeenCalled();
+    expect(agent.resolveContextGraphReadAuthority).not.toHaveBeenCalled();
     expect(agent.query).toHaveBeenCalledTimes(3);
     for (const view of ['working-memory', 'shared-working-memory', 'verifiable-memory']) {
       expect(agent.query).toHaveBeenCalledWith(
@@ -436,7 +471,7 @@ describe('/api/profile/query-catalog/read', () => {
     }));
     await handleMemoryRoutes(large.context);
     expect(large.response.statusCode).toBe(413);
-    expect(JSON.parse(large.response.body)).toMatchObject({ limitBytes: 1024 * 1024 });
+    expect(JSON.parse(large.response.body)).toMatchObject({ limitBytes: 2 * 1024 * 1024 });
   });
 });
 
@@ -497,6 +532,26 @@ describe('/api/profile/query-catalog/write', () => {
       triplesWritten: catalogWrite().quads.length,
       alreadyExists: false,
     });
+  });
+
+  it('writes a catalog again whose share has expired', async () => {
+    const agent = fakeCatalogAgent();
+    const first = writeContext(agent);
+    await handleMemoryRoutes(first.context);
+    const { assertionName } = JSON.parse(first.response.body);
+    let state = 'promoted';
+    agent.assertion.history.mockImplementation(async () => ({
+      state, status: 'draft', assertionGraph: agent._test.assertionGraphs.get(assertionName),
+    }));
+    const releaseExpiredShare = vi.fn(async () => { state = 'discarded'; return true; });
+    Object.assign(agent.assertion, { releaseExpiredShare });
+
+    const again = writeContext(agent);
+    await handleMemoryRoutes(again.context);
+
+    expect(releaseExpiredShare).toHaveBeenCalledWith(CONTEXT_GRAPH_ID, assertionName, { subGraphName: 'meta' });
+    expect(agent.assertion.create).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(again.response.body)).toMatchObject({ triplesWritten: catalogWrite().quads.length, alreadyExists: false });
   });
 
   it('makes an exact retry idempotent and repairs a partial append', async () => {
@@ -712,5 +767,69 @@ describe('/api/profile/query-catalog/write', () => {
       code: 'QUERY_CATALOG_WRITE_CONFLICT',
     });
     expect(agent.assertion.create).not.toHaveBeenCalled();
+  });
+});
+
+describe('the saved-query catalog while shared memory is not ready', () => {
+  const notReady = Object.assign(new Error('not ready yet'),
+    { code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE', retryable: true });
+  const layerBindings = {
+    'working-memory': [{ q: 'urn:in-working-memory' }],
+    'verifiable-memory': [{ q: 'urn:in-verifiable-memory' }],
+  };
+
+  const listed = { sharedMemoryOptional: true };
+
+  it('lists the saved queries of the other layers', async () => {
+    const agent = fakeCatalogAgent({ layerBindings, viewErrors: { 'shared-working-memory': notReady } });
+    const rows = await readContextGraphQueryCatalogBindings(agent as never, CONTEXT_GRAPH_ID, listed);
+    expect(rows.map(row => row.q)).toEqual(['urn:in-working-memory', 'urn:in-verifiable-memory']);
+    const { context, response } = readContext(agent);
+    await handleMemoryRoutes(context);
+    expect(response.statusCode, response.body).toBe(200);
+  });
+
+  it('still fails a reader that would take a missing query for a withdrawn one', async () => {
+    const agent = fakeCatalogAgent({ layerBindings, viewErrors: { 'shared-working-memory': notReady } });
+    await expect(readContextGraphQueryCatalogBindings(agent as never, CONTEXT_GRAPH_ID)).rejects.toBe(notReady);
+  });
+
+  it.each([
+    ['another error in shared memory', 'shared-working-memory', new Error('store broke')],
+    ['the same answer for working memory', 'working-memory', notReady],
+    ['the same answer for verifiable memory', 'verifiable-memory', notReady],
+  ])('still fails on %s', async (_case, view, error) => {
+    const agent = fakeCatalogAgent({ layerBindings, viewErrors: { [view]: error } });
+    await expect(readContextGraphQueryCatalogBindings(agent as never, CONTEXT_GRAPH_ID, listed)).rejects.toBe(error);
+  });
+
+  it('refuses a write, which needs shared memory to find a clash', async () => {
+    const agent = fakeCatalogAgent({ viewErrors: { 'shared-working-memory': notReady } });
+    const { context, response } = writeContext(agent);
+    await handleMemoryRoutes(context).catch(() => {});
+    expect(response.statusCode).not.toBe(200);
+    expect(agent.assertion.create).not.toHaveBeenCalled();
+  });
+
+  it('loads on the node that created the graph while its catalog authority is pending', async () => {
+    const agent = Object.create(DKGAgent.prototype) as DKGAgent;
+    Object.assign(agent, {
+      config: {}, log: { info() {}, warn() {}, debug() {}, error() {} },
+      store: { query: async () => ({ type: 'bindings', bindings: [] }) },
+      subscribedContextGraphs: new Map(), localApprovedAgentByCG: new Map(), localAgents: new Map(),
+      localContextGraphProvenance: { hasLocalCreate: (id: string) => id === CONTEXT_GRAPH_ID },
+      queryEngine: { query: async (_sparql: string, options: { view: string }) => ({ bindings: [{ q: options.view }] }) },
+      resolveContextGraphReadAuthority: async () => ({
+        outcome: 'allowed', grantScope: 'public', source: 'registered-chain', reason: 'chain-public',
+      }),
+      resolveSharedMemoryReadAdmission: async () => ({ outcome: 'pending', source: 'catalog-authority' }),
+    });
+    Object.defineProperty(agent, 'peerId', { value: 'creator', configurable: true });
+
+    await expect(agent.query('SELECT ?s WHERE { ?s ?p ?o }', { contextGraphId: CONTEXT_GRAPH_ID,
+      view: 'shared-working-memory' })).rejects.toMatchObject({ code: notReady.code, retryable: true });
+    const rows = await readContextGraphQueryCatalogBindings(agent, CONTEXT_GRAPH_ID,
+      { ...listed, includeLegacyDirectGraph: false });
+    expect(rows.map(row => row.q)).toEqual(['working-memory', 'verifiable-memory']);
   });
 });

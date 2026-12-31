@@ -82,9 +82,16 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // The anchor is re-read after the read-profile preflight and again at
+      // scope exit, for the EIP-1898 profile too. `requireCanonical` was the
+      // only protection once the anchor became the operator's depth — the HEAD
+      // at the default — and an endpoint that ignores it would otherwise let a
+      // precommit attest against a block that has since been orphaned.
+      'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
       'eth_call',
+      'eth_getBlockByNumber',
     ]);
     const anchored = server.calls.filter(({ method }) => (
       method === 'eth_getCode' || method === 'eth_call'
@@ -123,8 +130,12 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Scope-exit anchor fence.
+      'eth_getBlockByNumber',
     ]);
   });
 
@@ -162,8 +173,12 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Scope-exit anchor fence.
+      'eth_getBlockByNumber',
     ]);
   });
 
@@ -200,8 +215,12 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Scope-exit anchor fence.
+      'eth_getBlockByNumber',
     ]);
   });
 
@@ -228,6 +247,8 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
       'eth_getCode',
     ]);
   });
@@ -260,10 +281,56 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // No scope-exit fence: the consumer threw, so the scope never exits
+      // cleanly and the snapshot is discarded rather than attested.
     ]);
     expect(second.calls).toHaveLength(0);
+  });
+
+  it('sends a request again, unchanged, when the endpoint was asked too fast', async () => {
+    const limited = await startRateLimited(2);
+    const other = await rpcHarness.start(successfulHandler());
+    let consumers = 0;
+
+    await expect(snapshotScope(limited.url, other.url)(request(), async (session) => {
+      consumers += 1;
+      return session.read([call(FIRST_DATA)]);
+    })).resolves.toEqual(['0xaaaa']);
+
+    const reads = limited.calls.filter((rpcCall) => (
+      rpcCall.method === 'eth_call' && !isPreflightProbe(rpcCall)
+    ));
+    expect(consumers).toBe(1);
+    expect(reads).toHaveLength(3);
+    for (const read of reads) expect(read.params).toEqual(reads[0]!.params);
+    expect(reads[0]!.params[1]).toEqual(HASH_REFERENCE);
+    expect(limited.calls.at(-1)?.method).toBe('eth_getBlockByNumber'); // The anchor check at the end stays.
+    expect(other.calls).toHaveLength(0);
+  });
+
+  it('gives up on an endpoint that keeps refusing', async () => {
+    const limited = await startRateLimited(Number.POSITIVE_INFINITY);
+    await expect(snapshotScope(limited.url)(request(), (session) => session.read([call(FIRST_DATA)])))
+      .rejects.toMatchObject({ code: 'rpc-unavailable', message: 'JSON-RPC eth_call returned HTTP 429' });
+    expect(limited.calls.filter(({ method }) => method === 'eth_call')).toHaveLength(1 + 5);
+  }, 20_000); // The pauses take almost four seconds.
+
+  it('stops waiting for a refusing endpoint when the caller cancels', async () => {
+    const limited = await startRateLimited(Number.POSITIVE_INFINITY);
+    const caller = new AbortController();
+    const operation = snapshotScope(limited.url)(
+      { chainId: CHAIN_ID, signal: caller.signal },
+      (session) => {
+        setTimeout(() => caller.abort(), 100);
+        return session.read([call(FIRST_DATA)]);
+      },
+    );
+    await expect(operation).rejects.toMatchObject({ message: 'Current-finalized snapshot was cancelled' });
+    expect(limited.calls.filter(({ method }) => method === 'eth_call')).toHaveLength(1 + 1);
   });
 
   it('rejects a numbered fallback batch when its same-endpoint hash changes', async () => {
@@ -275,7 +342,7 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
         case 'eth_getBlockByNumber':
           sendJsonRpcResult(response, rpcCall, {
             number: '0x7b',
-            hash: rpcCall.params[0] === 'finalized' ? BLOCK_HASH : OTHER_BLOCK_HASH,
+            hash: rpcCall.params[0] === 'latest' ? BLOCK_HASH : OTHER_BLOCK_HASH,
           });
           return;
         case 'eth_getCode':
@@ -310,11 +377,11 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
           sendJsonRpcResult(response, rpcCall, CHAIN_QUANTITY);
           return;
         case 'eth_getBlockByNumber': {
-          const finalizedLookup = rpcCall.params[0] === 'finalized';
-          if (!finalizedLookup) numberedHeaderReads += 1;
+          const headLookup = rpcCall.params[0] === 'latest';
+          if (!headLookup) numberedHeaderReads += 1;
           sendJsonRpcResult(response, rpcCall, {
             number: '0x7b',
-            hash: finalizedLookup || numberedHeaderReads !== 2 ? BLOCK_HASH : OTHER_BLOCK_HASH,
+            hash: headLookup || numberedHeaderReads !== 2 ? BLOCK_HASH : OTHER_BLOCK_HASH,
           });
           return;
         }
@@ -371,11 +438,11 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
               sendJsonRpcResult(response, rpcCall, CHAIN_QUANTITY);
               return;
             case 'eth_getBlockByNumber': {
-              const finalizedLookup = rpcCall.params[0] === 'finalized';
-              if (!finalizedLookup) numberedHeaderReads += 1;
+              const headLookup = rpcCall.params[0] === 'latest';
+              if (!headLookup) numberedHeaderReads += 1;
               sendJsonRpcResult(response, rpcCall, {
                 number: '0x7b',
-                hash: finalizedLookup || numberedHeaderReads === 1 ? BLOCK_HASH : postHash,
+                hash: headLookup || numberedHeaderReads === 1 ? BLOCK_HASH : postHash,
               });
               return;
             }
@@ -432,11 +499,11 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
           sendJsonRpcResult(response, rpcCall, CHAIN_QUANTITY);
           return;
         case 'eth_getBlockByNumber': {
-          const finalizedLookup = rpcCall.params[0] === 'finalized';
-          if (!finalizedLookup) numberedHeaderReads += 1;
+          const headLookup = rpcCall.params[0] === 'latest';
+          if (!headLookup) numberedHeaderReads += 1;
           sendJsonRpcResult(response, rpcCall, {
             number: '0x7b',
-            hash: finalizedLookup || numberedHeaderReads <= 2
+            hash: headLookup || numberedHeaderReads <= 2
               ? BLOCK_HASH
               : OTHER_BLOCK_HASH,
           });
@@ -498,6 +565,11 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
+      // The consumer itself does not throw (it asserts the escaped read is
+      // rejected), so this scope DOES exit cleanly and its fence runs too.
+      'eth_getBlockByNumber',
     ]);
   });
 
@@ -851,6 +923,8 @@ describe('RFC-64 scoped current-finalized EVM snapshot', () => {
       'eth_getBlockByNumber',
       'eth_getCode',
       'eth_call',
+      // Post-preflight anchor fence — now run for the EIP-1898 profile too.
+      'eth_getBlockByNumber',
     ]);
   });
 
@@ -963,6 +1037,24 @@ function successfulHandler(): LoopbackJsonRpcHandler {
         sendJsonRpcError(response, rpcCall, -32601, 'method not found');
     }
   };
+}
+
+function snapshotScope(...endpoints: string[]) {
+  return createStrictCurrentFinalizedEvmSnapshotScopeV1({ owner: 'rfc64', chainId: CHAIN_ID, endpoints });
+}
+
+/** An endpoint that answers the first `refusals` reads of a scan with HTTP 429. */
+function startRateLimited(refusals: number) {
+  const answer = successfulHandler();
+  let refused = 0;
+  return rpcHarness.start((rpcCall, response, rawRequest) => {
+    if (rpcCall.method !== 'eth_call' || isPreflightProbe(rpcCall) || refused >= refusals) {
+      return answer(rpcCall, response, rawRequest);
+    }
+    refused += 1;
+    response.writeHead(429, { 'content-type': 'application/json' });
+    response.end('{"code":-32007,"message":"25/second request limit reached"}');
+  });
 }
 
 function isPreflightProbe(rpcCall: { readonly params: readonly unknown[] }): boolean {

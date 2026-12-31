@@ -77,15 +77,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 // Lockstep contract: reuse capture-chat's helpers verbatim so the
 // two hooks recognise the SAME payload shapes, derive the SAME
 // session keys, and predict / write the SAME turn URIs. Any drift
 // here silently orphans annotations (capture-chat persists a turn
 // the agent can't link back to, or vice versa). capture-chat
 // already exports these for exactly this purpose; same-directory
-// sibling import is safe (capture-chat's `main()` runs only under
-// its own `isMainModule` guard, so importing it has no side
+// sibling import is safe (capture-chat's `main()` runs only when
+// that hook was started itself, so importing it has no side
 // effects). See Codex PR #589 finding 2.
 import {
   extractText as captureExtractText,
@@ -93,6 +92,7 @@ import {
   sanitiseSlug as captureSanitiseSlug,
   pick as capturePick,
 } from './capture-chat.mjs';
+import { startedDirectly } from './started-directly.mjs';
 
 const LOG_FILE = process.env.DKG_SESSION_CTX_LOG ?? '/tmp/dkg-inject-session-context.log';
 const STATE_DIR = path.join(os.homedir(), '.cache', 'dkg-mcp', 'sessions');
@@ -296,22 +296,8 @@ async function main() {
   log(`injected: session=${sessionKey} nextTurn=${nextTurnIndex} agent=${agentUri ?? '(none)'} promptLen=${userPrompt.length}`);
 }
 
-// Self-execute only when invoked directly (avoids running during
-// import from a future unit test). Mirrors the Windows-safe pattern
-// used by inject-inbox.mjs / capture-chat.mjs: `fileURLToPath` round-
-// trips the module URL into a real filesystem path so the equality
-// check works on Windows too (where `new URL("file://" + path)` would
-// otherwise mangle drive-letter paths and silently disable the hook).
-const isMainModule = (() => {
-  try {
-    if (!process.argv[1]) return false;
-    return fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
-  } catch {
-    return false;
-  }
-})();
-
-if (isMainModule) {
+// Not when a test imports this file.
+if (startedDirectly(import.meta.url)) {
   main().catch((err) => {
     log(`unexpected error: ${err?.stack ?? err?.message ?? err}`);
     process.stdout.write('{}\n');

@@ -5,7 +5,11 @@ the embedded persisted Oxigraph store. It compares repeated vocabulary with
 unique predicates and literals across WM, SWM, context projection, VM, and
 lifecycle stages.
 
-Run it with:
+The fixture uses short, untyped strings. This synthetic range measures the
+effect of vocabulary reuse. Typed data, IRIs and large bodies need their own
+measurements before using the output to size a deployment.
+
+Run the benchmark after building the workspace.
 
 ```sh
 pnpm bench:storage-amplification

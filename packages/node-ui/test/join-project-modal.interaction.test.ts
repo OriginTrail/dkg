@@ -4,6 +4,8 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
 
+vi.mock('../src/ui/lib/nodeEventStream.js', () => import('./helpers/event-source-stream.js'));
+
 const {
   fetchContextGraphsMock,
   subscribeToContextGraphMock,
@@ -21,6 +23,11 @@ const {
   connectToPeerWithTimeoutMock: vi.fn(),
   connectToPeerIdWithTimeoutMock: vi.fn(),
 }));
+
+vi.mock('../src/ui/api-wrapper.js', () => ({ api: {
+  fetchContextGraphs: (options?: { fresh?: boolean }) => fetchContextGraphsMock(options),
+  fetchCurrentAgent: () => fetchCurrentAgentMock(),
+} }));
 
 vi.mock('../src/ui/api.js', async () => {
   const actual = await vi.importActual<any>('../src/ui/api.js');
@@ -53,6 +60,7 @@ describe('JoinProjectModal public subscription interaction', () => {
     (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
     document.body.innerHTML = '';
     vi.clearAllMocks();
+    fetchCurrentAgentMock.mockResolvedValue({ agentDid: 'did:dkg:agent:viewer', peerId: 'viewer' });
     (globalThis as any).EventSource = class {
       constructor(_url: string) {}
       addEventListener() {}
@@ -73,6 +81,7 @@ describe('JoinProjectModal public subscription interaction', () => {
         subscribed: true,
         synced: false,
       }],
+      inventoryError: 'earlier inventory failure',
       loading: false,
       activeProjectId: null,
     });
@@ -152,7 +161,9 @@ describe('JoinProjectModal public subscription interaction', () => {
     expect(subscribeToContextGraphMock).toHaveBeenCalledWith('open-project', {
       syncMode: 'on-demand',
     });
-    expect(fetchContextGraphsMock).toHaveBeenCalled();
+    expect(fetchContextGraphsMock).toHaveBeenCalledWith({ fresh: true });
+    expect(useProjectsStore.getState().inventoryError).toBeNull();
+    expect(useProjectsStore.getState().loading).toBe(false);
     expect(signJoinRequestMock).not.toHaveBeenCalled();
     expect(submitJoinRequestMock).not.toHaveBeenCalled();
     expect(useProjectsStore.getState().activeProjectId).toBe('open-project');
@@ -183,7 +194,7 @@ describe('JoinProjectModal public subscription interaction', () => {
   it('makes restart-durable synchronization an explicit public-graph choice', async () => {
     const { container } = await renderModal('open-project');
     const keepSynced = container.querySelector(
-      'input[aria-label="Keep this Context Graph synchronized after restart"]',
+      'input[aria-label="Keep this context graph synchronized after restart"]',
     ) as HTMLInputElement;
     expect(keepSynced.checked).toBe(false);
 

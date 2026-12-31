@@ -3,8 +3,10 @@ import type {
   Publisher,
   PublishResult,
 } from '@origintrail-official/dkg-publisher';
-import type { TripleStore } from '@origintrail-official/dkg-storage';
-import { contextGraphDataGraphUri } from '@origintrail-official/dkg-core';
+import type { Quad, TripleStore } from '@origintrail-official/dkg-storage';
+import { contextGraphDataGraphUri, toAgentDid } from '@origintrail-official/dkg-core';
+import { withoutAgentProfileUpdates } from './agent-profile-updates.js';
+import { ownAgentRegistrationTime } from './agent-registration-time.js';
 import {
   buildAgentProfile,
   canonicalAgentDidSubject,
@@ -33,8 +35,12 @@ export class ProfileManager {
     this.store = store;
   }
 
-  async publishProfile(config: AgentProfileConfig): Promise<PublishResult> {
-    const { quads, rootEntity } = buildAgentProfile(config);
+  /** Build the profile of `config`, and clear what the store holds of the one it replaces. */
+  private async replaceStoredProfile(config: AgentProfileConfig): Promise<{ quads: Quad[]; rootEntity: string }> {
+    const registeredAt = await ownAgentRegistrationTime(
+      this.store, toAgentDid(config.agentAddress ?? config.peerId), config.registeredAt,
+    );
+    const { quads, rootEntity } = buildAgentProfile({ ...config, registeredAt });
 
     // A-12 review: upgraded nodes that previously published
     // `did:dkg:agent:<peerId>` must drop the legacy subject alongside
@@ -99,6 +105,13 @@ export class ProfileManager {
     for (const prefix of prefixesToClean) {
       await this.store.deleteBySubjectPrefix(dataGraph, prefix);
     }
+    return { quads, rootEntity };
+  }
+
+  async publishProfile(config: AgentProfileConfig): Promise<PublishResult> {
+    // An update that read the store before this and writes after it could remove what this
+    // profile restores. The publish itself waits for more than the store, so it is outside.
+    const { quads, rootEntity } = await withoutAgentProfileUpdates(this.store, () => this.replaceStoredProfile(config));
 
     const options: BasePublicationOptions = {
       contextGraphId: AGENT_REGISTRY_CONTEXT_GRAPH,

@@ -18,10 +18,19 @@ interface VmRecoveryPeerState {
   phase: VmRecoveryProviderPhase;
 }
 
+const NO_DEFERRED_PEERS: ReadonlySet<string> = new Set();
+
 /** One recovery slice's explicit provider-affinity state machine. */
 export class VmRecoveryProviderPolicy {
   readonly #peers = new Map<string, VmRecoveryPeerState>();
   readonly #consideredPeerIds = new Set<string>();
+
+  /**
+   * A holder is reused once, so that a public graph's work spreads over the
+   * peers that have it. Of a private graph only its members have the assets:
+   * there a holder stays one for as long as it delivers (`keepsHolder`).
+   */
+  constructor(private readonly keepsHolder: () => boolean = () => false) {}
 
   #state(peerId: string): VmRecoveryPeerState {
     let state = this.#peers.get(peerId);
@@ -37,15 +46,34 @@ export class VmRecoveryProviderPolicy {
     return kind === 'fresh' || kind === 'holder-reusable';
   }
 
-  selectNextCandidate(candidatePeerIds: readonly string[], maxPeers: number): string | undefined {
+  /**
+   * `deferredPeerIds` names candidates that cannot be attempted yet. They are
+   * passed over, and each keeps a place among the peers this slice may
+   * consider, so the peers tried meanwhile cannot crowd it out of the slice.
+   * One place stays free of them, for a peer that can be asked now.
+   */
+  selectNextCandidate(
+    candidatePeerIds: readonly string[],
+    maxPeers: number,
+    deferredPeerIds: ReadonlySet<string> = NO_DEFERRED_PEERS,
+  ): string | undefined {
+    for (const peerId of candidatePeerIds) {
+      if (deferredPeerIds.has(peerId) && !this.#consideredPeerIds.has(peerId)
+        && this.#consideredPeerIds.size < maxPeers - 1) {
+        this.#consideredPeerIds.add(peerId);
+      }
+    }
+    const attemptablePeerIds = candidatePeerIds.filter((peerId) => !deferredPeerIds.has(peerId));
     const ordered = [
-      ...candidatePeerIds.filter((peerId) => this.#peers.get(peerId)?.phase.kind === 'holder-reusable'),
-      ...candidatePeerIds.filter((peerId) => this.#peers.get(peerId)?.phase.kind !== 'holder-reusable'),
+      ...attemptablePeerIds.filter((peerId) => this.#peers.get(peerId)?.phase.kind === 'holder-reusable'),
+      ...attemptablePeerIds.filter((peerId) => this.#peers.get(peerId)?.phase.kind !== 'holder-reusable'),
     ];
     for (const peerId of ordered) {
       if (!this.#canAttempt(peerId)) continue;
       if (!this.#consideredPeerIds.has(peerId)) {
-        if (this.#consideredPeerIds.size >= maxPeers) return undefined;
+        // The cap excludes this peer. One that already has a place (it kept
+        // one while deferred, or was released) may still follow it.
+        if (this.#consideredPeerIds.size >= maxPeers) continue;
         this.#consideredPeerIds.add(peerId);
       }
       return peerId;
@@ -55,6 +83,12 @@ export class VmRecoveryProviderPolicy {
 
   markUnavailable(peerId: string): void {
     this.#state(peerId).phase = { kind: 'unavailable' };
+  }
+
+  /** The host must prove a current carried holder; one reuse still spends it. */
+  seedProvenHolder(peerId: string): void {
+    const state = this.#state(peerId);
+    if (state.phase.kind === 'fresh') state.phase = { kind: 'holder-reusable' };
   }
 
   beginAttempt(peerId: string): VmRecoveryProviderAttempt | undefined {
@@ -70,11 +104,7 @@ export class VmRecoveryProviderPolicy {
     return attempt;
   }
 
-  finishAttempt(
-    attempt: VmRecoveryProviderAttempt,
-    aggregateDisposition: VmRecoveryUalDisposition,
-    perUalDispositions: ReadonlyMap<string, VmRecoveryUalDisposition>,
-  ): void {
+  #activeState(attempt: VmRecoveryProviderAttempt): VmRecoveryPeerState {
     const state = this.#state(attempt.peerId);
     const activeAttempt = state.phase.kind === 'attempting-probe'
       || state.phase.kind === 'attempting-reuse'
@@ -83,11 +113,28 @@ export class VmRecoveryProviderPolicy {
     if (activeAttempt !== attempt) {
       throw new Error(`VM recovery provider attempt is not active for ${attempt.peerId}`);
     }
-    const earnedReuse = state.phase.kind === 'attempting-probe'
+    return state;
+  }
+
+  finishAttempt(
+    attempt: VmRecoveryProviderAttempt,
+    aggregateDisposition: VmRecoveryUalDisposition,
+    perUalDispositions: ReadonlyMap<string, VmRecoveryUalDisposition>,
+  ): void {
+    const state = this.#activeState(attempt);
+    const earnedReuse = (state.phase.kind === 'attempting-probe' || this.keepsHolder())
       && aggregateDisposition === 'found'
       && perUalDispositions.size > 0
       && [...perUalDispositions.values()].every((disposition) => disposition === 'found');
     state.phase = earnedReuse ? { kind: 'holder-reusable' } : { kind: 'spent' };
+  }
+
+  /**
+   * The attempt ended without a verdict on the peer's data. The peer may be
+   * attempted again in this slice, and has to earn reuse again with a probe.
+   */
+  releaseAttempt(attempt: VmRecoveryProviderAttempt): void {
+    this.#activeState(attempt).phase = { kind: 'fresh' };
   }
 
   unavailablePeerIds(): ReadonlySet<string> {

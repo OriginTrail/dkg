@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import {
+  AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1,
+  AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1,
   ZERO_DIGEST32_V1,
   assertAuthorCatalogBucketScopeBindingV1,
   assertAuthorCatalogDirectoryNodeScopeBindingV1,
@@ -14,9 +16,13 @@ import {
   deriveAuthorCatalogScopeFromHeadV1,
   readVerifiedAuthorCatalogBucketDescriptorV1,
   verifyAuthorCatalogDirectoryPathV1,
+  type AuthorCatalogBucketDescriptorV1,
+  type AuthorCatalogBucketV1,
+  type AuthorCatalogDirectoryNodeV1,
   type AuthorCatalogRowV1,
   type AuthorCatalogScopeV1,
   type ContextGraphIdV1,
+  type Digest32V1,
   type SignedAuthorCatalogHeadEnvelopeV1,
   type SignedAuthorCatalogIssuerDelegationEnvelopeV1,
   type SignedControlEnvelopeV1,
@@ -28,7 +34,8 @@ import {
 import type { TripleStore } from '@origintrail-official/dkg-storage';
 
 import {
-  verifyAuthorCatalogRowAuthorshipV1,
+  readVerifiedAuthorCatalogRowAuthorshipV1,
+  verifyAuthorCatalogBucketRowAuthorshipsV1,
 } from './catalog-row-authorship.js';
 import type {
   Rfc64ControlObjectOperationsV1,
@@ -127,6 +134,42 @@ export async function readRfc64AppliedCatalogContextGraphIdV1(
 ): Promise<ContextGraphIdV1> {
   const storedHead = await readValidatedAppliedHeadV1(input);
   return deriveAuthorCatalogScopeFromHeadV1(storedHead.envelope.payload).contextGraphId;
+}
+
+/**
+ * The scope of an applied head and, with `readRows`, its rows, from this node's
+ * own files. Rejects if one is missing or not as signed. The head is verified
+ * again. The directory and the rows are bound to it by their digests, and the
+ * proofs of the rows were checked before the head was applied: walking a long
+ * list again for each of them would hold up everything else on this thread.
+ */
+export async function readRfc64AppliedCatalogV1(
+  { controlObjects, appliedHead }: Readonly<{
+    controlObjects: Pick<Rfc64ControlObjectOperationsV1, 'getVerifiedObjectByDigest' | 'getContentByDigest'>;
+    appliedHead: AppliedCatalogHeadSnapshotV1;
+  }>,
+): Promise<Readonly<{ scope: Readonly<AuthorCatalogScopeV1>; readRows: () => Promise<readonly Readonly<AuthorCatalogRowV1>[]> }>> {
+  const { envelope: head } = await readValidatedAppliedHeadV1({ controlObjects, appliedHead });
+  const scope = deriveAuthorCatalogScopeFromHeadV1(head.payload);
+  const read = async (digest: Digest32V1, objectType: string): Promise<unknown> => {
+    const stored = await controlObjects.getContentByDigest(digest);
+    if (stored?.objectType !== objectType || stored.issuer !== head.issuer) throw new Error('an object of the applied catalog is missing or is another one');
+    return stored.payload;
+  };
+  return {
+    scope,
+    readRows: async () => {
+      if (head.payload.totalRows === '0') return [];
+      const { level, entries } = await read(head.payload.directoryRootDigest, AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1) as AuthorCatalogDirectoryNodeV1;
+      const bucket = entries[0] as AuthorCatalogBucketDescriptorV1 | undefined;
+      if (level !== '0' || bucket?.rowCount !== head.payload.totalRows) throw new Error('catalog directory row count differs from its head');
+      const { catalogScopeDigest, rows } = await read(bucket.bucketDigest, AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1) as AuthorCatalogBucketV1;
+      if (catalogScopeDigest !== appliedHead.catalogScopeDigest || String(rows.length) !== bucket.rowCount) {
+        throw new Error('catalog bucket differs from its descriptor');
+      }
+      return rows;
+    },
+  };
 }
 
 /**
@@ -293,22 +336,22 @@ export async function loadExactAppliedCatalogRowsV1(
     || canonicalizeAuthorCatalogBucketPayloadBytesV1(bucket.payload).byteLength.toString()
       !== descriptor.byteLength
   ) throw new Error('catalog bucket differs from its verified descriptor');
-  for (const row of bucket.payload.rows) {
-    verifyAuthorCatalogRowAuthorshipV1({
-      catalogIssuerDelegation: storedDelegation.envelope,
-      catalogIssuerDelegationSignature: storedDelegation.issuerSignature,
-      parentAuthorAgentEvidence: null,
-      catalogHead: head,
-      catalogHeadSignature: storedHead.issuerSignature,
-      directoryPathEnvelopes: [directory],
-      directoryPathSignatures: [storedDirectory.issuerSignature],
-      directoryPathProof,
-      catalogBucket: bucket,
-      catalogBucketSignature: storedBucket.issuerSignature,
-      targetKaId: row.kaId,
-    });
-  }
-  return Object.freeze(bucket.payload.rows.map((row) => Object.freeze({ ...row })));
+  // The authorized rows are the verifier's frozen snapshots, in bucket order.
+  const authorships = verifyAuthorCatalogBucketRowAuthorshipsV1({
+    catalogIssuerDelegation: storedDelegation.envelope,
+    catalogIssuerDelegationSignature: storedDelegation.issuerSignature,
+    parentAuthorAgentEvidence: null,
+    catalogHead: head,
+    catalogHeadSignature: storedHead.issuerSignature,
+    directoryPathEnvelopes: [directory],
+    directoryPathSignatures: [storedDirectory.issuerSignature],
+    directoryPathProof,
+    catalogBucket: bucket,
+    catalogBucketSignature: storedBucket.issuerSignature,
+  });
+  return Object.freeze(authorships.map((authorship) => (
+    readVerifiedAuthorCatalogRowAuthorshipV1(authorship).row
+  )));
 }
 
 async function readValidatedAppliedHeadV1(input: Pick<

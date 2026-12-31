@@ -16,11 +16,9 @@
  * INV-3 WAL-once + ordering, INV-4 broadcast idempotency, INV-5
  * reverted-receipt-no-resubmit + non-retryable-no-failover.
  *
- * STAGED (describe.skip → un-skip when ChainEngineer's S2 set-retry lands inside
- * sendSignedTransactionAndWait): INV-1/2/3 across the set-retry MULTI-PASS, INV-6
- * nonce/lock under set-retry. STAGED for S3 breaker: INV-8. The set-retry-multi
- * assertions (buildSignedTx==1 / onBroadcast==1 regardless of pass count) are the
- * headline regressions — they have teeth only once the set-retry exists.
+ * And across the passes of the set-retry inside sendSignedTransactionAndWait:
+ * INV-1/2/3 (buildSignedTx==1 / onBroadcast==1 regardless of pass count) and INV-6
+ * nonce/lock.
  */
 import { describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -253,6 +251,35 @@ describe('write-path tx-safety invariants — set-retry MULTI-PASS (S2)', () => 
     }
   });
 
+  it('INV-6 (#3591): a refusal for funds after a lost answer is an unknown outcome on either pass, never a refusal', async () => {
+    vi.useFakeTimers();
+    try {
+      const a = freshAdapter(minimalConfig());
+      let attempt = 0;
+      const provider = () => withFinality({
+        broadcastTransaction: recorder(async (_raw: string) => {
+          attempt += 1;
+          // The first endpoint may have accepted it and lost the answer; every later answer refuses it.
+          if (attempt === 1) throw Object.assign(new Error('This operation was aborted'), { name: 'AbortError' });
+          throw Object.assign(new Error('insufficient funds for gas * price + value'), { code: 'INSUFFICIENT_FUNDS' });
+        }),
+        getTransactionReceipt: recorder(async () => null),
+      });
+      (a as any).providers = [provider(), provider()];
+      const broadcastPasses = spyBroadcastPasses(a);
+
+      const settled = runDispatch(a, {}).then(() => 'ok', (e) => e);
+      await vi.advanceTimersByTimeAsync((RPC_ENDPOINT_SET_RETRIES + 1) * RPC_ENDPOINT_SET_RETRY_BACKOFF_MS + 50);
+      const outcome: any = await settled;
+
+      expect(outcome).toMatchObject({ code: 'RPC_ENDPOINTS_EXHAUSTED', txHash: TXHASH });
+      expect(String(outcome.message)).not.toMatch(/insufficient funds/i);
+      expect(broadcastPasses.calls).toHaveLength(RPC_ENDPOINT_SET_RETRIES + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('INV-5/C2: a mined REVERTED receipt does NOT trigger a set-retry re-broadcast (broadcast pass == 1)', async () => {
     const a = freshAdapter(minimalConfig({ rpcUrls: [] }));
     const buildSignedTx = recorder(async () => ({ signedTx: SIGNED, txHash: TXHASH }));
@@ -304,14 +331,5 @@ describe('write-path tx-safety invariants — set-retry MULTI-PASS (S2)', () => 
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe.skip('write-path tx-safety invariants — circuit breaker (S3, un-skip when breaker lands)', () => {
-  it('INV-8: with all hosts cooling-down, a WRITE still broadcasts to ≥1 endpoint (no zero-attempt exhaustion)', async () => {
-    // TODO(S3): mark every host cooling-down in the process-wide breaker, then a
-    // write must still attempt ≥1 broadcast (eligible-set never empties to a
-    // zero-attempt RPC_ENDPOINTS_EXHAUSTED).
-    expect(true).toBe(true);
   });
 });

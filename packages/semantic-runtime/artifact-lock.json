@@ -1,0 +1,12 @@
+{
+  "lockVersion": 1,
+  "rustToolchain": "nightly-2026-08-18",
+  "rustVersion": "1.100.0-nightly",
+  "jcoVersion": "1.32.1",
+  "wasiVersion": "0.3.0",
+  "targetCarrier": "wasm32-wasip2",
+  "witPackage": "origintrail:semantic-runtime@0.1.0",
+  "integritySha256": "e04f9fb644be24311573ea9d789781eb49f5636db8660a294ccf650e7647287e",
+  "componentSha256": "dcf915d0df4fff930563855d42cb2956787319fae7faf2a27aa18823c7bdd09b",
+  "witSha256": "6088e48817533febc37f00d738002417769ce904bef319deabe6a1df8d538155"
+}

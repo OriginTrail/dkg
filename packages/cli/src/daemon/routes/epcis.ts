@@ -1,3 +1,4 @@
+import { requireContextGraphReadAuthority } from './context-graph-read-authority.js';
 // daemon/routes/epcis.ts
 //
 // Route handlers for EPCIS events + capture.
@@ -58,7 +59,7 @@ const execFileAsync = promisify(execFile);
 import { enrichEvmError, MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent, loadOpWallets } from '@origintrail-official/dkg-agent';
 import { computeNetworkId, createOperationContext, DKGEvent, Logger, PayloadTooLargeError, GET_VIEWS, TrustLevel, validateSubGraphName, validateAssertionName, validateContextGraphId, isSafeIri, assertSafeIri, sparqlIri, contextGraphSharedMemoryUri, contextGraphAssertionUri, contextGraphMetaUri } from '@origintrail-official/dkg-core';
-import { findReservedSubjectPrefix, isSkolemizedUri } from '@origintrail-official/dkg-publisher';
+import { findReservedSubjectPrefix, isSkolemizedUri, jobFailureReason } from '@origintrail-official/dkg-publisher';
 import {
   DashboardDB,
   MetricsCollector,
@@ -192,6 +193,7 @@ import {
   oversizedRdfLiteralResponseBody,
   safeDecodeURIComponent,
   safeParseJson,
+  sanitizeRpcMessage,
   validateOptionalSubGraphName,
   validateRequiredContextGraphId,
   validateEntities,
@@ -318,7 +320,8 @@ import {
   refreshLocalAgentIntegrationFromUi,
 } from '../local-agents.js';
 
-import type { RequestContext } from './context.js';
+import { actorFromRequestContext, type RequestContext } from './context.js';
+import { classifyRetryableUnavailable } from './knowledge-assets-error-mapping.js';
 
 type ResolveOk<T> = { ok: true; value: T };
 type ResolveErr = { ok: false; status: number; body: object };
@@ -390,6 +393,20 @@ function resolveSubGraphName(input: unknown): ResolveResult<string | undefined> 
   return { ok: true, value: input };
 }
 
+/**
+ * What we tell a caller whose capture failed once its content had begun to be written. A missing publish job does not
+ * say that nothing was stored: the share comes before the job. So we name the asset, which shows how far it got.
+ */
+function lookBeforeResending(contextGraphId: string, subGraphName: string | undefined, asset: { name: string; agentAddress: string }): string {
+  const { name, agentAddress } = asset;
+  const query = new URLSearchParams({ contextGraphId, ...(subGraphName ? { subGraphName } : {}), agentAddress }).toString();
+  const flags = `--context-graph-id ${contextGraphId}${subGraphName ? ` --sub-graph-name ${subGraphName}` : ''} --agent-address ${agentAddress}`;
+  return `The capture may have been stored as the Knowledge Asset ${name}, and sending it again would add a new asset. `
+    + `First look at that asset: GET /api/knowledge-assets/${name}?${query} (or \`dkg ka history ${name} ${flags}\`). `
+    + 'The status swm-shared or vm-confirmed means that it was shared, also when it has no publish job: do not send the capture again then. '
+    + `GET /api/publisher/job-by-intent?name=${name}&${query} shows its publish job, if it has one.`;
+}
+
 export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
   const {
     req,
@@ -432,6 +449,8 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
     const sg = resolveSubGraphName(searchParams.get('subGraphName'));
     if (!sg.ok) return jsonResponse(res, sg.status, sg.body);
 
+    if (!(await requireContextGraphReadAuthority(ctx, cg.value))) return;
+    const callerAgentAddress = actorFromRequestContext(ctx).authenticatedAgentAddress;
     const epcisQueryEngine = {
       query: (
         sparql: string,
@@ -439,9 +458,9 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
           contextGraphId?: string;
           subGraphName?: string;
           graphSuffix?: '_shared_memory';
-          includePrivate?: boolean;
+          includePrivate?: boolean | 'root-graph';
         },
-      ) => agent.query(sparql, opts),
+      ) => agent.query(sparql, { ...opts, callerAgentAddress }),
     };
     try {
       const result = await handleEventsQuery(searchParams, {
@@ -480,7 +499,7 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
         ? new Date(job.timestamps.finalizedAt).toISOString()
         : null,
       error: job.status === "failed"
-        ? job.failure?.message ?? "Async capture failed"
+        ? jobFailureReason(job.failure?.message ?? "Async capture failed")
         : null,
     });
   }
@@ -526,6 +545,8 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
     const sg = resolveSubGraphName(bodySubGraphName);
     if (!sg.ok) return jsonResponse(res, sg.status, sg.body);
 
+    // publishAsync names the asset as it begins to write the content; a capture sent again after that could add it twice.
+    let written: { name: string; agentAddress: string } | undefined;
     const epcisPublisher: EpcisAsyncPublisher = {
       async publishAsync(contextGraphId, content, opts) {
         return agent.publishAsync(
@@ -545,6 +566,7 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
              * allow-list ever widens. Authorization only — never an author-selection input.
              */
             admittedByAgentAddress: requestAgentAddress,
+            onContentWrite: (asset) => { written = asset; },
           },
         );
       },
@@ -584,10 +606,13 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
       if (code === "OVERSIZED_RDF_LITERAL") {
         return jsonResponse(res, 400, oversizedRdfLiteralResponseBody(err));
       }
+      const retry = written ? undefined : classifyRetryableUnavailable(err);
+      const message = sanitizeRpcMessage(err instanceof Error ? err.message : String(err));
       return jsonResponse(res, 503, {
         error: "EnqueueFailed",
-        message: err instanceof Error ? err.message : String(err),
-      });
+        message: written ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value, sg.value, written)}` : message,
+        ...(written || retry ? { retryable: !written } : {}),
+      }, undefined, retry?.headers);
     }
   }
 }

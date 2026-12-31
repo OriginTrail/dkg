@@ -54,6 +54,8 @@ import {
   type DockerCommandResult,
 } from '../src/daemon/blazegraph-docker.js';
 
+const GiB = 2 ** 30;
+
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 function runDevnetBlazegraphSmoke(metadata: string, namespaceStatus = '201'): {
@@ -138,14 +140,18 @@ function dockerInspectNotFound(): DockerCommandResult {
   };
 }
 
-function dockerInspectRunning(hostPort = 9999): DockerCommandResult {
+/** A container's port bindings, as `docker inspect` lists them under `HostConfig.PortBindings` and `NetworkSettings.Ports`. */
+type PortBinding = { HostIp: string; HostPort: string };
+const loopbackBinding = (hostPort: number | string): PortBinding[] => [{ HostIp: '127.0.0.1', HostPort: String(hostPort) }];
+
+function dockerInspectRunning(hostPort = 9999, bindings: PortBinding[] = loopbackBinding(hostPort), networkMode?: string): DockerCommandResult {
   return {
     stdout: JSON.stringify([
       {
         State: { Running: true },
         NetworkSettings: {
           Ports: {
-            [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: [{ HostIp: '0.0.0.0', HostPort: String(hostPort) }],
+            [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: bindings,
           },
         },
         Mounts: [{
@@ -154,6 +160,8 @@ function dockerInspectRunning(hostPort = 9999): DockerCommandResult {
           Destination: BLAZEGRAPH_DATA_PATH,
         }],
         HostConfig: {
+          ...(networkMode ? { NetworkMode: networkMode } : {}),
+          PortBindings: { [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: bindings },
           LogConfig: {
             Type: 'local',
             Config: {
@@ -169,15 +177,14 @@ function dockerInspectRunning(hostPort = 9999): DockerCommandResult {
   };
 }
 
-function dockerInspectStopped(): DockerCommandResult {
+/** A stopped container: Docker lists no live ports then, only the configured ones. */
+function dockerInspectStopped(bindings: PortBinding[] = loopbackBinding(9999)): DockerCommandResult {
   return {
     stdout: JSON.stringify([
       {
         State: { Running: false },
         NetworkSettings: {
-          Ports: {
-            [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: [{ HostIp: '0.0.0.0', HostPort: '9999' }],
-          },
+          Ports: {},
         },
         Mounts: [{
           Type: 'volume',
@@ -185,6 +192,7 @@ function dockerInspectStopped(): DockerCommandResult {
           Destination: BLAZEGRAPH_DATA_PATH,
         }],
         HostConfig: {
+          PortBindings: { [`${BLAZEGRAPH_CONTAINER_PORT}/tcp`]: bindings },
           LogConfig: {
             Type: 'local',
             Config: {
@@ -286,6 +294,8 @@ describe('provisionBlazegraphDocker', () => {
     expect(result.managedByDkg).toBe(true);
     expect(result.url).toBe('http://127.0.0.1:9999/bigdata/namespace/mynode/sparql');
     expect(calls.some((c) => c[0] === 'run')).toBe(false);
+    // A reused container keeps its JVM options: no heap is chosen for it.
+    expect(calls.some((c) => c[0] === 'info')).toBe(false);
     expect(httpCalls.some((c) => c.url.endsWith('/bigdata/status'))).toBe(true);
   });
 
@@ -438,12 +448,18 @@ describe('provisionBlazegraphDocker', () => {
       docker: runner,
       fetch: fn,
       isPortFree: async () => true,
+      env: {},
+      totalMemoryBytes: () => 16 * GiB,
       log: () => {},
     });
     expect(result.reused).toBe(false);
     expect(result.namespaceCreated).toBe(false);
     expect(calls.some((c) => c[0] === 'rm')).toBe(true);
     expect(calls.some((c) => c[0] === 'run')).toBe(true);
+    // The recreated container gets the bounded heap of a new one.
+    expect(valuesForDockerFlag(calls.find((call) => call[0] === 'run') ?? [], '-e')).toEqual([
+      'TOMCAT_JAVA_OPTS=-Xmx6554m -XX:+ExitOnOutOfMemoryError',
+    ]);
     expect(httpCalls.some((call) => call.url.endsWith('/bigdata/namespace'))).toBe(false);
   });
 
@@ -583,6 +599,91 @@ describe('provisionBlazegraphDocker', () => {
     expect(runtimeAssetPaths('blazegraph-image.json')[0]).toBe(
       resolve(REPO_ROOT, 'blazegraph-image.json'),
     );
+  });
+
+  describe('the JVM heap of a new container', () => {
+    const DOCKER_MEMORY = 8 * GiB;
+    /** Provision a new container; `info` answers `docker info`, and every HTTP probe succeeds. */
+    async function provisionNew(opts: {
+      info?: (args: readonly string[]) => DockerCommandResult;
+      env?: NodeJS.ProcessEnv;
+      totalMemoryBytes?: () => number;
+    }) {
+      const { runner, calls } = mockDocker({
+        matchers: [
+          { when: (a) => a[0] === '--version', respond: dockerVersionOk },
+          { when: (a) => a[0] === 'inspect', respond: dockerInspectNotFound },
+          ...(opts.info ? [{ when: (a: readonly string[]) => a[0] === 'info', respond: opts.info }] : []),
+          { when: (a) => a[0] === 'run', respond: () => ({ stdout: 'id', stderr: '', exitCode: 0 }) },
+        ],
+      });
+      const { fn } = mockFetch((url) => (url.includes('/sparql/properties')
+        ? new Response(null, { status: 404 }) : new Response('ok', { status: 200 })));
+      const logs: string[] = [];
+      await provisionBlazegraphDocker({
+        namespace: 'mynode',
+        docker: runner,
+        fetch: fn,
+        isPortFree: async () => true,
+        env: opts.env ?? {},
+        totalMemoryBytes: opts.totalMemoryBytes ?? (() => 64 * GiB),
+        log: (message) => logs.push(message),
+      });
+      const runArgs = calls.find((call) => call[0] === 'run') ?? [];
+      return { calls, logs, javaOptions: valuesForDockerFlag(runArgs, '-e') };
+    }
+
+    it('bounds the heap at 40% of the memory Docker reports and exits on running out of it', async () => {
+      const { calls, logs, javaOptions } = await provisionNew({
+        info: () => ({ stdout: `${DOCKER_MEMORY}\n`, stderr: '', exitCode: 0 }),
+      });
+      expect(calls.find((call) => call[0] === 'info')).toEqual(['info', '--format', '{{json .MemTotal}}']);
+      expect(javaOptions).toEqual(['TOMCAT_JAVA_OPTS=-Xmx3277m -XX:+ExitOnOutOfMemoryError']);
+      expect(logs).toContain(
+        '  Blazegraph heap: 3277 MiB (40% of the 8.0 GiB Docker reports, kept within 2–8 GiB). '
+        + 'The container restarts if it runs out.',
+      );
+    });
+
+    it.each([
+      ['fails', () => ({ stdout: '', stderr: 'Cannot connect to the Docker daemon', exitCode: 1 })],
+      ['prints no byte count', () => ({ stdout: '<no value>\n', stderr: '', exitCode: 0 })],
+      ['cannot run', () => { throw new Error('docker info timed out'); }],
+    ])('sizes the heap from this host\'s memory when docker info %s', async (_how, info) => {
+      const { logs, javaOptions } = await provisionNew({ info, totalMemoryBytes: () => 10 * GiB });
+      expect(javaOptions).toEqual(['TOMCAT_JAVA_OPTS=-Xmx4096m -XX:+ExitOnOutOfMemoryError']);
+      expect(logs.some((message) => message.includes('(40% of the 10.0 GiB this host has, kept within 2–8 GiB)'))).toBe(true);
+    });
+
+    it('takes DKG_BLAZEGRAPH_HEAP_MB as given, without asking Docker', async () => {
+      const { calls, logs, javaOptions } = await provisionNew({
+        info: () => ({ stdout: `${DOCKER_MEMORY}`, stderr: '', exitCode: 0 }),
+        env: { DKG_BLAZEGRAPH_HEAP_MB: '12000' },
+      });
+      expect(calls.some((call) => call[0] === 'info')).toBe(false);
+      expect(javaOptions).toEqual(['TOMCAT_JAVA_OPTS=-Xmx12000m -XX:+ExitOnOutOfMemoryError']);
+      expect(logs.some((message) => message.includes('Blazegraph heap: 12000 MiB (set by DKG_BLAZEGRAPH_HEAP_MB)'))).toBe(true);
+    });
+
+    it('refuses an invalid DKG_BLAZEGRAPH_HEAP_MB before it starts, removes or creates a container', async () => {
+      // A stopped container whose start fails would otherwise be removed and recreated.
+      const { runner, calls } = mockDocker({
+        matchers: [
+          { when: (a) => a[0] === '--version', respond: dockerVersionOk },
+          { when: (a) => a[0] === 'inspect', respond: () => dockerInspectStopped() },
+          { when: (a) => a[0] === 'start', respond: () => ({ stdout: '', stderr: 'config drift', exitCode: 1 }) },
+        ],
+      });
+      await expect(provisionBlazegraphDocker({
+        namespace: 'mynode',
+        docker: runner,
+        fetch: globalThis.fetch,
+        isPortFree: async () => true,
+        env: { DKG_BLAZEGRAPH_HEAP_MB: '6g' },
+        log: () => {},
+      })).rejects.toThrow('DKG_BLAZEGRAPH_HEAP_MB must be a whole number of MiB above 0, such as 4096; got "6g".');
+      expect(calls).toEqual([]);
+    });
   });
 
   it('executes the devnet Docker path with the shared image, bounded logs, and loopback port', () => {
@@ -805,5 +906,68 @@ describe('BLAZEGRAPH_NAMESPACE_XML_TEMPLATE', () => {
     expect(body).toContain('<!DOCTYPE properties SYSTEM "http://java.sun.com/dtd/properties.dtd">');
     // Quads mode requires inference disabled via NoAxioms.
     expect(body).toContain('axiomsClass">com.bigdata.rdf.axioms.NoAxioms');
+  });
+});
+
+describe('provisionBlazegraphDocker with a container published beyond loopback', () => {
+  /** Provision against a container `inspect` describes; every HTTP probe would succeed. */
+  function provision(inspect: () => DockerCommandResult) {
+    const { runner, calls } = mockDocker({
+      matchers: [
+        { when: (a) => a[0] === '--version', respond: dockerVersionOk },
+        { when: (a) => a[0] === 'inspect', respond: inspect },
+      ],
+    });
+    const { fn, calls: httpCalls } = mockFetch(() => new Response('ok', { status: 200 }));
+    const result = provisionBlazegraphDocker({
+      namespace: 'mynode', docker: runner, fetch: fn, isPortFree: async () => true, log: () => {},
+    });
+    return { result, calls, httpCalls };
+  }
+
+  it.each([
+    ['every IPv4 interface', [{ HostIp: '0.0.0.0', HostPort: '9999' }], '0.0.0.0:9999'],
+    ['every interface (an empty HostIp)', [{ HostIp: '', HostPort: '9999' }], '0.0.0.0:9999'],
+    ['every IPv6 interface, beside loopback', [{ HostIp: '127.0.0.1', HostPort: '9999' }, { HostIp: '::', HostPort: '9999' }], '[::]:9999'],
+    ['a LAN address', [{ HostIp: '192.168.1.20', HostPort: '9999' }], '192.168.1.20:9999'],
+  ])('refuses a running container published on %s, and uses none of it', async (_where, bindings, listed) => {
+    const { result, calls, httpCalls } = provision(() => dockerInspectRunning(9999, bindings));
+    await expect(result).rejects.toThrow(`beyond this host's loopback interface (${listed})`);
+    expect(httpCalls).toEqual([]);
+    expect(calls.some((call) => ['run', 'rm', 'start', 'stop'].includes(call[0]!))).toBe(false);
+  });
+
+  it('refuses a running container on the host\'s network', async () => {
+    const { result, httpCalls } = provision(() => dockerInspectRunning(9999, [], 'host'));
+    await expect(result).rejects.toThrow("beyond this host's loopback interface (the host's network)");
+    expect(httpCalls).toEqual([]);
+  });
+
+  it('refuses a stopped container whose configured ports are beyond loopback, before starting it', async () => {
+    const { result, calls } = provision(() => dockerInspectStopped([{ HostIp: '0.0.0.0', HostPort: '9999' }]));
+    await expect(result).rejects.toThrow("beyond this host's loopback interface (0.0.0.0:9999)");
+    expect(calls.some((call) => call[0] === 'start')).toBe(false);
+  });
+
+  it('says how to recreate a container whose journal is in the named volume, and to back up one it cannot confirm', async () => {
+    await expect(provision(() => dockerInspectRunning(9999, [{ HostIp: '0.0.0.0', HostPort: '9999' }])).result)
+      .rejects.toThrow(/named volume "dkg-blazegraph-mynode-data".*docker rm -f dkg-blazegraph-mynode" and this setup again/s);
+    const legacy = (): DockerCommandResult => ({
+      stdout: JSON.stringify([{
+        State: { Running: true },
+        NetworkSettings: { Ports: { '8080/tcp': [{ HostIp: '0.0.0.0', HostPort: '9999' }] } },
+      }]),
+      stderr: '',
+      exitCode: 0,
+    });
+    const { result, calls } = provision(legacy);
+    await expect(result).rejects.toThrow(/Back up its Blazegraph journal first/);
+    expect(calls.some((call) => call[0] === 'rm')).toBe(false);
+  });
+
+  it('still reuses a container published on loopback only, IPv6 included', async () => {
+    const bindings = [{ HostIp: '127.0.0.1', HostPort: '9999' }, { HostIp: '::1', HostPort: '9999' }];
+    const { result } = provision(() => dockerInspectRunning(9999, bindings));
+    await expect(result).resolves.toMatchObject({ reused: true, port: 9999 });
   });
 });

@@ -1,5 +1,11 @@
-import { readFile } from 'node:fs/promises';
-import { basename } from 'node:path';
+import { KnowledgeAssetClient } from './knowledge-asset-client.js';
+export type { PreSignedAuthorAttestationPayload, KnowledgeAssetCreateOptions, KnowledgeAssetCreateResponse, KnowledgeAssetWriteResponse, KnowledgeAssetShareResponse, KnowledgeAssetShareTargetOptions, KnowledgeAssetShareOptions, KnowledgeAssetShareAsyncOptions, KnowledgeAssetLifecycleError, KnowledgeAssetPublishAsyncResponse, KnowledgeAssetShareJobState, KnowledgeAssetShareJobView, AssertionCreateResponse, KnowledgeAssetPublishAuthorSelection } from './knowledge-asset-client.js';
+import { createPublicCheckpointClient } from './public-checkpoint-client.js';
+export type { KnowledgeAssetPublishResponse, ConfirmedCatalogObligationPendingResponseV1, ConfirmedCatalogTransactionResponseV1 } from './knowledge-asset-publish-response.js';
+import type { QueryOptions } from './query-options.js';
+import { publisherJobsPath, type PublisherJobsPageOptions, type PublisherJobsResult } from './publisher-job-client-paths.js';
+import { createEntityClient } from './entity-search/client.js';
+import { createViewSemanticsClient } from './view-semantics-client.js';
 import type {
   ContextGraphAssetFetchResult,
   ContextGraphReconcileResult,
@@ -12,32 +18,69 @@ import type {
   JournalReadResult,
   LiftJobRetryProjection,
   PersistedLiftJob,
-  PublicationPricingPolicy,
 } from '@origintrail-official/dkg-publisher';
-import {
-  isSafeJobId,
-  SAFE_JOB_ID_ERROR,
-} from '@origintrail-official/dkg-publisher';
+import { isSafeJobId, SAFE_JOB_ID_ERROR, type PrivateContentOpenToAllPage } from '@origintrail-official/dkg-publisher';
 import { DkgHomeFiles, isProcessRunning } from './config.js';
+import type { ContextGraphListOnChainView } from './context-graph-list-format.js';
+import type { ContextGraphJoinResult } from './context-graph-join-result.js';
 import {
   serializeAgentListOptions,
   type AgentListPageOptions,
 } from '@origintrail-official/dkg-core';
 import { loadApiClientToken } from './auth.js';
+import { parseRegisterPcaAgentResult, type RegisterPcaAgentResult } from './pca-confirmation-wire.js';
+import { CPU_PROFILE_PATH, cpuProfileRequestTimeoutMs, type CpuProfileResult } from './cpu-profile-wire.js';
+import { DaemonOutcomeUnknownError } from './daemon-outcome-unknown-error.js';
+import { longRequestDispatcher } from './daemon/local-agent-channel-fetch.js';
+import { READ_GRAPHS_PATH, READ_GRAPHS_REQUEST_TIMEOUT_MS, readGraphsStatusPath, type ReadGraphsAction, type ReadGraphsRequest, type ReadGraphsAnswer } from './read-graphs-wire.js';
 import {
-  finalizedPublishOptionsPayload,
-  type KnowledgeAssetFinalizedPublishOptions,
-} from './finalized-publish-options.js';
-import type { RegisterPcaAgentResult } from './pca-confirmation-wire.js';
-import { parseRegisterPcaAgentResult } from './pca-confirmation-wire.js';
+  serializeStatusQuery,
+  type StatusQueryOptions,
+  type StoreQuadsStatusFields,
+  type StoreReachabilityFields,
+} from './status-store-quads-wire.js';
+import type { DaemonRuntimeStatusFields } from './status-runtime-wire.js';
 import type {
+  CatchupContextGraphIdentity,
   CatchupStatusResponse,
   CatchupStatusWireResponse,
+  ContextGraphOnChainReferenceNote,
 } from './catchup-status.js';
 import type { QueryCatalogReadResponse } from '@origintrail-official/dkg-core/query-catalog';
-import type { PublicQueryResult } from '@origintrail-official/dkg-core';
-
+import { REPEATS_ON_ANY_AUTHORITY_ANSWER, authorityRetryWaitMs, type RequestDeadline } from './api-client-authority-retry.js';
+import {
+  resolveDaemonRequestDeadlines,
+  type DaemonRequestDeadlines,
+} from '@origintrail-official/dkg-core/daemon-request-deadlines';
+import type { PublicQueryResult, QueryDenial, ViewQuerySemantics } from '@origintrail-official/dkg-core';
 export type { KnowledgeAssetFinalizedPublishOptions } from './finalized-publish-options.js';
+export type { KnowledgeAssetWritableQuad } from './knowledge-asset-write-contract.js';
+/**
+ * `/api/verify` collects signatures for up to 30 minutes when the request names
+ * no `timeoutMs` (the agent default in packages/agent/src/dkg-agent-endorse.ts).
+ * Its deadline follows the request plus this margin, so the client never cuts
+ * the collection short; Node's fetch still stops waiting for headers after
+ * 300 s, as it did before this client had deadlines of its own.
+ */
+const VERIFY_DEFAULT_COLLECTION_TIMEOUT_MS = 30 * 60_000;
+const REQUEST_CARRIED_TIMEOUT_MARGIN_MS = 30_000;
+
+export { DaemonOutcomeUnknownError };
+
+/**
+ * Whether a failed request got no daemon answer: the client deadline expired,
+ * or Node's fetch (undici) stopped waiting on its own after 300 s without
+ * headers or body progress (a `fetch failed` / `terminated` TypeError with an
+ * `UND_ERR_HEADERS_TIMEOUT` / `UND_ERR_BODY_TIMEOUT` cause). An HTTP error
+ * answer never counts, even one that lands as the deadline expires.
+ */
+function isUnansweredRequest(err: unknown, signal: AbortSignal): boolean {
+  const facts = classifyTransportError(err);
+  if (facts.httpStatus !== undefined) return false;
+  return signal.aborted
+    || facts.codes.has('UND_ERR_HEADERS_TIMEOUT')
+    || facts.codes.has('UND_ERR_BODY_TIMEOUT');
+}
 
 export interface PublisherJobResponse {
   job: PersistedLiftJob;
@@ -86,244 +129,6 @@ export type QueryResult =
     >
   | { type?: undefined; [key: string]: unknown };
 
-export interface PreSignedAuthorAttestationPayload {
-  address: string;
-  /**
-   * OT-RFC-43 Section F2 -- the packed reservedKaId the author signed the
-   * AuthorAttestation over, as a decimal string (uint256-safe over JSON).
-   * Required: the digest binds it, so the daemon honours the author's
-   * reserved slot rather than re-allocating.
-   */
-  reservedKaId: string;
-  signature: { r: string; vs: string };
-}
-
-export interface KnowledgeAssetWritableQuad {
-  subject: string;
-  predicate: string;
-  object: string;
-  graph?: string;
-}
-
-export interface KnowledgeAssetCreateOptions {
-  subGraphName?: string;
-  quads?: KnowledgeAssetWritableQuad[];
-  /**
-   * Seal the draft after writing `quads` (default true). `false` keeps an
-   * editable WM draft and never touches the chain. Cannot be combined with
-   * `alsoShareSwm`/`alsoPublishVm` (those require a sealed assertion).
-   */
-  finalize?: boolean;
-  authorAgentAddress?: string;
-  preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-  schemeVersion?: number;
-  alsoShareSwm?: boolean;
-  alsoPublishVm?: boolean | KnowledgeAssetFinalizedPublishOptions;
-  awaitCuratorAck?: boolean;
-}
-
-export interface KnowledgeAssetCreateResponse {
-  name?: string;
-  assertionUri?: string;
-  status?: string;
-  written?: number;
-  merkleRoot?: string;
-  shareOperationId?: string;
-  swmShared?: boolean;
-  promotedCount?: number;
-  publishReady?: boolean;
-  /** Core peers whose StorageACKs backed a confirmed VM publish. */
-  storageAckPeerIds?: string[];
-  errors?: KnowledgeAssetLifecycleError[];
-  [key: string]: unknown;
-}
-
-export interface KnowledgeAssetWriteResponse {
-  written: number;
-}
-
-export interface KnowledgeAssetShareResponse {
-  swmShared: boolean;
-  promotedCount: number;
-  sealed?: boolean;
-  publishReady?: boolean;
-  shareOperationId?: string;
-  errors?: KnowledgeAssetLifecycleError[];
-}
-
-export interface KnowledgeAssetShareTargetOptions {
-  subGraphName?: string;
-  /** @deprecated New Knowledge Assets are atomic. Only `"all"` is accepted. */
-  entities?: string[] | 'all';
-}
-
-export interface KnowledgeAssetShareOptions extends KnowledgeAssetShareTargetOptions {
-  awaitCuratorAck?: boolean;
-  /** @deprecated `true` is rejected; graph-scoped KAs are always seal-before-share. */
-  skipSeal?: boolean;
-}
-
-export type KnowledgeAssetShareAsyncOptions = KnowledgeAssetShareTargetOptions;
-
-export interface KnowledgeAssetPublishResponse {
-  kaId?: string;
-  ual?: string;
-  txHash?: string;
-  status?: string;
-  /** Core peers whose StorageACKs backed a confirmed VM publish. */
-  storageAckPeerIds?: string[];
-  error?: string;
-  errors?: KnowledgeAssetLifecycleError[];
-  contextGraphError?: unknown;
-  [key: string]: unknown;
-}
-
-export interface KnowledgeAssetLifecycleError {
-  phase?: string;
-  code?: string;
-  message?: string;
-  [key: string]: unknown;
-}
-
-export interface KnowledgeAssetPublishAsyncResponse {
-  jobId: string;
-  status: string;
-  contextGraphId: string;
-  name: string;
-  subGraphName?: string;
-  shareOperationId?: string;
-  contentScopeVersion?: number;
-  kaUal?: string;
-  assertionVersion?: string;
-  publicTripleCount?: number;
-  privateTripleCount?: number;
-  sealMerkleRoot?: string;
-  intentKey?: string;
-  /**
-   * GH#1786 — the RESOLVED author this job will publish. Lets a caller verify which
-   * author was selected before the job runs, and detect a daemon that ignored a
-   * supplied `selectedAuthorAgentAddress` (older daemons omit it).
-   */
-  agentAddress?: string;
-}
-
-export type KnowledgeAssetShareJobState =
-  | 'queued'
-  | 'running'
-  | 'failed'
-  | 'failed_retrying'
-  | 'succeeded';
-
-export interface KnowledgeAssetShareJobView {
-  jobId: string;
-  state: KnowledgeAssetShareJobState;
-  contextGraphId: string;
-  assertionName: string;
-  subGraphName?: string;
-  entities: readonly string[] | 'all';
-  enqueuedAt: string;
-  updatedAt: string;
-  startedAt?: string;
-  finishedAt?: string;
-  entitiesPromoted?: number;
-  attempts: number;
-  maxAttempts: number;
-  nextRetryAt?: string;
-  lastError?: {
-    code: string;
-    message: string;
-    retryable: boolean;
-  };
-  reason?: string;
-}
-
-export interface AssertionCreateResponse extends Record<string, unknown> {
-  assertionUri: string;
-  written?: number;
-  seal?: {
-    merkleRoot: string;
-    authorAddress: string;
-    schemeVersion: number;
-    chainId: string;
-    kav10Address: string;
-    eip712Digest: string;
-  };
-  promotedCount?: number;
-  shareOperationId?: string;
-}
-
-function createAlsoPublishVmPayload(value: unknown): boolean | Record<string, unknown> {
-  if (typeof value === 'boolean') return value;
-  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
-    if (Object.keys(value).length === 0) return {};
-    const payload = finalizedPublishOptionsPayload(value as KnowledgeAssetFinalizedPublishOptions);
-    if (payload) return payload;
-    throw new Error(
-      'alsoPublishVm options object must include at least one supported option; use true to publish with defaults',
-    );
-  }
-  throw new Error('alsoPublishVm must be a boolean or publish-options object');
-}
-
-function hasOwnKey<K extends PropertyKey>(value: unknown, key: K): value is Record<K, unknown> {
-  return value !== null
-    && typeof value === 'object'
-    && Object.prototype.hasOwnProperty.call(value, key);
-}
-
-function assertSupportedAsyncShareOptions(options: KnowledgeAssetShareAsyncOptions | undefined): void {
-  assertAtomicKnowledgeAssetShare(options);
-  if (hasOwnKey(options, 'skipSeal') && options.skipSeal !== undefined) {
-    throw new Error('skipSeal is not supported; graph-scoped Knowledge Assets are always seal-before-share');
-  }
-  if (hasOwnKey(options, 'awaitCuratorAck') && options.awaitCuratorAck !== undefined) {
-    throw new Error('awaitCuratorAck is not supported for async share; use knowledgeAssetShare() when curator acknowledgement must block');
-  }
-}
-
-function assertAtomicKnowledgeAssetShare(options: KnowledgeAssetShareTargetOptions | undefined): void {
-  if (Array.isArray(options?.entities)) {
-    throw new Error(
-      'entities selection is not supported; graph-scoped Knowledge Assets are shared atomically',
-    );
-  }
-}
-
-function assertionCreateResponse(result: KnowledgeAssetCreateResponse): AssertionCreateResponse {
-  if (typeof result.assertionUri !== 'string' || result.assertionUri.length === 0) {
-    throw new Error('Knowledge asset create response missing assertionUri for assertion compatibility');
-  }
-  return { ...result, assertionUri: result.assertionUri };
-}
-
-function assertExclusiveAuthorFields(args: {
-  authorAgentAddress?: string;
-  preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-}): void {
-  if (args.authorAgentAddress != null && args.preSignedAuthorAttestation != null) {
-    throw new Error('authorAgentAddress and preSignedAuthorAttestation are mutually exclusive');
-  }
-}
-
-function assertCreateFinalizeFieldsHaveQuads(args: {
-  quads?: unknown[];
-  finalize?: boolean;
-  authorAgentAddress?: string;
-  preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-  schemeVersion?: number;
-}): void {
-  const hasFinalizeOnlyField =
-    args.authorAgentAddress != null ||
-    args.preSignedAuthorAttestation != null ||
-    args.schemeVersion !== undefined;
-  // These fields only take effect at finalize, so they require both non-empty
-  // quads AND finalize !== false -- mirrors the daemon create-route guard.
-  const willFinalize = Array.isArray(args.quads) && args.quads.length > 0 && args.finalize !== false;
-  if (hasFinalizeOnlyField && !willFinalize) {
-    throw new Error('authorAgentAddress, preSignedAuthorAttestation, and schemeVersion require non-empty quads and finalize !== false');
-  }
-}
-
 /**
  * Response shape for `/api/random-sampling/status`. Mirrors
  * `RandomSamplingStatus` from `@origintrail-official/dkg-agent` but
@@ -349,6 +154,18 @@ export interface RandomSamplingStatusResponse {
     submittedCount: number;
     lastSubmittedTxHash: string | null;
     lastSubmittedAt: string | null;
+    /**
+     * Distinct challenges (proof periods) first seen in the daemon's trailing
+     * 24-hour window; repeated ticks on one period count once. This and the
+     * three health fields below are optional because older daemons omit them;
+     * the CLI renders a missing counter as `n/a`, never as 0.
+     */
+    challengesReceived24h?: number;
+    /** Of those periods, how many this daemon submitted a proof for. */
+    proofsSubmitted24h?: number;
+    /** Kind of the most recent failed tick (for example `kc-not-synced`), or null. */
+    lastFailureClassification?: string | null;
+    lastFailureAt?: string | null;
   };
 }
 
@@ -364,7 +181,7 @@ export interface RelayStatusResponse {
   configuredAnnounceAddresses: string[];
 }
 
-export interface DaemonStatusResponse {
+export interface DaemonStatusResponse extends StoreQuadsStatusFields, StoreReachabilityFields, DaemonRuntimeStatusFields {
   name: string;
   peerId: string;
   nodeRole?: string;
@@ -383,9 +200,24 @@ export interface DaemonStatusResponse {
    */
   rfc64SelectedPublicSync?: {
     defaultEnabled: boolean;
-    /** Requested scheduling scope; runtime classification still chooses the lane. */
+    /**
+     * Requested scheduling scope; runtime classification still chooses the
+     * lane. Without a node-operator token, only its catalog-backed graphs.
+     */
     requestedContextGraphs: string[];
+    /** Size of the whole requested scope. Absent on older daemons. */
+    requestedContextGraphCount?: number;
     catalogBackedContextGraphs: string[];
+  };
+  /**
+   * Subscriptions known only by their on-chain name hash (aggregate only;
+   * the admin subscription list names them). Absent on older daemons.
+   */
+  contextGraphIdentity?: {
+    nameHashOnly: number;
+    /** Of those, blocked by a conflicting on-chain binding on this node. */
+    bindingConflicts?: number;
+    message?: string;
   };
   chain?: {
     chainId: string | null;
@@ -395,14 +227,10 @@ export interface DaemonStatusResponse {
   } | null;
   // Triple-store backend fields (RFC 120). For local backends only
   // `storeBackend` is meaningful; external backends additionally surface
-  // `storeUrl` and a TTL-cached `storeQuads` count. `storeQuadsStatus`
-  // distinguishes an initial background refresh from an unreachable store.
-  // Older daemons omit the status; consumers should retain the legacy
-  // `null` = unreachable fallback in that case.
+  // `storeUrl`, the cached quad count described by StoreQuadsStatusFields and,
+  // when requested, StoreReachabilityFields (status-store-quads-wire.ts).
   storeBackend?: string;
   storeUrl?: string | null;
-  storeQuads?: number | null;
-  storeQuadsStatus?: 'pending' | 'ready' | 'unreachable';
   // Concurrency admission control (PR #1209 limiter, surfaced by #1230):
   // inFlight = requests currently holding a slot, max = effective cap
   // (0 = disabled), rejectedTotal = cumulative 503-shed count since boot.
@@ -412,6 +240,14 @@ export interface DaemonStatusResponse {
     max: number;
     rejectedTotal: number;
   };
+  // Event-loop delay over the last complete window (ms; null before the first
+  // sample). Null when the daemon runs no gauge; absent on older daemons.
+  eventLoopDelay?: {
+    p50Ms: number | null;
+    p99Ms: number | null;
+    maxMs: number | null;
+    windowMs: number;
+  } | null;
   // Auto-update status (surfaced by /api/status). Optional — daemons may omit.
   // `updateAvailable` is null until the first check completes;
   // `updateChannelTargetMissing` is true when a pinned auto-update channel has
@@ -424,6 +260,8 @@ export interface DaemonStatusResponse {
 
 export interface ApiClientConnectOptions {
   allowConfigFallback?: boolean;
+  /** Explicit connection inputs; omitted values retain environment defaults. 'home' ignores DKG_API_PORT. */
+  connection?: { home?: string; token?: string; port?: number | 'home' };
 }
 
 function daemonNotRunningMessage(selectedHome: string): string {
@@ -547,24 +385,6 @@ function requireDaemonStatusResponse(value: unknown, expectedName?: string): Dae
   return value;
 }
 
-/**
- * GH#1786 — the author-selection coordinate shared by every public publish entry point.
- * Declared ONCE and reused, so `selectedAuthorAgentAddress` cannot drift between the two
- * lanes and the older `publishFromFinalizedAssertion` wrapper: the invariant is structural
- * rather than asserted after the fact.
- */
-export interface KnowledgeAssetPublishAuthorSelection {
-  subGraphName?: string;
-  /**
-   * The resident author to publish, for retrying an `AMBIGUOUS_ASSERTION_AUTHOR` 409.
-   * Serialized at the TOP level of the body (never inside `options`, where
-   * `parseHttpFinalizedPublishOptions` would silently ignore it and publish a different
-   * author). Sent on PRESENCE, not truthiness, so a malformed value reaches the daemon's
-   * 400 instead of being dropped client-side.
-   */
-  selectedAuthorAgentAddress?: string;
-}
-
 interface ConfigFallbackContext {
   readonly expectedStatusName: string;
   readonly selectedHome: string;
@@ -572,13 +392,28 @@ interface ConfigFallbackContext {
 }
 
 export class ApiClient {
+  private readonly knowledgeAssets = new KnowledgeAssetClient({
+    get: (path, deadline) => this.send(path, { headers: this.authHeaders() }, deadline),
+    post: (path, body, deadline) => this.post(path, body, deadline),
+    del: (path) => this.del(path),
+    postForm: (path, body, deadline) => this.postForm(path, body, deadline),
+  });
+  readonly checkpoints = createPublicCheckpointClient({ get: (path, opts) => this.get(path, opts), post: (path, body) => this.post(path, body) });
   private baseUrl: string;
   private token?: string;
   private readonly configFallback?: Readonly<ConfigFallbackContext>;
+  private readonly deadlines: DaemonRequestDeadlines;
   readonly controlPlaneWarning?: string;
 
   constructor(portOrBaseUrl: number | string, token?: string, opts?: {
     configFallback?: ConfigFallbackContext;
+    /** Deadline in ms for GET reads (default `DKG_API_READ_TIMEOUT_MS`, else 30 000). */
+    readTimeoutMs?: number;
+    /**
+     * Deadline in ms for every other request (default `DKG_API_LONG_TIMEOUT_MS`,
+     * else 240 000; never below `readTimeoutMs`).
+     */
+    longTimeoutMs?: number;
   }) {
     this.baseUrl = typeof portOrBaseUrl === 'number'
       ? `http://127.0.0.1:${portOrBaseUrl}`
@@ -586,16 +421,16 @@ export class ApiClient {
     this.token = token;
     this.configFallback = opts?.configFallback && Object.freeze({ ...opts.configFallback });
     this.controlPlaneWarning = this.configFallback?.controlPlaneWarning;
+    this.deadlines = resolveDaemonRequestDeadlines(opts);
   }
 
   static async connect(opts: ApiClientConnectOptions = {}): Promise<ApiClient> {
-    const homeFiles = new DkgHomeFiles();
+    const homeFiles = new DkgHomeFiles(opts.connection?.home);
     const selectedHome = homeFiles.home;
-    const environmentToken = process.env.DKG_AUTH_TOKEN?.trim();
-    const hasEnvPort = process.env.DKG_API_PORT !== undefined && process.env.DKG_API_PORT !== '';
-    const envPort = hasEnvPort
-      ? parseInt(process.env.DKG_API_PORT as string, 10)
-      : null;
+    const environmentToken = (opts.connection?.token ?? process.env.DKG_AUTH_TOKEN)?.trim();
+    const selectedPort = opts.connection?.port ?? process.env.DKG_API_PORT;
+    const hasEnvPort = selectedPort !== undefined && selectedPort !== '' && selectedPort !== 'home';
+    const envPort = hasEnvPort ? parseInt(String(selectedPort), 10) : null;
 
     const filePort = hasEnvPort ? null : await homeFiles.readApiPort();
     let port = envPort ?? filePort;
@@ -628,7 +463,7 @@ export class ApiClient {
       if (!pid || !isProcessRunning(pid)) {
         throw new Error(daemonNotRunningMessage(selectedHome));
       }
-      throw new Error('Cannot read API port. Set DKG_API_PORT or restart: dkg stop && dkg start');
+      throw new Error('Cannot read API port: the node may still be starting. Try again in a moment, set DKG_API_PORT, or restart it: dkg stop && dkg start');
     }
 
     const homeToken = await loadApiClientToken(homeFiles);
@@ -639,10 +474,16 @@ export class ApiClient {
     return new ApiClient(portOrBaseUrl, token, { configFallback });
   }
 
-  async status(): Promise<DaemonStatusResponse> {
+  /**
+   * Both options cost store work on the daemon ({@link StatusQueryOptions}):
+   * set them only when that is actually needed, never for polling.
+   */
+  async status(options: StatusQueryOptions = {}): Promise<DaemonStatusResponse> {
+    const query = serializeStatusQuery(options);
+    const path = query ? `/api/status?${query}` : '/api/status';
     let status: unknown;
     try {
-      status = await this.get<unknown>('/api/status', { auth: false });
+      status = await this.get<unknown>(path, { auth: false });
     } catch (err) {
       if (this.configFallback && isConnectionFailure(err)) {
         throw new Error(daemonNotRunningMessage(this.configFallback.selectedHome));
@@ -819,405 +660,98 @@ export class ApiClient {
    * RFC-001 Section 9.x -- the assertion lifecycle is the canonical entry
    * point for staging content for VM publish.
    */
-  // -- OT-RFC-43 Section 10.5 -- GitHub-shaped Knowledge Asset SDK ------------------
-  // Layer-explicit wrappers over /api/knowledge-assets/... (the clean product surface).
-
-  /**
-   * Create a KA + open a WM draft. Pass `quads` to write them atomically; by
-   * default the draft is also sealed (finalized). Pass `finalize: false` to
-   * write a draft WITHOUT sealing -- an editable WM-only assertion that never
-   * touches the chain (the only lifecycle available to local-only /
-   * on-chain-unregistered CGs).
-   */
-  async createKnowledgeAsset(
-    contextGraphId: string,
-    name: string,
-    options?: KnowledgeAssetCreateOptions,
-  ): Promise<KnowledgeAssetCreateResponse> {
-    assertExclusiveAuthorFields(options ?? {});
-    assertCreateFinalizeFieldsHaveQuads(options ?? {});
-    const payload: Record<string, unknown> = { contextGraphId, name, ...(options ?? {}) };
-    if (options?.alsoPublishVm !== undefined) {
-      payload.alsoPublishVm = createAlsoPublishVmPayload(options.alsoPublishVm);
-    }
-    return this.post('/api/knowledge-assets', payload);
+  // Knowledge Asset domain methods retain the existing public facade.
+  async createKnowledgeAsset(...args: Parameters<KnowledgeAssetClient['createKnowledgeAsset']>): ReturnType<KnowledgeAssetClient['createKnowledgeAsset']> {
+    return this.knowledgeAssets.createKnowledgeAsset(...args);
   }
 
-  /** GET a KA's lifecycle state by name. */
-  async getKnowledgeAsset(contextGraphId: string, name: string, subGraphName?: string, agentAddress?: string): Promise<Record<string, unknown>> {
-    const qs = new URLSearchParams({
-      contextGraphId,
-      ...(subGraphName ? { subGraphName } : {}),
-      ...(agentAddress ? { agentAddress } : {}),
-    }).toString();
-    return this.get(`/api/knowledge-assets/${encodeURIComponent(name)}?${qs}`);
+  async getKnowledgeAsset(...args: Parameters<KnowledgeAssetClient['getKnowledgeAsset']>): ReturnType<KnowledgeAssetClient['getKnowledgeAsset']> {
+    return this.knowledgeAssets.getKnowledgeAsset(...args);
   }
 
-  /** Append quads to the KA's WM draft. */
-  async knowledgeAssetWrite(
-    contextGraphId: string,
-    name: string,
-    quads: KnowledgeAssetWritableQuad[],
-    options?: { subGraphName?: string },
-  ): Promise<KnowledgeAssetWriteResponse> {
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/write`, { contextGraphId, quads, ...(options ?? {}) });
+  async knowledgeAssetWrite(...args: Parameters<KnowledgeAssetClient['knowledgeAssetWrite']>): ReturnType<KnowledgeAssetClient['knowledgeAssetWrite']> {
+    return this.knowledgeAssets.knowledgeAssetWrite(...args);
   }
 
-  /** Seal the WM draft (git commit). */
-  async knowledgeAssetFinalize(
-    contextGraphId: string,
-    name: string,
-    options?: {
-      subGraphName?: string;
-      /** @deprecated Only WM finalization is supported. `swm` fails read-only. */
-      layer?: 'wm' | 'swm';
-      authorAgentAddress?: string;
-      preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-      schemeVersion?: number;
-    },
-  ): Promise<{ merkleRoot: string; eip712Digest: string }> {
-    // Mirror the mcp-dkg / openclaw / node-ui clients: reject the
-    // self-sign vs external-signer conflict client-side instead of relying on
-    // the daemon, so every SDK surface enforces the same contract.
-    assertExclusiveAuthorFields(options ?? {});
-    if (options?.layer === 'swm') {
-      throw Object.assign(
-        new Error('Legacy root-scoped Knowledge Assets are read-only'),
-        { code: 'LEGACY_KA_READ_ONLY' },
-      );
-    }
-    const wireOptions = { ...(options ?? {}) };
-    delete wireOptions.layer;
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/finalize`, { contextGraphId, ...wireOptions });
+  async knowledgeAssetFinalize(...args: Parameters<KnowledgeAssetClient['knowledgeAssetFinalize']>): ReturnType<KnowledgeAssetClient['knowledgeAssetFinalize']> {
+    return this.knowledgeAssets.knowledgeAssetFinalize(...args);
   }
 
-  /** Discard the WM draft. */
-  async knowledgeAssetDiscard(contextGraphId: string, name: string, options?: { subGraphName?: string }): Promise<{ discarded: boolean }> {
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/discard`, { contextGraphId, ...(options ?? {}) });
+  async knowledgeAssetDiscard(...args: Parameters<KnowledgeAssetClient['knowledgeAssetDiscard']>): ReturnType<KnowledgeAssetClient['knowledgeAssetDiscard']> {
+    return this.knowledgeAssets.knowledgeAssetDiscard(...args);
   }
 
-  /** Seed a fresh WM draft from the file's SWM/VM state (git checkout). */
-  async knowledgeAssetPullFrom(
-    contextGraphId: string,
-    name: string,
-    layer: 'swm' | 'vm',
-    options?: { subGraphName?: string; onConflict?: 'reject' | 'replace' },
-  ): Promise<Record<string, unknown>> {
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/pull-from`, { contextGraphId, layer, ...(options ?? {}) });
+  async knowledgeAssetPullFrom(...args: Parameters<KnowledgeAssetClient['knowledgeAssetPullFrom']>): ReturnType<KnowledgeAssetClient['knowledgeAssetPullFrom']> {
+    return this.knowledgeAssets.knowledgeAssetPullFrom(...args);
   }
 
-  /** Advance the SWM pointer (WM -> SWM; git push origin <branch>). */
-  async knowledgeAssetShare(
-    contextGraphId: string,
-    name: string,
-    options?: KnowledgeAssetShareOptions,
-  ): Promise<KnowledgeAssetShareResponse> {
-    assertAtomicKnowledgeAssetShare(options);
-    if (options?.skipSeal === true) {
-      throw new Error('skipSeal is not supported; graph-scoped Knowledge Assets are always seal-before-share');
-    }
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/swm/share`, { contextGraphId, ...(options ?? {}) });
+  async knowledgeAssetShare(...args: Parameters<KnowledgeAssetClient['knowledgeAssetShare']>): ReturnType<KnowledgeAssetClient['knowledgeAssetShare']> {
+    return this.knowledgeAssets.knowledgeAssetShare(...args);
   }
 
-  async knowledgeAssetShareAsync(
-    contextGraphId: string,
-    name: string,
-    options?: KnowledgeAssetShareAsyncOptions,
-  ): Promise<{ jobId: string; state: 'queued' }> {
-    assertSupportedAsyncShareOptions(options);
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/swm/share-async`, { contextGraphId, ...(options ?? {}) });
+  async knowledgeAssetShareAsync(...args: Parameters<KnowledgeAssetClient['knowledgeAssetShareAsync']>): ReturnType<KnowledgeAssetClient['knowledgeAssetShareAsync']> {
+    return this.knowledgeAssets.knowledgeAssetShareAsync(...args);
   }
 
-  async knowledgeAssetShareJobs(options?: {
-    contextGraphId?: string;
-    state?: KnowledgeAssetShareJobState | KnowledgeAssetShareJobState[];
-    limit?: number;
-  }): Promise<{ jobs: KnowledgeAssetShareJobView[] }> {
-    const params = new URLSearchParams();
-    if (options?.contextGraphId) params.set('contextGraphId', options.contextGraphId);
-    if (options?.state) {
-      params.set('state', Array.isArray(options.state) ? options.state.join(',') : options.state);
-    }
-    if (options?.limit !== undefined) params.set('limit', String(options.limit));
-    const qs = params.toString();
-    return this.get(`/api/knowledge-assets/swm/share-jobs${qs ? `?${qs}` : ''}`);
+  async knowledgeAssetShareJobs(...args: Parameters<KnowledgeAssetClient['knowledgeAssetShareJobs']>): ReturnType<KnowledgeAssetClient['knowledgeAssetShareJobs']> {
+    return this.knowledgeAssets.knowledgeAssetShareJobs(...args);
   }
 
-  async knowledgeAssetShareJob(jobId: string): Promise<KnowledgeAssetShareJobView> {
-    return this.get(`/api/knowledge-assets/swm/share-jobs/${encodeURIComponent(jobId)}`);
+  async knowledgeAssetReconcileShare(...args: Parameters<KnowledgeAssetClient['knowledgeAssetReconcileShare']>): ReturnType<KnowledgeAssetClient['knowledgeAssetReconcileShare']> {
+    return this.knowledgeAssets.knowledgeAssetReconcileShare(...args);
   }
 
-  async knowledgeAssetCancelShareJob(jobId: string): Promise<{ jobId: string; state: KnowledgeAssetShareJobState }> {
-    return this.del(`/api/knowledge-assets/swm/share-jobs/${encodeURIComponent(jobId)}`);
+  async knowledgeAssetShareInventory(...args: Parameters<KnowledgeAssetClient['knowledgeAssetShareInventory']>): ReturnType<KnowledgeAssetClient['knowledgeAssetShareInventory']> {
+    return this.knowledgeAssets.knowledgeAssetShareInventory(...args);
   }
 
-  async knowledgeAssetRecoverShareJob(jobId: string): Promise<{ jobId: string; state: KnowledgeAssetShareJobState }> {
-    return this.post(`/api/knowledge-assets/swm/share-jobs/${encodeURIComponent(jobId)}/recover`, {});
+  async knowledgeAssetShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetShareJob']> {
+    return this.knowledgeAssets.knowledgeAssetShareJob(...args);
   }
 
-  // #1837 — atomic by-exact-jobId TERMINAL record removal (idempotent). Distinct from
-  // knowledgeAssetCancelShareJob (DELETE = queued cancellation that retains the row).
-  // cleared / already_absent resolve normally (200); rejected throws via post().
-  async knowledgeAssetClearShareJob(jobId: string): Promise<{ outcome: 'cleared' | 'already_absent'; jobId: string }> {
-    return this.post(`/api/knowledge-assets/swm/share-jobs/${encodeURIComponent(jobId)}/clear`, {});
+  async knowledgeAssetCancelShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetCancelShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetCancelShareJob']> {
+    return this.knowledgeAssets.knowledgeAssetCancelShareJob(...args);
   }
 
-  /** Publish to VM (mint or update on chain; git push origin main). */
-  async knowledgeAssetPublish(
-    contextGraphId: string,
-    name: string,
-    options?: KnowledgeAssetPublishAuthorSelection
-      & KnowledgeAssetFinalizedPublishOptions,
-  ): Promise<KnowledgeAssetPublishResponse> {
-    // GH#1786 — `selectedAuthorAgentAddress` is destructured out alongside
-    // `subGraphName` for two reasons: the daemon reads it at the TOP level of the
-    // body, and `finalizedPublishOptionsPayload` throws on any key outside its
-    // allowlist, so leaving it in would break every publish that supplies it.
-    const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};
-    const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish`, {
-      contextGraphId,
-      ...(subGraphName ? { subGraphName } : {}),
-      // Presence, NOT truthiness: an explicitly empty/malformed selector must reach
-      // the daemon so it is rejected 400, rather than being silently omitted here and
-      // letting normal author resolution publish a different author.
-      ...(selectedAuthorAgentAddress !== undefined ? { selectedAuthorAgentAddress } : {}),
-      ...(publishOptions ? { options: publishOptions } : {}),
-    });
+  async knowledgeAssetRecoverShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetRecoverShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetRecoverShareJob']> {
+    return this.knowledgeAssets.knowledgeAssetRecoverShareJob(...args);
   }
 
-  async knowledgeAssetPublishAsync(
-    contextGraphId: string,
-    name: string,
-    options?: KnowledgeAssetPublishAuthorSelection
-      & KnowledgeAssetFinalizedPublishOptions,
-  ): Promise<KnowledgeAssetPublishAsyncResponse> {
-    const { subGraphName, selectedAuthorAgentAddress, ...finalizedOptions } = options ?? {};
-    const publishOptions = finalizedPublishOptionsPayload(finalizedOptions);
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/vm/publish-async`, {
-      contextGraphId,
-      ...(subGraphName ? { subGraphName } : {}),
-      // Presence, NOT truthiness: an explicitly empty/malformed selector must reach
-      // the daemon so it is rejected 400, rather than being silently omitted here and
-      // letting normal author resolution publish a different author.
-      ...(selectedAuthorAgentAddress !== undefined ? { selectedAuthorAgentAddress } : {}),
-      ...(publishOptions ? { options: publishOptions } : {}),
-    });
+  /** One page of the assets whose private part every node may read. */
+  async openPrivateContent(cursor?: string): Promise<PrivateContentOpenToAllPage> {
+    return this.get(`/api/access/open-private${cursor === undefined ? '' : `?cursor=${encodeURIComponent(cursor)}`}`);
   }
 
-  async createAssertion(
-    contextGraphId: string,
-    name: string,
-    options?: {
-      subGraphName?: string;
-      quads?: Array<{ subject: string; predicate: string; object: string; graph: string }>;
-      finalize?: boolean;
-      alsoShareSwm?: boolean;
-      authorAgentAddress?: string;
-      preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-      schemeVersion?: number;
-    },
-  ): Promise<AssertionCreateResponse> {
-    const result = await this.createKnowledgeAsset(
-      contextGraphId,
-      name,
-      options,
-    );
-    return assertionCreateResponse(result);
+  async knowledgeAssetClearShareJob(...args: Parameters<KnowledgeAssetClient['knowledgeAssetClearShareJob']>): ReturnType<KnowledgeAssetClient['knowledgeAssetClearShareJob']> {
+    return this.knowledgeAssets.knowledgeAssetClearShareJob(...args);
   }
 
-  /**
-   * Append quads to an existing WM assertion. Wraps
-   * `POST /api/knowledge-assets/:name/wm/write`. Used by batched ingest paths
-   * (e.g. `dkg index`) that materialize a single named assertion
-   * across many round-trips before finalize.
-   */
-  async appendToAssertion(
-    contextGraphId: string,
-    name: string,
-    quads: Array<{ subject: string; predicate: string; object: string; graph: string }>,
-    options?: { subGraphName?: string },
-  ): Promise<{ written: number }> {
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/write`, {
-      contextGraphId,
-      quads,
-      ...(options?.subGraphName ? { subGraphName: options.subGraphName } : {}),
-    });
+  async knowledgeAssetPublish(...args: Parameters<KnowledgeAssetClient['knowledgeAssetPublish']>): ReturnType<KnowledgeAssetClient['knowledgeAssetPublish']> {
+    return this.knowledgeAssets.knowledgeAssetPublish(...args);
   }
 
-  /**
-   * Finalize a previously-created assertion. RFC-001 Section 9.x -- computes
-   * the canonical merkleRoot, builds the EIP-712 AuthorAttestation,
-   * signs (custodial / pre-signed / publisher fallback), and stamps
-   * the seal triples to `_meta`.
-   */
-  async finalizeAssertion(
-    contextGraphId: string,
-    name: string,
-    options?: {
-      subGraphName?: string;
-      authorAgentAddress?: string;
-      preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-      schemeVersion?: number;
-    },
-  ): Promise<{
-    assertionUri: string;
-    merkleRoot: string;
-    authorAddress: string;
-    schemeVersion: number;
-    chainId: string;
-    kav10Address: string;
-    eip712Digest: string;
-  }> {
-    return this.post(
-      `/api/knowledge-assets/${encodeURIComponent(name)}/wm/finalize`,
-      {
-        contextGraphId,
-        ...(options?.subGraphName ? { subGraphName: options.subGraphName } : {}),
-        ...(options?.authorAgentAddress
-          ? { authorAgentAddress: options.authorAgentAddress }
-          : {}),
-        ...(options?.preSignedAuthorAttestation
-          ? { preSignedAuthorAttestation: options.preSignedAuthorAttestation }
-          : {}),
-        ...(options?.schemeVersion !== undefined
-          ? { schemeVersion: options.schemeVersion }
-          : {}),
-      },
-    );
+  async knowledgeAssetPublishAsync(...args: Parameters<KnowledgeAssetClient['knowledgeAssetPublishAsync']>): ReturnType<KnowledgeAssetClient['knowledgeAssetPublishAsync']> {
+    return this.knowledgeAssets.knowledgeAssetPublishAsync(...args);
   }
 
-  /**
-   * Publish a previously-finalized assertion to the verifiable-memory
-   * chain. The seal in `_meta` (written by `finalizeAssertion`)
-   * supplies the AuthorAttestation; the publisher forwards it
-   * verbatim and never re-signs.
-   *
-   * Pre-condition: the assertion must be both finalized AND promoted
-   * to SWM. The high-level `publishAssertion` helper handles the
-   * whole sequence in one call.
-   *
-   * Routes to the canonical per-KA publish `POST
-   * /api/knowledge-assets/:name/vm/publish` (the URL name selects the
-   * assertion). Kept as a thin wrapper over `knowledgeAssetPublish` so
-   * lifecycle callers (`dkg publisher publish-async`, `dkg index`,
-   * `publishAssertion`) keep a narrow typed return.
-   */
-  async publishFromFinalizedAssertion(
-    contextGraphId: string,
-    assertionName: string,
-    // The selector comes from the SHARED contract — a typed SDK caller holding only this
-    // older wrapper must be able to pass the field the 409 tells it to retry with. The
-    // finalized-option subset stays deliberately narrower than the standalone lanes'.
-    options?: KnowledgeAssetPublishAuthorSelection & {
-      clearAfter?: boolean;
-      publishEpochs?: number;
-      pricingPolicy?: PublicationPricingPolicy;
-      publisherNodeIdentityIdOverride?: bigint;
-    },
-  ): Promise<{
-    kaId: string;
-    status: 'tentative' | 'confirmed';
-    assertionUri: string;
-    authorAddress: string;
-    merkleRoot: string;
-    kas: Array<{ tokenId: string; rootEntity: string }>;
-    txHash?: string;
-    blockNumber?: number;
-    storageAckPeerIds?: string[];
-    contextGraphError?: string;
-  }> {
-    return this.knowledgeAssetPublish(contextGraphId, assertionName, options) as Promise<{
-      kaId: string;
-      status: 'tentative' | 'confirmed';
-      assertionUri: string;
-      authorAddress: string;
-      merkleRoot: string;
-      kas: Array<{ tokenId: string; rootEntity: string }>;
-      txHash?: string;
-      blockNumber?: number;
-      storageAckPeerIds?: string[];
-      contextGraphError?: string;
-    }>;
+  async createAssertion(...args: Parameters<KnowledgeAssetClient['createAssertion']>): ReturnType<KnowledgeAssetClient['createAssertion']> {
+    return this.knowledgeAssets.createAssertion(...args);
   }
 
-  /**
-   * High-level convenience: create -> write -> finalize -> promote ->
-   * publish, all in two HTTP round-trips. The composite mirrors what
-   * a typical OpenClaw/Hermes client does -- stage content, commit it,
-   * push it on-chain. Use this unless you need fine-grained control
-   * over the individual steps.
-   */
-  async publishAssertion(
-    contextGraphId: string,
-    name: string,
-    quads: Array<{ subject: string; predicate: string; object: string; graph: string }>,
-    options?: {
-      subGraphName?: string;
-      authorAgentAddress?: string;
-      preSignedAuthorAttestation?: PreSignedAuthorAttestationPayload;
-      schemeVersion?: number;
-      clearAfter?: boolean;
-      publishEpochs?: number;
-      pricingPolicy?: PublicationPricingPolicy;
-      publisherNodeIdentityIdOverride?: bigint;
-    },
-  ): Promise<{
-    assertionUri: string;
-    kaId: string;
-    status: 'tentative' | 'confirmed';
-    authorAddress: string;
-    merkleRoot: string;
-    kas: Array<{ tokenId: string; rootEntity: string }>;
-    txHash?: string;
-    blockNumber?: number;
-  }> {
-    const created = await this.createAssertion(contextGraphId, name, {
-      ...(options?.subGraphName ? { subGraphName: options.subGraphName } : {}),
-      quads,
-      finalize: true,
-      alsoShareSwm: true,
-      ...(options?.authorAgentAddress
-        ? { authorAgentAddress: options.authorAgentAddress }
-        : {}),
-      ...(options?.preSignedAuthorAttestation
-        ? { preSignedAuthorAttestation: options.preSignedAuthorAttestation }
-        : {}),
-      ...(options?.schemeVersion !== undefined
-        ? { schemeVersion: options.schemeVersion }
-        : {}),
-    });
-    const published = await this.publishFromFinalizedAssertion(
-      contextGraphId,
-      name,
-      {
-        ...(options?.subGraphName ? { subGraphName: options.subGraphName } : {}),
-        ...(options?.clearAfter !== undefined
-          ? { clearAfter: options.clearAfter }
-          : {}),
-        ...(options?.publishEpochs !== undefined
-          ? { publishEpochs: options.publishEpochs }
-          : {}),
-        ...(options?.pricingPolicy !== undefined
-          ? { pricingPolicy: options.pricingPolicy }
-          : {}),
-        ...(options?.publisherNodeIdentityIdOverride !== undefined
-          ? { publisherNodeIdentityIdOverride: options.publisherNodeIdentityIdOverride }
-          : {}),
-      },
-    );
-    return {
-      assertionUri: created.assertionUri,
-      kaId: published.kaId,
-      status: published.status,
-      authorAddress: published.authorAddress,
-      merkleRoot: published.merkleRoot,
-      kas: published.kas,
-      ...(published.txHash !== undefined ? { txHash: published.txHash } : {}),
-      ...(published.blockNumber !== undefined
-        ? { blockNumber: published.blockNumber }
-        : {}),
-    };
+  async appendToAssertion(...args: Parameters<KnowledgeAssetClient['appendToAssertion']>): ReturnType<KnowledgeAssetClient['appendToAssertion']> {
+    return this.knowledgeAssets.appendToAssertion(...args);
+  }
+
+  async finalizeAssertion(...args: Parameters<KnowledgeAssetClient['finalizeAssertion']>): ReturnType<KnowledgeAssetClient['finalizeAssertion']> {
+    return this.knowledgeAssets.finalizeAssertion(...args);
+  }
+
+  async publishFromFinalizedAssertion(...args: Parameters<KnowledgeAssetClient['publishFromFinalizedAssertion']>): ReturnType<KnowledgeAssetClient['publishFromFinalizedAssertion']> {
+    return this.knowledgeAssets.publishFromFinalizedAssertion(...args);
+  }
+
+  async publishAssertion(...args: Parameters<KnowledgeAssetClient['publishAssertion']>): ReturnType<KnowledgeAssetClient['publishAssertion']> {
+    return this.knowledgeAssets.publishAssertion(...args);
   }
 
   // --- Publishing Conviction Account (PCA) ----------------------------
@@ -1337,6 +871,11 @@ export class ApiClient {
     return this.post(`/api/pca/${encodeURIComponent(accountId)}/primary-node`, { node });
   }
 
+  async marketplace<T = unknown>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body: unknown = {}): Promise<T> {
+    const route = `/api/marketplace${path}`;
+    return { GET: () => this.get<T>(route), DELETE: () => this.del<T>(route), PUT: () => this.put<T>(route, body), POST: () => this.post<T>(route, body) }[method]();
+  }
+
   // ─── Node operational wallets (Identity operational keys) ────────────
 
   /** List the node's local operational wallets (addresses only) + on-chain status. */
@@ -1392,9 +931,8 @@ export class ApiClient {
     return this.get(`/api/agent/${encodeURIComponent(address)}/encryption-keys`);
   }
 
-  async publisherJobs(status?: string): Promise<{ jobs: any[] }> {
-    const qs = status ? `?status=${encodeURIComponent(status)}` : '';
-    return this.get(`/api/publisher/jobs${qs}`);
+  async publisherJobs(status?: string, contextGraphId?: string, page?: PublisherJobsPageOptions): Promise<PublisherJobsResult> {
+    return this.get(publisherJobsPath(status, contextGraphId, page));
   }
 
   // GH#2270 — `retryState` is the daemon's DERIVED answer to "will this node retry this
@@ -1480,7 +1018,7 @@ export class ApiClient {
 
   // #1837 — atomic by-exact-jobId TERMINAL clear (distinct from publisherCancel and the
   // status-scoped publisherClear). cleared / already_absent resolve normally (200);
-  // rejected (nonterminal/unknown → 409, malformed → 400) throws via the post() helper
+  // rejected (nonterminal/pending_transaction/unknown → 409, malformed → 400) throws via the post() helper
   // carrying { outcome:'rejected', reason } in the response body.
   //
   // GH#2270 follow-up (🔴 3824098486) — `allowPendingTransaction` opts in to clearing a job whose
@@ -1566,17 +1104,13 @@ export class ApiClient {
     body: unknown;
     nextPageUrl: string | null;
   }> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      headers: this.authHeaders(),
+    return this.withDeadline('GET', path, {}, async (signal, remainingMs) => {
+      const res = await this.fetchOk(path, { headers: this.authHeaders() }, REPEATS_ON_ANY_AUTHORITY_ANSWER, signal, remainingMs);
+      const body = (await res.json()) as unknown;
+      const linkHeader = res.headers.get('Link') ?? res.headers.get('link');
+      const nextPageUrl = parseNextLink(linkHeader);
+      return { body, nextPageUrl };
     });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({ error: res.statusText }));
-      throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(body, res.statusText), body);
-    }
-    const body = (await res.json()) as unknown;
-    const linkHeader = res.headers.get('Link') ?? res.headers.get('link');
-    const nextPageUrl = parseNextLink(linkHeader);
-    return { body, nextPageUrl };
   }
 
   /**
@@ -1590,43 +1124,26 @@ export class ApiClient {
   async query(
     sparql: string,
     contextGraphId?: string,
-    opts?: {
-      graphSuffix?: string;
-      includeSharedMemory?: boolean;
-      includeContextGraphPartitions?: boolean;
-      view?: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
-      agentAddress?: string;
-      assertionName?: string;
-      subGraphName?: string;
-      verifiedGraph?: string;
-      minTrust?:
-        | 'SelfAttested'
-        | 'Endorsed'
-        | 'PartiallyVerified'
-        | 'ConsensusVerified'
-        | 0
-        | 1
-        | 2
-        | 3;
-    },
-  ): Promise<{ result: QueryResult }> {
+    opts?: QueryOptions,
+  ): Promise<{ result: QueryResult; semantics?: ViewQuerySemantics; denied?: QueryDenial }> {
     return this.post('/api/query', {
       sparql,
       contextGraphId,
       graphSuffix: opts?.graphSuffix,
       includeSharedMemory: opts?.includeSharedMemory,
       includeContextGraphPartitions: opts?.includeContextGraphPartitions,
-      view: opts?.view,
+      includeSharedMemoryMeta: opts?.includeSharedMemoryMeta,
+      view: opts?.view, semantics: opts?.semantics,
       agentAddress: opts?.agentAddress,
       assertionName: opts?.assertionName,
       subGraphName: opts?.subGraphName,
       verifiedGraph: opts?.verifiedGraph,
       minTrust: opts?.minTrust,
-    });
+    }, { repeatOn: REPEATS_ON_ANY_AUTHORITY_ANSWER });
   }
 
   async readQueryCatalog(contextGraphId: string): Promise<QueryCatalogReadResponse> {
-    return this.post('/api/profile/query-catalog/read', { contextGraphId });
+    return this.post('/api/profile/query-catalog/read', { contextGraphId }, { repeatOn: REPEATS_ON_ANY_AUTHORITY_ANSWER });
   }
 
   async queryRemote(peerId: string, request: {
@@ -1649,7 +1166,7 @@ export class ApiClient {
     gasConsumed?: number;
     error?: string;
   }> {
-    return this.post('/api/query-remote', { peerId, ...request });
+    return this.post('/api/query-remote', { peerId, ...request }, { repeatOn: REPEATS_ON_ANY_AUTHORITY_ANSWER });
   }
 
   async subscribeToContextGraph(contextGraphId: string, options?: {
@@ -1720,13 +1237,17 @@ export class ApiClient {
         includeWorkspace: boolean;
         jobId: string;
       };
+    /** Present when the requested id is (or was) known only by its on-chain name hash. */
+    identity?: CatchupContextGraphIdentity;
+    /** Present when the request named an on-chain id (`32`, `#32`): what it resolved to. */
+    onChainReference?: ContextGraphOnChainReferenceNote;
   }> {
     return this.post('/api/context-graph/subscribe', {
       contextGraphId,
       includeWorkspace: options?.includeSharedMemory,
       syncMode: options?.syncMode ?? 'always-on',
       forceCatchup: options?.forceCatchup,
-    });
+    }, { repeatOn: REPEATS_ON_ANY_AUTHORITY_ANSWER });
   }
 
   /**
@@ -1891,6 +1412,8 @@ export class ApiClient {
     /** Present only when caller passed `register: true`. */
     registered?: boolean;
     onChainId?: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     /** Present when `register: true` was requested but the register leg failed. */
     registerError?: string;
     hint?: string;
@@ -1926,6 +1449,8 @@ export class ApiClient {
   }): Promise<{
     registered: string;
     onChainId: string;
+    /** Nothing was sent: the same owner had registered it before. */
+    alreadyOnChain?: true;
     hint?: string;
   }> {
     return this.post('/api/context-graph/register', {
@@ -1998,26 +1523,20 @@ export class ApiClient {
   }
 
   /**
-   * Forward a previously-signed join delegation to the curator over
-   * P2P. The daemon dials `curatorPeerId` directly (DHT-resolved if
-   * not currently connected). Returns the delivery count so callers can detect
-   * "no curator reachable" without inspecting log output.
+   * Forward a previously-signed join delegation to the curator over P2P (the daemon dials
+   * `curatorPeerId` directly). Returns the delivery count so callers can detect "no curator
+   * reachable"; `reRequest` sends a request even while an approval's member list is pending.
    */
   async requestJoin(
     contextGraphId: string,
     delegation: unknown,
     curatorPeerId: string,
     agentName?: string,
-  ): Promise<{
-    ok: boolean;
-    status: string;
-    delivered: number | 'local';
-    alreadyMember?: boolean;
-    autoApproved?: boolean;
-  }> {
+    options: { reRequest?: boolean } = {},
+  ): Promise<ContextGraphJoinResult> {
     return this.post(
       `/api/context-graph/${encodeURIComponent(contextGraphId)}/request-join`,
-      { delegation, curatorPeerId, ...(agentName ? { agentName } : {}) },
+      { delegation, curatorPeerId, ...(agentName ? { agentName } : {}), ...(options.reRequest ? { reRequest: true } : {}) },
     );
   }
 
@@ -2041,9 +1560,12 @@ export class ApiClient {
     contextGraphId: string;
     requests: Array<{
       agentAddress: string;
+      /** The requester's own name for itself. */
+      name?: string;
+      signature: string;
+      /** When the requester signed, in milliseconds; 0 when the node could not read it. */
+      timestamp: number;
       status: string;
-      timestamp?: string;
-      agentName?: string;
     }>;
   }> {
     return this.get(`/api/context-graph/${encodeURIComponent(contextGraphId)}/join-requests`);
@@ -2083,6 +1605,11 @@ export class ApiClient {
       curator?: string;
       accessPolicy?: string;
       callerInvolved?: boolean;
+      onChainId?: string;
+      /** `false` when the node knows the graph only by its on-chain name hash. */
+      nameKnown?: boolean;
+      /** Chain-public ContextGraphStorage facts (additive; absent on older daemons). */
+      onChain?: ContextGraphListOnChainView;
     }>;
   }> {
     return this.get('/api/context-graph/list');
@@ -2106,7 +1633,13 @@ export class ApiClient {
     status?: 'verified' | 'partial' | 'no_quorum';
     trustLevel?: number;
   }> {
-    return this.post('/api/verify', request);
+    const collectionMs = request.timeoutMs ?? VERIFY_DEFAULT_COLLECTION_TIMEOUT_MS;
+    return this.post('/api/verify', request, {
+      timeoutMs: Math.max(
+        this.deadlines.longTimeoutMs,
+        collectionMs + REQUEST_CARRIED_TIMEOUT_MARGIN_MS,
+      ),
+    });
   }
 
   async endorse(request: {
@@ -2123,82 +1656,20 @@ export class ApiClient {
     return this.post('/api/endorse', request);
   }
 
-  async importAssertionFile(name: string, request: {
-    filePath: string;
-    contextGraphId: string;
-    contentType?: string;
-    ontologyRef?: string;
-    subGraphName?: string;
-  }): Promise<{
-    assertionUri: string;
-    fileHash: string;
-    detectedContentType?: string;
-    extraction?: {
-      status: string;
-      tripleCount?: number;
-      pipelineUsed?: string;
-      mdIntermediateHash?: string;
-      error?: string;
-    };
-  }> {
-    const fileBytes = await readFile(request.filePath);
-    const form = new FormData();
-    const contentType = request.contentType ?? inferUploadContentType(request.filePath);
-    const file = contentType
-      ? new Blob([fileBytes], { type: contentType })
-      : new Blob([fileBytes]);
-
-    form.append('file', file, basename(request.filePath));
-    form.append('contextGraphId', request.contextGraphId);
-    if (request.contentType) form.append('contentType', request.contentType);
-    if (request.ontologyRef) form.append('ontologyRef', request.ontologyRef);
-    if (request.subGraphName) form.append('subGraphName', request.subGraphName);
-
-    return this.postForm(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/import-file`, form);
+  async importAssertionFile(...args: Parameters<KnowledgeAssetClient['importAssertionFile']>): ReturnType<KnowledgeAssetClient['importAssertionFile']> {
+    return this.knowledgeAssets.importAssertionFile(...args);
   }
 
-  async assertionExtractionStatus(name: string, contextGraphId: string, subGraphName?: string): Promise<{
-    assertionUri?: string;
-    fileHash?: string;
-    status?: string;
-    tripleCount?: number;
-    pipelineUsed?: string;
-    mdIntermediateHash?: string;
-    error?: string;
-  }> {
-    const params = new URLSearchParams({ contextGraphId });
-    if (subGraphName) params.set('subGraphName', subGraphName);
-    return this.get(
-      `/api/knowledge-assets/${encodeURIComponent(name)}/wm/extraction-status?${params.toString()}`,
-    );
+  async assertionExtractionStatus(...args: Parameters<KnowledgeAssetClient['assertionExtractionStatus']>): ReturnType<KnowledgeAssetClient['assertionExtractionStatus']> {
+    return this.knowledgeAssets.assertionExtractionStatus(...args);
   }
 
-  async promoteAssertion(name: string, request: {
-    contextGraphId: string;
-    entities?: 'all' | string[];
-    subGraphName?: string;
-  }): Promise<{
-    promoted?: boolean;
-    swmShared?: boolean;
-    promotedCount?: number;
-    contextGraphId?: string;
-    count?: number;
-    sharedMemoryGraph?: string;
-    rootEntities?: string[];
-  }> {
-    return this.post(`/api/knowledge-assets/${encodeURIComponent(name)}/swm/share`, request);
+  async promoteAssertion(...args: Parameters<KnowledgeAssetClient['promoteAssertion']>): ReturnType<KnowledgeAssetClient['promoteAssertion']> {
+    return this.knowledgeAssets.promoteAssertion(...args);
   }
 
-  async queryAssertion(name: string, request: {
-    contextGraphId: string;
-    subGraphName?: string;
-  }): Promise<{
-    quads: Array<{ subject: string; predicate: string; object: string; graph: string }>;
-    count: number;
-  }> {
-    const params = new URLSearchParams({ contextGraphId: request.contextGraphId });
-    if (request.subGraphName) params.set('subGraphName', request.subGraphName);
-    return this.get(`/api/knowledge-assets/${encodeURIComponent(name)}/wm/quads?${params.toString()}`);
+  async queryAssertion(...args: Parameters<KnowledgeAssetClient['queryAssertion']>): ReturnType<KnowledgeAssetClient['queryAssertion']> {
+    return this.knowledgeAssets.queryAssertion(...args);
   }
 
   async publishCclPolicy(request: {
@@ -2299,6 +1770,30 @@ export class ApiClient {
     return this.get(`/api/ccl/results?${params.toString()}`);
   }
 
+  /**
+   * Node-admin token only. The node records a CPU profile of its main thread
+   * for `seconds` (its default when absent; clamped to 1-60 s), writes it on
+   * its own host and answers with the file's path.
+   */
+  async recordCpuProfile(seconds?: number): Promise<CpuProfileResult> {
+    return this.post(CPU_PROFILE_PATH, seconds === undefined ? {} : { seconds },
+      { timeoutMs: cpuProfileRequestTimeoutMs(seconds) });
+  }
+
+  /**
+   * Node-admin token only: the node's read graphs (`dkg store read-graphs`).
+   * `status` lists them; `check`, `rebuild` and `drop` act on them.
+   */
+  readGraphs(action: 'status', request?: ReadGraphsRequest<'status'>): Promise<ReadGraphsAnswer<'status'>>;
+  readGraphs(action: 'check', request?: ReadGraphsRequest<'check'>): Promise<ReadGraphsAnswer<'check'>>;
+  readGraphs(action: 'rebuild', request?: ReadGraphsRequest<'rebuild'>): Promise<ReadGraphsAnswer<'rebuild'>>;
+  readGraphs(action: 'drop', request?: ReadGraphsRequest<'drop'>): Promise<ReadGraphsAnswer<'drop'>>;
+  async readGraphs(action: ReadGraphsAction, request: ReadGraphsRequest = {}): Promise<ReadGraphsAnswer> {
+    if (action === 'status') return this.get<ReadGraphsAnswer<'status'>>(readGraphsStatusPath(request));
+    const timeoutMs = READ_GRAPHS_REQUEST_TIMEOUT_MS;
+    return this.post<ReadGraphsAnswer>(`${READ_GRAPHS_PATH}/${action}`, request, { timeoutMs, dispatcher: longRequestDispatcher(timeoutMs) });
+  }
+
   async shutdown(): Promise<void> {
     try {
       await this.post('/api/shutdown', {});
@@ -2311,70 +1806,89 @@ export class ApiClient {
   }
 
   private authHeaders(): Record<string, string> {
-    if (!this.token) return {};
-    return { Authorization: `Bearer ${this.token}` };
+    return this.token ? { Authorization: `Bearer ${this.token}` } : {};
   }
 
-  private async get<T>(path: string, opts: { auth?: boolean } = {}): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      headers: opts.auth === false ? {} : this.authHeaders(),
-    });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({ error: res.statusText }));
-      throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(body, res.statusText), body);
-    }
-    return res.json() as Promise<T>;
-  }
+  private async get<T>(path: string, opts: { auth?: boolean } = {}): Promise<T> { return this.send<T>(path, { headers: opts.auth === false ? {} : this.authHeaders() }); }
 
-  private async post<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+  readonly entities = createEntityClient((path, body, deadline) => this.post(path, body, deadline));
+  readonly viewSemantics = createViewSemanticsClient(<T>(path: string) => this.get<T>(path));
+
+  private async post<T>(path: string, body: unknown, deadline: RequestDeadline = {}): Promise<T> {
+    return this.send<T>(path, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({ error: res.statusText }));
-      throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
-    }
-    return res.json() as Promise<T>;
+    }, deadline);
   }
 
   private async put<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    return this.send<T>(path, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json', ...this.authHeaders() },
       body: JSON.stringify(body),
     });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({ error: res.statusText }));
-      throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
-    }
-    return res.json() as Promise<T>;
   }
 
   private async del<T>(path: string): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method: 'DELETE',
-      headers: this.authHeaders(),
-    });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({ error: res.statusText }));
-      throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
-    }
-    return res.json() as Promise<T>;
+    return this.send<T>(path, { method: 'DELETE', headers: this.authHeaders() });
   }
 
-  private async postForm<T>(path: string, body: FormData): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method: 'POST',
-      headers: this.authHeaders(),
-      body,
+  private async postForm<T>(path: string, body: FormData, deadline: RequestDeadline = {}): Promise<T> {
+    return this.send<T>(path, { method: 'POST', headers: this.authHeaders(), body }, deadline);
+  }
+
+  private async send<T>(path: string, init: RequestInit, deadline: RequestDeadline = {}): Promise<T> {
+    const method = init.method ?? 'GET';
+    const repeatOn = deadline.repeatOn ?? (method === 'GET' ? REPEATS_ON_ANY_AUTHORITY_ANSWER : []);
+    return this.withDeadline(method, path, deadline, async (signal, remainingMs) => {
+      const res = await this.fetchOk(path, { ...init, ...(deadline.dispatcher ? { dispatcher: deadline.dispatcher } : {}) }, repeatOn, signal, remainingMs);
+      return (await res.json()) as T;
     });
-    if (!res.ok) {
+  }
+
+  /** The request's first answer that is not an error, repeating an answer in `repeatOn` within its bound. */
+  private async fetchOk(
+    path: string,
+    init: RequestInit,
+    repeatOn: readonly string[],
+    signal: AbortSignal,
+    remainingMs: () => number,
+  ): Promise<Response> {
+    for (let retry = 0; ; retry += 1) {
+      const res = await fetch(`${this.baseUrl}${path}`, { ...init, signal });
+      if (res.ok) return res;
       const data = await res.json().catch(() => ({ error: res.statusText }));
-      throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
+      const waitMs = authorityRetryWaitMs(res, data, retry, repeatOn, remainingMs());
+      if (waitMs === null) throw ApiClient.httpError(res.status, ApiClient.errorMessageFromBody(data, res.statusText), data);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
-    return res.json() as Promise<T>;
+  }
+
+  /**
+   * Run one daemon round-trip under its deadline: the shared daemon policy's
+   * deadline for the method and path, unless the route overrides it. The
+   * deadline also covers reading the body. A long Knowledge Asset mutation
+   * that times out throws {@link DaemonOutcomeUnknownError}; other timeouts
+   * keep fetch's TimeoutError.
+   */
+  private async withDeadline<T>(
+    method: string,
+    path: string,
+    deadline: RequestDeadline,
+    run: (signal: AbortSignal, remainingMs: () => number) => Promise<T>,
+  ): Promise<T> {
+    const timeoutMs = deadline.timeoutMs ?? this.deadlines.timeoutMsFor({ method, path });
+    const signal = AbortSignal.timeout(timeoutMs);
+    const expiresAt = Date.now() + timeoutMs;
+    try {
+      return await run(signal, () => expiresAt - Date.now());
+    } catch (err) {
+      if (deadline.outcomeUnknownHint !== undefined && isUnansweredRequest(err, signal)) {
+        throw new DaemonOutcomeUnknownError(method, path, timeoutMs, deadline.outcomeUnknownHint);
+      }
+      throw err;
+    }
   }
 
   /** Create an Error with an `httpStatus` property so callers can distinguish
@@ -2422,32 +1936,4 @@ function parseNextLink(linkHeader: string | null): string | null {
     return target;
   }
   return null;
-}
-
-// NOTE: mirrored in `packages/adapter-openclaw/src/DkgNodePlugin.ts`
-// (`UPLOAD_CONTENT_TYPES` there). `adapter-openclaw` can't import this
-// directly (circular workspace dep), so update both tables together when
-// adding a new format until a shared upload module lives in `dkg-core`.
-const UPLOAD_CONTENT_TYPES: Record<string, string> = {
-  '.pdf': 'application/pdf',
-  '.md': 'text/markdown',
-  '.markdown': 'text/markdown',
-  '.txt': 'text/plain',
-  '.html': 'text/html',
-  '.htm': 'text/html',
-  '.csv': 'text/csv',
-  '.json': 'application/json',
-  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-  '.xml': 'application/xml',
-  '.epub': 'application/epub+zip',
-};
-
-function inferUploadContentType(filePath: string): string | undefined {
-  const lower = filePath.toLowerCase();
-  for (const [ext, ct] of Object.entries(UPLOAD_CONTENT_TYPES)) {
-    if (lower.endsWith(ext)) return ct;
-  }
-  return undefined;
 }

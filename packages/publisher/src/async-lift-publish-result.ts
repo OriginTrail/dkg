@@ -1,3 +1,4 @@
+import { prepareLiftJobFailure, type LiftJobFailureDecision } from './lift-job-failure-decision.js';
 import {
   NO_FUNDED_PUBLISHER_WALLET_CODE,
   PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE,
@@ -7,7 +8,6 @@ import {
 import type { PublishResult } from './publisher.js';
 import { isQuorumUnmetError } from './ack-errors.js';
 import {
-  createLiftJobFailureMetadata,
   isTimeoutLiftJobFailure,
   type LiftJobBroadcastMetadata,
   type LiftJobFailureMetadata,
@@ -131,7 +131,7 @@ export function mapPublishResultToLiftJobSuccess(params: {
  *  fail — `String()` on a null-prototype object, or a throwing `.code` accessor / Proxy — so
  *  every read is guarded and falls back to a safe default (`undefined` code, `''` message).
  *  A failure to inspect must never throw out of a failure-recording or recovery-decision path. */
-function readPublishErrorFacts(error: unknown): { code: unknown; message: string; lowerMessage: string } {
+export function readPublishErrorFacts(error: unknown): { code: unknown; message: string; lowerMessage: string } {
   let code: unknown;
   try {
     code = (error as { code?: unknown } | null | undefined)?.code;
@@ -140,11 +140,8 @@ function readPublishErrorFacts(error: unknown): { code: unknown; message: string
   }
   let message = '';
   try {
-    // Prefer a string `.message` even on a NON-Error throw (cross-realm errors, serialized
-    // errors from a worker, some RPC clients): `String(error)` on such a value yields
-    // '[object Object]', which classifies as nothing. `isKnowledgeAssetPublishPreconditionFailure`
-    // read `String(err?.message ?? err)` before it shared this extractor, so keeping the
-    // `.message` preference is parity with the caller it absorbed, not new behaviour.
+    // Prefer a string `.message` for cross-realm/worker errors and RPC clients.
+    // Timeout metadata and failure-code mapping share this throw-safe extraction.
     const own = (error as { message?: unknown } | null | undefined)?.message;
     const raw = error instanceof Error
       ? error.message
@@ -159,13 +156,14 @@ function readPublishErrorFacts(error: unknown): { code: unknown; message: string
 /**
  * GH#1786 — is this a PERMANENT author-capability refusal? The node cannot re-sign the
  * selected author's `UpdateAuthorAttestation` (no custodial key on file, and the author is
- * not the publisher EOA).
+ * not the publisher EOA), or the chain names another owner of the asset than that author. An
+ * owner that could not be read is no refusal: that error has its own code and stays retryable.
  *
  * One canonical predicate because THREE independent decisions key off it, and a copy that
  * drifted would silently change the outcome depending on where the error surfaced:
  *   1. the failed-from STATE (`isKnowledgeAssetPublishPreconditionFailure`) — this is raised
  *      before any send, so the job must fail from 'validated', not 'broadcast';
- *   2. the failure CODE on that validated path (`recordExecutionFailure`), whose keyword
+ *   2. the failure CODE on that validated path (`mapExecutionFailure`), whose keyword
  *      chain would otherwise reach `canonicalization_failed`;
  *   3. the failure CODE on the broadcast path ({@link mapPublishExceptionToLiftJobFailure}),
  *      whose default is the RETRYABLE `rpc_unavailable` — the forever-retry trap.
@@ -176,48 +174,104 @@ function readPublishErrorFacts(error: unknown): { code: unknown; message: string
 export function isPermanentAuthorCapabilityFailure(error: unknown): boolean {
   const { code, lowerMessage } = readPublishErrorFacts(error);
   return code === PUBLISH_AUTHOR_NOT_CUSTODIAL_CODE
+    || code === 'KA_UPDATE_AUTHOR_NOT_OWNER'
     || messageIndicatesPublishAuthorNotCustodial(lowerMessage);
+}
+
+type PublishFailureRuleFacts = Readonly<{
+  error: unknown;
+  failedFromState: AsyncLiftPublishFailureInput['failedFromState'];
+  errorCode: unknown;
+  lowerMessage: string;
+}>;
+
+type PublishFailureRule = (
+  facts: PublishFailureRuleFacts,
+) => LiftJobFailureMetadata['code'] | undefined;
+
+/**
+ * GH#1786 — a permanent author-capability refusal raised mid-publish. Without this rule it
+ * reaches the RETRYABLE `rpc_unavailable` default and the queue keeps resetting a job that
+ * can never finalize. Asks the canonical predicate instead of repeating its checks, so this
+ * path cannot drift from the validated-path decisions that share it.
+ */
+function mapAuthorCapabilityFailure(
+  facts: PublishFailureRuleFacts,
+): LiftJobFailureMetadata['code'] | undefined {
+  if (facts.failedFromState !== 'broadcast') return undefined;
+  return isPermanentAuthorCapabilityFailure(facts.error) ? 'authority_forbidden' : undefined;
+}
+
+/**
+ * No operational wallet can fund the publish (dkg-chain `InsufficientPublisherFundsError`).
+ * Its message does not contain the "insufficient funds" text `classifyPublishFailureCode`
+ * matches, so it is recognized by its code, with a message-marker fallback for a re-wrap
+ * that dropped `.code`. Otherwise it would retry forever (#1013/#1121).
+ */
+function mapUnfundedWalletFailure(
+  facts: PublishFailureRuleFacts,
+): LiftJobFailureMetadata['code'] | undefined {
+  if (facts.failedFromState !== 'broadcast') return undefined;
+  return facts.errorCode === NO_FUNDED_PUBLISHER_WALLET_CODE
+    || messageIndicatesNoFundedPublisherWallet(facts.lowerMessage)
+    ? 'insufficient_funds'
+    : undefined;
+}
+
+function mapQuorumFailure(
+  facts: PublishFailureRuleFacts,
+): LiftJobFailureMetadata['code'] | undefined {
+  if (facts.failedFromState !== 'broadcast') return undefined;
+  return isQuorumUnmetError(facts.error) || facts.lowerMessage.includes('quorumunmeterror')
+    ? 'quorum_unmet'
+    : undefined;
+}
+
+/**
+ * Broadcast failure policy in precedence order. Keep the list ordered: an
+ * error may carry both a structured marker and an incidental message marker,
+ * and the first matching rule owns the durable failure code.
+ */
+const BROADCAST_FAILURE_RULES: readonly PublishFailureRule[] = [
+  mapAuthorCapabilityFailure,
+  mapUnfundedWalletFailure,
+  mapQuorumFailure,
+];
+
+/**
+ * Rules run in order and stop at the first match. A later rule is never
+ * evaluated for an error an earlier one already owns: the quorum rule's
+ * `instanceof` can throw on a hostile value, and this is a failure-recording
+ * path.
+ */
+function firstBroadcastFailureCode(
+  facts: PublishFailureRuleFacts,
+): LiftJobFailureMetadata['code'] | undefined {
+  for (const rule of BROADCAST_FAILURE_RULES) {
+    const code = rule(facts);
+    if (code !== undefined) return code;
+  }
+  return undefined;
 }
 
 export function mapPublishExceptionToLiftJobFailure(
   input: AsyncLiftPublishFailureInput,
 ): LiftJobFailureMetadata {
-  const { code: errorCode, message, lowerMessage: lower } = readPublishErrorFacts(input.error);
+  return decidePublishExceptionFailure(input).metadata;
+}
 
-  // The funded-wallet-selection error (dkg-chain `InsufficientPublisherFundsError`,
-  // code `NO_FUNDED_PUBLISHER_WALLET`) carries a friendly "no operational wallet
-  // has enough funds" message that does NOT contain the literal "insufficient
-  // funds" substring `classifyPublishFailureCode` matches — so recognize it by
-  // its structured code (with a message-marker fallback, mirroring the daemon +
-  // node-ui, in case an intermediate re-wrap drops `.code`). Otherwise an
-  // unfundable publish would fall through to the retryable `rpc_unavailable`
-  // default and the queue would reset/retry a job that can never finalize (the
-  // same forever-retry trap #1013/#1121 fixed). `insufficient_funds` is only
-  // valid from the 'broadcast' state, so only force it there — funded selection
-  // is a broadcast-phase concern; any other state falls back to the classifier.
-  // GH#1786 — the same trap, one class over. The node cannot re-sign this author's
-  // UpdateAuthorAttestation (no custodial key on file, and the author is not the publisher
-  // EOA). That is PERMANENT, so without recognising it here it falls through to the
-  // retryable `rpc_unavailable` default and the queue keeps resetting a job that can never
-  // finalize. Classified as an AUTHORITY failure rather than a transport one; only forced
-  // from 'broadcast', which is where the executor raises it — mid-publish, before any
-  // transaction is sent. Message fallback mirrors the funded-wallet handling above, for
-  // re-wrapped errors that lost `.code` — via the SHARED core matcher, so the agent's
-  // message formatter and this classifier cannot drift apart.
-  const isAuthorNotCustodial = isPermanentAuthorCapabilityFailure(input.error);
-  const isNoFundedWallet = errorCode === NO_FUNDED_PUBLISHER_WALLET_CODE
-    || messageIndicatesNoFundedPublisherWallet(lower);
-  const code = isAuthorNotCustodial && input.failedFromState === 'broadcast'
-    ? 'authority_forbidden'
-    : isNoFundedWallet && input.failedFromState === 'broadcast'
-    ? 'insufficient_funds'
-    : input.failedFromState === 'broadcast' && (
-      isQuorumUnmetError(input.error) || lower.includes('quorumunmeterror')
-    )
-      ? 'quorum_unmet'
-      : classifyPublishFailureCode(lower, input.failedFromState);
+export function decidePublishExceptionFailure(input: AsyncLiftPublishFailureInput): LiftJobFailureDecision {
+  const { code: errorCode, message, lowerMessage } = readPublishErrorFacts(input.error);
+  const facts: PublishFailureRuleFacts = {
+    error: input.error,
+    failedFromState: input.failedFromState,
+    errorCode,
+    lowerMessage,
+  };
+  const code = firstBroadcastFailureCode(facts)
+    ?? classifyPublishFailureCode(lowerMessage, input.failedFromState);
 
-  return createLiftJobFailureMetadata({
+  return prepareLiftJobFailure({
     failedFromState: input.failedFromState,
     code,
     message,
@@ -229,49 +283,6 @@ export function mapPublishExceptionToLiftJobFailure(
   });
 }
 
-/**
- * #1867 — a DEFINITIVE pre-acceptance send failure: an error the chain node returns while
- * REJECTING the transaction before it is admitted to the mempool, so the tx provably never
- * propagated and can never be mined. Only such errors may short-circuit the write-ahead
- * `'broadcast'` recovery early-return into an immediate terminal failure. Every ambiguous
- * error — RPC timeouts, `replacement transaction underpriced`, nonce races, `already known`,
- * and reverts (post-mempool by definition) — MUST stay on the recovery track, or the #1851
- * write-ahead durability guarantee regresses and a double-submit becomes possible.
- *
- * CONSERVATIVE WHITELIST — only `insufficient funds` (plus the no-funded-wallet selection
- * failure, which is thrown pre-signing so no tx exists at all). A node rejects a tx it cannot
- * afford (gas * price + value) at `eth_sendRawTransaction` submission, before the tx enters
- * the mempool; this reject is never emitted after admission. `nonce` and `tx reverted` are
- * deliberately EXCLUDED: a nonce error can follow a competing tx already propagating, and a
- * revert means the tx was mined. Widen only with a per-error pre-mempool proof.
- *
- * REVERTS ARE NEVER PRE-ACCEPTANCE: a `revert`/`reverted` message means the tx was mined
- * (post-mempool), so it is excluded even when its (caller-controlled) revert string contains
- * "insufficient funds". This keeps ALL reverts uniformly on the recovery track — consistent
- * with the plain-revert handling elsewhere — and confines the whitelist to node-level
- * pre-send rejects. go-ethereum's balance pre-check (`insufficient funds for gas * price +
- * value`) contains no "revert", so the narrowing loses no genuine pre-acceptance case.
- *
- * DECISION vs MECHANICS: the throw-safe extraction of code+message is shared with
- * `mapPublishExceptionToLiftJobFailure` (`readPublishErrorFacts`), but this predicate's
- * classification policy is deliberately SEPARATE and narrower — it must never track the
- * mapper's broader signals, or a future mapper code could silently widen this whitelist and
- * re-open the #1851 double-submit hole. The invariant that every whitelisted error maps to a
- * terminal `insufficient_funds` from 'broadcast' is pinned by test, not by shared code.
- *
- * THROW-SAFE via `readPublishErrorFacts`: this runs on the double-submit safety path — if it
- * threw, the caller would never reach the ambiguous-recovery branch and the error would
- * strand off recovery. An unstringifiable value / throwing `.code` accessor / Proxy yields
- * empty facts → classified non-definitive → stays on recovery.
- */
-export function isDefinitivePreAcceptanceSendFailure(error: unknown): boolean {
-  const { code, lowerMessage } = readPublishErrorFacts(error);
-  if (code === NO_FUNDED_PUBLISHER_WALLET_CODE) return true;
-  if (messageIndicatesNoFundedPublisherWallet(lowerMessage)) return true;
-  if (lowerMessage.includes('revert')) return false;
-  return lowerMessage.includes('insufficient funds');
-}
-
 function classifyPublishFailureCode(
   lowerMessage: string,
   failedFromState: AsyncLiftPublishFailureInput['failedFromState'],
@@ -279,7 +290,10 @@ function classifyPublishFailureCode(
   if (lowerMessage.includes('timeout') || lowerMessage.includes('timed out')) {
     return failedFromState === 'included' ? 'finality_timeout' : 'tx_submit_timeout';
   }
-  if (lowerMessage.includes('insufficient funds')) {
+  if (lowerMessage.includes('insufficient funds') && !lowerMessage.includes('revert')) {
+    // #3591 — `insufficient_funds` is retried automatically, so it must mean a refusal. A revert
+    // that mentions funds was mined or simulated: it is a revert, as
+    // `isDefinitivePreAcceptanceSendFailure` also reads it.
     return 'insufficient_funds';
   }
   if (lowerMessage.includes('nonce')) {

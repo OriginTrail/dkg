@@ -82,8 +82,10 @@ describe('direct rootless agent publish entrypoint', () => {
     internals.getContextGraphOnChainId = vi.fn(async () => '42');
     internals.isPrivateContextGraph = vi.fn(async () => true);
     internals.createV10ACKProvider = vi.fn(() => undefined);
-    internals._resolveEncryptInlinePayload = vi.fn(async () => async (plaintext: Uint8Array) => plaintext);
-    internals._resolveEncryptInlineChunked = vi.fn(async () => undefined);
+    internals._resolveInlineEncryption = vi.fn(async () => ({
+      encryptInlinePayload: async (plaintext: Uint8Array) => plaintext,
+      encryptInlineChunked: undefined,
+    }));
     internals.emitPublicProjectionAfterPublish = vi.fn(async () => undefined);
     let capturedOptions: PublishOptions | undefined;
     const fakePublisher = {
@@ -244,7 +246,7 @@ describe('direct rootless agent publish entrypoint', () => {
       MemoryLayer.VerifiableMemory,
       scope,
     );
-    await internals.broadcastPublish(
+    const broadcast = (receiptFoundEarlyAtMs?: number) => internals.broadcastPublish(
       '42',
       {
         kaId: RESERVED_KA_ID,
@@ -273,10 +275,19 @@ describe('direct rootless agent publish entrypoint', () => {
           blockNumber: 12,
           blockTimestamp: 1,
           publisherAddress: AUTHOR,
+          receiptFoundEarlyAtMs,
         },
       },
       createOperationContext('publish'),
     );
+    // Found early: the publish goes on at once, and the others hear of it a second later.
+    const foundAtMs = Date.now();
+    await broadcast(foundAtMs);
+    expect(wire).toBeUndefined();
+    await vi.waitFor(() => expect(wire).toBeDefined(), { timeout: 3_000 });
+    expect(Date.now() - foundAtMs).toBeGreaterThanOrEqual(995);
+    wire = undefined;
+    await broadcast();
 
     expect(wire).toBeDefined();
     const decoded = decodePublishRequest(wire!);

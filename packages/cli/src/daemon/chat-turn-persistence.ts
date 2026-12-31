@@ -26,7 +26,20 @@ export type DurableChatTurnOutcome = {
   turnId: string;
 };
 
-/** Required storage contract for the daemon's durable-turn state machine. */
+/**
+ * Required storage contract for the daemon's durable-turn state machine.
+ *
+ * A turn is identified by `(sessionId, turnId)`, not by `turnId` alone: a turn id
+ * is only unique inside its session, so the same id in two sessions is two
+ * turns. The store has to keep their durable state apart, both the state
+ * `getChatTurnPersistenceState` reports and the turn a
+ * `recordChatTurnPersistenceTransition` completes, because this owner decides
+ * duplicate / transition / create from that state alone. `ChatMemoryManager`
+ * does, by writing each new turn under a subject scoped to its session, and by
+ * reporting no state for a turn subject written before that scheme which two
+ * sessions share: a report for such a turn is created, never dropped as a
+ * duplicate of the other session's.
+ */
 export type DurableChatTurnStore = Pick<
   ChatMemoryManager,
   | 'getChatTurnPersistenceState'
@@ -34,7 +47,10 @@ export type DurableChatTurnStore = Pick<
   | 'storeChatExchange'
 >;
 
-const chatTurnPersistenceInflight = new Map<string, Promise<DurableChatTurnOutcome>>();
+// The manager registry provides one stable store per agent. Releases and
+// retries in one namespace must not block an identical turn in another.
+type PendingTurns = Map<string, Promise<DurableChatTurnOutcome>>;
+const pendingByStore = new WeakMap<DurableChatTurnStore, PendingTurns>();
 
 function persistenceStateRank(state: ChatTurnPersistenceState): number {
   if (state === 'stored') return 3;
@@ -129,7 +145,7 @@ async function persistDurableChatTurnUnlocked(args: {
  * One daemon-wide owner for durable local-agent turn idempotency.
  *
  * The promise chain serializes the complete read/transition/write sequence for
- * one `(sessionId, turnId)` while allowing unrelated turns to persist in
+ * one `(store, sessionId, turnId)` while allowing unrelated turns to persist in
  * parallel. Every queued reporter re-reads durable state after its predecessor
  * settles, so duplicate suppression and upward state transitions are atomic at
  * the route layer shared by Hermes, Prime Agent, and future local agents.
@@ -140,17 +156,22 @@ export async function persistDurableChatTurn(args: {
   afterStored?: () => Promise<void>;
 }): Promise<DurableChatTurnOutcome> {
   const key = persistenceKey(args.payload.sessionId, args.payload.turnId);
-  const previous = chatTurnPersistenceInflight.get(key);
+  let inflight = pendingByStore.get(args.memoryManager);
+  if (!inflight) {
+    inflight = new Map();
+    pendingByStore.set(args.memoryManager, inflight);
+  }
+  const previous = inflight.get(key);
   const operation = (previous
     ? previous.then(() => undefined, () => undefined)
     : Promise.resolve()
   ).then(() => persistDurableChatTurnUnlocked(args));
-  chatTurnPersistenceInflight.set(key, operation);
+  inflight.set(key, operation);
   try {
     return await operation;
   } finally {
-    if (chatTurnPersistenceInflight.get(key) === operation) {
-      chatTurnPersistenceInflight.delete(key);
+    if (inflight.get(key) === operation) {
+      inflight.delete(key);
     }
   }
 }

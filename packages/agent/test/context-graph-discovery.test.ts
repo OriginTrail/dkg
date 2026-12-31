@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it, expect, afterEach, beforeAll, afterAll, vi } from 'vitest';
 import { makeTestKaNumberAllocator } from "./_helpers/ka-allocator.js";
+import { MemoryWorkspaceSnapshotStore } from './_helpers/memory-workspace-snapshot-store.js';
 
 function recorder<A extends unknown[], R>(impl: (...a: A) => R) {
   const calls: A[] = [];
@@ -14,6 +15,7 @@ function recorder<A extends unknown[], R>(impl: (...a: A) => R) {
 }
 import {
   DKGAgent,
+  agentFromPrivateKey,
   type ContextGraphMembershipRecord,
   type ContextGraphMembershipStore,
   type ContextGraphSub,
@@ -193,7 +195,7 @@ describe('ensureContextGraphLocal', () => {
     await expect(agent.contextGraphExists('workspace-only')).resolves.toBe(true);
   }, 15000);
 
-  it('probes write preflight policy and curator declarations from the AGENTS graph', async () => {
+  it('probes write preflight policy from the AGENTS graph, and no curator', async () => {
     const store = new OxigraphStore();
     const result = await createTestAgent({ store });
     agent = result.agent;
@@ -223,9 +225,7 @@ describe('ensureContextGraphLocal', () => {
       },
     ]);
 
-    const allowlistSpy = recorder(async () => {
-      throw new Error('allowlist lookup should be skipped for curator');
-    });
+    const allowlistSpy = recorder(async () => false);
     (agent as any).callerIsAllowlistedAgentParticipant = allowlistSpy;
 
     const probe = await agent.probeContextGraphWritePreflight(contextGraphId, {
@@ -236,9 +236,10 @@ describe('ensureContextGraphLocal', () => {
       exists: true,
       declarationFound: true,
       accessPolicy: 'private',
-      callerAuthorized: true,
+      callerAuthorized: false,
     });
-    expect(allowlistSpy.calls).toEqual([]);
+    expect(probe.curator).toBeUndefined();
+    expect(allowlistSpy.calls).toHaveLength(1);
   }, 15000);
 
   it('does not scan loadAll during exact write preflight when indexed subscription load is unavailable', async () => {
@@ -322,7 +323,7 @@ describe('implicit SWM context graph metadata', () => {
       'resolveContextGraphIdByNameHash',
     ).mockRejectedValue(new Error('registry RPC unavailable'));
     await expect(agent.resolveContextGraphRegistrationBinding(contextGraphId))
-      .resolves.toEqual({ kind: 'unregistered' });
+      .resolves.toEqual({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
     expect(registryResolve).not.toHaveBeenCalled();
   }, 15000);
 
@@ -341,11 +342,13 @@ describe('implicit SWM context graph metadata', () => {
     }>();
     const membershipStore: ContextGraphMembershipStore = {
       loadAll: async () => [...persistedMemberships.values()].map((row) => ({ ...row })),
-      loadLocalOrigins: async () => [...persistedOrigins.values()].map((row) => ({ ...row })),
-      recordLocalOrigin: async (record) => {
-        if (!persistedOrigins.has(record.contextGraphId)) {
-          persistedOrigins.set(record.contextGraphId, { ...record });
-        }
+      localOrigins: {
+        loadLocalOrigins: async () => [...persistedOrigins.values()].map((row) => ({ ...row })),
+        recordLocalOrigin: async (record) => {
+          if (!persistedOrigins.has(record.contextGraphId)) {
+            persistedOrigins.set(record.contextGraphId, { ...record });
+          }
+        },
       },
       upsert: async (record) => {
         persistedMemberships.set(
@@ -366,6 +369,9 @@ describe('implicit SWM context graph metadata', () => {
         listenPort: 0,
         listenHost: '127.0.0.1',
         dataDir,
+        // This test persists local-origin authority, not snapshot capacity.
+        // Keep an unrelated host disk reserve from blocking its tiny SWM write.
+        publicSnapshotStore: new MemoryWorkspaceSnapshotStore(),
         chainAdapter: createEVMAdapter(HARDHAT_KEYS.CORE_OP),
         rfc64CatalogActivation: { enabled: false },
         contextGraphMembershipStore: membershipStore,
@@ -415,7 +421,7 @@ describe('implicit SWM context graph metadata', () => {
       await restarted.start();
 
       await expect(restarted.resolveContextGraphRegistrationBinding(contextGraphId))
-        .resolves.toEqual({ kind: 'unregistered' });
+        .resolves.toEqual({ kind: 'unregistered', unregisteredEvidence: 'local-create' });
       await expect(restarted.getContextGraphOnChainPolicy(contextGraphId))
         .resolves.toEqual({});
       expect(registryResolve).not.toHaveBeenCalled();
@@ -571,9 +577,11 @@ describe('discoverContextGraphsFromStore', () => {
     releaseFirstQuery();
 
     await expect(Promise.all([first, second])).resolves.toEqual([1, 1]);
-    expect(discoveryQueries).toBe(3);
+    // One pass reads ontology definitions, `_meta` bindings, ontology bindings
+    // and `_meta` definitions.
+    expect(discoveryQueries).toBe(4);
     await expect(agent.discoverContextGraphsFromStore()).resolves.toBe(0);
-    expect(discoveryQueries).toBe(6);
+    expect(discoveryQueries).toBe(8);
   }, 15000);
 
   it('does not re-discover already known contextGraphs', async () => {
@@ -1894,7 +1902,7 @@ describe('listContextGraphs merge', () => {
       });
 
       await expect(agent.listContextGraphs({ callerAgentAddress: null }))
-        .rejects.toThrow('ontology/agents definition scan');
+        .rejects.toMatchObject({ code: 'CONTEXT_GRAPH_LIST_BUDGET_EXCEEDED', retryable: true, timeoutMs: 1 });
       await scanSettled;
       expect(sawAbort).toBe(true);
     } finally {
@@ -2223,7 +2231,9 @@ describe('listContextGraphs merge', () => {
     await agent.start();
 
     const owner = agent.getDefaultAgentAddress()!;
-    const member = ethers.Wallet.createRandom().address;
+    const memberRecord = agentFromPrivateKey(ethers.Wallet.createRandom().privateKey, 'member');
+    const member = memberRecord.agentAddress;
+    await (agent as any).persistAgentToStore(memberRecord);
     await agent.createContextGraph({
       id: 'cached-invite-cg',
       name: 'Cached Invite',
@@ -2889,6 +2899,56 @@ describe('discoverContextGraphsFromChain', () => {
     expect(agent.getSubscribedContextGraphs().get('legacy-list-seed')?.subscribed).toBe(false);
   }, 15000);
 
+  it('bounds the legacy cursor fallback and never full-lists live tail or repair without the paged scanner', async () => {
+    const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
+    const listCalls: unknown[] = [];
+    (chain as any).listContextGraphsFromChain = async (_fromBlock?: number, options?: unknown) => {
+      listCalls.push(options);
+      return [];
+    };
+    (chain as any).scanContextGraphRegistryPages = undefined;
+
+    const result = await createTestAgent({ chainAdapter: chain });
+    agent = result.agent;
+    await agent.start();
+
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'seedFromCursor', pageBudget: 2 })).toBe(0);
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'seedLiveTail', pageBudget: 1 })).toBe(0);
+    expect(await agent.discoverContextGraphsFromChain({
+      mode: 'repair',
+      pageBudget: 5,
+      minimumIntervalMs: 100,
+    })).toBe(0);
+    expect(await agent.repairContextGraphRegistry({ pageBudget: 3, minimumIntervalMs: 1234 })).toBe(0);
+
+    // Only the cursor seed may use the legacy list, and only within its page budget.
+    expect(listCalls).toEqual([
+      { seedIncrementalWatermark: true, resumeFromCursor: true, pageBudget: 2 },
+    ]);
+  }, 15000);
+
+  it('skips list-all discovery instead of paging when the adapter cannot list', async () => {
+    const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
+    const scanCalls: unknown[] = [];
+    (chain as any).listContextGraphsFromChain = undefined;
+    (chain as any).scanContextGraphRegistryPages = async function* (options: unknown) {
+      scanCalls.push(options);
+      yield* []; // record the call; no pages
+    };
+
+    const result = await createTestAgent({ chainAdapter: chain });
+    agent = result.agent;
+    await agent.start();
+
+    expect(await agent.discoverContextGraphsFromChain()).toBe(0);
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'listAll' })).toBe(0);
+    expect(scanCalls).toEqual([]);
+
+    // The paged modes still use the scanner.
+    expect(await agent.discoverContextGraphsFromChain({ mode: 'incremental', pageBudget: 2 })).toBe(0);
+    expect(scanCalls).toEqual([{ mode: 'incremental', pageBudget: 2 }]);
+  }, 15000);
+
   it('applies cursor scan pages once and acknowledges after local discovery work', async () => {
     const chain = createEVMAdapter(HARDHAT_KEYS.CORE_OP);
     const contextGraphId = '821';
@@ -3005,6 +3065,14 @@ describe('discoverContextGraphsFromChain', () => {
       yield {
         contextGraphs: [revealed],
         ack: async () => {
+          // Acknowledgement must observe the binding, not merely see it later.
+          const binding = await agent!.store.query(`ASK WHERE {
+            GRAPH <${contextGraphDataGraphUri(SYSTEM_CONTEXT_GRAPHS.ONTOLOGY)}> {
+              <${contextGraphDataGraphUri(revealed.name!)}>
+                <${DKG_ONTOLOGY.DKG_CONTEXT_GRAPH}OnChainId> "${contextGraphId}" .
+            }
+          }`);
+          expect(binding).toMatchObject({ type: 'boolean', value: true });
           acked += 1;
         },
       };
@@ -3744,9 +3812,12 @@ describe('runImmediatePostApprovalSync', () => {
       refreshOpts?: {
         trustedCuratorPeerId?: string;
         force?: boolean;
-        memberProof?: {
-          approvedAgentAddress: string;
-          expectedDelegateePeerId?: string;
+        approvedMember?: {
+          proof: {
+            approvedAgentAddress: string;
+            expectedDelegateePeerId?: string;
+          };
+          accessPolicy: 'public' | 'unproven';
         };
       },
     ) => {
@@ -3754,8 +3825,8 @@ describe('runImmediatePostApprovalSync', () => {
         cg,
         peer: refreshOpts?.trustedCuratorPeerId,
         force: refreshOpts?.force,
-        approvedAgentAddress: refreshOpts?.memberProof?.approvedAgentAddress,
-        expectedDelegateePeerId: refreshOpts?.memberProof?.expectedDelegateePeerId,
+        approvedAgentAddress: refreshOpts?.approvedMember?.proof.approvedAgentAddress,
+        expectedDelegateePeerId: refreshOpts?.approvedMember?.proof.expectedDelegateePeerId,
       });
       const outcome = opts.refreshMetaResults?.[calls.refreshMetaCalls.length - 1] ?? true;
       if (outcome instanceof Error) throw outcome;
@@ -3763,6 +3834,12 @@ describe('runImmediatePostApprovalSync', () => {
       return outcome;
     };
     (a as any).hasConfirmedMetaState = async () => metaConfirmed;
+    // A refresh that succeeded stored the member proof it required, which is
+    // what join completion confirms.
+    (a as any).hasConfirmedApprovedMemberMetaState = async () => metaConfirmed;
+    // The real acceptance resolver builds the member proof; only the
+    // transport read behind its policy is stubbed.
+    (a as any).resolveSwmTransportAuthority = async () => ({ kind: 'plaintext' });
     (a as any).refreshMetaSyncedFlags = async () => undefined;
     (a as any).runCatchupOverPeers = async (
       cg: string,

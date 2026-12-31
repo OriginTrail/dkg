@@ -58,6 +58,9 @@ function makeMockChain(onChainMerkleRoot: Uint8Array): ChainAdapter {
     async getDKGKnowledgeAssetsAddress() {
       return KAS_ADDRESS;
     },
+    async getKAContextGraphId() {
+      return BigInt(CG_ON_CHAIN_ID);
+    },
   } as unknown as ChainAdapter;
 }
 
@@ -146,6 +149,9 @@ describe('UpdateHandler — GH #842 deterministic-UAL fallback (gossip receiver)
     const handler = new UpdateHandler(store, chain, new TypedEventBus(), {
       resolveOnChainCgId: async () => {
         resolverCalls++;
+        // The first answer confirms that the asset is in this graph. The later
+        // lookup, for the per-cgId partition only, is the one that fails.
+        if (resolverCalls === 1) return CG_ON_CHAIN_ID;
         throw new Error('simulated transient ontology/store error');
       },
     });
@@ -165,7 +171,7 @@ describe('UpdateHandler — GH #842 deterministic-UAL fallback (gossip receiver)
 
     await handler.handle(msg, '12D3KooWPeer');
 
-    expect(resolverCalls).toBe(1);
+    expect(resolverCalls).toBe(2);
 
     // The verified update is restated into the per-KA verifiable-memory graph
     // (rc.17 uniform layout) the original publish wrote — keyed by the
@@ -280,5 +286,31 @@ describe('DKGPublisher.update — purges private triples for PRIOR roots (GH #84
     const newSecrets = await privateStore.getPrivateTriples(CG, NEW_ROOT);
     expect(newSecrets.length).toBeGreaterThan(0);
     expect(newSecrets.some((t) => t.predicate === PRIVATE_PRED)).toBe(true);
+  });
+
+  it('leaves the private triples of another asset that names this one as its whole', async () => {
+    const store = new OxigraphStore();
+    const gm = new GraphManager(store);
+    await gm.ensureContextGraph(CG);
+    const publisher = await makePublisher(store);
+    const privateStore = new PrivateContentStore(store, gm);
+    const graph = gm.metaGraphUri(CG);
+    const ual = (number: bigint) => `did:dkg:none/${PUBLISHER_ADDR.toLowerCase()}/${number}`;
+    await store.insert([
+      { subject: ual(KA_ID), predicate: `${DKG}batchId`, object: `"${KA_ID}"^^<${XSD}integer>`, graph },
+      { subject: ual(12n), predicate: `${DKG}rootEntity`, object: PRIOR_ROOT, graph },
+      { subject: ual(12n), predicate: `${DKG}partOf`, object: ual(KA_ID), graph },
+    ]);
+    await privateStore.storePrivateTriples(CG, PRIOR_ROOT, [q(PRIOR_ROOT, PRIVATE_PRED, '"other-secret"')]);
+
+    await publisher.update(KA_ID, {
+      contextGraphId: CG,
+      quads: [q(NEW_ROOT, PUBLIC_PRED, '"updated"')],
+      privateQuads: [q(NEW_ROOT, PRIVATE_PRED, '"new-secret"')],
+    });
+
+    const objects = async (root: string) => (await privateStore.getPrivateTriples(CG, root)).map((t) => t.object);
+    expect(await objects(PRIOR_ROOT)).toEqual(['"other-secret"']);
+    expect(await objects(NEW_ROOT)).toEqual(['"new-secret"']);
   });
 });

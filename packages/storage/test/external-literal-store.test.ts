@@ -191,6 +191,20 @@ describe('SharedMemoryLiteralBlobStore', () => {
     expect(await inner.countQuads(SWM_GRAPH)).toBe(0);
   });
 
+  it('deletes a large value from shared memory and from other graphs when no graph is named', async () => {
+    const inner = new OxigraphStore();
+    const store = new SharedMemoryLiteralBlobStore(inner, { blobDir: await tempBlobDir(), thresholdBytes: 20 });
+    const largeLiteral = `"${'delete-everywhere'.repeat(8)}"`;
+    await store.insert([
+      quad('http://ex.org/shared', largeLiteral, SWM_GRAPH),
+      quad('http://ex.org/published', largeLiteral, NON_SWM_GRAPH),
+      quad('http://ex.org/other', '"other"', SWM_GRAPH),
+    ]);
+
+    expect(await store.deleteByPattern({ object: largeLiteral })).toBe(2);
+    expect(await inner.countQuads()).toBe(1);
+  });
+
   it('translates no-count pattern deletes with the original large literal term', async () => {
     const blobDir = await tempBlobDir();
     const inner = new OxigraphStore();

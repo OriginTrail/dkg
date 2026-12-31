@@ -35,9 +35,18 @@ import {
   type WorkspaceRecipientEncryptionKey,
 } from './workspace-encryption.js';
 import { ed25519Sign, ed25519Verify } from './ed25519.js';
+import { compareInOneLanguage } from '../text-order.js';
 
 export const SWM_SENDER_KEY_CHAIN_KEY_BYTES = 32;
 export const SWM_SENDER_KEY_SKIPPED_MESSAGE_CACHE_LIMIT = 64;
+/**
+ * How far ahead of a recipient's position a message may be. Its key is one
+ * ratchet step per message away, and a setup package always starts at index 0,
+ * so this is also how long an epoch may be when a member first receives from it.
+ * It limits the work a member can cause with each message it signs: 10,000
+ * steps (one share a minute for a week) take about 10 ms, on the main thread.
+ */
+export const SWM_SENDER_KEY_MESSAGE_GAP_LIMIT = 10_000;
 const SWM_SENDER_KEY_EPOCH_ID_BYTES = 16;
 const SWM_SENDER_KEY_SETUP_KEY_PURPOSE = 'dkg.swm.sender-key.setup-key.v1';
 const SWM_SENDER_KEY_PAYLOAD_KEY_PURPOSE = 'dkg.swm.sender-key.payload-key.v1';
@@ -117,14 +126,29 @@ export function computeSwmSenderKeyMembershipHash(
     throw new Error('Sender Key membership requires at least one DKG agent recipient');
   }
 
-  const framedMembers = input.members
-    .map((member) => ({
+  // Membership is the set of authenticated (agent, key) pairs. The same key
+  // may be advertised through several peer-bound profile variants; transport
+  // provenance must not create duplicate logical members or spuriously rotate
+  // the Sender Key epoch.
+  const uniqueMembers = new Map<string, {
+    agentAddress: string;
+    recipientKeyId: string;
+  }>();
+  for (const member of input.members) {
+    const normalized = {
       agentAddress: member.agentAddress.toLowerCase(),
       recipientKeyId: member.recipientKeyId,
-    }))
+    };
+    uniqueMembers.set(
+      `${normalized.agentAddress}\u0000${normalized.recipientKeyId}`,
+      normalized,
+    );
+  }
+
+  const framedMembers = [...uniqueMembers.values()]
     .sort((a, b) => {
-      const byAgent = a.agentAddress.localeCompare(b.agentAddress);
-      return byAgent !== 0 ? byAgent : a.recipientKeyId.localeCompare(b.recipientKeyId);
+      const byAgent = compareInOneLanguage(a.agentAddress, b.agentAddress);
+      return byAgent !== 0 ? byAgent : compareInOneLanguage(a.recipientKeyId, b.recipientKeyId);
     })
     .flatMap((member) => [
       framedString('agentAddress'),
@@ -292,23 +316,15 @@ export async function encryptSwmSenderKeyMessage(
   };
 }
 
+/**
+ * `chainKey` may be a function that derives the key. It is called only after
+ * the epoch's sender is known to have signed the message, index included, so
+ * nobody else can cause the work of deriving a key.
+ */
 export async function decryptSwmSenderKeyMessage(
-  input: DecryptSwmSenderKeyMessageInput,
+  input: Omit<DecryptSwmSenderKeyMessageInput, 'chainKey'> & { chainKey: Uint8Array | (() => Uint8Array) },
 ): Promise<SwmSenderKeyMessageCryptResult & { plaintext: Uint8Array }> {
-  assertChainKey(input.chainKey);
   assertSupportedSwmSenderKeyMessage(input.message);
-
-  const expectedNonce = deriveMessageNonce(input.chainKey, {
-    contextGraphId: input.message.contextGraphId,
-    subGraphName: input.message.subGraphName,
-    senderAgentAddress: input.message.senderAgentAddress,
-    epochId: input.message.epochId,
-    membershipHash: input.message.membershipHash,
-    messageIndex: uint64ForProto(input.message.messageIndex),
-  });
-  if (!equalBytes(expectedNonce, input.message.nonce)) {
-    throw new Error('Sender Key message nonce does not match ratchet state');
-  }
 
   const aad = computeSwmSenderKeyMessageAAD(input.message);
   const aadHash = sha256Bytes(aad);
@@ -325,12 +341,26 @@ export async function decryptSwmSenderKeyMessage(
     throw new Error('Invalid Sender Key epoch signature');
   }
 
-  const payloadKey = derivePayloadKey(input.chainKey, aad);
+  const chainKey = typeof input.chainKey === 'function' ? input.chainKey() : input.chainKey;
+  assertChainKey(chainKey);
+  const expectedNonce = deriveMessageNonce(chainKey, {
+    contextGraphId: input.message.contextGraphId,
+    subGraphName: input.message.subGraphName,
+    senderAgentAddress: input.message.senderAgentAddress,
+    epochId: input.message.epochId,
+    membershipHash: input.message.membershipHash,
+    messageIndex: uint64ForProto(input.message.messageIndex),
+  });
+  if (!equalBytes(expectedNonce, input.message.nonce)) {
+    throw new Error('Sender Key message nonce does not match ratchet state');
+  }
+
+  const payloadKey = derivePayloadKey(chainKey, aad);
   const plaintext = await aesGcmDecrypt(payloadKey, input.message.ciphertext, input.message.nonce, aad);
   return {
     message: input.message,
     plaintext,
-    nextChainKey: ratchetSwmSenderChainKey(input.chainKey),
+    nextChainKey: ratchetSwmSenderChainKey(chainKey),
   };
 }
 

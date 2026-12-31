@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { AutoUpdateConfig } from '../src/config.js';
-import { _autoUpdateDependencies, _autoUpdateIo } from '../src/daemon.js';
+import { _autoUpdateIo } from '../src/daemon.js';
 
 const MARKITDOWN_TARGETS_JSON = JSON.stringify([
   { platform: 'linux', arch: 'x64', assetName: 'markitdown-linux-x64', runner: 'ubuntu-latest' },
@@ -52,7 +52,6 @@ function mockReadFileSyncValue(path: unknown): string {
 
 // Save original _autoUpdateIo values for restoration
 const origIo = { ..._autoUpdateIo };
-const origDependencies = { ..._autoUpdateDependencies };
 
 // Tracking arrays
 let readFileCalls: [any, ...any[]][] = [];
@@ -135,7 +134,6 @@ function resetMocks() {
 }
 
 function installMocks() {
-  _autoUpdateDependencies.cleanStaleWorkspacePackages = async () => {};
   _autoUpdateIo.readFile = (async (path: any, ...rest: any[]) => {
     readFileCalls.push([path, ...rest]);
     return readFileImpl(path, ...rest);
@@ -194,7 +192,6 @@ function installMocks() {
 
 function restoreIo() {
   Object.assign(_autoUpdateIo, origIo);
-  Object.assign(_autoUpdateDependencies, origDependencies);
 }
 
 import {
@@ -207,7 +204,8 @@ import {
   resolveAutoUpdateGitRef,
   resolveAutoUpdateGitRefPlan,
 } from '../src/daemon.js';
-import { createUpdateHoldoffGate } from '../src/daemon/auto-update-jitter.js';
+import { createVolatileHoldoffDeadline } from '../src/daemon/auto-update-holdoff-deadline.js';
+import { createUpdateHoldoffGate } from '../src/daemon/auto-update-holdoff-gate.js';
 import { createNpmUpdateRunCheck, createGitUpdateRunCheck } from '../src/daemon/auto-update-runner.js';
 import type { LastUpdateCheck } from '../src/daemon/state.js';
 
@@ -679,6 +677,29 @@ describe('blue-green checkForUpdate', () => {
     expect(logCalls.some(m => m.includes('build failed'))).toBe(true);
   });
 
+  it('logs the end of a failed build step output, each entry on one line', async () => {
+    readFileImpl = async () => 'aaa111';
+    makeFetchOk('eee556');
+    execImpl = async (cmd: string) => {
+      // How promisify(exec) rejects: stderr appended to the message, both streams attached.
+      if (String(cmd).includes('pnpm build')) {
+        throw Object.assign(new Error(`Command failed: ${cmd}\n`), {
+          code: 1,
+          stdout: 'packages/semantic-runtime prebuild: spawnSync rustc ENOENT\n ELIFECYCLE  Command failed with exit code 1.\n',
+          stderr: '',
+        });
+      }
+      return { stdout: '', stderr: '' };
+    };
+
+    const logCalls: string[] = [];
+    expect(await performUpdate(AU, (msg: string) => { logCalls.push(msg); })).toBe(false);
+    expect(swapSlotCalls.length).toBe(0);
+    expect(logCalls).toContain('Auto-update:   packages/semantic-runtime prebuild: spawnSync rustc ENOENT');
+    expect(logCalls).toContain('Auto-update: build failed in slot b — Command failed: pnpm build. Active slot untouched.');
+    expect(logCalls.filter(m => m.startsWith('Auto-update: build') && m.includes('\n'))).toEqual([]);
+  });
+
   it('build failure does not touch active slot', async () => {
     const current = 'aaa111';
     const latest = 'fff666';
@@ -960,6 +981,23 @@ describe('blue-green checkForUpdate', () => {
     const swapIdx = callOrder.indexOf('swapSlot');
     expect(writeIdx).toBeGreaterThanOrEqual(0);
     expect(swapIdx).toBeGreaterThan(writeIdx);
+  });
+
+  it('an update that was switched to but not recorded is recorded, not installed again', async () => {
+    mockActiveSlot = 'b';
+    mockGitUpdateReadFile('aaa111');
+    const readOther = readFileImpl;
+    readFileImpl = async (path: any) => (String(path).endsWith('.update-pending.json')
+      ? JSON.stringify({ target: 'b', commit: 'bbb222', version: '9.0.1', ref: 'main', createdAt: '2026-01-01T00:00:00.000Z' })
+      : readOther(path));
+    makeFetchOk('bbb222');
+
+    expect(await performUpdate(AU, () => {})).toBe(false);
+
+    const recorded = writeFileCalls.filter((c) => String(c[0]).includes('.current-')).map((c) => c[1]);
+    expect(recorded).toEqual(['bbb222', '9.0.1']);
+    expect(getExecFileCalls()).toEqual([]);
+    expect(swapSlotCalls).toEqual([]);
   });
 
   it('clears pending file if swap fails', async () => {
@@ -1624,6 +1662,17 @@ describe('performNpmUpdate', () => {
     )).toBe(true);
   });
 
+  it('refuses slot activation when the runtime cannot provide node:sqlite', async () => {
+    (_autoUpdateIo as any).runtime = { version: 'v22.12.0' };
+    const logCalls: string[] = [];
+    const result = await performNpmUpdate('9.0.0-beta.4-dev.100.abc1234', (message) => {
+      logCalls.push(message);
+    });
+    expect(result).toBe('failed');
+    expect(swapSlotCalls).toEqual([]);
+    expect(logCalls.join('\n')).toContain('node:sqlite');
+  });
+
   it('returns failed when npm install throws', async () => {
     execImpl = async () => { throw new Error('npm ERR! 404'); };
     const result = await performNpmUpdate('9.99.0', () => {});
@@ -1981,6 +2030,21 @@ describe('performNpmUpdate', () => {
     expect(swapSlotCalls.length).toBe(0);
   });
 
+  it('an update that stopped before the switch to its slot is installed again and switched to', async () => {
+    mockActiveSlot = 'a';
+    const version = '9.0.0-beta.5';
+    const readOther = readFileImpl;
+    readFileImpl = async (path: any) => (String(path).endsWith('.update-pending.json')
+      ? JSON.stringify({ target: 'b', commit: '', version, ref: `npm:${version}`, createdAt: '2026-01-01T00:00:00.000Z' })
+      : readOther(path));
+
+    expect(await performNpmUpdate(version, () => {})).toBe('updated');
+
+    const installs = getExecCalls().filter((c) => c.cmd.startsWith('npm install'));
+    expect(installs.map((c) => c.cwd)).toEqual(['/tmp/dkg-test/releases/b']);
+    expect(swapSlotCalls).toEqual(['b']);
+  });
+
   it('returns failed when slot swap throws', async () => {
     swapSlotImpl = async () => { throw new Error('EPERM'); };
     const logCalls: string[] = [];
@@ -2232,25 +2296,31 @@ describe('autoupdater hardening', () => {
     readFileImpl = async () => 'aaa111';
     makeFetchOk('bbb222');
     const events: string[] = [];
-    _autoUpdateDependencies.cleanStaleWorkspacePackages = async (slot) => {
-      expect(slot).toMatch(/\/releases\/b$/);
-      events.push('clean');
-    };
     execImpl = async (cmd) => {
       if (cmd.includes('pnpm install')) events.push('install');
       return { stdout: '', stderr: '' };
     };
-    await performUpdate(AU, () => {});
+    await performUpdate(AU, () => {}, {
+      dependencies: {
+        cleanStaleWorkspacePackages: async (slot) => {
+          expect(slot).toMatch(/\/releases\/b$/);
+          events.push('clean');
+        },
+      },
+    });
     expect(events).toEqual(['clean', 'install']);
   });
 
   it('does not install or activate when stale workspace cleanup fails', async () => {
     readFileImpl = async () => 'aaa111';
     makeFetchOk('bbb222');
-    _autoUpdateDependencies.cleanStaleWorkspacePackages = async () => {
-      throw new Error('quarantine failed');
-    };
-    expect(await performUpdate(AU, () => {})).toBe(false);
+    expect(await performUpdate(AU, () => {}, {
+      dependencies: {
+        cleanStaleWorkspacePackages: async () => {
+          throw new Error('quarantine failed');
+        },
+      },
+    })).toBe(false);
     expect(execCalls.some(({ cmd }) => cmd.includes('pnpm install'))).toBe(false);
     expect(swapSlotCalls).toEqual([]);
   });
@@ -2288,6 +2358,21 @@ describe('autoupdater hardening', () => {
       expect(call.env?.DKG_AU_SLOT).toMatch(/\/releases\/[ab]$/);
       expect(call.env?.DKG_AU_UID).toMatch(/^\d+$/);
     }
+  });
+
+  it('aborts before build or swap when stale identity cleanup and its fallback fail', async () => {
+    readFileImpl = async () => 'aaa111';
+    makeFetchOk('bbb222');
+    _autoUpdateIo.rm = (async (path: unknown) => {
+      if (String(path).endsWith('/packages/cli/build-info.json')) throw new Error('EACCES: stale identity');
+    }) as any;
+    execFileImpl = async (file, args) => {
+      if (file === 'git' && args[0] === 'clean') throw new Error('fallback refused');
+      return { stdout: '', stderr: '' };
+    };
+    expect(await performUpdate(AU, () => {})).toBe(false);
+    expect(execCalls.some(({ cmd }) => cmd.includes('pnpm install') || cmd.includes('pnpm build'))).toBe(false);
+    expect(swapSlotCalls).toEqual([]);
   });
 
   it('aborts the update if pre-build clean fails (no swap of a potentially dirty slot)', async () => {
@@ -2344,23 +2429,23 @@ describe('resolveCurrentNpmTarget (post-hold-off revalidation)', () => {
     const { resolveCurrentNpmTarget } = await import('../src/daemon/auto-update-runner.js');
     currentVersion('9.0.0');
     fetchImpl = async () => makeRegistryResponse({ latest: '9.1.0' });
-    expect(await resolveCurrentNpmTarget(() => {}, false)).toBe('9.1.0');
+    expect(await resolveCurrentNpmTarget(() => {}, false)).toEqual({ status: 'available', target: '9.1.0' });
   });
 
-  it('returns null when the target was withdrawn / rolled back during the hold-off (now up-to-date)', async () => {
+  it('returns none when the target was withdrawn / rolled back during the hold-off (now up-to-date)', async () => {
     const { resolveCurrentNpmTarget } = await import('../src/daemon/auto-update-runner.js');
     currentVersion('9.0.0');
     // 9.1.0 pulled; latest rolled back to what the node already runs.
     fetchImpl = async () => makeRegistryResponse({ latest: '9.0.0' });
-    expect(await resolveCurrentNpmTarget(() => {}, false)).toBeNull();
+    expect(await resolveCurrentNpmTarget(() => {}, false)).toEqual({ status: 'none' });
   });
 
-  it('returns null when a pinned channel no longer has an acceptable target', async () => {
+  it('returns none when a pinned channel no longer has an acceptable target', async () => {
     const { resolveCurrentNpmTarget } = await import('../src/daemon/auto-update-runner.js');
     currentVersion('9.0.0');
     // The 'mainnet' dist-tag is absent -> no-target -> nothing to apply.
     fetchImpl = async () => makeRegistryResponse({ latest: '9.1.0' });
-    expect(await resolveCurrentNpmTarget(() => {}, false, 'mainnet')).toBeNull();
+    expect(await resolveCurrentNpmTarget(() => {}, false, 'mainnet')).toEqual({ status: 'none' });
   });
 });
 
@@ -2380,14 +2465,14 @@ describe('resolveCurrentGitTarget (post-hold-off revalidation)', () => {
     const { resolveCurrentGitTarget } = await import('../src/daemon/auto-update-runner.js');
     readFileImpl = async () => 'aaa1111'; // current commit
     remoteSha('bbb2222');
-    expect(await resolveCurrentGitTarget(gitAu, () => {})).toBe('bbb2222');
+    expect(await resolveCurrentGitTarget(gitAu, () => {})).toEqual({ status: 'available', target: 'bbb2222' });
   });
 
-  it('returns null when the ref moved back to the running commit during the hold-off', async () => {
+  it('returns none when the ref moved back to the running commit during the hold-off', async () => {
     const { resolveCurrentGitTarget } = await import('../src/daemon/auto-update-runner.js');
     readFileImpl = async () => 'aaa1111';
     remoteSha('aaa1111'); // remote == current -> up-to-date -> nothing to apply
-    expect(await resolveCurrentGitTarget(gitAu, () => {})).toBeNull();
+    expect(await resolveCurrentGitTarget(gitAu, () => {})).toEqual({ status: 'none' });
   });
 });
 
@@ -2399,9 +2484,13 @@ function freshLastCheck(): LastUpdateCheck {
   return { upToDate: false, checkedAt: 0, latestCommit: '', latestVersion: '', channelTargetMissing: false };
 }
 function noJitterGate(log: (m: string) => void) {
-  return createUpdateHoldoffGate({ jitterMs: 0, isShuttingDown: () => false, setUpdating: () => {}, log });
+  return createUpdateHoldoffGate({
+    deadline: createVolatileHoldoffDeadline({ jitterMs: 0 }),
+    isShuttingDown: () => false,
+    setUpdating: () => {},
+    log,
+  });
 }
-
 describe('createNpmUpdateRunCheck (end-to-end polling wiring)', () => {
   function currentVersion(v: string) {
     readFileImpl = async (path: any) => {
@@ -2429,9 +2518,9 @@ describe('createNpmUpdateRunCheck (end-to-end polling wiring)', () => {
     const lastUpdateCheck = freshLastCheck();
     const onRestart = vi.fn(async () => {});
     const runCheck = createNpmUpdateRunCheck({
-      gate: noJitterGate((m) => logs.push(m)),
       log: (m) => logs.push(m),
-      lastUpdateCheck, allowPrerelease: false, nodeRole: 'core', onRestart,
+      lastUpdateCheck, allowPrerelease: false,
+      autoApply: { gate: noJitterGate((m) => logs.push(m)), nodeRole: 'core', onRestart },
     });
 
     await runCheck();
@@ -2446,8 +2535,8 @@ describe('createNpmUpdateRunCheck (end-to-end polling wiring)', () => {
     currentVersion('9.0.0');
     registrySequence({ latest: '9.1.0' }); // available on both detect and revalidate
     const runCheck = createNpmUpdateRunCheck({
-      gate: noJitterGate(() => {}), log: () => {},
-      lastUpdateCheck: freshLastCheck(), allowPrerelease: false, nodeRole: 'core', onRestart: async () => {},
+      log: () => {}, lastUpdateCheck: freshLastCheck(), allowPrerelease: false,
+      autoApply: { gate: noJitterGate(() => {}), nodeRole: 'core', onRestart: async () => {} },
     });
 
     // The installer may error under the shallow IO mocks; we only assert it was ENTERED.
@@ -2460,8 +2549,7 @@ describe('createNpmUpdateRunCheck (end-to-end polling wiring)', () => {
     registrySequence({ latest: '9.1.0' });
     const lastUpdateCheck = freshLastCheck();
     const runCheck = createNpmUpdateRunCheck({
-      gate: null, log: () => {},
-      lastUpdateCheck, allowPrerelease: false, nodeRole: 'core', onRestart: async () => {},
+      log: () => {}, lastUpdateCheck, allowPrerelease: false, autoApply: null,
     });
 
     await runCheck();

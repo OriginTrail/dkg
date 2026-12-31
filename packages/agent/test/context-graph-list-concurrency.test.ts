@@ -53,6 +53,8 @@ describe('context graph list row concurrency', () => {
         listDeclaredContextGraphIds: async () => IDS,
       },
       subscribedContextGraphs: new Map(),
+      wireIdToLocalCgId: new Map(),
+      onChainContextGraphFacts: new Map(),
       store: {
         listGraphsByPrefix: async () => [],
       },
@@ -61,6 +63,7 @@ describe('context graph list row concurrency', () => {
         accessPolicy: 'public',
       }),
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => probe.run(false),
     };
 
@@ -76,6 +79,8 @@ describe('context graph list row concurrency', () => {
     const probe = concurrencyProbe();
     const fakeAgent = {
       subscribedContextGraphs: new Map(),
+      wireIdToLocalCgId: new Map(),
+      onChainContextGraphFacts: new Map(),
       store: {
         query: async () => ({
           type: 'bindings',
@@ -95,6 +100,7 @@ describe('context graph list row concurrency', () => {
       getContextGraphCurator: async () => probe.run(undefined),
       isPrivateContextGraph: async () => probe.run(false),
       curatorDidMatchesChecksumAgent: () => false,
+      localApprovedAgentByCG: new Map<string, string>(),
       callerIsAllowlistedAgentParticipant: async () => probe.run(false),
     };
 

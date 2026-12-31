@@ -102,6 +102,8 @@ async function callPolicy(stub: AgentStub, contextGraphId: string) {
 
 interface AckCurationStub {
   onChainAccessPolicyCache: Map<string, number>;
+  /** Rows by local id: the local shortcut answers only for a row bound to its own slot. */
+  subscribedContextGraphs: Map<string, { onChainId?: string }>;
   isPrivateContextGraph: (id: string) => Promise<boolean>;
   chain: ChainStub;
   log: { warn: (ctx: unknown, msg: string) => void };
@@ -110,6 +112,7 @@ interface AckCurationStub {
 function makeAckCurationStub(overrides: Partial<AckCurationStub> = {}): AckCurationStub {
   return {
     onChainAccessPolicyCache: new Map(),
+    subscribedContextGraphs: new Map(),
     isPrivateContextGraph: recorder(async () => false),
     chain: {},
     log: { warn: recorder(() => undefined) },
@@ -119,6 +122,11 @@ function makeAckCurationStub(overrides: Partial<AckCurationStub> = {}): AckCurat
 
 async function callAckCuration(stub: AckCurationStub, contextGraphId: string) {
   return (DKGAgent.prototype as any).resolveCgCurationForAck.call(stub, contextGraphId);
+}
+
+/** Rows keyed by the slot number each is bound to: local projections of those slots. */
+function rowsBoundToThemselves(...slots: string[]): Map<string, { onChainId?: string }> {
+  return new Map(slots.map((slot) => [slot, { onChainId: slot }]));
 }
 
 describe('DKGAgent.resolveCgCurationForAck', () => {
@@ -139,10 +147,11 @@ describe('DKGAgent.resolveCgCurationForAck', () => {
     expect(chainRead.calls).toEqual([]);
   });
 
-  it('uses a curated local projection as the cache-miss shortcut', async () => {
+  it('uses a curated local projection of that slot as the cache-miss shortcut', async () => {
     const localRead = recorder(async () => true);
     const chainRead = recorder(async () => 0);
     const stub = makeAckCurationStub({
+      subscribedContextGraphs: rowsBoundToThemselves('102'),
       isPrivateContextGraph: localRead,
       chain: { getContextGraphAccessPolicy: chainRead },
     });
@@ -160,6 +169,7 @@ describe('DKGAgent.resolveCgCurationForAck', () => {
     const localRead = recorder(async () => false);
     const chainRead = recorder(async () => policy);
     const stub = makeAckCurationStub({
+      subscribedContextGraphs: rowsBoundToThemselves('103'),
       isPrivateContextGraph: localRead,
       chain: { getContextGraphAccessPolicy: chainRead },
     });
@@ -174,11 +184,13 @@ describe('DKGAgent.resolveCgCurationForAck', () => {
     const localRead = recorder(async () => { throw new Error('store busy'); });
     const chainRead = recorder(async () => 1);
     const stub = makeAckCurationStub({
+      subscribedContextGraphs: rowsBoundToThemselves('104'),
       isPrivateContextGraph: localRead,
       chain: { getContextGraphAccessPolicy: chainRead },
     });
 
     await expect(callAckCuration(stub, '104')).resolves.toBe(true);
+    expect(localRead.calls).toEqual([['104']]);
     expect(chainRead.calls).toEqual([[104n]]);
   });
 
@@ -708,5 +720,89 @@ describe('DKGAgent.getContextGraphOnChainPolicy', () => {
     const result = await callPolicy(stub, 'cg-no-onchain-id');
     expect(result).toEqual({ accessPolicy: 0 });
     expect(getContextGraphPublishPolicy.calls).toEqual([]);
+  });
+
+  it('forwards a caller signal to the on-chain id lookup and the finalized snapshot read', async () => {
+    // The id lookup can fall back to a reverse name-hash scan of chain history,
+    // so a caller with a deadline must be able to cancel it.
+    const getContextGraphOnChainId = recorder(async () => '42');
+    const readFinalizedSnapshot = recorder(async () => ({ kind: 'absent' as const }));
+    const stub = Object.assign(makeStub({
+      getContextGraphOnChainId,
+      isContextGraphRegistered: recorder(async () => false),
+      chain: {
+        contextGraphAuthorityIndexRevisionReader: {
+          readContextGraphAuthorityIndexSnapshots: async () => new Map(),
+        },
+      } as ChainStub,
+    }), {
+      readFinalizedContextGraphAuthoritySnapshotV1: readFinalizedSnapshot,
+      isWireIdKeyedSubscription: () => false,
+    });
+    const { signal } = new AbortController();
+
+    await expect(
+      (DKGAgent.prototype as any).getContextGraphOnChainPolicy.call(stub, 'cg-deadline', { signal }),
+    ).resolves.toEqual({});
+
+    expect(getContextGraphOnChainId.calls).toEqual([['cg-deadline', { signal }]]);
+    expect(readFinalizedSnapshot.calls).toEqual([[
+      42n,
+      { label: 'getContextGraphOnChainPolicy finalized(42)', signal },
+    ]]);
+  });
+
+  describe('a named graph on an indexed adapter (#2827 follow-up)', () => {
+    // The current-state id lookup falls back to a live registry range scan;
+    // a member of a graph that was never registered paid it twice per share.
+    function indexedStub(binding: unknown) {
+      const getContextGraphOnChainId = recorder(async (): Promise<string | null> => {
+        throw new Error('the live name-hash lookup must not run on an indexed adapter');
+      });
+      const resolveContextGraphRegistrationBinding = recorder(async () => binding);
+      const readFinalizedSnapshot = recorder(async () => ({ kind: 'absent' as const }));
+      const stub = Object.assign(makeStub({
+        getContextGraphOnChainId,
+        isContextGraphRegistered: recorder(async () => false),
+        chain: {
+          contextGraphAuthorityIndexRevisionReader: {
+            readContextGraphAuthorityIndexSnapshots: async () => new Map(),
+          },
+        } as ChainStub,
+      }), {
+        resolveContextGraphRegistrationBinding,
+        readFinalizedContextGraphAuthoritySnapshotV1: readFinalizedSnapshot,
+        isWireIdKeyedSubscription: () => false,
+      });
+      return { stub, getContextGraphOnChainId, resolveContextGraphRegistrationBinding, readFinalizedSnapshot };
+    }
+
+    it('reads a member graph that was never registered from the finalized binding, once', async () => {
+      const f = indexedStub({ kind: 'unavailable', reason: 'finalized-name-absence-unaccepted' });
+      const { signal } = new AbortController();
+
+      await expect(
+        (DKGAgent.prototype as any).getContextGraphOnChainPolicy.call(f.stub, 'cg-member', { signal }),
+      ).resolves.toEqual({});
+
+      expect(f.getContextGraphOnChainId.calls).toEqual([]);
+      expect(f.resolveContextGraphRegistrationBinding.calls).toEqual([['cg-member', { signal }]]);
+      expect(f.readFinalizedSnapshot.calls).toEqual([]);
+    });
+
+    it('takes a registered id from the finalized binding', async () => {
+      const f = indexedStub({ kind: 'registered', onChainId: 42n, provenance: 'name-hash' });
+      const { signal } = new AbortController();
+
+      await expect(
+        (DKGAgent.prototype as any).getContextGraphOnChainPolicy.call(f.stub, 'cg-registered', { signal }),
+      ).resolves.toEqual({});
+
+      expect(f.getContextGraphOnChainId.calls).toEqual([]);
+      expect(f.readFinalizedSnapshot.calls).toEqual([[
+        42n,
+        { label: 'getContextGraphOnChainPolicy finalized(42)', signal },
+      ]]);
+    });
   });
 });

@@ -6,8 +6,8 @@ import {
   describePcaError,
 } from '../../api.js';
 import { usePinnedOwnerActionSubmitter, useResolvingOwnerActionSubmitter, resolveSignerKindForAccount } from '../../pca/ownerActions.js';
-import { usePcaOwnerAccess } from '../../pca/usePcaOwnerAccess.js';
-import { mayTargetWritePromptWallet, resolvePrimaryWalletState } from '../../pca/ownerAccess.js';
+import { usePcaOwnerWritePlan } from '../../pca/usePcaOwnerAccess.js';
+import { resolvePrimaryWalletState } from '../../pca/ownerAccess.js';
 import { resolveWalletBinding, planSelfCoverage, signableOwnersFor } from '../../pca/walletBinding.js';
 import {
   approveBatchReducer,
@@ -27,11 +27,13 @@ import {
   CopyButton,
 } from '../../components/Pca/index.js';
 import { isWrongNetwork, useWalletStore } from '../../stores/wallet.js';
+import { StatusGlyph } from '../../components/ds/Badge.js';
+import { RetryButton } from '../../components/ds/RetryButton.js';
 
 const ADDR_RE = /^0x[0-9a-fA-F]{40}$/;
 
 /**
- * Approve publishing wallets (self · sponsor). Self prefills this node's operational
+ * Approve publishing wallets (self or sponsor). Self prefills this node's operational
  * wallets ("0/100 covers nothing" framing); sponsor is the address bulk paste.
  * Approvals run as a SEQUENTIAL per-row loop in a `role="status"` region with a Stop
  * control. The 409-AgentAlreadyRegistered branch re-probes THIS account: registered
@@ -94,7 +96,9 @@ export function ApproveWalletsModal({
   // (⇒ mode 'unknown') routes the resolved submitter through the re-fetching path (which self-heals
   // to daemon once wallets[0] is readable).
   const primaryWalletState = resolvePrimaryWalletState(wb, wbError);
-  const access = usePcaOwnerAccess({ owner: snapshot?.owner, primaryWallet: ownerWallet, primaryWalletState });
+  const { access, mayPromptWallet: targetWalletManaged } = usePcaOwnerWritePlan({
+    owner: snapshot?.owner, walletRead: primaryWalletState,
+  });
   // Item 3 (#1375) — resolve THIS account's owner submitter ONCE from `access`, so the batch's
   // registerAgent (ALWAYS on the TARGET) submits directly with no per-write owner/wallet re-fetch.
   // The wallet branch keeps its per-prompt loadContext / assertStillConnected liveness guards.
@@ -178,12 +182,11 @@ export function ApproveWalletsModal({
   const addresses = mode === 'self' ? selfSelected : parsed.valid;
   const overCap = addresses.length > cap;
   // R4 (#1468) + #1469 — arm the batch's device-progress + cancel/dismiss lock whenever the TARGET
-  // write could open a browser-wallet signature. `mayTargetWritePromptWallet` is the pure signing-
+  // write could open a browser-wallet signature. `resolveOwnerWritePlan` is the pure signing-
   // plan helper OVER the owner-access model: the loaded wallet-owned case AND the load window
   // (mode 'unknown' with a connected wallet whose address is — or may turn out to be — the owner).
   // runApproveBatch sets `walletBatchSigning`/deviceTotal BEFORE the in-flight wallet action, so a
   // wallet-signed approve never runs under the daemon (no-prompt, freely-dismissable) contract.
-  const targetWalletManaged = mayTargetWritePromptWallet(access, snapshot?.owner, connectedWallet);
   const signableOwners = signableOwnersFor(ownerWallet, connectedWallet);
 
   const run = async () => {
@@ -240,7 +243,7 @@ export function ApproveWalletsModal({
     <PcaModalShell
       onClose={onClose}
       testId="pca-approve-modal"
-      title={`Approve publishing wallets — PCA #${accountId}`}
+      title={`Approve publishing wallets: PCA #${accountId}`}
       dismissDisabled={walletBatchSigning}
     >
       <div className="v10-modal-body">
@@ -260,7 +263,7 @@ export function ApproveWalletsModal({
 
         {mode === 'self' ? (
           <section className="v10-pca-approve-self">
-            <p className="v10-pca-create-warn">
+            <p className="v10-pca-create-warn ds-card-nested">
               {agentCount} / 100 slots used — {alreadyApprovedCount} of this node&apos;s wallets are
               already approved here. Unapproved wallets pay the direct cost until you approve them.
             </p>
@@ -285,7 +288,7 @@ export function ApproveWalletsModal({
                 <p className="v10-pca-handshake-empty">No operational wallets detected on this node.</p>
               )}
             </div>
-            <div className="v10-modal-tip">
+            <div className="v10-modal-tip ds-card-nested">
               A new PCA covers NOTHING until you approve your own signing wallets. Each is a separate
               on-chain tx you sign (~30s, owner gas).
             </div>
@@ -297,18 +300,18 @@ export function ApproveWalletsModal({
               testId="pca-approve-address"
               value={bulk}
               onChange={setBulk}
-              label="Wallet address(es) — one per line"
+              label="Wallet address(es): one per line"
               disabled={running}
             />
             <p className="v10-pca-approve-counts">
-              {parsed.valid.length} valid · {parsed.invalid} invalid ·{' '}
+              {parsed.valid.length} valid, {parsed.invalid} invalid.{' '}
               {agentCount} → {agentCount + parsed.valid.length} of 100 after this
             </p>
             {deregisterFrom ? (
               // Renew (#1344) — these are the node's OWN carried-over wallets,
               // not a third party, so the sponsor-can't-verify warning is wrong here.
-              <div className="v10-modal-warning" data-testid="pca-renew-reapprove-note">
-                ⓘ Re-approving PCA #{deregisterFrom}’s wallets on #{accountId}. Each wallet is MOVED —
+              <div className="v10-modal-warning ds-card-nested" data-testid="pca-renew-reapprove-note">
+                <StatusGlyph tone="warning" /> Re-approving PCA #{deregisterFrom}’s wallets on #{accountId}. Each wallet is MOVED —
                 deregistered from #{deregisterFrom}, then approved on #{accountId} (two txs per wallet,
                 owner gas). Account expiry alone doesn’t free a wallet, so this is required to re-use them.
                 {seedAgentsResolved === false && (
@@ -319,8 +322,8 @@ export function ApproveWalletsModal({
                 )}
               </div>
             ) : (
-              <div className="v10-modal-warning">
-                ⚠ We can only check the address is well-formed — we can’t verify it’s the node’s real
+              <div className="v10-modal-warning ds-card-nested">
+                <StatusGlyph tone="warning" /> We can only check the address is well-formed — we can’t verify it’s the node’s real
                 signing wallet. A typo / admin / author address still “approves” and burns a cap slot.
                 Confirm it shows as approved in the other operator&apos;s Get added to a PCA panel.
               </div>
@@ -331,18 +334,18 @@ export function ApproveWalletsModal({
         {overCap && (
           // U1 — SOFT heads-up, not a command to remove: some of these may already be
           // approved here (no slot consumed), so we don't know the real overage pre-probe.
-          <div className="v10-modal-warning" role="status">
-            ⚠ Up to {cap} of these can be approved. Any already approved here are skipped (no slot
+          <div className="v10-modal-warning ds-card-nested" role="status">
+            <StatusGlyph tone="warning" /> Up to {cap} of these can be approved. Any already approved here are skipped (no slot
             used); any genuinely beyond the {cap}-slot cap are marked “cap reached”.
           </div>
         )}
 
         {aborted && (
-          <div className="v10-modal-error" role="alert">{aborted}</div>
+          <div className="v10-modal-error ds-card-nested" role="alert">{aborted}</div>
         )}
 
         {verificationDelayed && (
-          <div className="v10-modal-warning" role="status">{verificationDelayed}</div>
+          <div className="v10-modal-warning ds-card-nested" role="status">{verificationDelayed}</div>
         )}
 
         {deviceSteps.length > 0 && (
@@ -370,12 +373,12 @@ export function ApproveWalletsModal({
             {done && (
               <p className="v10-pca-approve-summary">
                 Approved {counts.confirmed} confirmed
-                {counts.submitted > 0 ? ` · ${counts.submitted} submitted (verify)` : ''}
-                {' '}· {counts.skipped} already here · {counts.conflict} conflict
-                {counts.sponsored > 0 ? ` · ${counts.sponsored} left on another PCA` : ''}
-                {counts.stranded > 0 ? ` · ${counts.stranded} need a retry` : ''}
-                {counts.error > 0 ? ` · ${counts.error} failed` : ''}
-                {counts.unverified > 0 ? ` · ${counts.unverified} unverified` : ''} (of {order.length}).
+                {counts.submitted > 0 ? `, ${counts.submitted} submitted (verify)` : ''}
+                , {counts.skipped} already here, {counts.conflict} conflict
+                {counts.sponsored > 0 ? `, ${counts.sponsored} left on another PCA` : ''}
+                {counts.stranded > 0 ? `, ${counts.stranded} need a retry` : ''}
+                {counts.error > 0 ? `, ${counts.error} failed` : ''}
+                {counts.unverified > 0 ? `, ${counts.unverified} unverified` : ''} (of {order.length}).
               </p>
             )}
           </div>
@@ -385,8 +388,8 @@ export function ApproveWalletsModal({
             failed, so it's temporarily UNCOVERED. Surface it loudly + offer the one-click re-run
             (the footer "Retry to finish" button re-runs the loop; the now-unbound wallet registers). */}
         {done && counts.stranded > 0 && (
-          <div className="v10-modal-warning" role="alert" data-testid="pca-approve-stranded">
-            ⚠ {counts.stranded} wallet{counts.stranded === 1 ? ' was' : 's were'} removed from the old
+          <div className="v10-modal-warning ds-card-nested" role="alert" data-testid="pca-approve-stranded">
+            <StatusGlyph tone="warning" /> {counts.stranded} wallet{counts.stranded === 1 ? ' was' : 's were'} removed from the old
             PCA but not yet re-approved on #{accountId} — temporarily UNCOVERED. Click “Retry to finish”
             to complete the move.
           </div>
@@ -396,8 +399,8 @@ export function ApproveWalletsModal({
             OWN wallets (#1344), so the "remind the other operator" handshake is off. */}
         {done && mode === 'sponsor' && !deregisterFrom && (
           <div className="v10-pca-approve-handoff">
-            <div className="v10-modal-warning">
-              Remind the other operator: these wallets must hold NATIVE GAS to publish — the account
+            <div className="v10-modal-warning ds-card-nested">
+              Remind the other operator: these wallets must hold native gas to publish — the account
               covers TRAC, never gas.
             </div>
             <SponsorshipHandshake wallets={approvedWallets} accountId={accountId} role="core" />
@@ -410,17 +413,17 @@ export function ApproveWalletsModal({
       </div>
 
       <div className="v10-modal-footer">
-        <button type="button" className="v10-modal-btn" onClick={onClose} disabled={walletBatchSigning}>
+        <button type="button" className="v10-modal-btn ds-btn" onClick={onClose} disabled={walletBatchSigning}>
           {done ? 'Done' : 'Cancel'}
         </button>
         {running ? (
-          <button type="button" className="v10-modal-btn" onClick={() => { stopRef.current = true; }}>
+          <button type="button" className="v10-modal-btn ds-btn" onClick={() => { stopRef.current = true; }}>
             Stop
           </button>
         ) : !done ? (
           <button
             type="button"
-            className="v10-modal-btn primary"
+            className="v10-modal-btn primary ds-btn ds-primary"
             data-testid="pca-approve-submit"
             onClick={run}
             disabled={addresses.length === 0}
@@ -430,9 +433,7 @@ export function ApproveWalletsModal({
         ) : counts.stranded > 0 ? (
           // One-click re-run to finish the stranded migrations. `run()` re-processes the
           // selected wallets; a stranded one is now UNBOUND (we deregistered it) → it registers.
-          <button type="button" className="v10-modal-btn primary" data-testid="pca-approve-retry-stranded" onClick={run}>
-            Retry to finish
-          </button>
+          <RetryButton size="md" className="v10-modal-btn" data-testid="pca-approve-retry-stranded" onClick={() => { void run(); }} />
         ) : null}
       </div>
     </PcaModalShell>

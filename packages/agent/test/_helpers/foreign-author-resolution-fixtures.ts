@@ -1,3 +1,4 @@
+import { confirmedPublicationCatalogConfigV1 } from '../support/confirmed-publication-harness.js';
 import {
   buildAssertionSealQuads,
   contextGraphAssertionUri,
@@ -55,8 +56,11 @@ function makeLog() {
 export function stubAgent(store: TripleStore, defaultAgentAddress: string) {
   const agent = Object.create(DKGAgent.prototype) as any;
   agent.store = store;
+  agent.config = confirmedPublicationCatalogConfigV1();
   agent.log = makeLog();
+  agent.writeLocks = new Map();
   agent.defaultAgentAddress = defaultAgentAddress;
+  agent.localAgents = new Map([[defaultAgentAddress, {}]]);
   Object.defineProperty(agent, 'peerId', {
     value: '12D3KooWQz2bQbQueABKRSjV9koF8VYsXk5TdCsUmPf5zAEZg3q6',
     configurable: true,

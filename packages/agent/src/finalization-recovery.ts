@@ -1,14 +1,6 @@
-import type {
-  CanonicalFinalizationReceipt,
-  CanonicalFinalizationReceiptResolution,
-  ChainAdapter,
-  EventFilter,
-} from '@origintrail-official/dkg-chain';
-import {
-  decodeFinalizationMessage,
-  getMetrics,
-  GRAPH_KA_CONTENT_SCOPE_VERSION,
-} from '@origintrail-official/dkg-core';
+import { transitionFinalizationRecoveryEntry } from './finalization-recovery-transition.js';
+import { withRpcRequestContext, type CanonicalFinalizationReceipt, type CanonicalFinalizationReceiptResolution, type ChainAdapter, type EventFilter } from '@origintrail-official/dkg-chain';
+import { decodeFinalizationMessage, getMetrics, GRAPH_KA_CONTENT_SCOPE_VERSION, LookAgain } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import {
   VerifiedGraphScopedFinalizationEvidenceCodec,
@@ -18,15 +10,22 @@ import {
   type VerifiedGraphScopedFinalizationEvidence,
   type VerifiedGraphScopedFinalizationEvidencePlacement,
 } from './finalization-graph-envelope.js';
-import type {
-  FinalizationRecoveryEntry,
-  FinalizationRecoveryHealth,
-  FinalizationRecoveryFailureCode,
-  FinalizationRecoverySettledPublisherUpgradeResult,
-  FinalizationRecoveryStore,
+import {
+  FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD,
+  FINALIZATION_RECOVERY_TRANSIENT_FAILURE_CODES,
+  type FinalizationRecoveryEntry,
+  type FinalizationRecoveryHealth,
+  type FinalizationRecoveryFailureCode,
+  type FinalizationRecoverySettledPublisherUpgradeResult,
+  type FinalizationRecoveryStore,
 } from './finalization-recovery-store.js';
-import { FinalizationPublisherAuthorityObserver } from
-  './finalization-publisher-authority-observer.js';
+import {
+  equalBytes, receiptNotVisibleYet, sameBigIntValue, sameCanonicalFinalizationPlacement, sameGraphScopedAccessSemantics, sameImmutableFinalizationCandidate,
+} from './finalization-recovery-comparison.js';
+import { FinalizationPublisherAuthorityObserver, type FinalizationPublisherAuthorityLiveEntry } from './finalization-publisher-authority-observer.js';
+import { replayVerifiedMemoryReader, supersedeEntryHeldInVerifiedMemory, type ResolvedVerifiedMemoryCopy, type VerifiedMemoryCopyReader, type ExactVerifiedMemoryCopyQuery } from './finalization-recovery-verified-memory.js';
+import { exceedsExactGraphReadLimit } from './exact-graph-content-verifier.js';
+import { settledAttemptPolicy, settledReceiptMisses, settledRetryIsStillDue, settledVersionStanding } from './finalization-recovery-settled.js';
 
 export type FinalizationRecoveryApplyOutcome =
   | 'applied'
@@ -39,6 +38,7 @@ type FinalizationRecoveryMaterializationResult =
       outcome: 'deferred';
       failureCode: FinalizationRecoveryFailureCode;
       detail: string;
+      notVisibleYet?: boolean;
     };
 
 export interface FinalizationRecoveryLiveInput {
@@ -46,6 +46,7 @@ export interface FinalizationRecoveryLiveInput {
   contextGraphId: string;
   sourcePeerId?: string;
   candidate: ParsedGraphScopedFinalization;
+  verifiedMemory?: VerifiedMemoryCopyReader;
 }
 
 export type FinalizationRecoveryLiveProcessResult =
@@ -116,6 +117,8 @@ export type FinalizationMaterializationVerification =
       | 'canonical-receipt-unsupported'
       | 'context-graph-binding-pending'
       | 'verified-evidence-commit-failed';
+    /** Our endpoints answered, but show no receipt or no binding yet. */
+    notVisibleYet?: boolean;
   };
 
 function verificationFailureCode(
@@ -195,6 +198,7 @@ export interface FinalizationRecoveryMaterializer<
     evidence: VerifiedGraphScopedFinalizationEvidence;
   }): Promise<FinalizationRecoveryReplayMaterializationOutcome>;
   recoverVerifiedEvidence(input: {
+    verifiedMemory: VerifiedMemoryCopyReader;
     replay: FinalizationRecoveryReplayInput;
     entry: FinalizationRecoveryEntry;
     candidate: ParsedGraphScopedFinalization;
@@ -205,6 +209,8 @@ export interface FinalizationRecoveryMaterializer<
     evidence: VerifiedGraphScopedFinalizationEvidence;
     reason: string;
   }): Promise<FinalizationRecoveryInvalidationOutcome>;
+  /** How Verified Memory holds this exact assertion, verified against `merkleRoot`, if it does. */
+  resolveVerifiedMemoryCopy(query: ExactVerifiedMemoryCopyQuery): Promise<ResolvedVerifiedMemoryCopy>;
   isRetryableError(error: unknown): boolean;
 }
 
@@ -214,19 +220,17 @@ export interface FinalizationRecoveryStoreSource {
 
 type FinalizationVerificationContext =
   | { kind: 'live' }
-  | { kind: 'recovery'; entry: FinalizationRecoveryEntry };
+  | { kind: 'recovery'; entry: FinalizationRecoveryEntry; canonical?: FinalizationCanonicalReceiptOutcome };
 
 export type FinalizationCanonicalReceiptOutcome =
   | { status: 'confirmed'; receipt: CanonicalFinalizationReceipt }
-  | { status: 'pending' | 'reorged' | 'rejected' | 'not-found' | 'unsupported' };
+  | { status: 'pending' | 'reorged' | 'rejected' | 'not-found' | 'unsupported'; unanswered?: boolean };
 
-const SETTLED_RECEIPT_RETRY_BASE_MS = 1_000;
-const SETTLED_RECEIPT_RETRY_MAX_MS = 60_000;
 const SETTLED_NOT_FOUND_RETRY_LIMIT = 5;
 const DEFERRED_RETRY_BASE_MS = 1_000;
 const DEFERRED_RETRY_MAX_MS = 60_000;
 const FAILED_PUBLISHER_AUTHORITY_PROBE_MAX_ENTRIES = 4_096;
-export const FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD = 3;
+export { FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD };
 export const FINALIZATION_RECOVERY_STABLE_FAILURE_RETRY_MS = 6 * 60 * 60 * 1_000;
 /**
  * At the maximum retry delay this is approximately seven days of autonomous
@@ -273,6 +277,8 @@ export class FinalizationRecovery<
     Promise<FinalizationRecoveryReplayOutcome>
   >();
   private readonly entryLockTails = new Map<string, Promise<void>>();
+  /** Present while the recovery worker runs. */
+  private looks: LookAgain | undefined;
   private readonly publisherAuthorityObserver: FinalizationPublisherAuthorityObserver<
     FinalizationRecoveryLiveInput,
     Prepared
@@ -313,6 +319,16 @@ export class FinalizationRecovery<
       prepare: (input) => this.materializer.prepare(input),
       log: this.log,
     });
+  }
+
+  startLookingAgain(): void {
+    this.looks ??= new LookAgain();
+  }
+
+  async stopLookingAgain(): Promise<void> {
+    const ended = this.looks;
+    this.looks = undefined;
+    await ended?.close();
   }
 
   private getStore(): FinalizationRecoveryStore | undefined {
@@ -397,18 +413,16 @@ export class FinalizationRecovery<
       ual: input.candidate.scope.ual,
       txHash: input.candidate.msg.txHash,
     });
-    return this.withEntryLock(key, async () => {
+    const looks = this.looks;
+    let notVisibleYet = false;
+    const processed = await this.withEntryLock(key, async (): Promise<FinalizationRecoveryLiveProcessResult> => {
       const received = await this.receiveOutcome(input);
       if (received.status === 'pending') {
         if (input.sourcePeerId) {
           await this.publisherAuthorityObserver.observe({
             store,
-            identity: {
-              entryKey: key,
-              generation: 'pending',
-              sourcePeerId: input.sourcePeerId,
-            },
-            ual: input.candidate.scope.ual,
+            target: { kind: 'pending', key, ual: input.candidate.scope.ual },
+            sourcePeerId: input.sourcePeerId,
             prepareInput: input,
           });
         }
@@ -441,14 +455,9 @@ export class FinalizationRecovery<
       const authority = input.sourcePeerId
         ? await this.publisherAuthorityObserver.observe({
             store,
-            identity: {
-              entryKey: key,
-              generation: entry.generation,
-              sourcePeerId: input.sourcePeerId,
-            },
-            ual: input.candidate.scope.ual,
+            target: { kind: 'live', entry },
+            sourcePeerId: input.sourcePeerId,
             prepareInput: input,
-            entry,
           })
         : {};
 
@@ -459,45 +468,90 @@ export class FinalizationRecovery<
       // A newly inserted row has no deadline and runs immediately; once a
       // deferred attempt records backoff, one due delivery or the autonomous
       // worker may retry it.
-      if (!store.isAttemptDue(entry)) return { status: 'handled' };
+      // While this delivery waits for its next look, a duplicate has no other to add.
+      if (!store.isAttemptDue(entry) || looks?.has(key)) return { status: 'handled' };
 
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        try {
-          const result = await this.materialize(
-            input,
-            { kind: 'recovery', entry },
-            authority.prepared,
-          );
-          if (result.outcome === 'deferred') {
-            await this.recordDeferred(
-              entry,
-              result.failureCode,
-              result.detail,
-            );
-          } else {
-            await this.settleEntry(entry, result.outcome);
-          }
-          return { status: 'handled' };
-        } catch (error) {
-          if (!this.materializer.isRetryableError(error)) throw error;
-          if (attempt === 0) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
-            continue;
-          }
-          this.log.warn(
-            `Finalization recovery materialization remained busy for ${entry.ual}; `
-              + 'keeping inbox entry',
-          );
-          await this.recordDeferred(
-            entry,
-            'store-scheduler-busy',
-            'store scheduler remained busy',
-          );
-          return { status: 'handled' };
-        }
-      }
+      notVisibleYet = await this.attemptEntry(input, entry, { prepared: authority.prepared });
       return { status: 'handled' };
     });
+    // Not awaited, and outside the entry lock: neither gossip nor another delivery waits for it.
+    if (notVisibleYet) void this.lookAgain(looks, key, input);
+    return processed;
+  }
+
+  /** One attempt for a live entry. True: our endpoints only do not show the transaction yet. */
+  private async attemptEntry(
+    input: FinalizationRecoveryLiveInput,
+    entry: FinalizationRecoveryEntry,
+    known: { prepared?: Prepared; canonical?: FinalizationCanonicalReceiptOutcome },
+  ): Promise<boolean> {
+    const again = known.canonical !== undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const result = await this.materialize(
+          input,
+          // After a busy store the receipt is read again: the chain can have gone back meanwhile.
+          { kind: 'recovery', entry, canonical: attempt === 0 ? known.canonical : undefined },
+          known.prepared,
+        );
+        if (result.outcome !== 'deferred') {
+          await this.settleEntry(entry, result.outcome);
+          return false;
+        }
+        const notVisibleYet = result.notVisibleYet === true;
+        // The first look has recorded this. Three such records would put the entry off for hours.
+        if (!again || !notVisibleYet) await this.recordDeferred(entry, result.failureCode, result.detail);
+        return notVisibleYet;
+      } catch (error) {
+        if (!this.materializer.isRetryableError(error)) throw error;
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          continue;
+        }
+        this.log.warn(
+          `Finalization recovery materialization remained busy for ${entry.ual}; `
+            + 'keeping inbox entry',
+        );
+        await this.recordDeferred(
+          entry,
+          'store-scheduler-busy',
+          'store scheduler remained busy',
+        );
+        return false;
+      }
+    }
+  }
+
+  /**
+   * Looks again soon at an entry whose transaction our endpoints do not show
+   * yet. The durable entry stays as the first look left it, so that the worker
+   * goes on from there, also after a restart.
+   */
+  private async lookAgain(
+    looks: LookAgain | undefined,
+    key: string,
+    input: FinalizationRecoveryLiveInput,
+  ): Promise<void> {
+    try {
+      await looks?.until({
+        key, sender: input.sourcePeerId, bytes: input.rawMessage.byteLength,
+        answer: true, notYet: (notVisibleYet) => notVisibleYet,
+        look: async (signal) => {
+          if ((await this.getStore()?.get(key))?.state !== 'RECEIVED') return false;
+          // The chain first: until it shows the transaction, the graph store has nothing to do. Anyone can announce one
+          // that does not exist, so this gets only the background share of the budget, and nobody waits for the entry meanwhile.
+          const canonical = await withRpcRequestContext({ requestClass: 'background', signal }, () => this.resolveCanonicalReceipt(input.candidate));
+          if (receiptNotVisibleYet(canonical)) return true;
+          if (canonical.status === 'pending') return false; // No answer: the worker goes on from the first look.
+          return this.withEntryLock(key, async () => {
+            const entry = await this.getStore()?.get(key);
+            return entry?.state === 'RECEIVED' && this.attemptEntry(input, entry, { canonical });
+          });
+        },
+      });
+    } catch (error) {
+      this.log.warn(`Finalization recovery could not look again at ${input.candidate.scope.ual}: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   /**
@@ -654,7 +708,9 @@ export class FinalizationRecovery<
             deferredRetryDelayMs(matchingEntry.attemptCount),
           )
         : 'none';
-      if (outcome !== 'none') return outcome;
+      if (entry.state === 'SETTLED'
+        ? !await settledRetryIsStillDue(store, entry)
+        : outcome !== 'none') return outcome;
       await this.recordDeferred(
         entry,
         'background-no-match',
@@ -677,7 +733,9 @@ export class FinalizationRecovery<
     }
   }
 
-  private isLiveEntry(entry: FinalizationRecoveryEntry): boolean {
+  private isLiveEntry(
+    entry: FinalizationRecoveryEntry,
+  ): entry is FinalizationPublisherAuthorityLiveEntry {
     return entry.state === 'RECEIVED'
       || entry.state === 'VERIFIED'
       || entry.state === 'REORGED';
@@ -842,7 +900,7 @@ export class FinalizationRecovery<
         `Finalization recovery canonical receipt is pending for ${candidate.scope.ual}: `
           + `${error instanceof Error ? error.message : String(error)}`,
       );
-      return { status: 'pending' };
+      return { status: 'pending', unanswered: true };
     }
     if (resolution.status !== 'confirmed') return resolution;
     const { receipt } = resolution;
@@ -893,13 +951,13 @@ export class FinalizationRecovery<
     }
 
     const { entry } = context;
-    const canonical = await this.resolveCanonicalReceipt(
+    const canonical = context.canonical ?? await this.resolveCanonicalReceipt(
       candidate,
       entry.verifiedEvidence
         ? {
             kind: 'persisted',
             evidence: entry.verifiedEvidence,
-            placement: entry.state === 'REORGED' ? 'canonical-moved' : 'original',
+            placement: 'original',
           }
         : entry.state === 'REORGED'
           ? { kind: 'reorg-recovery' }
@@ -933,13 +991,14 @@ export class FinalizationRecovery<
       this.log.info(
         `Finalization recovery canonical receipt is ${canonical.status} for ${entry.ual}`,
       );
-      return { status: 'deferred', reason: 'canonical-receipt-pending' };
+      return { status: 'deferred', reason: 'canonical-receipt-pending', notVisibleYet: receiptNotVisibleYet(canonical) };
     }
-    if (!await this.verifyContextGraphBinding(candidate, prepared)) {
+    const binding = await this.verifyContextGraphBinding(candidate, prepared);
+    if (binding !== 'verified') {
       this.log.info(
         `Finalization recovery context-graph binding is pending for ${entry.ual}`,
       );
-      return { status: 'deferred', reason: 'context-graph-binding-pending' };
+      return { status: 'deferred', reason: 'context-graph-binding-pending', notVisibleYet: binding === 'unset' };
     }
 
     const evidence = VerifiedGraphScopedFinalizationEvidenceCodec.build({
@@ -1018,6 +1077,7 @@ export class FinalizationRecovery<
         outcome: 'deferred',
         failureCode: verificationFailureCode(verification.reason),
         detail: verification.reason,
+        notVisibleYet: verification.notVisibleYet,
       };
     }
     const outcome = await this.materializer.apply({
@@ -1146,14 +1206,16 @@ export class FinalizationRecovery<
         reason,
         entry.state === 'SETTLED'
           ? { mode: 'ordinary', retryDelayMs: ordinaryDelay }
-          : {
-              mode: 'stable-failure',
-              retryDelayMs: ordinaryDelay,
-              failureCode,
-              stableFailureThreshold: FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD,
-              stableFailureRetryMs: FINALIZATION_RECOVERY_STABLE_FAILURE_RETRY_MS,
-              retryDeadlineAt: entry.createdAt + this.liveRetryWindowMs,
-            },
+          : FINALIZATION_RECOVERY_TRANSIENT_FAILURE_CODES.has(failureCode)
+            ? { mode: 'transient', retryDelayMs: ordinaryDelay, failureCode }
+            : {
+                mode: 'stable-failure',
+                retryDelayMs: ordinaryDelay,
+                failureCode,
+                stableFailureThreshold: FINALIZATION_RECOVERY_STABLE_FAILURE_THRESHOLD,
+                stableFailureRetryMs: FINALIZATION_RECOVERY_STABLE_FAILURE_RETRY_MS,
+                retryDeadlineAt: entry.createdAt + this.liveRetryWindowMs,
+              },
       );
       if (result.status === 'stale') {
         this.log.info(
@@ -1251,18 +1313,20 @@ export class FinalizationRecovery<
     if (canonical.status === 'pending' || canonical.status === 'not-found') {
       if (
         canonical.status === 'not-found'
-        && entry.attemptCount + 1 >= SETTLED_NOT_FOUND_RETRY_LIMIT
+        && settledReceiptMisses(entry) + 1 >= SETTLED_NOT_FOUND_RETRY_LIMIT
       ) {
         await this.invalidateSettled(
           entry,
           input.candidate,
           evidence,
           'canonical receipt disappeared after bounded retries',
+          true,
         );
       } else {
         await this.recordSettledRetry(
           entry,
           `settled canonical receipt is ${canonical.status}`,
+          canonical.status === 'not-found',
         );
       }
       return undefined;
@@ -1383,6 +1447,7 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     publisherPeerId: string,
+    newerOnChain = false,
   ): Promise<boolean> {
     try {
       const prepared = await this.materializer.prepare({
@@ -1392,6 +1457,11 @@ export class FinalizationRecovery<
         candidate,
       });
       if (prepared?.publisherPeerId === publisherPeerId) return true;
+      if (newerOnChain) {
+        // The shared copy of this version is gone, and the chain is past it: nothing is left to upgrade.
+        await this.clearSettledRetry(entry, true);
+        return false;
+      }
     } catch (error) {
       if (!this.materializer.isRetryableError(error)) throw error;
     }
@@ -1442,11 +1512,11 @@ export class FinalizationRecovery<
     return undefined;
   }
 
-  private async clearSettledRetry(entry: FinalizationRecoveryEntry): Promise<void> {
+  private async clearSettledRetry(entry: FinalizationRecoveryEntry, endPublisherUpgrade = false): Promise<void> {
     const store = this.getStore();
-    if (!store || (entry.attemptCount === 0 && entry.nextAttemptAt === undefined)) return;
+    if (!store || (!endPublisherUpgrade && entry.attemptCount === 0 && entry.nextAttemptAt === undefined)) return;
     try {
-      await store.clearSettledRetry(entry.key, entry.generation);
+      await store.clearSettledRetry(entry.key, entry.generation, endPublisherUpgrade);
     } catch (error) {
       this.log.warn(
         `Finalization recovery settled retry reset failed for ${entry.ual}: `
@@ -1458,20 +1528,16 @@ export class FinalizationRecovery<
   private async recordSettledRetry(
     entry: FinalizationRecoveryEntry,
     reason: string,
+    receiptMissing = false,
   ): Promise<void> {
     const store = this.getStore();
     if (!store) return;
-    const exponent = Math.min(entry.attemptCount, 16);
-    const delayMs = Math.min(
-      SETTLED_RECEIPT_RETRY_BASE_MS * (2 ** exponent),
-      SETTLED_RECEIPT_RETRY_MAX_MS,
-    );
     try {
       await store.recordAttempt(
         entry.key,
         entry.generation,
         reason,
-        { mode: 'ordinary', retryDelayMs: delayMs },
+        settledAttemptPolicy(entry, receiptMissing),
       );
     } catch (error) {
       this.log.warn(
@@ -1486,6 +1552,7 @@ export class FinalizationRecovery<
     candidate: ParsedGraphScopedFinalization,
     evidence: VerifiedGraphScopedFinalizationEvidence,
     reason: string,
+    receiptMissing = false,
   ): Promise<boolean> {
     const store = this.getStore();
     if (!store) return false;
@@ -1494,9 +1561,12 @@ export class FinalizationRecovery<
       candidate,
       evidence,
       reason,
+    }).catch((error: unknown) => {
+      this.log.warn(`Finalization recovery could not take ${entry.ual} back yet: ${error instanceof Error ? error.message : String(error)}`);
+      return 'deferred' as const;
     });
     if (outcome === 'deferred') {
-      await this.recordSettledRetry(entry, 'settled canonical invalidation is deferred');
+      await this.recordSettledRetry(entry, 'settled canonical invalidation is deferred', receiptMissing);
       return false;
     }
     try {
@@ -1518,11 +1588,36 @@ export class FinalizationRecovery<
     );
   }
 
+  /**
+   * Whether {@link replayMatching} could have any entry to replay for this KA,
+   * answered without its chain reads. `true` whenever the inbox cannot be read,
+   * so a caller skipping chain work on `false` never hides a replayable entry.
+   */
+  async mayReplayForKnowledgeAsset(
+    input: Omit<FinalizationRecoveryReplayInput, 'merkleRoot' | 'onChainCgId'>,
+  ): Promise<boolean> {
+    const store = this.getStore();
+    // The same gate as `matchingEntries`: without these reads no entry replays.
+    if (
+      !store
+      || !this.chain
+      || !this.chain.getLatestMerkleRoot
+      || !this.chain.getMerkleRootCount
+      || !this.chain.getKAContextGraphId
+    ) return false;
+    try {
+      return (await store.listForKnowledgeAsset(input)).length > 0;
+    } catch {
+      return true;
+    }
+  }
+
   async matchingEntries(input: FinalizationRecoveryReplayInput): Promise<FinalizationRecoveryEntry[]> {
     const store = this.getStore();
     if (!store) return [];
     if (
-      !this.chain?.getLatestMerkleRoot
+      !this.chain
+      || !this.chain.getLatestMerkleRoot
       || !this.chain.getMerkleRootCount
       || !this.chain.getKAContextGraphId
     ) return [];
@@ -1675,17 +1770,7 @@ export class FinalizationRecovery<
     state: 'SETTLED' | 'SUPERSEDED' | 'REJECTED' | 'UNSUPPORTED',
     reason?: string,
   ): Promise<boolean> {
-    const store = this.getStore();
-    if (!store) return false;
-    try {
-      return await store.transition(entry.key, entry.generation, state, reason);
-    } catch (error) {
-      this.log.warn(
-        `Finalization recovery transition to ${state} failed for ${entry.ual}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-      );
-      return false;
-    }
+    return transitionFinalizationRecoveryEntry(this.getStore(), entry, state, reason, this.log);
   }
 
   private async replaySettled(
@@ -1709,7 +1794,8 @@ export class FinalizationRecovery<
       return 'none';
     }
 
-    const matchesReplayTarget = await this.settledMatchesReplayTarget(entry, input);
+    const standing = await settledVersionStanding(this.chain, entry, input, this.log);
+    const matchesReplayTarget = standing === 'target';
     if (!this.getStore()?.isAttemptDue(entry)) {
       return matchesReplayTarget ? 'retry-pending' : 'none';
     }
@@ -1725,6 +1811,7 @@ export class FinalizationRecovery<
           sameCanonicalFinalizationPlacement(canonical.receipt, evidence)
             ? 'trusted publisher access semantics arrived after settlement'
             : 'trusted publisher access semantics and canonical placement changed after settlement',
+          standing === 'newer-on-chain',
           deferredRetryDelay,
         );
         if (!matchesReplayTarget) return 'none';
@@ -1739,19 +1826,24 @@ export class FinalizationRecovery<
         if (!matchesReplayTarget) return 'none';
         return recovered ? 'recovered' : 'retry-pending';
       }
-      await this.clearSettledRetry(entry);
+      // Nobody else may look at this asset again, so the worker goes on until its content is here or has a newer version.
+      const worker = deferredRetryDelay !== undefined;
+      if (!worker || standing === 'newer-on-chain') await this.clearSettledRetry(entry);
       if (!matchesReplayTarget) return 'none';
       const replayOutcome = await this.materializer.replayVerified({
         replay: input,
         entry,
         candidate,
         evidence,
+      }).catch(async (error: unknown) => {
+        // Only an asset too large to compare stays so. A store that is busy or away answers another time.
+        if (!worker || !exceedsExactGraphReadLimit(error)) throw error;
+        await this.clearSettledRetry(entry);
+        this.log.info(`Finalization recovery cannot compare the content of ${entry.ual}: ${error instanceof Error ? error.message : String(error)}`);
       });
-      return replayOutcome === 'promoted'
-        || replayOutcome === 'already-confirmed'
-        || replayOutcome === 'stale-target'
-        ? 'recovered'
-        : 'none';
+      if (replayOutcome !== 'promoted' && replayOutcome !== 'already-confirmed' && replayOutcome !== 'stale-target') return 'none';
+      if (worker) await this.clearSettledRetry(entry);
+      return 'recovered';
     }
     if (canonical.status === 'reorged') {
       if (entry.publisherUpgradePending) {
@@ -1759,6 +1851,7 @@ export class FinalizationRecovery<
           entry,
           candidate,
           'trusted publisher access semantics and canonical placement changed after settlement',
+          standing === 'newer-on-chain',
           deferredRetryDelay,
         );
         if (!matchesReplayTarget) return 'none';
@@ -1783,12 +1876,13 @@ export class FinalizationRecovery<
       return invalidated ? 'invalidated' : 'retry-pending';
     }
     if (canonical.status === 'not-found') {
-      if (entry.attemptCount + 1 >= SETTLED_NOT_FOUND_RETRY_LIMIT) {
+      if (settledReceiptMisses(entry) + 1 >= SETTLED_NOT_FOUND_RETRY_LIMIT) {
         const invalidated = await this.invalidateSettled(
           entry,
           candidate,
           evidence,
           'canonical receipt disappeared after bounded retries',
+          true,
         );
         if (!matchesReplayTarget) return 'none';
         return invalidated ? 'invalidated' : 'retry-pending';
@@ -1796,6 +1890,7 @@ export class FinalizationRecovery<
       await this.recordSettledRetry(
         entry,
         `settled canonical receipt is ${canonical.status}`,
+        true,
       );
       return matchesReplayTarget ? 'retry-pending' : 'none';
     }
@@ -1813,6 +1908,7 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     reason: string,
+    newerOnChain: boolean,
     deferredRetryDelay?: number,
   ): Promise<boolean> {
     const publisherPeerId = entry.trustedPublisherPeerId;
@@ -1822,6 +1918,7 @@ export class FinalizationRecovery<
         entry,
         candidate,
         publisherPeerId,
+        newerOnChain,
       )
     ) return false;
     const recoveryInput: FinalizationRecoveryLiveInput = {
@@ -1851,27 +1948,6 @@ export class FinalizationRecovery<
       return false;
     }
     return this.settleEntry(rearmed, result.outcome);
-  }
-
-  private async settledMatchesReplayTarget(
-    entry: FinalizationRecoveryEntry,
-    input: FinalizationRecoveryReplayInput,
-  ): Promise<boolean> {
-    try {
-      if (!equalBytes(
-        ethers.getBytes(entry.merkleRoot),
-        ethers.getBytes(input.merkleRoot),
-      )) return false;
-      if (!this.chain?.getMerkleRootCount) return false;
-      const rootCount = await this.chain.getMerkleRootCount(BigInt(input.kaId));
-      return rootCount === BigInt(entry.assertionVersion);
-    } catch (error) {
-      this.log.info(
-        `Finalization recovery could not compare settled assertion version for ${entry.ual}: `
-          + `${error instanceof Error ? error.message : String(error)}`,
-      );
-      return false;
-    }
   }
 
   private async recoverSettledReorg(
@@ -1923,7 +1999,12 @@ export class FinalizationRecovery<
     if (!entry || (!this.isLiveEntry(entry) && entry.state !== 'SETTLED')) {
       return 'none';
     }
-    let activeEntry = entry;
+    // `isLiveEntry` is a type predicate, so `entry` is narrowed to the live
+    // states here. `activeEntry` is later reassigned from
+    // `ensureVerifiedReplayEntry`, which returns the broad union, and it is
+    // only ever read for `.ual` and handed to `recordDeferred`, which accepts
+    // the broad union too.
+    let activeEntry: FinalizationRecoveryEntry = entry;
     try {
       // Only autonomous replay observes its persisted deadline. Chain
       // reconciliation remains an immediate, authoritative recovery trigger.
@@ -1943,7 +2024,9 @@ export class FinalizationRecovery<
         );
       }
 
-      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input);
+      const verifiedMemory = replayVerifiedMemoryReader(() => this.materializer.resolveVerifiedMemoryCopy({
+        contextGraphId: entry.contextGraphId, candidate, merkleRoot: ethers.getBytes(input.merkleRoot) }));
+      const ensured = await this.ensureVerifiedReplayEntry(entry, candidate, input, verifiedMemory);
       if (ensured.status === 'invalid') return 'none' as const;
       const replayEntry = ensured.entry;
       activeEntry = replayEntry;
@@ -2013,13 +2096,19 @@ export class FinalizationRecovery<
           ?? replayEntry.sourcePeerId;
         result = await this.materialize(
           {
-            rawMessage: replayEntry.rawMessage,
+            verifiedMemory, rawMessage: replayEntry.rawMessage,
             contextGraphId: replayEntry.contextGraphId,
             ...(recoverySourcePeerId ? { sourcePeerId: recoverySourcePeerId } : {}),
             candidate,
           },
           { kind: 'recovery', entry: replayEntry },
         );
+        if (await supersedeEntryHeldInVerifiedMemory({
+          entry: replayEntry,
+          failureCode: result.outcome === 'deferred' ? result.failureCode : undefined,
+          verifiedMemory, log: this.log,
+          supersede: (reason) => this.transition(replayEntry, 'SUPERSEDED', reason),
+        })) return deferredRetryDelay === undefined ? 'none' as const : 'recovered' as const;
       }
 
       if (result.outcome === 'deferred') {
@@ -2063,11 +2152,13 @@ export class FinalizationRecovery<
     entry: FinalizationRecoveryEntry,
     candidate: ParsedGraphScopedFinalization,
     replay: FinalizationRecoveryReplayInput,
+    verifiedMemory: VerifiedMemoryCopyReader,
   ): Promise<EnsuredVerifiedReplayEntry> {
     const persistedEvidence = entry.state === 'VERIFIED';
     const evidence = persistedEvidence
       ? entry.verifiedEvidence
       : await this.materializer.recoverVerifiedEvidence({
+          verifiedMemory,
           replay,
           entry,
           candidate,
@@ -2149,33 +2240,33 @@ export class FinalizationRecovery<
   private async verifyContextGraphBinding(
     candidate: ParsedGraphScopedFinalization,
     prepared: Prepared,
-  ): Promise<boolean> {
+  ): Promise<'verified' | 'unset' | 'unverified'> {
     const localTopicBinding = prepared.localTopicOnChainContextGraphId;
-    if (!localTopicBinding) return false;
+    if (!localTopicBinding) return 'unverified';
     const wireTarget = candidate.msg.targetContextGraphId;
     if (wireTarget && !sameBigIntValue(wireTarget, localTopicBinding)) {
       this.log.warn(
         `Finalization recovery wire context graph ${wireTarget} disagrees with `
           + `local topic mapping ${localTopicBinding} for ${candidate.scope.ual}`,
       );
-      return false;
+      return 'unverified';
     }
     if (
       !this.chain
       || this.chain.chainId === 'none'
       || !this.chain.getKAContextGraphId
-    ) return false;
+    ) return 'unverified';
     try {
       const bound = await this.chain.getKAContextGraphId(candidate.kaId);
-      return bound !== null
-        && bound !== undefined
-        && sameBigIntValue(bound, localTopicBinding);
+      if (bound === null || bound === undefined) return 'unverified';
+      if (sameBigIntValue(bound, localTopicBinding)) return 'verified';
+      return sameBigIntValue(bound, 0n) ? 'unset' : 'unverified';
     } catch (error) {
       this.log.info(
         `Finalization recovery context-graph binding is pending for KA ${candidate.kaId}: `
           + `${error instanceof Error ? error.message : String(error)}`,
       );
-      return false;
+      return 'unverified';
     }
   }
 
@@ -2298,73 +2389,5 @@ export class FinalizationRecovery<
       && sameCanonicalFinalizationPlacement(receipt, evidence)
       ? 'confirmed'
       : 'rejected';
-  }
-}
-
-function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
-  return left.length === right.length
-    && left.every((byte, index) => byte === right[index]);
-}
-
-function sameCanonicalFinalizationPlacement(
-  receipt: CanonicalFinalizationReceipt,
-  evidence: VerifiedGraphScopedFinalizationEvidence,
-): boolean {
-  return receipt.txHash.toLowerCase() === evidence.transactionHash.toLowerCase()
-    && receipt.blockNumber === evidence.blockNumber
-    && receipt.blockHash.toLowerCase() === evidence.blockHash.toLowerCase()
-    && receipt.txIndex === evidence.txIndex;
-}
-
-function sameGraphScopedAccessSemantics(
-  prepared: FinalizationRecoveryPreparedMaterialization,
-  evidence: VerifiedGraphScopedFinalizationEvidence,
-): boolean {
-  return prepared.access.accessPolicy === evidence.accessPolicy
-    && [...prepared.access.allowedPeers].sort().join('\0')
-      === [...evidence.allowedPeers].sort().join('\0');
-}
-
-function sameImmutableFinalizationCandidate(
-  left: ParsedGraphScopedFinalization,
-  right: ParsedGraphScopedFinalization,
-): boolean {
-  // Block placement comes from the canonical receipt; timestamps and operation ids
-  // are transport correlation rather than finalization-event identity.
-  const leftPrivateRoot = left.privateMerkleRoot
-    ? ethers.hexlify(left.privateMerkleRoot).toLowerCase()
-    : undefined;
-  const rightPrivateRoot = right.privateMerkleRoot
-    ? ethers.hexlify(right.privateMerkleRoot).toLowerCase()
-    : undefined;
-  return left.scope.ual === right.scope.ual
-    && left.kaId === right.kaId
-    && left.startKAId === right.startKAId
-    && left.endKAId === right.endKAId
-    && left.batchId === right.batchId
-    && left.assertionVersion === right.assertionVersion
-    && equalBytes(left.msg.kcMerkleRoot, right.msg.kcMerkleRoot)
-    && left.msg.txHash.toLowerCase() === right.msg.txHash.toLowerCase()
-    && left.msg.publisherAddress.toLowerCase() === right.msg.publisherAddress.toLowerCase()
-    && left.publicTripleCount === right.publicTripleCount
-    && left.privateTripleCount === right.privateTripleCount
-    && leftPrivateRoot === rightPrivateRoot
-    && (left.msg.contextGraphId || undefined) === (right.msg.contextGraphId || undefined)
-    && (left.msg.targetContextGraphId || undefined)
-      === (right.msg.targetContextGraphId || undefined)
-    && (left.msg.subGraphName || undefined) === (right.msg.subGraphName || undefined)
-    && left.msg.keepRootCopyOnLabel === right.msg.keepRootCopyOnLabel
-    && left.wireAccessPolicy === right.wireAccessPolicy
-    && [...left.allowedPeers].sort().join('\0') === [...right.allowedPeers].sort().join('\0');
-}
-
-function sameBigIntValue(
-  left: string | number | bigint,
-  right: string | number | bigint,
-): boolean {
-  try {
-    return BigInt(left) === BigInt(right);
-  } catch {
-    return false;
   }
 }

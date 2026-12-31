@@ -1,11 +1,10 @@
 import {
   decodePublishRequest, SYSTEM_CONTEXT_GRAPHS, isAgentRegistryContextGraph, DKG_ONTOLOGY,
+  CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE, type OntologyBindingSlotClass,
   Logger, createOperationContext,
   isSafeIri, assertSafeIri, validateSubGraphName, validateContextGraphId,
   contextGraphSubGraphUri,
   contextGraphMetaGraphUri, contextGraphDataGraphUri,
-  GRAPH_KA_CONTENT_SCOPE_VERSION,
-  createGraphKnowledgeAssetScope,
   knowledgeAssetLayerGraphUri,
   MemoryLayer,
   type OperationContext,
@@ -19,125 +18,43 @@ import {
 } from '@origintrail-official/dkg-storage';
 import { type ChainAdapter, type EventFilter } from '@origintrail-official/dkg-chain';
 import {
+  acceptIncomingPublicQuads, dropPublishedShare,
   computeTripleHashV10 as computeTripleHash, computeFlatKCRootV10 as computeFlatKCRoot, skolemizeByEntity,
   generateTentativeMetadata, getTentativeStatusQuad, getConfirmedStatusQuad,
   generateGraphKnowledgeAssetMetadata,
   resolveKnowledgeAssetWorkspaceHead,
   workspacePublicQuadsDigest,
-  shouldApplyMaterialization,
+  admitRootScopedMetadata, keepsRootScopedMetadata, shouldApplyMaterialization,
   withMaterializationLock,
   writeMaterializedVersion,
-  validatePublishRequest, parseSimpleNQuads, generateSubGraphRegistration,
+  validatePublishRequest, parseSimpleNQuads, ensureSubGraphRegistration, assertWritableQuadTerms, assertNoReceivedProtocolMetadata,
   type KAMetadata,
 } from '@origintrail-official/dkg-publisher';
+import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
 import { ethers } from 'ethers';
+import { gossipedAgentProfileQuads, storeAgentProfileQuads } from './agent-profile-updates.js';
 import type { ContextGraphMetaRecord } from './context-graph-meta-projection.js';
 import type {
   ContextGraphDiscoveryMetadata,
   ContextGraphSub,
   ContextGraphSubInput,
 } from './dkg-agent-types.js';
+import { resolveGraphScopedPublishRequest } from './graph-scoped-publish-request.js';
 import { normalizeContextGraphSubscriptionTransition } from './context-graph-subscription-policy.js';
 import { protobufScalarToBigInt, protobufScalarToNumber } from './protobuf-scalars.js';
+import { isCanonicalAuthoritativeContextGraphId } from './context-graph-binding-state.js';
+import { acceptsUnscopedPublishGossip } from './unscoped-publish-gossip.js';
+
+/** One registration announces one binding; more in a message are dropped unread. */
+const MAX_ONTOLOGY_GOSSIP_BINDING_CLASSIFICATIONS = 4;
 
 export type GossipPhaseCallback = (phase: string, status: 'start' | 'end') => void;
-
-interface GraphScopedPublishRequest {
-  scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
-  publicTripleCount: number;
-  privateTripleCount: number;
-  privateMerkleRoot?: Uint8Array;
-  accessPolicy: 'public' | 'ownerOnly' | 'allowList';
-  allowedPeers: string[];
-}
-
-function resolveGraphScopedPublishRequest(
-  request: ReturnType<typeof decodePublishRequest>,
-): GraphScopedPublishRequest | undefined {
-  const privateMerkleRoot = request.privateMerkleRoot?.length
-    ? new Uint8Array(request.privateMerkleRoot)
-    : undefined;
-  const hasGraphField =
-    (request.contentScopeVersion ?? 0) !== 0
-    || Boolean(request.assertionVersion)
-    || (request.publicTripleCount ?? 0) > 0
-    || privateMerkleRoot !== undefined
-    || (request.privateTripleCount ?? 0) > 0
-    || Boolean(request.accessPolicy)
-    || (request.allowedPeers?.length ?? 0) > 0;
-  if (!hasGraphField) return undefined;
-  if (request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-    throw new Error(
-      `Graph-scoped gossip requires contentScopeVersion=${GRAPH_KA_CONTENT_SCOPE_VERSION}`,
-    );
-  }
-  if (!request.ual) {
-    throw new Error('Graph-scoped gossip requires a UAL');
-  }
-  if (!request.assertionVersion || request.kas.length !== 0) {
-    throw new Error('Graph-scoped gossip requires assertionVersion and no legacy KA manifest');
-  }
-  const scope = createGraphKnowledgeAssetScope(request.ual, request.assertionVersion);
-  if (
-    scope.ual !== request.ual
-    || scope.assertionVersion !== '1'
-    || !request.chainId
-    || scope.chainId !== request.chainId
-  ) {
-    throw new Error('Graph-scoped gossip has a non-canonical initial KA scope');
-  }
-  const kaNumber = BigInt(scope.kaNumber);
-  if (kaNumber >= (1n << 96n)) {
-    throw new Error('Graph-scoped gossip KA number exceeds the 96-bit author namespace');
-  }
-  const packedKaId = (BigInt(scope.agentAddress) << 96n) | kaNumber;
-  const startKAId = protobufScalarToBigInt(request.startKAId ?? 0);
-  const endKAId = protobufScalarToBigInt(request.endKAId ?? 0);
-  if (startKAId !== packedKaId || endKAId !== packedKaId) {
-    throw new Error(
-      `Graph-scoped gossip UAL-derived kaId ${packedKaId} does not match ` +
-        `published range ${startKAId}..${endKAId}`,
-    );
-  }
-  const publicTripleCount = request.publicTripleCount ?? 0;
-  const privateTripleCount = request.privateTripleCount ?? 0;
-  if (
-    !Number.isSafeInteger(publicTripleCount)
-    || publicTripleCount < 0
-    || !Number.isSafeInteger(privateTripleCount)
-    || privateTripleCount < 0
-    || (publicTripleCount === 0 && privateTripleCount === 0)
-    || (privateTripleCount > 0 && privateMerkleRoot?.length !== 32)
-    || (privateTripleCount === 0 && privateMerkleRoot !== undefined)
-  ) {
-    throw new Error('Graph-scoped gossip has an invalid content envelope');
-  }
-  const accessPolicy = request.accessPolicy;
-  if (accessPolicy !== 'public' && accessPolicy !== 'ownerOnly' && accessPolicy !== 'allowList') {
-    throw new Error(`Graph-scoped gossip has invalid accessPolicy: ${accessPolicy || '(empty)'}`);
-  }
-  const rawAllowedPeers = request.allowedPeers ?? [];
-  const allowedPeers = [...new Set(rawAllowedPeers.map((peer) => peer.trim()).filter(Boolean))];
-  if (
-    allowedPeers.length !== rawAllowedPeers.length
-    || (accessPolicy === 'allowList' && allowedPeers.length === 0)
-    || (accessPolicy !== 'allowList' && allowedPeers.length > 0)
-  ) {
-    throw new Error('Graph-scoped gossip has an invalid access-policy peer envelope');
-  }
-  return {
-    scope,
-    publicTripleCount,
-    privateTripleCount,
-    ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-    accessPolicy,
-    allowedPeers,
-  };
-}
 
 export interface GossipPublishHandlerCallbacks {
   contextGraphExists: (id: string) => Promise<boolean>;
   getContextGraphOwner: (id: string) => Promise<string | null>;
+  /** Without a chain read. */
+  isKnownRegistered?: (id: string) => Promise<boolean>;
   setContextGraphSubscription?: (id: string, next: ContextGraphSub, options?: { persist?: boolean }) => void;
   /**
    * Record a Context Graph learned from ontology gossip. Agent-backed callers
@@ -145,6 +62,7 @@ export interface GossipPublishHandlerCallbacks {
    * standalone handlers fall back to an in-memory passive catalogue record.
    */
   recordDiscoveredContextGraph?: (id: string, metadata: ContextGraphDiscoveryMetadata) => void;
+  namesForeignStorage?: (id: string, subGraphName: string | undefined) => Promise<boolean>; // Stored under a name of another context graph?
   /**
    * Same semantics as `DKGAgent#hasConfirmedMetaState`: returns true when the
    * local store already has a trustworthy public announcement for this CG
@@ -161,6 +79,12 @@ export interface GossipPublishHandlerCallbacks {
   getCgMeta?: (id: string) => Promise<ContextGraphMetaRecord>;
   /** Resolve the topic Context Graph to its authoritative on-chain id. */
   getContextGraphOnChainId?: (id: string) => Promise<string | null>;
+  /**
+   * Classify the on-chain slot named by an ontology id binding (see
+   * `DKGAgent#classifyOntologyBindingSlot`). A binding to a slot proven
+   * curated is not stored from ontology gossip.
+   */
+  classifyOnChainSlot?: (onChainId: string) => Promise<OntologyBindingSlotClass>;
   markCgMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
   persistContextGraphSubscription?: (id: string) => void;
   onPhase?: GossipPhaseCallback;
@@ -174,6 +98,8 @@ export interface GossipPublishHandlerOptions {
    * keep the historical in-memory map fallback.
    */
   requireContextGraphSubscriptionSetter?: boolean;
+  /** The node's shared-memory write locks. */
+  writeLocks?: Map<string, Promise<void>>;
 }
 
 export class GossipPublishHandler {
@@ -181,6 +107,7 @@ export class GossipPublishHandler {
   private readonly chain: ChainAdapter | undefined;
   private readonly subscribedContextGraphs: Map<string, ContextGraphSub>;
   private readonly callbacks: GossipPublishHandlerCallbacks;
+  private readonly writeLocks: Map<string, Promise<void>>;
   private readonly log = new Logger('GossipPublishHandler');
 
   constructor(
@@ -197,6 +124,7 @@ export class GossipPublishHandler {
     this.chain = chain;
     this.subscribedContextGraphs = subscribedContextGraphs;
     this.callbacks = callbacks;
+    this.writeLocks = options.writeLocks ?? new Map();
   }
 
   private setContextGraphSubscription(
@@ -269,14 +197,21 @@ export class GossipPublishHandler {
       }
 
       const nquadsStr = new TextDecoder().decode(request.nquads);
-      const quads = parseSimpleNQuads(nquadsStr);
+      const quads = assertWritableQuadTerms(parseSimpleNQuads(nquadsStr), request.kas?.map((ka) => ka.rootEntity));
+      assertNoReceivedProtocolMetadata(quads);
       const graphPublish = resolveGraphScopedPublishRequest(request);
+
+      if (!graphPublish && !await acceptsUnscopedPublishGossip(this.chain, request.contextGraphId, this.callbacks.isKnownRegistered)) {
+        this.log.info(ctx, `Gossip: ignored an old-format publish for "${request.contextGraphId}": this graph takes graph-scoped publishes`);
+        return;
+      }
 
       if (quads.length === 0 && !request.ual) {
         this.log.warn(ctx, 'Gossip: empty broadcast with no UAL, ignoring');
         return;
       }
 
+      if (await this.callbacks.namesForeignStorage?.(request.contextGraphId, request.subGraphName || undefined)) return this.log.warn(ctx, `Gossip: rejected publish for "${request.contextGraphId}": its graph name is not available in this context graph`);
       const graphManager = new GraphManager(this.store);
       await graphManager.ensureContextGraph(request.contextGraphId);
 
@@ -321,7 +256,9 @@ export class GossipPublishHandler {
               `(wire=${graphPublish.publicTripleCount}, parsed=${quads.length})`,
           );
         }
-        normalized = quads.map((quad) => ({ ...quad, graph: dataGraph }));
+        // Compared with this node's own head below and written to VM: take
+        // the payload in the form the store returns it in.
+        normalized = acceptIncomingPublicQuads(quads).map((quad) => ({ ...quad, graph: dataGraph }));
       } else {
         const filteredQuads = quads.filter(q => {
           const g = q.graph;
@@ -387,6 +324,7 @@ export class GossipPublishHandler {
         }
 
         normalized = await this.filterInvalidOntologyPolicyBindings(normalized, ctx);
+        normalized = await this.filterCuratedOnChainBindings(normalized, ctx);
       } else {
         const allowedPeers = await this.getContextGraphAllowedPeers(request.contextGraphId);
 
@@ -466,7 +404,10 @@ export class GossipPublishHandler {
             this.log.warn(ctx, `Gossip structural validation rejected publish ${request.ual}: ${validation.errors.join('; ')}`);
             return;
           }
-          this.log.info(ctx, `Gossip replay detected for ${request.ual}, skipping data insert but running verification`);
+          // In the agents registry a known subject is an update of its profile, not a replay.
+          if (!isAgentRegistryContextGraph(request.contextGraphId)) {
+            this.log.info(ctx, `Gossip replay detected for ${request.ual}, skipping data insert but running verification`);
+          }
           isReplay = true;
         }
       }
@@ -476,25 +417,14 @@ export class GossipPublishHandler {
       // Auto-register sub-graph in _meta AFTER validation passes.
       // This prevents polluting metadata when invalid messages are rejected.
       if (subGraphName) {
-        const sgUri = contextGraphSubGraphUri(request.contextGraphId, subGraphName);
-        const metaGraph = `did:dkg:context-graph:${assertSafeIri(request.contextGraphId)}/_meta`;
-        const alreadyRegistered = await this.store.query(
-          `ASK { GRAPH <${metaGraph}> {
-            <${assertSafeIri(sgUri)}> a <http://dkg.io/ontology/SubGraph> ;
-              <http://schema.org/name> ${JSON.stringify(subGraphName)} ;
-              <http://dkg.io/ontology/createdBy> ?createdBy .
-          } }`,
-          { source: 'agent.gossipPublish.subGraphRegistration' },
-        );
-        if (alreadyRegistered.type !== 'boolean' || !alreadyRegistered.value) {
-          const regQuads = generateSubGraphRegistration({
-            contextGraphId: request.contextGraphId,
-            subGraphName,
-            createdBy: request.publisherAddress || 'gossip-discovery',
-            timestamp: new Date(),
-          });
-          await this.store.insert(regQuads);
-          this.callbacks.markCgMetaDirtyFromQuads?.(regQuads);
+        const registration = await ensureSubGraphRegistration(this.store, {
+          contextGraphId: request.contextGraphId,
+          subGraphName,
+          createdBy: request.publisherAddress || 'gossip-discovery',
+          timestamp: new Date(),
+        }, { source: 'agent.gossipPublish.subGraphRegistration' });
+        if (registration.registered) {
+          this.callbacks.markCgMetaDirtyFromQuads?.(registration.quads);
           this.log.info(ctx, `Auto-registered sub-graph "${subGraphName}" in context graph "${request.contextGraphId}" from gossip`);
         }
       }
@@ -530,9 +460,7 @@ export class GossipPublishHandler {
         const privateMerkleRoot = graphPublish.privateMerkleRoot
           ? ethers.hexlify(graphPublish.privateMerkleRoot).toLowerCase()
           : undefined;
-        const publicDigest = workspacePublicQuadsDigest(
-          normalized.map((quad) => ({ ...quad, graph: '' })),
-        );
+        const publicDigest = workspacePublicQuadsDigest(normalized, workspaceHead?.publicQuadsDigest);
         if (
           !workspaceHead
           || workspaceHead.assertionVersion !== graphPublish.scope.assertionVersion
@@ -624,14 +552,14 @@ export class GossipPublishHandler {
             if (!verified) {
               const confirmed = await this.store.query(
                 `ASK { GRAPH <${assertSafeIri(metaGraph)}> { ` +
-                  `<${assertSafeIri(graphPublish.scope.ual)}> ` +
-                  `<http://dkg.io/ontology/status> "confirmed" } }`,
+                  `<${assertSafeIri(graphPublish.scope.ual)}> <http://dkg.io/ontology/status> "confirmed" } }`,
                 { source: 'agent.gossipPublish.confirmedGuard' },
               );
               if (confirmed.type === 'boolean' && confirmed.value) {
                 return 'stale' as const;
               }
             }
+            if (await keepsRootScopedMetadata(this.store, request.contextGraphId, graphPublish.scope.ual)) return 'stale' as const;
             if (!(await shouldApplyMaterialization(
               this.store,
               metaGraph,
@@ -664,15 +592,6 @@ export class GossipPublishHandler {
               graphPublish.scope.ual,
               incomingVersion,
             );
-            if (verified) {
-              const swmGraph = knowledgeAssetLayerGraphUri(
-                request.contextGraphId,
-                MemoryLayer.SharedWorkingMemory,
-                graphPublish.scope,
-                subGraphName,
-              );
-              await this.store.dropGraph(swmGraph);
-            }
             return 'applied' as const;
           },
         );
@@ -685,6 +604,10 @@ export class GossipPublishHandler {
           return;
         }
         this.callbacks.markCgMetaDirtyFromQuads?.(metadata);
+        const newer = verified
+          ? await dropPublishedShare(this.store, this.writeLocks, { contextGraphId: request.contextGraphId, subGraphName, scope: graphPublish.scope },
+            { publicQuads: normalized, privateMerkleRoot: graphPublish.privateMerkleRoot }) : undefined;
+        if (newer !== undefined) this.log.info(ctx, `Kept the shared version ${newer} of ${graphPublish.scope.ual}`);
         this.log.info(
           ctx,
           `Graph-scoped publish ${graphPublish.scope.ual} stored as ` +
@@ -694,7 +617,15 @@ export class GossipPublishHandler {
       }
 
       phase?.('store', 'start');
-      if (normalized.length > 0 && !isReplay) {
+      if (isAgentRegistryContextGraph(request.contextGraphId)) {
+        const stored = await storeAgentProfileQuads(
+          this.store,
+          gossipedAgentProfileQuads(normalized, { fromPeerId, knownAgent: isReplay }),
+          async (quads) => { await this.store.insert(quads); return quads; },
+          { listedPeersOnly: true },
+        );
+        if (stored.length > 0) this.callbacks.markCgMetaDirtyFromQuads?.(stored);
+      } else if (normalized.length > 0 && !isReplay) {
         await this.store.insert(normalized);
         this.callbacks.markCgMetaDirtyFromQuads?.(normalized);
       }
@@ -750,7 +681,7 @@ export class GossipPublishHandler {
         // heartbeat grows `agents/_meta` without bound and stalls offset-0
         // sync (the agents slice of #1221), so skip the tracking write here.
         if (!isAgentRegistryContextGraph(request.contextGraphId)) {
-          const metaQuads = generateTentativeMetadata(kcMeta, kaMetadata);
+          const metaQuads = await admitRootScopedMetadata(this.store, generateTentativeMetadata(kcMeta, kaMetadata));
           await this.store.insert(metaQuads);
           this.callbacks.markCgMetaDirtyFromQuads?.(metaQuads);
         }
@@ -898,6 +829,38 @@ export class GossipPublishHandler {
     }
   }
 
+  /**
+   * Drop on-chain id bindings whose slot the chain proves curated: ontology
+   * carries public graphs, and a curated graph's binding stays in its own
+   * `_meta`. A binding whose slot isn't proven either way is stored, as
+   * before: a registration announcement usually outruns this node's view of
+   * a new slot, and a node without chain reads can't classify at all. The
+   * metadata relocation removes such a binding later if its slot proves
+   * curated. Each distinct slot costs a chain read, so a message gets only a
+   * few.
+   */
+  private async filterCuratedOnChainBindings(quads: Quad[], ctx: OperationContext): Promise<Quad[]> {
+    const classify = this.callbacks.classifyOnChainSlot;
+    if (!classify) return quads;
+    const bindingPredicate = CONTEXT_GRAPH_ON_CHAIN_ID_PREDICATE;
+    const onChainIds = [...new Set(quads
+      .filter((q) => q.predicate === bindingPredicate)
+      .map((q) => stripLiteral(q.object).trim()))];
+    if (onChainIds.length === 0) return quads;
+    const kept = new Set<string>();
+    for (const onChainId of onChainIds.slice(0, MAX_ONTOLOGY_GOSSIP_BINDING_CLASSIFICATIONS)) {
+      if (!isCanonicalAuthoritativeContextGraphId(onChainId)) continue;
+      if (await classify(onChainId).catch(() => 'unknown') !== 'curated') kept.add(onChainId);
+    }
+    const dropped = onChainIds.length - kept.size;
+    if (dropped > 0) {
+      this.log.info(ctx, `Skipped ${dropped} ontology gossip binding(s) of a curated or unreadable slot`);
+    }
+    return quads.filter((q) => (
+      q.predicate !== bindingPredicate || kept.has(stripLiteral(q.object).trim())
+    ));
+  }
+
   private async filterInvalidOntologyPolicyBindings(quads: Quad[], ctx: OperationContext): Promise<Quad[]> {
     // Detect binding subjects from rdf:type AND from revocation/approval predicates.
     // Revocation quads may not include the type triple, so we must also check
@@ -1006,8 +969,5 @@ export class GossipPublishHandler {
 }
 
 function stripLiteral(s: string): string {
-  if (s.startsWith('"') && s.endsWith('"')) return s.slice(1, -1);
-  const match = s.match(/^"(.*)"(\^\^.*|@.*)?$/);
-  if (match) return match[1];
-  return s;
+  return rdfLiteralBody(s, { plainQuoted: true }) ?? s;
 }

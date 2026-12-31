@@ -2,27 +2,31 @@ import type {
   CatchupPassDecisionReason,
   ConfiguredContextGraphMetadataReconciliationResult,
   DKGAgent,
+  InspectedContextGraphReadinessV1,
   SwmSnapshotCoverage,
 } from '@origintrail-official/dkg-agent';
-import { DKGEvent, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { DKGEvent } from '@origintrail-official/dkg-core';
 import type {
   ContextGraphReadinessProvenance,
   DashboardDB,
 } from '@origintrail-official/dkg-node-ui';
+import type { CatchupPlaneCompletionEvidence } from './catchup-proof.js';
+import type { CatchupJobResult } from './catchup-runner.js';
 import {
-  catchupPlaneCompletedWithoutFailure,
-  catchupPlaneProvenByAuthorityHostedEmpty,
-  catchupPlaneProvenByData,
-  catchupPlaneProvenBySelectedScope,
-  catchupPlaneProvenByUnanimousEmpty,
-  catchupPlaneReady,
-  type CatchupJobResult,
-  type CatchupPlaneCompletionEvidence,
-} from './catchup-runner.js';
-
-export { catchupPlaneCompletedWithoutFailure } from './catchup-runner.js';
-
-export const CONTEXT_GRAPH_READINESS_VERSION = 1;
+  contextGraphPlaneReadinessVerdict,
+  deriveCatchupReadiness,
+  type DerivedCatchupReadiness,
+} from './context-graph-catchup-readiness-classification.js';
+import { registerContextGraphReadinessEvents } from './context-graph-readiness-events.js';
+import {
+  CONTEXT_GRAPH_READINESS_VERSION,
+  NO_CONTEXT_GRAPH_PLANE_EVIDENCE,
+  type ContextGraphIndependentPlaneEvidence,
+  type ContextGraphReadinessPatch,
+} from './context-graph-readiness-policy.js';
+export { parseProjectSyncedReadinessPayload, type ProjectSyncedReadinessPayload } from './context-graph-project-synced-payload.js';
+export { catchupPlaneCompletedWithoutFailure } from './catchup-proof.js';
+export { CONTEXT_GRAPH_READINESS_VERSION, type ContextGraphReadinessPatch } from './context-graph-readiness-policy.js';
 
 /**
  * Identifiers named in the terminal shortfall clause. The producer already caps
@@ -212,13 +216,9 @@ export interface ContextGraphSubscriptionReadinessState {
 export interface ContextGraphSubscriptionStatePatch {
   synced: boolean;
   sharedMemorySynced: boolean;
-  metaSynced: boolean;
-  pendingMeta: boolean;
-}
-
-export interface ContextGraphReadinessPatch {
-  durableVerified: boolean;
-  sharedMemoryVerified: boolean;
+  /** Omitted when metadata could not be inspected; preserve existing facts. */
+  metaSynced?: boolean;
+  pendingMeta?: boolean;
 }
 
 export interface MissingMetadataReadinessPatches {
@@ -242,37 +242,12 @@ export function missingMetadataReadinessPatches(): MissingMetadataReadinessPatch
   };
 }
 
-interface ContextGraphPlaneReadinessVerdict {
-  /** Compatibility/write-readiness: either persisted usable plane opens the graph. */
-  readonly writeReady: boolean;
-  /** Catch-up completion: durable VM plus SWM when the caller requested it. */
-  readonly requestedPlanesVerified: boolean;
-  readonly missingRequestedDurable: boolean;
-  readonly missingRequestedSharedMemory: boolean;
-}
-
-function contextGraphPlaneReadinessVerdict(input: {
-  durableVerified: boolean;
-  sharedMemoryVerified: boolean;
-  includeSharedMemory: boolean;
-}): ContextGraphPlaneReadinessVerdict {
-  const missingRequestedDurable = !input.durableVerified;
-  const missingRequestedSharedMemory =
-    input.includeSharedMemory && !input.sharedMemoryVerified;
-  return {
-    writeReady: input.durableVerified || input.sharedMemoryVerified,
-    requestedPlanesVerified:
-      !missingRequestedDurable && !missingRequestedSharedMemory,
-    missingRequestedDurable,
-    missingRequestedSharedMemory,
-  };
-}
-
 export function classifyExistingContextGraphReadiness(input: {
   subscription: ContextGraphSubscriptionReadinessState;
   readiness: ContextGraphReadinessProvenance;
   includeSharedMemory: boolean;
   hasConfirmedMeta: boolean;
+  registration?: 'unregistered';
 }): {
   alreadyReady: boolean;
   statePatch?: ContextGraphSubscriptionStatePatch;
@@ -288,6 +263,7 @@ export function classifyExistingContextGraphReadiness(input: {
     durableVerified,
     sharedMemoryVerified,
     includeSharedMemory: input.includeSharedMemory,
+    registration: input.registration,
   });
   const alreadyReady =
     input.hasConfirmedMeta &&
@@ -360,6 +336,7 @@ function cleanCompletionHasResponse(
   return (completion?.verifiedDataPeers ?? 0) > 0 ||
     (completion?.verifiedPrivateOnlyPeers ?? 0) > 0 ||
     (completion?.selectedScopeCompletePeers ?? 0) > 0 ||
+    (completion?.heldContentPeers ?? 0) > 0 ||
     (completion?.emptyPeers ?? 0) > 0 ||
     (completion?.authorityEmptyPeers ?? 0) > 0;
 }
@@ -391,90 +368,8 @@ export function catchupResultHasCleanResponse(result: CatchupJobResult): boolean
     (!result.denied && peerReturnedMetadata);
 }
 
-interface CatchupPlaneReadinessThisRun {
-  /** Whether this plane counts as ready for THIS run's reported job status. */
-  ready: boolean;
-  /**
-   * Whether the evidence is strong enough to PERSIST as sticky readiness
-   * provenance.
-   *
-   * Readiness provenance is carried forward by an OR against
-   * `readinessBeforeCatchup`, so anything recorded here is permanent for the
-   * subscription. Verified content earns it outright, as does the curator's own
-   * word that it hosts an empty graph.
-   *
-   * A unanimous-empty round earns it only when the round was FULLY ACCOUNTED:
-   * every peer the walk attempted actually answered (`failedPeers === 0`).
-   * Emptiness is a verdict derived from ABSENCE of evidence, so it is only as
-   * good as the denominator it was taken over — with peers unaccounted for and
-   * no authoritative curator to anchor it, a single unrelated empty response
-   * produces the same verdict as a genuinely empty graph.
-   *
-   * Splitting it this way keeps both properties that pulled against each other:
-   *
-   * - LIVENESS. The per-run verdict is unchanged, so a graph on a lossy network
-   *   still reports `done` instead of retrying forever. Failing the verdict
-   *   itself closed on unaccounted peers was rejected for exactly that reason.
-   * - NO FROZEN GUESS. Nothing derived from a partial round is written down, so
-   *   a wrong empty verdict cannot outlive the run that produced it.
-   *
-   * This bit is what `statePatch.synced` is built from, and `synced` gates
-   * write preflight (`contextGraphRowIsWritable`), so anything admitted here
-   * grants durable readiness to consumers that never see the job result.
-   */
-  persistable: boolean;
-}
-
-function catchupPlaneReadinessThisRun(input: {
-  result: CatchupJobResult;
-  plane: 'durable' | 'sharedMemory';
-  isPrivate: boolean;
-}): CatchupPlaneReadinessThisRun {
-  const diagnostics = input.result.diagnostics?.[input.plane];
-  const completion = input.result.cleanPlaneCompletions?.[input.plane];
-  const options = { isPrivate: input.isPrivate };
-  // Every attempted peer answered, so the empty verdict was taken over the
-  // whole peer set rather than over whoever happened to reply.
-  const fullyAccounted = (diagnostics?.failedPeers ?? 0) === 0;
-  if (completion) {
-    const provenPositively = catchupPlaneProvenByData(completion)
-      || catchupPlaneProvenBySelectedScope(completion)
-      || catchupPlaneProvenByAuthorityHostedEmpty(completion, diagnostics, options);
-    const unanimousEmpty = catchupPlaneProvenByUnanimousEmpty(completion, diagnostics, options);
-    return {
-      ready: provenPositively || unanimousEmpty,
-      persistable: provenPositively || (unanimousEmpty && fullyAccounted),
-    };
-  }
-
-  // Backward compatibility for callers that construct a legacy result (for
-  // example, an older in-process runner during a rolling upgrade). New worker
-  // results always carry cleanPlaneCompletions, so aggregate failures are not
-  // used as readiness evidence on the production path. The same fail-closed
-  // rule applies: aggregate counters can show that SOMEBODY answered empty, but
-  // only a content-free, failure-free round proves the plane really is empty.
-  const dataProgress = input.plane === 'durable'
-    ? input.result.dataSynced > 0 ||
-      (input.result.diagnostics?.durable.verifiedPrivateOnlyResponses ?? 0) > 0
-    : input.result.sharedMemorySynced > 0;
-  if (catchupPlaneCompletedWithoutFailure(diagnostics) && dataProgress) {
-    return { ready: true, persistable: true };
-  }
-  // Pass NO completion evidence rather than an all-zero stand-in: the empty
-  // proof consults the raw aggregate counters only when completion evidence is
-  // genuinely absent, and a synthetic `emptyPeers: 0` would read as "the
-  // per-peer view saw no clean empty response" and suppress the legacy path.
-  const ready = catchupPlaneReady(undefined, diagnostics, options);
-  return {
-    ready,
-    // No completion evidence means neither positive proof mode can fire, so
-    // anything true here came from the aggregate empty counter and is subject
-    // to the same fully-accounted requirement.
-    persistable: ready && fullyAccounted,
-  };
-}
-
 export interface ContextGraphCatchupReadinessClassification {
+  durablePlane: 'required' | 'not-applicable';
   jobStatus: 'done' | 'failed' | 'denied' | 'partial' | 'unreachable';
   error?: string;
   statePatch?: ContextGraphSubscriptionStatePatch;
@@ -487,29 +382,71 @@ export interface ContextGraphCatchupReadinessClassification {
 }
 
 /**
+ * A subscription known only by its on-chain name hash cannot sync anything
+ * under that id, whatever the peers answered: holders key the graph by its
+ * cleartext id. Report exactly that (with the next step) instead of a generic
+ * "retry" verdict. `identity` is the agent's note for the job's graph id;
+ * anything other than a hash-only note returns null and the ordinary
+ * classifier decides.
+ */
+export function classifyNameHashOnlyCatchup(
+  identity: { readonly state: string; readonly message: string } | null | undefined,
+): { jobStatus: 'unreachable'; error: string } | null {
+  if (identity?.state !== 'name-hash-only' && identity?.state !== 'name-hash-only-private') {
+    return null;
+  }
+  return { jobStatus: 'unreachable', error: identity.message };
+}
+
+interface ContextGraphCatchupReadinessBaseInput {
+  result: CatchupJobResult;
+  includeSharedMemory: boolean;
+  inspection: InspectedContextGraphReadinessV1;
+  readinessBeforeCatchup: ContextGraphReadinessProvenance;
+  independentPlaneEvidence?: ContextGraphIndependentPlaneEvidence;
+}
+
+/**
  * Canonical policy for converting one catch-up result into externally visible
  * subscription readiness. The HTTP route gathers live metadata and applies
  * the returned patches; all readiness decisions remain in this pure function.
  */
-export function classifyContextGraphCatchupReadiness(input: {
-  result: CatchupJobResult;
-  includeSharedMemory: boolean;
-  hasConfirmedMeta: boolean;
-  isPrivate: boolean;
-  readinessBeforeCatchup: ContextGraphReadinessProvenance;
-}): ContextGraphCatchupReadinessClassification {
-  const { result } = input;
-  const durableDataProgress = result.dataSynced > 0;
-  const sharedMemoryProgress = result.sharedMemorySynced > 0;
-  const servedUsableData = durableDataProgress || sharedMemoryProgress;
-  const totalConnectedPeers = result.totalPeers ?? result.connectedPeers;
-  const selectedConnectedPeers = result.selectedPeers ?? result.connectedPeers;
-  const hasRequestedCleanPeerResponse = catchupHasRequestedCleanPeerResponse(
-    result,
-    input.includeSharedMemory,
-  );
+export function classifyContextGraphCatchupReadiness(
+  input: ContextGraphCatchupReadinessBaseInput,
+): ContextGraphCatchupReadinessClassification {
+  const authority = input.inspection.authority;
+  const durablePlane = authority.outcome === 'allowed' && authority.registration === 'unregistered'
+    ? 'not-applicable' : 'required';
+  if (input.inspection.kind === 'invalidated') {
+    const denied = authority.outcome === 'denied';
+    return {
+      durablePlane, jobStatus: denied ? 'denied' : 'unreachable',
+      error: denied ? 'Context-graph authority denied access at catch-up completion.'
+        : 'Context-graph readiness inspection was invalidated before completion. Retry after metadata stabilizes.',
+      statePatch: { synced: false, sharedMemorySynced: false },
+      readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+    };
+  }
+  return {
+    ...classifyCatchupReadiness(input, input.inspection), durablePlane,
+  };
+}
 
-  if (result.denied && !servedUsableData && !hasRequestedCleanPeerResponse) {
+type CatchupTerminalStatus = Pick<
+  ContextGraphCatchupReadinessClassification,
+  'jobStatus' | 'error'
+>;
+
+/** Select one terminal job outcome after readiness derivation has completed. */
+function selectCatchupTerminalStatus(input: {
+  result: CatchupJobResult; includeSharedMemory: boolean;
+  isPrivate: boolean;
+  registration?: 'unregistered';
+  peerDenied: boolean;
+  readiness?: DerivedCatchupReadiness;
+}): CatchupTerminalStatus {
+  const { result, readiness } = input;
+  if (input.peerDenied) {
     return {
       jobStatus: 'denied',
       error: result.deniedPeers > 1
@@ -518,78 +455,23 @@ export function classifyContextGraphCatchupReadiness(input: {
     };
   }
 
-  if (catchupResultHasCleanResponse(result)) {
-    if (!input.hasConfirmedMeta) {
-      const missingMetadata = missingMetadataReadinessPatches();
-      return {
-        jobStatus: 'unreachable',
-        error: 'No peer delivered authoritative context-graph metadata — the curator may be offline, or responding peers do not host this project.',
-        ...missingMetadata,
-      };
-    }
-
-    const durableThisRun = catchupPlaneReadinessThisRun({
-      result,
-      plane: 'durable',
-      isPrivate: input.isPrivate,
-    });
-    const sharedMemoryThisRun = input.includeSharedMemory
-      ? catchupPlaneReadinessThisRun({
-        result,
-        plane: 'sharedMemory',
-        isPrivate: input.isPrivate,
-      })
-      : { ready: false, persistable: false };
-    const durableReadyThisRun = durableThisRun.ready;
-    const sharedMemoryReadyThisRun = sharedMemoryThisRun.ready;
-    const currentReadinessProvenance =
-      input.readinessBeforeCatchup.version >= CONTEXT_GRAPH_READINESS_VERSION;
-    const durableVerifiedBefore =
-      currentReadinessProvenance && input.readinessBeforeCatchup.durableVerified;
-    const sharedMemoryVerifiedBefore =
-      currentReadinessProvenance && input.readinessBeforeCatchup.sharedMemoryVerified;
-    const durableVerified = durableVerifiedBefore || durableReadyThisRun;
-    const sharedMemoryVerified = sharedMemoryVerifiedBefore || sharedMemoryReadyThisRun;
-    // What this run is allowed to FREEZE, as opposed to what it reports. These
-    // diverge only for a unanimous-empty verdict, which stays re-derived per run
-    // so that a wrong empty verdict cannot become permanent.
-    const durableVerifiedPersisted = durableVerifiedBefore || durableThisRun.persistable;
-    const sharedMemoryVerifiedPersisted =
-      sharedMemoryVerifiedBefore || sharedMemoryThisRun.persistable;
-    // `subscription.synced` is a SECOND persisted readiness bit, living outside
-    // the provenance store and consumed by callers that never see this job's
-    // result — `contextGraphRowIsWritable` treats `subscribed && synced` as
-    // writable. It must therefore carry the same verdict as `readinessPatch`,
-    // not the transient one. The pre-catch-up path already assumes they agree:
-    // it derives `synced` from the persisted provenance and patches the row
-    // back into line, so letting them diverge here would be corrected away on
-    // the next pass anyway — after a window in which the graph looked writable.
-    const persistedPlaneReadiness = contextGraphPlaneReadinessVerdict({
-      durableVerified: durableVerifiedPersisted,
-      sharedMemoryVerified: sharedMemoryVerifiedPersisted,
-      includeSharedMemory: input.includeSharedMemory,
-    });
-    // Use the same requested-plane contract as the pre-catch-up fast path so
-    // SWM-only provenance can never synthesize or terminate a `done` job while
-    // finalized VM remains unverified.
-    const planeReadiness = contextGraphPlaneReadinessVerdict({
-      durableVerified,
-      sharedMemoryVerified,
-      includeSharedMemory: input.includeSharedMemory,
-    });
-    const {
-      missingRequestedDurable,
-      missingRequestedSharedMemory,
-    } = planeReadiness;
-    const madeIncompleteProgress =
-      (durableDataProgress && !durableReadyThisRun) ||
-      (sharedMemoryProgress && !sharedMemoryReadyThisRun);
-
-    let jobStatus: ContextGraphCatchupReadinessClassification['jobStatus'] = 'done';
+  const durableDisabled = input.registration !== 'unregistered' && result.planesNotAttempted?.durable === 'disabled'
+    && (!readiness || readiness.planeReadiness.missingRequestedDurable);
+  const sharedDisabled = input.includeSharedMemory && result.planesNotAttempted?.sharedMemory === 'disabled'
+    && (!readiness || readiness.planeReadiness.missingRequestedSharedMemory);
+  if (sharedDisabled || durableDisabled) {
+    return {
+      jobStatus: 'failed',
+      error: 'Durable sync is disabled on this node for a requested data plane. Enable DKG_DURABLE_SYNC_ENABLED and retry.',
+    };
+  }
+  if (readiness) {
+    const { missingRequestedDurable, missingRequestedSharedMemory } = readiness.planeReadiness;
+    let jobStatus: CatchupTerminalStatus['jobStatus'] = 'done';
     let error: string | undefined;
     if (missingRequestedDurable || missingRequestedSharedMemory) {
       jobStatus = 'unreachable';
-      if (madeIncompleteProgress) {
+      if (readiness.madeIncompleteProgress) {
         jobStatus = 'partial';
         // This terminal describes only the bounded foreground job. Selected
         // RFC-64 continuation has its own graph-level lifecycle and can keep
@@ -600,50 +482,29 @@ export function classifyContextGraphCatchupReadiness(input: {
             result.diagnostics?.sharedMemory?.continuationPasses,
             result.diagnostics?.sharedMemory?.continuationStopReason,
           );
-      } else if (input.isPrivate && missingRequestedDurable && !sharedMemoryVerified) {
+      } else if (input.isPrivate && missingRequestedDurable && !readiness.sharedMemoryVerified) {
         error = 'No authorized context-graph peer delivered verified durable or shared-memory data — empty or metadata-only responses cannot prove a private graph is fully synchronized, and the curator may be offline.';
       } else if (input.isPrivate && missingRequestedDurable) {
         error = 'Shared-memory context-graph data synchronized, but durable VM catch-up did not complete. Retry to finish finalized VM synchronization.';
       } else if (input.isPrivate) {
-        error = 'Durable context-graph data synchronized, but shared-memory catch-up did not complete. Retry to finish shared-memory synchronization.';
+        error = input.registration === 'unregistered'
+          ? 'Durable VM is not applicable to this unregistered context graph, but shared-memory catch-up did not complete. Retry to finish shared-memory synchronization.'
+          : 'Durable context-graph data synchronized, but shared-memory catch-up did not complete. Retry to finish shared-memory synchronization.';
       } else {
         error = 'Context-graph catch-up did not complete cleanly for every requested data plane. Retry once the network is healthier.';
       }
     }
-
-    return {
-      jobStatus,
-      error,
-      statePatch: {
-        synced: persistedPlaneReadiness.writeReady,
-        sharedMemorySynced: sharedMemoryVerifiedPersisted,
-        metaSynced: true,
-        pendingMeta: false,
-      },
-      readinessPatch: {
-        durableVerified: durableVerifiedPersisted,
-        sharedMemoryVerified: sharedMemoryVerifiedPersisted,
-      },
-      eventPayload: durableReadyThisRun || sharedMemoryReadyThisRun
-        ? {
-            dataSynced: durableReadyThisRun ? result.dataSynced : 0,
-            sharedMemorySynced: sharedMemoryReadyThisRun
-              ? result.sharedMemorySynced
-              : 0,
-            verifiedPrivateOnlyResponses: durableReadyThisRun
-              ? result.cleanPlaneCompletions?.durable.verifiedPrivateOnlyPeers
-                ?? result.diagnostics?.durable.verifiedPrivateOnlyResponses
-                ?? 0
-              : 0,
-          }
-        : undefined,
-    };
+    return { jobStatus, error };
   }
 
   if (result.peersTried > 0 && (result.peersResponded ?? result.peersSucceeded) === 0) {
     return {
       jobStatus: 'unreachable',
-      error: "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online.",
+      error: input.isPrivate
+        ? "No peer could deliver this project's data — the curator may be offline, or no node currently holds the data. You can still send a signed join request; they will receive it next time they come online."
+        : !input.includeSharedMemory && result.planesNotAttempted?.durable === 'catalog-owned'
+          ? 'The RFC-64 catalog owns durable sync for this graph. Check catalog recovery and wait for verified data.'
+          : 'No peer delivered this context graph’s data. Retry when a peer that hosts the graph is online.',
     };
   }
   if (result.peersTried > 0) {
@@ -652,10 +513,12 @@ export function classifyContextGraphCatchupReadiness(input: {
       error: 'Sync did not complete — all reachable peers failed (timeouts or transport errors). Retry once the network is healthier.',
     };
   }
+  const totalConnectedPeers = result.totalPeers ?? result.connectedPeers;
+  const selectedConnectedPeers = result.selectedPeers ?? result.connectedPeers;
   if (
-    totalConnectedPeers > 0 &&
-    selectedConnectedPeers >= totalConnectedPeers &&
-    result.syncCapablePeers === 0
+    totalConnectedPeers > 0
+    && selectedConnectedPeers >= totalConnectedPeers
+    && result.syncCapablePeers === 0
   ) {
     return {
       jobStatus: 'unreachable',
@@ -668,8 +531,93 @@ export function classifyContextGraphCatchupReadiness(input: {
       error: "No peers connected — couldn't reach the curator. They may be offline, or your node hasn't bootstrapped to the network yet.",
     };
   }
-
   return { jobStatus: 'done' };
+}
+
+function classifyCatchupReadiness(
+  input: ContextGraphCatchupReadinessBaseInput,
+  inspection: Extract<InspectedContextGraphReadinessV1, { kind: 'current' }>,
+): Omit<ContextGraphCatchupReadinessClassification, 'durablePlane'> {
+  const { metadata, authority } = inspection;
+  const isPrivate = metadata.kind === 'confirmed' && metadata.accessPolicy === 'private';
+  if (authority.outcome !== 'allowed') {
+    return {
+      jobStatus: authority.outcome === 'denied' ? 'denied' : 'unreachable',
+      error: authority.outcome === 'denied'
+        ? 'Context-graph authority denied access at catch-up completion.'
+        : 'Context-graph authority is unavailable at catch-up completion. Retry after authority recovers.',
+      statePatch: {
+        synced: false, sharedMemorySynced: false,
+        ...(metadata.kind === 'confirmed' ? { metaSynced: true, pendingMeta: false }
+          : metadata.kind === 'absent' ? { metaSynced: false, pendingMeta: true } : {}),
+      },
+      readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+    };
+  }
+  const registration = authority.registration;
+  const { result } = input;
+  const durableDataProgress = result.dataSynced > 0;
+  const sharedMemoryProgress = result.sharedMemorySynced > 0;
+  const servedUsableData = durableDataProgress || sharedMemoryProgress;
+  const hasRequestedCleanPeerResponse = catchupHasRequestedCleanPeerResponse(
+    result,
+    input.includeSharedMemory,
+  );
+
+  const peerDenied = result.denied && !servedUsableData && !hasRequestedCleanPeerResponse;
+  const noEvidence = NO_CONTEXT_GRAPH_PLANE_EVIDENCE;
+  const independentDurable = registration === 'unregistered'
+    ? noEvidence : input.independentPlaneEvidence?.durable ?? noEvidence;
+  const independentSharedMemory = input.independentPlaneEvidence?.sharedMemory ?? noEvidence;
+  const hasIndependentEvidence = independentDurable.ready || independentDurable.persistable
+    || independentSharedMemory.ready || independentSharedMemory.persistable;
+  const cleanPeerEvidence = !peerDenied && catchupResultHasCleanResponse(result);
+  let readiness: DerivedCatchupReadiness | undefined;
+  if (cleanPeerEvidence || hasIndependentEvidence) {
+    if (metadata.kind === 'unchecked' || metadata.kind === 'unavailable') {
+      return {
+        jobStatus: 'unreachable',
+        error: 'Authoritative context-graph metadata could not be inspected. Retry after local metadata recovers.',
+        statePatch: { synced: false, sharedMemorySynced: false },
+        readinessPatch: { durableVerified: false, sharedMemoryVerified: false },
+      };
+    }
+    if (metadata.kind === 'absent') {
+      const missingMetadata = missingMetadataReadinessPatches();
+      return {
+        jobStatus: 'unreachable',
+        error: 'No peer delivered authoritative context-graph metadata — the curator may be offline, or responding peers do not host this project.',
+        ...missingMetadata,
+      };
+    }
+
+    readiness = deriveCatchupReadiness({
+      result,
+      includeSharedMemory: input.includeSharedMemory,
+      isPrivate,
+      registration,
+      readinessBeforeCatchup: input.readinessBeforeCatchup,
+      cleanPeerEvidence,
+      independentDurable,
+      independentSharedMemory,
+    });
+  }
+
+  const terminal = selectCatchupTerminalStatus({
+    result, includeSharedMemory: input.includeSharedMemory,
+    isPrivate,
+    registration,
+    peerDenied,
+    readiness,
+  });
+  return readiness
+    ? {
+        ...terminal,
+        statePatch: readiness.statePatch,
+        readinessPatch: readiness.readinessPatch,
+        eventPayload: readiness.eventPayload,
+      }
+    : terminal;
 }
 
 export function readContextGraphReadiness(
@@ -705,7 +653,7 @@ const contextGraphReadinessMutationTails = new WeakMap<
   Map<string, Promise<void>>
 >();
 
-async function withContextGraphReadinessMutationLock<T>(
+export async function withContextGraphReadinessMutationLock<T>(
   agent: DKGAgent,
   contextGraphId: string,
   task: () => Promise<T>,
@@ -773,28 +721,54 @@ export async function reconcileConfiguredContextGraphMetadata(input: {
   });
 }
 
-/**
- * Persist readiness proven by the agent's automatic post-approval catch-up.
- * PROJECT_SYNCED is also used as a UI event, so fail closed unless it carries
- * actual inserted data or a cryptographically verified private-only response,
- * and the graph's authoritative metadata is present.
- */
+/** A wake-up requests verification; only its committed result is a sync event. */
+export async function persistCatalogReadiness(input: {
+  agent: DKGAgent;
+  store: Partial<ContextGraphReadinessStore>;
+  contextGraphId: string;
+}): Promise<boolean> {
+  const contextGraphId = input.contextGraphId.trim();
+  if (!contextGraphId || typeof input.store.setContextGraphReadinessProvenance !== 'function'
+    || typeof input.agent.withVerifiedPrivateCatalogSubscriptionReadinessV1 !== 'function') return false;
+  return withContextGraphReadinessMutationLock(input.agent, contextGraphId, () =>
+    input.agent.withVerifiedPrivateCatalogSubscriptionReadinessV1(contextGraphId, () => {
+      const previous = readContextGraphReadiness(input.store, contextGraphId);
+      writeContextGraphReadiness(input.store, contextGraphId, {
+        durableVerified: previous.version >= CONTEXT_GRAPH_READINESS_VERSION && previous.durableVerified,
+        sharedMemoryVerified: true,
+      });
+      // Every write of the row refreshes the graph's authority, which asks all peers for their
+      // lists again and ends here: only a row that does not say it yet is written.
+      const row = input.agent.getSubscribedContextGraphs().get(contextGraphId);
+      if (!row?.synced || !row.sharedMemorySynced || !row.metaSynced || row.pendingMeta) {
+        input.agent.markContextGraphSubscriptionState(contextGraphId, {
+          synced: true, sharedMemorySynced: true, metaSynced: true, pendingMeta: false,
+        });
+      }
+      input.agent.eventBus.emit(DKGEvent.PROJECT_SYNCED, {
+        contextGraphId, dataSynced: 0, sharedMemorySynced: 0,
+      });
+    }),
+  );
+}
+
+/** Persist ordinary sync completion only with proof (data, or nothing missing) and confirmed metadata. */
 export async function persistProjectSyncedReadiness(input: {
   agent: DKGAgent;
   store: Partial<ContextGraphReadinessStore>;
   contextGraphId: string;
   dataSynced: number;
   sharedMemorySynced: number;
+  sharedMemoryHeldAssets?: number;
+  /** Assets of a clean durable round that found its whole generation stored and current. */
+  durableHeldAssets?: number;
   verifiedPrivateOnlyResponses?: number;
 }): Promise<boolean> {
   const contextGraphId = input.contextGraphId.trim();
-  const verifiedPrivateOnlyResponses = input.verifiedPrivateOnlyResponses ?? 0;
-  const durableCompleted = (Number.isFinite(input.dataSynced) && input.dataSynced > 0) || (
-    Number.isFinite(verifiedPrivateOnlyResponses)
-    && verifiedPrivateOnlyResponses > 0
-  );
-  const sharedMemoryCompleted = Number.isFinite(input.sharedMemorySynced) &&
-    input.sharedMemorySynced > 0;
+  const durableCompleted = [input.dataSynced, input.verifiedPrivateOnlyResponses ?? 0, input.durableHeldAssets ?? 0]
+    .some((count) => Number.isFinite(count) && count > 0);
+  const sharedMemoryCompleted = [input.sharedMemorySynced, input.sharedMemoryHeldAssets ?? 0]
+    .some((count) => Number.isFinite(count) && count > 0);
   if (
     !contextGraphId ||
     (!durableCompleted && !sharedMemoryCompleted) ||
@@ -820,129 +794,15 @@ export async function persistProjectSyncedReadiness(input: {
   });
 }
 
-export interface ProjectSyncedReadinessPayload {
-  contextGraphId: string;
-  dataSynced: number;
-  sharedMemorySynced: number;
-  verifiedPrivateOnlyResponses: number;
-}
-
-export function parseProjectSyncedReadinessPayload(
-  data: unknown,
-): ProjectSyncedReadinessPayload | null {
-  if (!data || typeof data !== 'object') return null;
-  const candidate = data as Partial<ProjectSyncedReadinessPayload>;
-  if (
-    typeof candidate.contextGraphId !== 'string' ||
-    typeof candidate.dataSynced !== 'number' ||
-    !Number.isFinite(candidate.dataSynced) ||
-    typeof candidate.sharedMemorySynced !== 'number' ||
-    !Number.isFinite(candidate.sharedMemorySynced) ||
-    (
-      candidate.verifiedPrivateOnlyResponses !== undefined
-      && (
-        typeof candidate.verifiedPrivateOnlyResponses !== 'number'
-        || !Number.isFinite(candidate.verifiedPrivateOnlyResponses)
-      )
-    )
-  ) {
-    return null;
-  }
-  return {
-    contextGraphId: candidate.contextGraphId,
-    dataSynced: candidate.dataSynced,
-    sharedMemorySynced: candidate.sharedMemorySynced,
-    verifiedPrivateOnlyResponses: candidate.verifiedPrivateOnlyResponses ?? 0,
-  };
-}
-
 export function registerProjectSyncedReadinessPersistence(input: {
   agent: DKGAgent;
   store: Partial<ContextGraphReadinessStore>;
   log: (message: string) => void;
 }): void {
-  input.agent.eventBus.on(DKGEvent.PROJECT_SYNCED, (data: unknown) => {
-    const payload = parseProjectSyncedReadinessPayload(data);
-    if (!payload) return;
-    void persistProjectSyncedReadiness({
-      agent: input.agent,
-      store: input.store,
-      ...payload,
-    }).catch((err) => {
-      input.log(
-        `[warn] Failed to persist PROJECT_SYNCED readiness: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
+  registerContextGraphReadinessEvents({
+    eventBus: input.agent.eventBus,
+    log: input.log,
+    verifyCatalog: (contextGraphId) => persistCatalogReadiness({ ...input, contextGraphId }),
+    persistProject: (payload) => persistProjectSyncedReadiness({ ...input, ...payload }),
   });
-}
-
-/**
- * One-time migration for subscription flags written before readiness carried
- * durable per-plane proof. Private/unconfirmed rows fail closed and must
- * complete a new catch-up. Confirmed public rows retain historical clean-empty
- * compatibility and receive provenance matching their already-persisted bits.
- */
-export async function migrateLegacyContextGraphReadiness(input: {
-  agent: DKGAgent;
-  store: Partial<ContextGraphReadinessStore>;
-  log: (message: string) => void;
-}): Promise<void> {
-  const systemContextGraphs = new Set<string>(Object.values(SYSTEM_CONTEXT_GRAPHS));
-
-  for (const [contextGraphId, subscription] of input.agent.getSubscribedContextGraphs()) {
-    if (systemContextGraphs.has(contextGraphId)) continue;
-    const stored = readContextGraphReadiness(input.store, contextGraphId);
-    if (stored.version >= CONTEXT_GRAPH_READINESS_VERSION) continue;
-
-    // A locally curated graph is authoritative on this node, so its existing
-    // flags can seed provenance. Remote membership proves authorization, not
-    // that either data plane completed cleanly, and therefore cannot preserve
-    // legacy readiness bits.
-    const locallyCurated = typeof input.agent.isCuratorOf === 'function'
-      ? await input.agent.isCuratorOf(contextGraphId).catch(() => false)
-      : false;
-    if (locallyCurated) {
-      writeContextGraphReadiness(input.store, contextGraphId, {
-        durableVerified: subscription.synced === true,
-        sharedMemoryVerified: subscription.sharedMemorySynced === true,
-      });
-      input.log(
-        `Preserved locally curated context-graph readiness during provenance migration: ${contextGraphId}`,
-      );
-      continue;
-    }
-
-    const hasConfirmedMeta = await input.agent.hasConfirmedMetaState(contextGraphId)
-      .catch(() => false);
-    const locallyPrivate = hasConfirmedMeta
-      ? await input.agent.isPrivateContextGraph(contextGraphId).catch(() => true)
-      : true;
-    const onChainPolicy = typeof input.agent.getContextGraphOnChainPolicy === 'function'
-      ? await input.agent.getContextGraphOnChainPolicy(contextGraphId).catch(() => ({}))
-      : {};
-    const chainPrivate = (onChainPolicy as { accessPolicy?: number }).accessPolicy === 1;
-    const confirmedPublic = !chainPrivate && hasConfirmedMeta && !locallyPrivate;
-
-    if (confirmedPublic) {
-      writeContextGraphReadiness(input.store, contextGraphId, {
-        durableVerified: subscription.synced === true,
-        sharedMemoryVerified: subscription.sharedMemorySynced === true,
-      });
-      input.log(`Preserved confirmed public context-graph readiness during provenance migration: ${contextGraphId}`);
-      continue;
-    }
-
-    const authoritativePrivateMeta = hasConfirmedMeta && locallyPrivate;
-    input.agent.markContextGraphSubscriptionState(contextGraphId, {
-      synced: false,
-      sharedMemorySynced: false,
-      metaSynced: authoritativePrivateMeta,
-      pendingMeta: !authoritativePrivateMeta,
-    });
-    writeContextGraphReadiness(input.store, contextGraphId, {
-      durableVerified: false,
-      sharedMemoryVerified: false,
-    });
-    input.log(`Reset legacy unproven context-graph readiness: ${contextGraphId}`);
-  }
 }

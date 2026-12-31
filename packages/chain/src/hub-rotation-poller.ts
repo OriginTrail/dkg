@@ -1,17 +1,27 @@
-import { Contract, ethers, type JsonRpcProvider } from 'ethers';
-import type { ReadOpts } from './rpc-failover-client.js';
+import type { ChainEventLogHubRotationWindow } from './chain-event-log-binding.js';
+import { Contract, ethers } from 'ethers';
+import {
+  RawLogScanner, rawLogIdentity, canonicalLogIdentity,
+  type RawLogScanReadProvider,
+} from './raw-log-scanner.js';
 
-export type HubRotationReadProvider = <T>(
-  label: string,
-  fn: (provider: JsonRpcProvider) => Promise<T>,
-  opts?: ReadOpts,
-) => Promise<T>;
+export type HubRotationReadProvider = RawLogScanReadProvider;
+
+export type HubRotationLogSource = (last: number | undefined, buffer: number) => Promise<ChainEventLogHubRotationWindow | undefined>;
 
 export interface HubRotationPollerConfig {
   readProvider: HubRotationReadProvider;
   intervalMs: number;
   reorgBufferBlocks: number;
+  /**
+   * MUST be idempotent: the scan commits per batch, so a throw anywhere in a
+   * batch re-delivers that whole batch on the next poll (see `RawLogScanner`'s
+   * at-least-once contract). After three failures a record is quarantined with
+   * a warning to preserve progress. `applyHubRotationEventName` is idempotent.
+   */
   onContractName: (name: string) => void;
+  logSource?: HubRotationLogSource;
+  onDispatchFailure?: (name: string, error: unknown) => void;
 }
 
 interface HubRotationBinding {
@@ -20,31 +30,30 @@ interface HubRotationBinding {
   topics: string[];
 }
 
-type HubRotationLogWithIdentity = ethers.Log & {
-  blockHash?: unknown;
-  transactionHash?: unknown;
-  index?: unknown;
-  logIndex?: unknown;
-};
-
 export class HubRotationPoller {
-  private readonly readProvider: HubRotationReadProvider;
   private readonly intervalMs: number;
-  private readonly reorgBufferBlocks: number;
   private readonly onContractName: (name: string) => void;
+  private readonly scanner: RawLogScanner;
+  private readonly failures = new Map<string, number>();
+  private readonly logSource: HubRotationLogSource | undefined;
+  private readonly onDispatchFailure: (name: string, error: unknown) => void;
   private timer: ReturnType<typeof setInterval> | null = null;
   private inFlight: Promise<void> | null = null;
-  private lastScannedBlock: number | undefined;
   private binding: HubRotationBinding | undefined;
-  private readonly seenLogIds = new Map<string, number>();
   private started = false;
   private generation = 0;
 
   constructor(config: HubRotationPollerConfig) {
-    this.readProvider = config.readProvider;
     this.intervalMs = config.intervalMs;
-    this.reorgBufferBlocks = config.reorgBufferBlocks;
+    this.logSource = config.logSource;
+    this.onDispatchFailure = config.onDispatchFailure ?? ((name, error) => console.warn(
+      `Hub rotation callback failed three times for ${name}; quarantining this log so later rotations continue`, error));
     this.onContractName = config.onContractName;
+    this.scanner = new RawLogScanner({
+      label: 'Hub rotation poll',
+      readProvider: config.readProvider,
+      reorgBufferBlocks: config.reorgBufferBlocks,
+    });
   }
 
   get isStarted(): boolean {
@@ -69,6 +78,7 @@ export class HubRotationPoller {
 
   stop(): void {
     this.generation++;
+    this.failures.clear();
     this.inFlight = null;
     if (this.timer) {
       clearInterval(this.timer);
@@ -95,82 +105,56 @@ export class HubRotationPoller {
     };
   }
 
-  /**
-   * Every poller read is a background TIP probe at the ~stickiness-TTL cadence:
-   * preference-TRANSPARENT so a poll tick never re-probes/clears the preferred
-   * backend the read/write paths rely on, and so head/logs stay canonical-fresh
-   * (not a lagging sticky backend's lower tip). Owns the transport-internal
-   * `skipPreferred` opt-out ONCE so the call sites below read by INTENT (tip
-   * probe), not by the double-negative flag. Mirrors the adapter's `readTipProvider`.
-   */
-  private readTip<T>(
-    label: string,
-    fn: (provider: JsonRpcProvider) => Promise<T>,
-    opts?: ReadOpts,
-  ): Promise<T> {
-    return this.readProvider(label, fn, { ...opts, skipPreferred: true });
-  }
-
   async pollOnce(generation = this.generation): Promise<void> {
     const binding = this.binding;
     if (!this.started || !binding || binding.topics.length === 0 || generation !== this.generation) return;
 
-    const previousLastScannedBlock = this.lastScannedBlock;
-    const head = await this.readTip(
-      'Hub rotation poll getBlockNumber',
-      (provider) => provider.getBlockNumber(),
-      { policy: 'watchdogPointRead' },
-    );
-    if (!this.started || generation !== this.generation) return;
-    const fromBlock = this.scanFromBlock(previousLastScannedBlock, head);
-    const logs = await this.readTip<ethers.Log[]>(
-      'Hub rotation poll getLogs',
-      (provider) => provider.getLogs({
-        address: binding.hubAddress,
-        fromBlock,
-        toBlock: head,
-        topics: [binding.topics],
-      }),
-      { policy: 'watchdogWideLogScan' },
-    );
-    if (!this.started || generation !== this.generation) return;
-
-    this.dispatchLogs(binding.hub, logs);
-    this.lastScannedBlock = previousLastScannedBlock == null
-      ? head
-      : Math.max(previousLastScannedBlock, head);
-    this.pruneSeenLogs(head);
+    if (this.logSource !== undefined && await this.pollOnceFromLog(generation)) {
+      if (this.started && generation === this.generation) this.failures.clear();
+      return;
+    }
+    await this.scanner.scan({ address: binding.hubAddress, topics: binding.topics }, {
+      isAborted: () => !this.started || generation !== this.generation,
+      onLogs: logs => {
+        for (const log of logs) {
+          const name = this.contractNameFromLog(binding.hub, log);
+          if (name) this.dispatchName(rawLogIdentity(log), name);
+        }
+      },
+    });
+    // Successful dispatch commits scanner dedupe; failed batches retain their
+    // quarantine across retries. No per-log failure state survives progress.
+    if (this.started && generation === this.generation) this.failures.clear();
   }
 
   private async recordInitialHead(generation: number): Promise<void> {
     if (!this.started || generation !== this.generation) return;
-    const head = await this.readTip(
-      'Hub rotation poll initial getBlockNumber',
-      (provider) => provider.getBlockNumber(),
-      { policy: 'watchdogPointRead' },
-    );
-    if (!this.started || generation !== this.generation) return;
-    this.lastScannedBlock = this.lastScannedBlock == null
-      ? head
-      : Math.max(this.lastScannedBlock, head);
+    if (this.logSource !== undefined && await this.pollOnceFromLog(generation)) return;
+    await this.scanner.seed(() => !this.started || generation !== this.generation);
   }
 
-  private scanFromBlock(previousLastScannedBlock: number | undefined, head: number): number {
-    if (previousLastScannedBlock == null) {
-      return Math.max(0, head - this.reorgBufferBlocks);
-    }
-    const candidateFromBlock = previousLastScannedBlock + 1 - this.reorgBufferBlocks;
-    const recentFromBlock = head - this.reorgBufferBlocks;
-    return Math.max(0, Math.min(candidateFromBlock, recentFromBlock));
+  private async pollOnceFromLog(generation: number): Promise<boolean> {
+    const source = this.logSource;
+    if (!source) return false;
+    return this.scanner.scanStoredWindow(async (after, buffer) => {
+      try {
+        const window = await source(after, buffer);
+        return window && { head: window.throughBlockNumber, logs: window.rotations };
+      } catch { return undefined; } // A cold/broken optional index falls back to live RPC.
+    }, log => canonicalLogIdentity(log.blockHash, log.logIndex), {
+      isAborted: () => !this.started || generation !== this.generation,
+      onLogs: logs => { for (const log of logs) this.dispatchName(canonicalLogIdentity(log.blockHash, log.logIndex), log.contractName); },
+    });
   }
 
-  private dispatchLogs(hub: Contract, logs: ethers.Log[]): void {
-    for (const log of logs) {
-      const identity = this.logIdentity(log);
-      if (this.seenLogIds.has(identity)) continue;
-      this.rememberLog(identity, log);
-      const contractName = this.contractNameFromLog(hub, log);
-      if (contractName) this.onContractName(contractName);
+  private dispatchName(identity: string, name: string): void {
+    if ((this.failures.get(identity) ?? 0) >= 3) return;
+    try { this.onContractName(name); this.failures.delete(identity); }
+    catch (error) {
+      const attempts = (this.failures.get(identity) ?? 0) + 1;
+      if (attempts < 3) { this.failures.set(identity, attempts); throw error; }
+      this.failures.set(identity, attempts);
+      this.onDispatchFailure(name, error);
     }
   }
 
@@ -190,8 +174,10 @@ export class HubRotationPoller {
     return [
       'ContractChanged',
       'NewContract',
+      'ContractRemoved',
       'AssetStorageChanged',
       'NewAssetStorage',
+      'AssetStorageRemoved',
     ].map((eventName) => {
       const event = hub.interface.getEvent(eventName);
       if (!event?.topicHash) {
@@ -201,34 +187,4 @@ export class HubRotationPoller {
     });
   }
 
-  private logIdentity(log: ethers.Log): string {
-    const maybe = log as HubRotationLogWithIdentity;
-    const blockHash = typeof maybe.blockHash === 'string' ? maybe.blockHash : undefined;
-    const transactionHash = typeof maybe.transactionHash === 'string' ? maybe.transactionHash : undefined;
-    const index = typeof maybe.index === 'number'
-      ? maybe.index
-      : typeof maybe.logIndex === 'number'
-        ? maybe.logIndex
-        : undefined;
-    if (blockHash && transactionHash && index != null) {
-      return `${blockHash}:${transactionHash}:${index}`;
-    }
-    return [
-      log.blockNumber,
-      index ?? 'unknown',
-      log.topics.join(','),
-      log.data,
-    ].join(':');
-  }
-
-  private rememberLog(identity: string, log: ethers.Log): void {
-    this.seenLogIds.set(identity, log.blockNumber);
-  }
-
-  private pruneSeenLogs(head: number): void {
-    const earliestBufferedBlock = Math.max(0, head - this.reorgBufferBlocks);
-    for (const [identity, blockNumber] of this.seenLogIds) {
-      if (blockNumber < earliestBufferedBlock) this.seenLogIds.delete(identity);
-    }
-  }
 }

@@ -19,12 +19,13 @@ import {
   AUTHOR_CATALOG_ISSUER_DELEGATION_OBJECT_TYPE_V1,
   AUTHOR_CATALOG_BUCKET_OBJECT_TYPE_V1,
   AUTHOR_CATALOG_DIRECTORY_NODE_OBJECT_TYPE_V1,
-  ASSERTION_SEAL_PREDICATES,
   MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1,
   ZERO_DIGEST32_V1,
   assertAuthorCatalogHeadScopeBindingV1,
   assertAuthorCatalogScopeV1,
   assertAuthorCatalogBucketScopeBindingV1,
+  assertCanonicalDecimalU64,
+  assertCanonicalDeterministicUalV1,
   assertAuthorCatalogDirectoryNodeScopeBindingV1,
   assertCanonicalChainId,
   assertNetworkIdV1,
@@ -33,10 +34,8 @@ import {
   assertSignedAuthorCatalogHeadEnvelopeV1,
   assertSignedAuthorCatalogIssuerDelegationEnvelopeV1,
   canonicalizeAuthorCatalogBucketPayloadBytesV1,
-  canonicalizeAuthorSealStoreRoundTripRowV1,
   computeAuthorCatalogScopeDigestV1,
   computeControlSignatureVariantDigestHex,
-  contextGraphMetaUri,
   contextGraphWorkspaceGraphUri,
   deriveAuthorCatalogScopeFromHeadV1,
   readVerifiedCatalogSealBindingV1,
@@ -67,33 +66,51 @@ import {
   type VerifiedControlEnvelopeIssuerSignatureV1,
 } from '@origintrail-official/dkg-chain';
 import {
-  quadToNQuad,
   quadsToNQuads,
-  readExactGraphPaged,
+  readExactGraph,
   tryReplaceGraphAndSubjectAtomically,
-  type Quad,
   type TripleStore,
   invalidateSwmMaterializationWitness,
 } from '@origintrail-official/dkg-storage';
-import { workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
+import { swmKaWriteLockKey, withKeyedLocks, workspacePublicQuadsDigest } from '@origintrail-official/dkg-publisher';
 import { ethers } from 'ethers';
 
 import { parseNQuads } from '../dkg-agent-utils.js';
-import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
-export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from
-  './public-catalog-native-committed-head-token-v1.js';
+import { leaveListedAssetOutV1 } from '../internal/expired-listed-asset.js';
+import { endRowBesideLaterShareV1, readHeldUnderLockV1, restoreSealsBesideLaterSharesV1 } from '../internal/later-share-than-listed.js';
+import type { LeftForPublishV1, ListsBesideOpenPublishV1 } from '../internal/lists-beside-open-publish.js';
+import type { ListedArrivalsForReceiverV1 } from './listed-arrival-store-v1.js';
+import type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
+export type { Rfc64PublicCatalogNativeCommittedHeadTokenV1 } from './public-catalog-native-committed-head-token-v1.js';
+import type {
+  Rfc64PublicCatalogNativeAdmissionPlanV1,
+  Rfc64PublicCatalogNativeAppliedHeadLifecycleV1,
+  Rfc64PublicCatalogNativeBeforeAppliedHeadCommitHandlerV1,
+  Rfc64PublicCatalogNativeBeforeAppliedHeadCommitPlanV1,
+  Rfc64PublicCatalogNativePostHeadExtensionV1,
+  Rfc64PublicCatalogNativePrecommitRowPlanV1,
+  Rfc64PublicCatalogNativePrecommitTransactionV1,
+} from './public-catalog-native-precommit-v1.js';
+export type {
+  Rfc64PublicCatalogNativeAdmissionHandlerV1,
+  Rfc64PublicCatalogNativeAdmissionPlanV1,
+  Rfc64PublicCatalogNativeAppliedHeadLifecycleV1,
+  Rfc64PublicCatalogNativeBeforeAppliedHeadCommitHandlerV1,
+  Rfc64PublicCatalogNativeBeforeAppliedHeadCommitPlanV1,
+  Rfc64PublicCatalogNativeBeforeAppliedHeadCommitResultV1,
+  Rfc64PublicCatalogNativePostHeadExtensionV1,
+  Rfc64PublicCatalogNativePrecommitRowPlanV1,
+  Rfc64PublicCatalogNativePrecommitTransactionV1,
+  Rfc64PublicCatalogNativePrimaryPrecommitHandlerV1,
+} from './public-catalog-native-precommit-v1.js';
 import { assertRfc64ExactIssuerSignatureProofV1 } from './catalog-transport-wire-v1-internal.js';
 import {
   readVerifiedAuthorCatalogRowAuthorshipV1,
-  verifyAuthorCatalogRowAuthorshipV1,
+  verifyAuthorCatalogBucketRowAuthorshipsV1,
   type VerifiedAuthorCatalogRowAuthorshipV1,
   type VerifiedAuthorCatalogRowAuthorshipSnapshotV1,
 } from './catalog-row-authorship.js';
-import {
-  RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS,
-  type Rfc64ControlObjectOperationsV1,
-} from './control-object-store-v1.js';
+import { RFC64_CONTROL_OBJECT_STORE_MAX_STAGE_OBJECTS, type Rfc64ControlObjectOperationsV1 } from './control-object-store-v1.js';
 import type {
   AppliedCatalogHeadSnapshotV1,
   Rfc64InventoryV1OperationsV1,
@@ -122,16 +139,21 @@ import {
   failRfc64PublicCatalogNativeV1 as fail,
   Rfc64PublicCatalogNativeReceiverErrorV1,
 } from './public-catalog-native-errors-v1.js';
+import { projectionReadBackByteLimitV1, readBackHoldsProjectionV1 } from './projection-store-read-back-v1.js';
 import {
   deactivateRfc64CatalogOwnedProjectionV1 as deactivateExactOwnedPublicProjection,
   deriveRfc64PublicSwmGraphV1 as derivePublicSwmGraph,
   planRfc64CatalogOwnedRowRemovalV1 as planOwnedRowRemoval,
+  releaseRfc64SupersededCatalogRowsV1 as releaseSupersededRows,
   restoreRfc64SemanticTransitionV1 as restoreSemanticTransitionV1,
-  snapshotRfc64SemanticTransitionV1 as snapshotSemanticTransitionV1,
   transitionLocationFromRfc64RemovalV1 as transitionLocationFromRemoval,
   type Rfc64SemanticTransitionLocationV1,
+  type Rfc64SemanticTransitionPreimageV1,
 } from './catalog-semantic-authority-transition-v1.js';
-
+import { endedOwnerListRowsV1, removeEndedOwnerListSealV1 } from '../internal/ended-owner-list-rows.js';
+import { holdsSealRowsV1, unchangedListedAssetV1 } from '../internal/unchanged-listed-asset.js';
+import { assertNoOmittedAuthorSealsV1 } from '../internal/first-list-seals.js';
+import { withSignedCopyGraphsV1 } from '../internal/signed-copy-retention.js';
 import {
   assertDirectAuthorCatalogIssuerDelegationBindingV1,
   loadExactAppliedCatalogRowsV1 as loadExactCatalogRowsForHeadV1,
@@ -155,14 +177,19 @@ const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 type Rfc64BoundedSuccessorTargetV1 =
   | Readonly<{
     kind: 'empty';
-    rows: readonly [];
   }>
   | Readonly<{
     kind: 'bucket';
-    rows: readonly AuthorCatalogRowV1[];
     bucket: SignedAuthorCatalogBucketEnvelopeV1;
     fetchedBucket: FetchedRfc64PublicCatalogObjectV1;
   }>;
+
+/** A catalog row as authorized: the verifier's frozen snapshot and its capability. */
+interface AuthorizedCatalogRowV1 {
+  readonly row: Readonly<AuthorCatalogRowV1>;
+  readonly authorship: VerifiedAuthorCatalogRowAuthorshipSnapshotV1;
+  readonly authorshipCapability: VerifiedAuthorCatalogRowAuthorshipV1;
+}
 
 export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
   TPostHeadExtension extends object = Rfc64PublicCatalogNativePostHeadExtensionV1,
@@ -186,6 +213,10 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
     Pick<Rfc64KaBundleOperationsV1, 'putKaBundle'>
     & Partial<Pick<Rfc64KaBundleOperationsV1, 'readKaBundleByDigest'>>;
   readonly store: TripleStore;
+  /** Shared-memory write locks, held while a row is written. The way back from a refused head takes none: it also restores what was removed meanwhile. */
+  readonly writeLocks?: Map<string, Promise<void>>;
+  /** Asked before a share that this node holds is replaced or taken away: one that it publishes stays, and the list is taken without it. */
+  readonly openPublishes?: ListsBesideOpenPublishV1;
   /** Use the service's configured verifier for both network and cache paths. */
   readonly verifyIssuerSignature?: (
     envelope: SignedControlEnvelopeV1,
@@ -194,10 +225,50 @@ export interface Rfc64PublicCatalogNativeReceiverOptionsV1<
    * Final fail-closed same-process barrier. It runs after the exact SWM
    * post-read and before the durable applied-head CAS. A rejection leaves the
    * head unapplied so a later synchronization can idempotently repair SWM and
-   * any consumer-specific side effects performed by an earlier attempt.
+   * any consumer-specific side effects performed by an earlier attempt. Its
+   * optional `admit` runs first, before the boundary lease and any SWM mutation.
    */
   readonly beforeAppliedHeadCommit?:
     Rfc64PublicCatalogNativeBeforeAppliedHeadCommitHandlerV1<TPostHeadExtension>;
+  /**
+   * Durable local proof for root SWM graphs predating catalog ownership. The
+   * receiver preserves authorized omissions read-only; it never uses this
+   * capability for author-seal omissions.
+   */
+  readonly resolveColdBootstrapLegacySwmGraphAllowlist?: (
+    scope: Readonly<AuthorCatalogScopeV1>,
+  ) => Promise<ReadonlySet<string>>;
+  /**
+   * Durable root-boundary evidence used for every history disposition. A
+   * catalog target may never replace a newer same-UAL late generation.
+   */
+  readonly resolveLegacySwmBoundaryEvidence?: (
+    scope: Readonly<AuthorCatalogScopeV1>,
+  ) => Promise<Readonly<{
+    graphAllowlist: ReadonlySet<string>;
+    lateAssertionVersionByKaUal: ReadonlyMap<string, string>;
+  }>>;
+  /**
+   * Serialized boundary lease held from durable evidence through semantic
+   * activation, applied-head finalization, and exact marker retirement.
+   * `replay` is true when the head is the durable applied head already.
+   */
+  readonly acquireLegacySwmBoundaryLease?: (
+    scope: Readonly<AuthorCatalogScopeV1>,
+    request: Readonly<{ replay: boolean }>,
+  ) => Promise<Readonly<{
+    evidence: Readonly<{
+      graphAllowlist: ReadonlySet<string>;
+      lateAssertionVersionByKaUal: ReadonlyMap<string, string>;
+    }>;
+    retireAppliedAssets: (assets: readonly Readonly<{
+      kaUal: string;
+      assertionVersion: string;
+    }>[]) => Promise<void>;
+    release: () => void;
+  }>>;
+  /** What has expired here stays out of shared memory. */
+  readonly listedArrivals?: ListedArrivalsForReceiverV1;
   readonly transportTimeoutMs?: number;
 }
 
@@ -209,79 +280,6 @@ export interface Rfc64PublicCatalogNativeReceiverResourceStatsV1 {
   readonly kaBundleNetworkFetches: number;
   readonly kaBundleCacheBytes: number;
   readonly kaBundleNetworkBytes: number;
-}
-
-/** Process-local verified row capabilities withheld from serializable receiver evidence. */
-export interface Rfc64PublicCatalogNativePrecommitRowPlanV1 {
-  readonly authorship: VerifiedAuthorCatalogRowAuthorshipV1;
-  readonly sealBinding: VerifiedCatalogSealBindingV1;
-  /** Exact graph-neutral digest of the verified projection activated into SWM. */
-  readonly publicQuadsDigest: string;
-}
-
-/** Generic same-process barrier plan executed after semantic post-read and before head CAS. */
-export interface Rfc64PublicCatalogNativeBeforeAppliedHeadCommitPlanV1 {
-  readonly catalogScope: Readonly<AuthorCatalogScopeV1>;
-  /** Exact accepted-current generation that authorized every fetched byte. */
-  readonly policyDigest: Digest32V1;
-  readonly catalogHeadDigest: Digest32V1;
-  readonly inventoryDigest: Digest32V1;
-  /** Strictly increasing by mathematical KA ID. */
-  readonly rows: readonly Readonly<Rfc64PublicCatalogNativePrecommitRowPlanV1>[];
-}
-
-/** Side effects that become durable only when the catalog head CAS succeeds. */
-export interface Rfc64PublicCatalogNativePrecommitTransactionV1 {
-  /** Finalize rollback-capable side effects after the exact head is durable. */
-  commit(): void | Promise<void>;
-  rollback(cause?: unknown): Promise<void>;
-}
-
-/** Neutral operation-owned extension returned only after post-head work settles. */
-export type Rfc64PublicCatalogNativePostHeadExtensionV1 =
-  Readonly<Record<string, unknown>>;
-
-/** A rollback-capable primary precommit, before any post-head coordination. */
-export interface Rfc64PublicCatalogNativePrimaryPrecommitHandlerV1 {
-  (
-    plan: Readonly<Rfc64PublicCatalogNativeBeforeAppliedHeadCommitPlanV1>,
-    signal: AbortSignal,
-  ): Promise<void | Rfc64PublicCatalogNativePrecommitTransactionV1>;
-}
-
-/**
- * Explicit two-domain lifecycle returned by a precommit coordinator.
- * `transaction` owns only rollback-capable work. `afterAppliedHead` runs after
- * the head, transaction, and durable post-read are final; a failure is
- * reported without predecessor rollback and an exact replay retries the hook.
- */
-export interface Rfc64PublicCatalogNativeAppliedHeadLifecycleV1<
-  TPostHeadExtension extends object = Rfc64PublicCatalogNativePostHeadExtensionV1,
-> {
-  readonly kind: 'rfc64-public-catalog-native-applied-head-lifecycle-v1';
-  readonly transaction: Rfc64PublicCatalogNativePrecommitTransactionV1 | null;
-  readonly afterAppliedHead: ((
-    committedHead: Readonly<Rfc64PublicCatalogNativeCommittedHeadTokenV1>,
-  ) => void
-    | TPostHeadExtension
-    | Promise<void | TPostHeadExtension>) | null;
-}
-
-/** Backward-compatible root receiver result plus the explicit post-head lifecycle. */
-export type Rfc64PublicCatalogNativeBeforeAppliedHeadCommitResultV1<
-  TPostHeadExtension extends object = Rfc64PublicCatalogNativePostHeadExtensionV1,
-> =
-  | void
-  | Rfc64PublicCatalogNativePrecommitTransactionV1
-  | Rfc64PublicCatalogNativeAppliedHeadLifecycleV1<TPostHeadExtension>;
-
-export interface Rfc64PublicCatalogNativeBeforeAppliedHeadCommitHandlerV1<
-  TPostHeadExtension extends object = Rfc64PublicCatalogNativePostHeadExtensionV1,
-> {
-  (
-    plan: Readonly<Rfc64PublicCatalogNativeBeforeAppliedHeadCommitPlanV1>,
-    signal: AbortSignal,
-  ): Promise<Rfc64PublicCatalogNativeBeforeAppliedHeadCommitResultV1<TPostHeadExtension>>;
 }
 
 export interface Rfc64PublicCatalogNativeActivationEvidenceV1 {
@@ -392,6 +390,22 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         options.beforeAppliedHeadCommit !== undefined
         && typeof options.beforeAppliedHeadCommit !== 'function'
       )
+      || (
+        options.beforeAppliedHeadCommit?.admit !== undefined
+        && typeof options.beforeAppliedHeadCommit.admit !== 'function'
+      )
+      || (
+        options.resolveColdBootstrapLegacySwmGraphAllowlist !== undefined
+        && typeof options.resolveColdBootstrapLegacySwmGraphAllowlist !== 'function'
+      )
+      || (
+        options.resolveLegacySwmBoundaryEvidence !== undefined
+        && typeof options.resolveLegacySwmBoundaryEvidence !== 'function'
+      )
+      || (
+        options.acquireLegacySwmBoundaryLease !== undefined
+        && typeof options.acquireLegacySwmBoundaryLease !== 'function'
+      )
     ) {
       fail('catalog-native-receiver-input', 'receiver dependencies are incomplete');
     }
@@ -415,11 +429,37 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     });
   }
 
+  /**
+   * Ask the precommit's row-independent half, after the head has verified and
+   * before the boundary lease or any SWM mutation. A head refused here leaves
+   * SWM untouched, so concurrent readers never see its rows come and go.
+   */
+  private async admitBeforeSemanticTransitionV1(
+    plan: Readonly<Rfc64PublicCatalogNativeAdmissionPlanV1>,
+    signal: AbortSignal | undefined,
+  ): Promise<void> {
+    const precommit = this.options.beforeAppliedHeadCommit;
+    if (precommit?.admit === undefined) return;
+    const admissionSignal = signal ?? new AbortController().signal;
+    try {
+      throwIfAborted(admissionSignal);
+      await precommit.admit(Object.freeze(plan), admissionSignal);
+    } catch (cause) {
+      if (admissionSignal.aborted && cause === admissionSignal.reason) throw cause;
+      fail(
+        'catalog-native-receiver-activation',
+        'catalog applied-head precommit rejected the head before activation',
+        cause,
+      );
+    }
+  }
+
   private async runBeforeAppliedHeadCommitV1(
     plan: Readonly<Rfc64PublicCatalogNativeBeforeAppliedHeadCommitPlanV1>,
     signal: AbortSignal | undefined,
     failureMessage: string,
     rollback?: (cause: unknown) => Promise<void>,
+    release?: (supersededKaIds: readonly KaIdV1[]) => Promise<void>,
   ): Promise<Readonly<{
     transaction: Rfc64PublicCatalogNativePrecommitTransactionV1 | null;
     afterAppliedHead: ((
@@ -447,10 +487,14 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         } else if (isAppliedHeadLifecycleV1<TPostHeadExtension>(returned)) {
           transaction = returned.transaction;
           afterAppliedHead = returned.afterAppliedHead;
+          await release?.(returned.supersededKaIds ?? []);
         } else {
           throw new TypeError('catalog applied-head precommit returned an invalid lifecycle');
         }
       }
+      // Persist activated SWM and precommit VM writes before SQLite commits the head.
+      // Decorators forward flush; HTTP stores acknowledge writes at their backend.
+      await this.options.store.flush?.({ signal: precommitSignal });
       throwIfAborted(precommitSignal);
       return Object.freeze({ transaction, afterAppliedHead });
     } catch (cause) {
@@ -713,83 +757,106 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     } catch (cause) {
       fail('catalog-native-receiver-catalog', 'verified genesis objects could not be staged', cause);
     }
-
-    const precommitLifecycle = await this.runBeforeAppliedHeadCommitV1(
-      Object.freeze({
-        catalogScope: trustedCatalogScope,
-        policyDigest: announcement.policyDigest,
-        catalogHeadDigest: head.objectDigest as Digest32V1,
-        inventoryDigest,
-        rows: Object.freeze([]),
-      }),
-      signal,
-      'catalog applied-head precommit rejected the exact empty inventory',
-    );
-
-    let appliedHeadStatus: 'applied' | 'existing';
-    try {
-      if (replay) {
-        appliedHeadStatus = 'existing';
-      } else {
-        try {
-          throwIfAborted(signal);
-          appliedHeadStatus = this.options.inventory.compareAndSwapAppliedCatalogHeadV1({
-            catalogScopeDigest,
-            authorAddress: head.payload.authorAddress,
-            expectedCurrentCatalogHeadDigest: null,
-            currentCatalogHeadDigest: head.objectDigest as Digest32V1,
-            appliedInventoryDigest: inventoryDigest,
-            catalogVersion: head.payload.version,
-            inventoryRowCount: '0' as never,
-          }).status;
-        } catch (cause) {
-          if (signal?.aborted && cause === signal.reason) throw cause;
-          const reconciled = this.options.inventory.readAppliedCatalogHeadV1(
-            catalogScopeDigest,
-            head.payload.authorAddress,
-          );
-          if (!isExactEmptyGenesisSnapshot(reconciled, head, inventoryDigest)) {
-            fail(
-              'catalog-native-receiver-history',
-              'genesis applied-head CAS lost to a different durable history',
-              cause,
-            );
-          }
-          appliedHeadStatus = 'existing';
-        }
-      }
-      const postRead = this.options.inventory.readAppliedCatalogHeadV1(
-        catalogScopeDigest,
-        head.payload.authorAddress,
-      );
-      if (!isExactEmptyGenesisSnapshot(postRead, head, inventoryDigest)) {
-        fail(
-          'catalog-native-receiver-history',
-          'empty genesis durable post-read differs in head, digest, version, or row count',
-        );
-      }
-    } catch (cause) {
-      await this.rollbackAppliedHeadPrecommitV1(precommitLifecycle.transaction, cause);
-      throw cause;
-    }
-    await precommitLifecycle.transaction?.commit();
-    const afterAppliedHeadEvidence = await precommitLifecycle.afterAppliedHead?.(
-      committedHeadTokenV1(
-      head.objectDigest as Digest32V1,
-      inventoryDigest,
-      ),
-    );
-    return Object.freeze({
-      inventoryDigest,
+    await this.admitBeforeSemanticTransitionV1({
+      catalogScope: trustedCatalogScope,
+      policyDigest: announcement.policyDigest,
       catalogHeadDigest: head.objectDigest as Digest32V1,
-      inventoryRowCount: 0 as const,
-      activatedTripleCount: 0 as const,
-      stagedObjectCount: 3 as const,
-      appliedHeadStatus,
-      ...(afterAppliedHeadEvidence === undefined
-        ? {}
-        : { postAppliedHeadExtension: afterAppliedHeadEvidence }),
-    });
+    }, signal);
+
+    const legacySwmBoundaryLease = await acquireLegacySwmBoundaryReceiverLeaseV1(
+      trustedCatalogScope,
+      this.options.acquireLegacySwmBoundaryLease,
+      this.options.resolveLegacySwmBoundaryEvidence,
+      this.options.resolveColdBootstrapLegacySwmGraphAllowlist,
+      replay,
+    );
+    try {
+      await assertColdBootstrapHasNoOmittedSemanticStateV1(
+        this.options.store,
+        trustedCatalogScope,
+        [],
+        async () => legacySwmBoundaryLease.evidence.graphAllowlist,
+      );
+      const precommitLifecycle = await this.runBeforeAppliedHeadCommitV1(
+        Object.freeze({
+          catalogScope: trustedCatalogScope,
+          policyDigest: announcement.policyDigest,
+          catalogHeadDigest: head.objectDigest as Digest32V1,
+          inventoryDigest,
+          rows: Object.freeze([]),
+        }),
+        signal,
+        'catalog applied-head precommit rejected the exact empty inventory',
+      );
+
+      let appliedHeadStatus: 'applied' | 'existing';
+      try {
+        if (replay) {
+          appliedHeadStatus = 'existing';
+        } else {
+          try {
+            throwIfAborted(signal);
+            appliedHeadStatus = this.options.inventory.compareAndSwapAppliedCatalogHeadV1({
+              catalogScopeDigest,
+              authorAddress: head.payload.authorAddress,
+              expectedCurrentCatalogHeadDigest: null,
+              currentCatalogHeadDigest: head.objectDigest as Digest32V1,
+              appliedInventoryDigest: inventoryDigest,
+              catalogVersion: head.payload.version,
+              inventoryRowCount: '0' as never,
+            }).status;
+          } catch (cause) {
+            if (signal?.aborted && cause === signal.reason) throw cause;
+            const reconciled = this.options.inventory.readAppliedCatalogHeadV1(
+              catalogScopeDigest,
+              head.payload.authorAddress,
+            );
+            if (!isExactEmptyGenesisSnapshot(reconciled, head, inventoryDigest)) {
+              fail(
+                'catalog-native-receiver-history',
+                'genesis applied-head CAS lost to a different durable history',
+                cause,
+              );
+            }
+            appliedHeadStatus = 'existing';
+          }
+        }
+        const postRead = this.options.inventory.readAppliedCatalogHeadV1(
+          catalogScopeDigest,
+          head.payload.authorAddress,
+        );
+        if (!isExactEmptyGenesisSnapshot(postRead, head, inventoryDigest)) {
+          fail(
+            'catalog-native-receiver-history',
+            'empty genesis durable post-read differs in head, digest, version, or row count',
+          );
+        }
+      } catch (cause) {
+        await this.rollbackAppliedHeadPrecommitV1(precommitLifecycle.transaction, cause);
+        throw cause;
+      }
+      await precommitLifecycle.transaction?.commit();
+      const afterAppliedHeadEvidence = await precommitLifecycle.afterAppliedHead?.(
+        committedHeadTokenV1(
+        head.objectDigest as Digest32V1,
+        inventoryDigest,
+        ),
+      );
+      await legacySwmBoundaryLease.retireAppliedAssets([]);
+      return Object.freeze({
+        inventoryDigest,
+        catalogHeadDigest: head.objectDigest as Digest32V1,
+        inventoryRowCount: 0 as const,
+        activatedTripleCount: 0 as const,
+        stagedObjectCount: 3 as const,
+        appliedHeadStatus,
+        ...(afterAppliedHeadEvidence === undefined
+          ? {}
+          : { postAppliedHeadExtension: afterAppliedHeadEvidence }),
+      });
+    } finally {
+      legacySwmBoundaryLease.release();
+    }
   }
 
   private async synchronizeBoundedPublicRootCatalogFetched(
@@ -885,7 +952,7 @@ export class Rfc64PublicCatalogNativeReceiverV1<
 
     let target: Rfc64BoundedSuccessorTargetV1;
     if (isEmptyTarget) {
-      target = Object.freeze({ kind: 'empty' as const, rows: Object.freeze([] as []) });
+      target = Object.freeze({ kind: 'empty' as const });
     } else {
       const fetchedBucket = await this.fetchCatalogObjectWithCacheV1(
         remotePeerId,
@@ -925,22 +992,9 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       );
       target = Object.freeze({
         kind: 'bucket' as const,
-        rows: bucket.payload.rows,
         bucket,
         fetchedBucket,
       });
-    }
-    const targetRows = target.rows;
-    try {
-      assertRfc64PublicCatalogExactSetBundleBytesV1(
-        targetRows.map((row) => row.transfer.byteLength),
-      );
-    } catch (cause) {
-      fail(
-        'catalog-native-receiver-slice',
-        'signed catalog exact set exceeds the V1 aggregate bundle-byte ceiling',
-        cause,
-      );
     }
     const preparedRows: Array<{
       readonly row: AuthorCatalogRowV1;
@@ -952,15 +1006,17 @@ export class Rfc64PublicCatalogNativeReceiverV1<
       readonly projectionBytes: Uint8Array;
       readonly expectedEvidence: Rfc64PublicCatalogInventoryEvidenceRowV1;
     }> = [];
-    for (const row of targetRows) {
+    // Past authorization, rows come only from the verifier's frozen
+    // snapshots, in bucket order, each with its own capability. The
+    // transport-owned bucket is not read again, so a response mutated across
+    // the awaits below cannot put another row beside a capability.
+    let authorizedRows: readonly AuthorizedCatalogRowV1[] = [];
+    if (target.kind === 'bucket') {
       throwIfAborted(signal);
-      if (target.kind !== 'bucket') {
-        fail('catalog-native-receiver-catalog', 'non-empty catalog target lost its bucket proof');
-      }
-      let authorship: VerifiedAuthorCatalogRowAuthorshipSnapshotV1;
-      let authorshipCapability: VerifiedAuthorCatalogRowAuthorshipV1;
+      let authorshipCapabilities: readonly VerifiedAuthorCatalogRowAuthorshipV1[];
       try {
-        authorshipCapability = verifyAuthorCatalogRowAuthorshipV1({
+        // One bucket closure for every row instead of one per row (#2812).
+        authorshipCapabilities = verifyAuthorCatalogBucketRowAuthorshipsV1({
           catalogIssuerDelegation: fetchedDelegation.envelope,
           catalogIssuerDelegationSignature: fetchedDelegation.issuerSignature,
           parentAuthorAgentEvidence: null,
@@ -971,16 +1027,32 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           directoryPathProof,
           catalogBucket: target.bucket,
           catalogBucketSignature: target.fetchedBucket.issuerSignature,
-          targetKaId: row.kaId,
         });
-        authorship = readVerifiedAuthorCatalogRowAuthorshipV1(authorshipCapability);
       } catch (cause) {
         fail(
           'catalog-native-receiver-authorization',
-          `catalog row ${row.kaId} is not authorized by the exact direct-author delegation closure`,
+          'catalog bucket rows are not authorized by the exact direct-author delegation closure',
           cause,
         );
       }
+      authorizedRows = authorshipCapabilities.map((authorshipCapability) => {
+        const authorship = readVerifiedAuthorCatalogRowAuthorshipV1(authorshipCapability);
+        return { row: authorship.row, authorship, authorshipCapability };
+      });
+    }
+    try {
+      assertRfc64PublicCatalogExactSetBundleBytesV1(
+        authorizedRows.map(({ row }) => row.transfer.byteLength),
+      );
+    } catch (cause) {
+      fail(
+        'catalog-native-receiver-slice',
+        'signed catalog exact set exceeds the V1 aggregate bundle-byte ceiling',
+        cause,
+      );
+    }
+    for (const { row, authorship, authorshipCapability } of authorizedRows) {
+      throwIfAborted(signal);
 
       const bundle = await this.fetchKaBundleWithCacheV1(
         remotePeerId,
@@ -1093,6 +1165,11 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         cause,
       );
     }
+    await this.admitBeforeSemanticTransitionV1({
+      catalogScope: trustedCatalogScope,
+      policyDigest: announcement.policyDigest,
+      catalogHeadDigest: head.objectDigest as Digest32V1,
+    }, signal);
 
     // The durable applied-head points at the only catalog closure allowed to
     // own materialization removals. Reconstruct and re-authorize that exact
@@ -1102,10 +1179,11 @@ export class Rfc64PublicCatalogNativeReceiverV1<
     // Every bounded successor is a complete signed exact set. A receiver with
     // no applied-head record can therefore initialize directly from the
     // authenticated current snapshot without replaying historical versions.
+    // Only the seals of ended rows of the list before registration go.
     // Existing receivers still reconstruct their exact durable predecessor so
     // only rows owned by that applied closure may be removed.
     const predecessorRows = historyDisposition === 'cold-bootstrap'
-      ? Object.freeze([]) as readonly Readonly<AuthorCatalogRowV1>[]
+      ? await endedOwnerListRowsV1(this.options, trustedCatalogScope, preparedRows, this.#verifyIssuerSignature)
       : historyDisposition === 'replay'
         // A fresh receiver may initialize directly from a bounded current
         // exact set and therefore has no obligation to stage version N-1.
@@ -1114,314 +1192,376 @@ export class Rfc64PublicCatalogNativeReceiverV1<
         // decision. Requiring target.previousHeadDigest here made the first
         // retry after a successful cold bootstrap fail despite exact durable
         // target state.
-        ? Object.freeze(targetRows.map((row) => Object.freeze({ ...row })))
+        ? Object.freeze(preparedRows.map(({ row }) => row))
         : await loadExactAppliedCatalogRowsForSnapshotV1(
           this.options.controlObjects,
           currentAppliedHead,
           trustedCatalogScope,
           this.#verifyIssuerSignature,
         );
-    if (historyDisposition === 'cold-bootstrap') {
-      await assertColdBootstrapHasNoOmittedSemanticStateV1(
-        this.options.store,
-        trustedCatalogScope,
-        preparedRows.map((prepared) => transitionLocationFromTarget(
-          head,
-          prepared.row,
-          prepared.sealBinding,
-        )),
-      );
-    }
-    const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
-    const plannedRemovals = predecessorRows
-      .filter((row) => !targetKaIds.has(row.kaId))
-      .map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
-
-    try {
-      // Every exact bundle crossed its immutable durability barrier directly
-      // after verification above. This preserves restart/failover progress
-      // without making a staged-only head authoritative.
-      const verifiedObjects = [
-        fetchedDelegation,
-        fetchedHead,
-        fetchedDirectory,
-      ];
-      if (target.kind === 'bucket') verifiedObjects.push(target.fetchedBucket);
-      await this.options.controlObjects.stageVerifiedObjects(verifiedObjects);
-    } catch (cause) {
-      fail(
-        'catalog-native-receiver-catalog',
-        'verified catalog objects or KA bundles could not be staged',
-        cause,
-      );
-    }
-
-    const transitionJournal = await snapshotSemanticTransitionV1(
-      this.options.store,
-      [
-        ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
-        ...preparedRows.map((prepared) => transitionLocationFromTarget(
-          head,
-          prepared.row,
-          prepared.sealBinding,
-        )),
-      ],
+    const legacySwmBoundaryLease = await acquireLegacySwmBoundaryReceiverLeaseV1(
+      trustedCatalogScope,
+      this.options.acquireLegacySwmBoundaryLease,
+      this.options.resolveLegacySwmBoundaryEvidence,
+      historyDisposition === 'cold-bootstrap'
+        ? this.options.resolveColdBootstrapLegacySwmGraphAllowlist
+        : undefined,
+      historyDisposition === 'replay',
     );
-    const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
-    const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
-    const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
-    let completion!: ReturnType<typeof verifyRfc64PublicCatalogInventoryCompletenessV1>;
-    let activatedTripleCount = 0;
-    let semanticMutationAttempted = false;
-    const restoreExactPredecessorAfterFailure = async (
-      cause: unknown,
-      failureStage: 'semantic transition' | 'catalog applied-head precommit',
-    ): Promise<void> => {
-      if (!semanticMutationAttempted) return;
-      try {
-        await restoreSemanticTransitionV1(this.options.store, transitionJournal);
-      } catch (rollbackCause) {
-        fail(
-          'catalog-native-receiver-activation',
-          `${failureStage} failed and its exact predecessor rollback also failed`,
-          new AggregateError([cause, rollbackCause]),
-        );
-      }
-    };
     try {
-      for (const removal of plannedRemovals) {
-        throwIfAborted(signal);
-        semanticMutationAttempted = true;
-        await deactivateExactOwnedPublicProjection(this.options.store, removal);
-        removedRows.push(removal);
-      }
+      const legacySwmBoundaryEvidence = legacySwmBoundaryLease.evidence;
       for (const prepared of preparedRows) {
-        throwIfAborted(signal);
-        semanticMutationAttempted = true;
-        const activation = await activateExactPublicProjection(
-          this.options.store,
-          head,
-          prepared.row,
-          prepared.projectionMetadata.kaUal,
-          prepared.projectionBytes,
-          Number(prepared.projectionMetadata.publicTripleCount),
-          prepared.sealBinding,
-        );
-        activatedRows.push(Object.freeze({
-          ...activation.evidence,
-          swmGraph: activation.swmGraph,
-          publicQuadsDigest: activation.publicQuadsDigest,
-          authorship: prepared.authorship,
-        }));
-        activatedPrecommitRows.push(Object.freeze({
-          authorship: prepared.authorshipCapability,
-          sealBinding: prepared.sealBindingCapability,
-          publicQuadsDigest: activation.publicQuadsDigest,
-        }));
-      }
-      completion = verifyRfc64PublicCatalogInventoryCompletenessV1({
-        catalogScope: trustedCatalogScope,
-        expectedTotalRows: head.payload.totalRows as CountV1,
-        expectedRows,
-        observedRows: activatedRows.map((row) => ({
-          kaId: row.kaId,
-          catalogRowDigest: row.catalogRowDigest,
-          contentDigest: row.contentDigest,
-          sealDigest: row.sealDigest,
-          bundleDigest: row.bundleDigest,
-          kaUal: row.kaUal,
-          activatedTripleCount: row.activatedTripleCount,
-        })),
-      });
-      activatedTripleCount = activatedRows.reduce(
-        (total, row) => total + row.activatedTripleCount,
-        0,
-      );
-      if (!Number.isSafeInteger(activatedTripleCount)) {
-        fail(
-          'catalog-native-receiver-activation',
-          'total activated triple count is not a safe integer',
-        );
-      }
-    } catch (cause) {
-      await restoreExactPredecessorAfterFailure(cause, 'semantic transition');
-      if (signal?.aborted && cause === signal.reason) throw cause;
-      if (cause instanceof Rfc64PublicCatalogNativeReceiverErrorV1) throw cause;
-      fail(
-        'catalog-native-receiver-activation',
-        'semantic transition failed after mutation began',
-        cause,
-      );
-    }
-
-    const precommitLifecycle = await this.runBeforeAppliedHeadCommitV1(
-      Object.freeze({
-        catalogScope: trustedCatalogScope,
-        policyDigest: announcement.policyDigest,
-        catalogHeadDigest: head.objectDigest as Digest32V1,
-        inventoryDigest: completion.inventoryDigest,
-        rows: Object.freeze(activatedPrecommitRows),
-      }),
-      signal,
-      'catalog applied-head precommit rejected the exact activated inventory',
-      (cause) => restoreExactPredecessorAfterFailure(
-        cause,
-        'catalog applied-head precommit',
-      ),
-    );
-
-    let appliedHeadStatus: 'applied' | 'existing';
-    let headCommitDisposition: 'predecessor' | 'target' | 'indeterminate' =
-      historyDisposition === 'replay' ? 'target' : 'predecessor';
-    let precommitFinalized = false;
-    const finalizeTargetTransition = async (): Promise<void> => {
-      if (precommitFinalized) return;
-      // Set the fence before invoking operator code. A throwing commit hook
-      // cannot make a known-durable target safe to roll back to its predecessor.
-      precommitFinalized = true;
-      await precommitLifecycle.transaction?.commit();
-    };
-    const rollbackRejectedTransition = async (cause: unknown): Promise<void> => {
-      const rollbackFailures: unknown[] = [];
-      try {
-        await this.rollbackAppliedHeadPrecommitV1(precommitLifecycle.transaction, cause);
-      } catch (rollbackCause) {
-        rollbackFailures.push(rollbackCause);
-      }
-      try {
-        await restoreExactPredecessorAfterFailure(cause, 'catalog applied-head precommit');
-      } catch (rollbackCause) {
-        rollbackFailures.push(rollbackCause);
-      }
-      if (rollbackFailures.length > 0) {
-        fail(
-          'catalog-native-receiver-activation',
-          'rejected catalog head could not restore one exact SWM/VM predecessor',
-          new AggregateError([cause, ...rollbackFailures]),
-        );
-      }
-    };
-    try {
-      if (historyDisposition === 'replay') {
-        if (currentAppliedHead!.appliedInventoryDigest !== completion.inventoryDigest) {
+        const lateAssertionVersion = legacySwmBoundaryEvidence
+          .lateAssertionVersionByKaUal.get(prepared.projectionMetadata.kaUal);
+        if (
+          lateAssertionVersion !== undefined
+          && BigInt(prepared.row.assertionVersion) < BigInt(lateAssertionVersion)
+        ) {
           fail(
             'catalog-native-receiver-history',
-            'durable applied-head digest differs from exact semantic post-read',
+            `catalog target row ${prepared.row.kaId} precedes its durable late SWM generation`,
           );
         }
-        appliedHeadStatus = 'existing';
-      } else {
-        try {
-          throwIfAborted(signal);
-          const casResult = this.options.inventory.compareAndSwapAppliedCatalogHeadV1({
-            catalogScopeDigest,
-            authorAddress: head.payload.authorAddress,
-            expectedCurrentCatalogHeadDigest: historyDisposition === 'cold-bootstrap'
-              ? null
-              : currentAppliedHead!.currentCatalogHeadDigest,
-            currentCatalogHeadDigest: head.objectDigest as Digest32V1,
-            appliedInventoryDigest: completion.inventoryDigest,
-            catalogVersion: head.payload.version,
-            inventoryRowCount: head.payload.totalRows,
-          });
-          headCommitDisposition = 'target';
-          appliedHeadStatus = casResult.status;
-        } catch (cause) {
-          if (signal?.aborted && cause === signal.reason) throw cause;
-          // The CAS adapter can throw after its durable write. Until its exact
-          // state is read, predecessor rollback is unsafe.
-          headCommitDisposition = 'indeterminate';
-          let reconciled: ReturnType<
-            typeof this.options.inventory.readAppliedCatalogHeadV1
-          >;
-          try {
-            reconciled = this.options.inventory.readAppliedCatalogHeadV1(
-              catalogScopeDigest,
-              head.payload.authorAddress,
-            );
-          } catch (reconciliationCause) {
-            fail(
-              'catalog-native-receiver-history',
-              'applied-head CAS outcome is indeterminate; target SWM/VM state is retained',
-              new AggregateError([cause, reconciliationCause]),
-            );
-          }
-          if (
-            reconciled === null
-            || reconciled.currentCatalogHeadDigest !== head.objectDigest
-            || !isExactAppliedSuccessorSnapshot(
-              reconciled,
-              head,
-              completion.inventoryDigest,
-            )
-          ) {
-            headCommitDisposition = 'predecessor';
-            fail(
-              'catalog-native-receiver-history',
-              'applied-head CAS lost outside the serialized receiver; semantic state requires repair',
-              cause,
-            );
-          }
-          headCommitDisposition = 'target';
-          appliedHeadStatus = 'existing';
-        }
       }
-      // Once the exact target head is known durable, SWM and VM are the target
-      // generation. Finalize that recovery unit before a diagnostic post-read:
-      // a later read fault must never restore VM behind the committed head.
-      await finalizeTargetTransition();
-      const durablePostRead = this.options.inventory.readAppliedCatalogHeadV1(
-        catalogScopeDigest,
-        head.payload.authorAddress,
-      );
-      if (!isExactAppliedSuccessorSnapshot(
-        durablePostRead,
-        head,
-        completion.inventoryDigest,
-      )) {
-        fail(
-          'catalog-native-receiver-history',
-          'successor durable post-read differs in head, digest, version, or exact row count',
+      const targetKaIds = new Set(preparedRows.map(({ row }) => row.kaId));
+      const endedRows = (this.options.openPublishes?.withLeftRows(catalogScopeDigest, predecessorRows) ?? predecessorRows).filter((row) => !targetKaIds.has(row.kaId));
+      const plannedRemovals = endedRows.map((row) => planOwnedRowRemoval(trustedCatalogScope, row));
+      const transitionLocations = [
+        ...plannedRemovals.map((removal) => transitionLocationFromRemoval(removal)),
+        ...preparedRows.map((prepared) => transitionLocationFromTarget(head, prepared.row, prepared.sealBinding)),
+      ];
+      if (historyDisposition === 'cold-bootstrap') {
+        await assertColdBootstrapHasNoOmittedSemanticStateV1(
+          this.options.store,
+          trustedCatalogScope,
+          transitionLocations,
+          async () => legacySwmBoundaryEvidence.graphAllowlist,
         );
       }
-    } catch (cause) {
-      if (headCommitDisposition === 'predecessor') {
-        await rollbackRejectedTransition(cause);
-      } else {
-        // A confirmed or possibly committed CAS fences predecessor rollback.
-        // Keep both semantic journals on the target for exact durable repair.
-        await finalizeTargetTransition();
+      try {
+        // Every exact bundle crossed its immutable durability barrier directly
+        // after verification above. This preserves restart/failover progress
+        // without making a staged-only head authoritative.
+        const verifiedObjects = [
+          fetchedDelegation,
+          fetchedHead,
+          fetchedDirectory,
+        ];
+        if (target.kind === 'bucket') verifiedObjects.push(target.fetchedBucket);
+        await this.options.controlObjects.stageVerifiedObjects(verifiedObjects);
+      } catch (cause) {
+        fail(
+          'catalog-native-receiver-catalog',
+          'verified catalog objects or KA bundles could not be staged',
+          cause,
+        );
       }
-      throw cause;
-    }
 
-    // This is intentionally outside the transaction/CAS catch. At this point
-    // the exact head and primary transaction are durable and the post-read has
-    // succeeded. A cleanup failure is retryable by replay, never by restoring
-    // the predecessor behind an already-committed head.
-    const afterAppliedHeadEvidence = await precommitLifecycle.afterAppliedHead?.(
-      committedHeadTokenV1(
-        head.objectDigest as Digest32V1,
-        completion.inventoryDigest,
-      ),
-    );
+      // What each place held when its turn came, and which of them this list has written to.
+      const transitionJournal: Readonly<Rfc64SemanticTransitionPreimageV1>[] = [];
+      const touched = new Set<Readonly<Rfc64SemanticTransitionPreimageV1>>();
+      // With the write lock of each kept place's asset.
+      const kept = new Map<Readonly<Rfc64SemanticTransitionPreimageV1>, string>();
+      const left: LeftForPublishV1 = { listed: [], ended: [] };
+      const removedRows: Rfc64PublicCatalogNativeRemovedRowEvidenceV1[] = [];
+      const activatedRows: Rfc64PublicCatalogNativeActivatedRowEvidenceV1[] = [];
+      const activatedPrecommitRows: Rfc64PublicCatalogNativePrecommitRowPlanV1[] = [];
+      let completion!: ReturnType<typeof verifyRfc64PublicCatalogInventoryCompletenessV1>;
+      let activatedTripleCount = 0;
+      const restoreExactPredecessorAfterFailure = async (
+        cause: unknown,
+        failureStage: 'semantic transition' | 'catalog applied-head precommit',
+      ): Promise<void> => {
+        try {
+          await restoreSemanticTransitionV1(this.options.store, transitionJournal.filter((place) => touched.has(place)));
+          await restoreSealsBesideLaterSharesV1(this.options.store, this.options.writeLocks ?? new Map(), kept);
+        } catch (rollbackCause) {
+          fail(
+            'catalog-native-receiver-activation',
+            `${failureStage} failed and its exact predecessor rollback also failed`,
+            new AggregateError([cause, rollbackCause]),
+          );
+        }
+      };
+      try {
+        for (const [index, removal] of plannedRemovals.entries()) {
+          throwIfAborted(signal);
+          if (historyDisposition === 'cold-bootstrap') {
+            await removeEndedOwnerListSealV1(this.options.store, this.options.writeLocks ?? new Map(),
+              trustedCatalogScope.contextGraphId, removal, kept);
+            continue;
+          }
+          const lock = swmKaWriteLockKey(head.payload.contextGraphId, undefined, removal.kaUal);
+          const outcome = await withKeyedLocks(this.options.writeLocks ?? new Map(), [lock], async () => {
+            const held = await readHeldUnderLockV1(this.options.store, transitionJournal, transitionLocations[index]!);
+            if (await endRowBesideLaterShareV1(this.options.store, trustedCatalogScope, held, kept, endedRows[index]!)) return 'kept-later-share';
+            if (await this.options.openPublishes?.keepsPlace(trustedCatalogScope, removal.kaUal, held)) {
+              left.ended.push(endedRows[index]!);
+              return 'left-for-publish';
+            }
+            touched.add(held);
+            return deactivateExactOwnedPublicProjection(this.options.store, removal);
+          });
+          if (outcome === 'removed') removedRows.push(removal);
+        }
+        for (const [index, prepared] of preparedRows.entries()) {
+          throwIfAborted(signal);
+          const { kaUal, publicTripleCount } = prepared.projectionMetadata;
+          const activation = await withKeyedLocks(
+            this.options.writeLocks ?? new Map(),
+            [swmKaWriteLockKey(head.payload.contextGraphId, undefined, kaUal)],
+            async () => {
+              const place = transitionLocations[plannedRemovals.length + index]!;
+              const held = await readHeldUnderLockV1(this.options.store, transitionJournal, place);
+              const unwritten = unchangedListedAssetV1(held, prepared)
+                ?? await leaveListedAssetOutV1(this.options, trustedCatalogScope, held, kept, left, prepared);
+              if (unwritten !== undefined) return unwritten;
+              touched.add(held);
+              return activateExactPublicProjection(this.options.store, head, prepared.row, kaUal,
+                prepared.projectionBytes, Number(publicTripleCount), prepared.sealBinding);
+            },
+          );
+          activatedRows.push(Object.freeze({
+            ...activation.evidence,
+            swmGraph: activation.swmGraph,
+            publicQuadsDigest: activation.publicQuadsDigest,
+            authorship: prepared.authorship,
+          }));
+          activatedPrecommitRows.push(Object.freeze({
+            authorship: prepared.authorshipCapability,
+            sealBinding: prepared.sealBindingCapability,
+            publicQuadsDigest: activation.publicQuadsDigest,
+          }));
+        }
+        completion = verifyRfc64PublicCatalogInventoryCompletenessV1({
+          catalogScope: trustedCatalogScope,
+          expectedTotalRows: head.payload.totalRows as CountV1,
+          expectedRows,
+          observedRows: activatedRows.map((row) => ({
+            kaId: row.kaId,
+            catalogRowDigest: row.catalogRowDigest,
+            contentDigest: row.contentDigest,
+            sealDigest: row.sealDigest,
+            bundleDigest: row.bundleDigest,
+            kaUal: row.kaUal,
+            activatedTripleCount: row.activatedTripleCount,
+          })),
+        });
+        activatedTripleCount = activatedRows.reduce(
+          (total, row) => total + row.activatedTripleCount,
+          0,
+        );
+        if (!Number.isSafeInteger(activatedTripleCount)) {
+          fail(
+            'catalog-native-receiver-activation',
+            'total activated triple count is not a safe integer',
+          );
+        }
+      } catch (cause) {
+        await restoreExactPredecessorAfterFailure(cause, 'semantic transition');
+        if (signal?.aborted && cause === signal.reason) throw cause;
+        if (cause instanceof Rfc64PublicCatalogNativeReceiverErrorV1) throw cause;
+        fail(
+          'catalog-native-receiver-activation',
+          'semantic transition failed after mutation began',
+          cause,
+        );
+      }
 
-    if (activatedRows.length === 1) {
-      const [only] = activatedRows;
-      if (only === undefined) {
-        fail('catalog-native-receiver-activation', 'one-row completion lost its activation row');
+      const precommitLifecycle = await this.runBeforeAppliedHeadCommitV1(
+        Object.freeze({
+          catalogScope: trustedCatalogScope,
+          policyDigest: announcement.policyDigest,
+          catalogHeadDigest: head.objectDigest as Digest32V1,
+          inventoryDigest: completion.inventoryDigest,
+          rows: Object.freeze(activatedPrecommitRows),
+        }),
+        signal,
+        'catalog applied-head precommit rejected the exact activated inventory',
+        (cause) => restoreExactPredecessorAfterFailure(
+          cause,
+          'catalog applied-head precommit',
+        ),
+        (kaIds) => releaseSupersededRows(this.options.store, this.options.writeLocks ?? new Map(),
+          trustedCatalogScope.contextGraphId, predecessorRows, preparedRows, transitionJournal, touched, kaIds),
+      );
+
+      let appliedHeadStatus: 'applied' | 'existing';
+      let headCommitDisposition: 'predecessor' | 'target' | 'indeterminate' =
+        historyDisposition === 'replay' ? 'target' : 'predecessor';
+      let precommitFinalized = false;
+      const finalizeTargetTransition = async (): Promise<void> => {
+        if (precommitFinalized) return;
+        // Set the fence before invoking operator code. A throwing commit hook
+        // cannot make a known-durable target safe to roll back to its predecessor.
+        precommitFinalized = true;
+        await precommitLifecycle.transaction?.commit();
+      };
+      const rollbackRejectedTransition = async (cause: unknown): Promise<void> => {
+        const rollbackFailures: unknown[] = [];
+        try {
+          await this.rollbackAppliedHeadPrecommitV1(precommitLifecycle.transaction, cause);
+        } catch (rollbackCause) {
+          rollbackFailures.push(rollbackCause);
+        }
+        try {
+          await restoreExactPredecessorAfterFailure(cause, 'catalog applied-head precommit');
+        } catch (rollbackCause) {
+          rollbackFailures.push(rollbackCause);
+        }
+        if (rollbackFailures.length > 0) {
+          fail(
+            'catalog-native-receiver-activation',
+            'rejected catalog head could not restore one exact SWM/VM predecessor',
+            new AggregateError([cause, ...rollbackFailures]),
+          );
+        }
+      };
+      try {
+        if (historyDisposition === 'replay') {
+          if (currentAppliedHead!.appliedInventoryDigest !== completion.inventoryDigest) {
+            fail(
+              'catalog-native-receiver-history',
+              'durable applied-head digest differs from exact semantic post-read',
+            );
+          }
+          appliedHeadStatus = 'existing';
+        } else {
+          try {
+            throwIfAborted(signal);
+            const casResult = this.options.inventory.compareAndSwapAppliedCatalogHeadV1({
+              catalogScopeDigest,
+              authorAddress: head.payload.authorAddress,
+              expectedCurrentCatalogHeadDigest: historyDisposition === 'cold-bootstrap'
+                ? null
+                : currentAppliedHead!.currentCatalogHeadDigest,
+              currentCatalogHeadDigest: head.objectDigest as Digest32V1,
+              appliedInventoryDigest: completion.inventoryDigest,
+              catalogVersion: head.payload.version,
+              inventoryRowCount: head.payload.totalRows,
+            });
+            headCommitDisposition = 'target';
+            appliedHeadStatus = casResult.status;
+          } catch (cause) {
+            if (signal?.aborted && cause === signal.reason) throw cause;
+            // The CAS adapter can throw after its durable write. Until its exact
+            // state is read, predecessor rollback is unsafe.
+            headCommitDisposition = 'indeterminate';
+            let reconciled: ReturnType<
+              typeof this.options.inventory.readAppliedCatalogHeadV1
+            >;
+            try {
+              reconciled = this.options.inventory.readAppliedCatalogHeadV1(
+                catalogScopeDigest,
+                head.payload.authorAddress,
+              );
+            } catch (reconciliationCause) {
+              fail(
+                'catalog-native-receiver-history',
+                'applied-head CAS outcome is indeterminate; target SWM/VM state is retained',
+                new AggregateError([cause, reconciliationCause]),
+              );
+            }
+            if (
+              reconciled === null
+              || reconciled.currentCatalogHeadDigest !== head.objectDigest
+              || !isExactAppliedSuccessorSnapshot(
+                reconciled,
+                head,
+                completion.inventoryDigest,
+              )
+            ) {
+              headCommitDisposition = 'predecessor';
+              fail(
+                'catalog-native-receiver-history',
+                'applied-head CAS lost outside the serialized receiver; semantic state requires repair',
+                cause,
+              );
+            }
+            headCommitDisposition = 'target';
+            appliedHeadStatus = 'existing';
+          }
+        }
+        // Once the exact target head is known durable, SWM and VM are the target
+        // generation. Finalize that recovery unit before a diagnostic post-read:
+        // a later read fault must never restore VM behind the committed head.
+        // What the list lacks is noted first: it is the applied one from here on, whatever fails after this.
+        this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
+        await finalizeTargetTransition();
+        const durablePostRead = this.options.inventory.readAppliedCatalogHeadV1(
+          catalogScopeDigest,
+          head.payload.authorAddress,
+        );
+        if (!isExactAppliedSuccessorSnapshot(
+          durablePostRead,
+          head,
+          completion.inventoryDigest,
+        )) {
+          fail(
+            'catalog-native-receiver-history',
+            'successor durable post-read differs in head, digest, version, or exact row count',
+          );
+        }
+      } catch (cause) {
+        if (headCommitDisposition === 'predecessor') {
+          await rollbackRejectedTransition(cause);
+        } else {
+          // A confirmed or possibly committed CAS fences predecessor rollback.
+          // Keep both semantic journals on the target for exact durable repair.
+          this.options.openPublishes?.note(catalogScopeDigest, head.objectDigest, left);
+          await finalizeTargetTransition();
+        }
+        throw cause;
+      }
+
+      // This is intentionally outside the transaction/CAS catch. At this point
+      // the exact head and primary transaction are durable and the post-read has
+      // succeeded. A cleanup failure is retryable by replay, never by restoring
+      // the predecessor behind an already-committed head.
+      const afterAppliedHeadEvidence = await precommitLifecycle.afterAppliedHead?.(
+        committedHeadTokenV1(
+          head.objectDigest as Digest32V1,
+          completion.inventoryDigest,
+        ),
+      );
+      await legacySwmBoundaryLease.retireAppliedAssets(preparedRows.map((prepared) => (
+        Object.freeze({
+          kaUal: prepared.projectionMetadata.kaUal,
+          assertionVersion: prepared.row.assertionVersion,
+        })
+      )));
+      this.options.openPublishes?.assertComplete(left);
+
+      if (activatedRows.length === 1) {
+        const [only] = activatedRows;
+        if (only === undefined) {
+          fail('catalog-native-receiver-activation', 'one-row completion lost its activation row');
+        }
+        return Object.freeze({
+          inventoryDigest: completion.inventoryDigest,
+          catalogHeadDigest: head.objectDigest as Digest32V1,
+          catalogRowDigest: only.catalogRowDigest,
+          contentDigest: only.contentDigest,
+          bundleDigest: only.bundleDigest,
+          kaUal: only.kaUal,
+          inventoryRowCount: 1 as const,
+          activatedTripleCount: only.activatedTripleCount,
+          swmGraph: only.swmGraph,
+          authorship: only.authorship,
+          removedRows: Object.freeze(removedRows),
+          removedRowCount: removedRows.length,
+          appliedHeadStatus,
+          ...(afterAppliedHeadEvidence === undefined
+            ? {}
+            : { postAppliedHeadExtension: afterAppliedHeadEvidence }),
+        });
       }
       return Object.freeze({
         inventoryDigest: completion.inventoryDigest,
         catalogHeadDigest: head.objectDigest as Digest32V1,
-        catalogRowDigest: only.catalogRowDigest,
-        contentDigest: only.contentDigest,
-        bundleDigest: only.bundleDigest,
-        kaUal: only.kaUal,
-        inventoryRowCount: 1 as const,
-        activatedTripleCount: only.activatedTripleCount,
-        swmGraph: only.swmGraph,
-        authorship: only.authorship,
+        inventoryRowCount: activatedRows.length,
+        activatedTripleCount,
+        rows: Object.freeze(activatedRows),
         removedRows: Object.freeze(removedRows),
         removedRowCount: removedRows.length,
         appliedHeadStatus,
@@ -1429,20 +1569,9 @@ export class Rfc64PublicCatalogNativeReceiverV1<
           ? {}
           : { postAppliedHeadExtension: afterAppliedHeadEvidence }),
       });
+    } finally {
+      legacySwmBoundaryLease.release();
     }
-    return Object.freeze({
-      inventoryDigest: completion.inventoryDigest,
-      catalogHeadDigest: head.objectDigest as Digest32V1,
-      inventoryRowCount: activatedRows.length,
-      activatedTripleCount,
-      rows: Object.freeze(activatedRows),
-      removedRows: Object.freeze(removedRows),
-      removedRowCount: removedRows.length,
-      appliedHeadStatus,
-      ...(afterAppliedHeadEvidence === undefined
-        ? {}
-        : { postAppliedHeadExtension: afterAppliedHeadEvidence }),
-    });
   }
 
   private async fetchDirectAuthorCatalogIssuerDelegation(
@@ -2003,9 +2132,11 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
   store: TripleStore,
   scope: Readonly<AuthorCatalogScopeV1>,
   targets: readonly Readonly<Rfc64SemanticTransitionLocationV1>[],
+  resolveLegacySwmGraphAllowlist: ((
+    scope: Readonly<AuthorCatalogScopeV1>,
+  ) => Promise<ReadonlySet<string>>) | undefined,
 ): Promise<void> {
   const allowedGraphs = new Set(targets.map((target) => target.swmGraph));
-  const allowedSealSubjects = new Set(targets.map((target) => target.sealSubject));
   const swmPrefix = `${contextGraphWorkspaceGraphUri(scope.contextGraphId)}`
     + `/${scope.authorAddress}/`;
   let existingGraphs: string[];
@@ -2024,9 +2155,26 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
       cause,
     );
   }
+  const omittedGraphs = existingGraphs.filter((graph) => !allowedGraphs.has(graph));
+  let legacySwmGraphAllowlist: ReadonlySet<string> = new Set();
+  if (omittedGraphs.length > 0 && resolveLegacySwmGraphAllowlist !== undefined) {
+    try {
+      legacySwmGraphAllowlist = await withSignedCopyGraphsV1(store, scope, await resolveLegacySwmGraphAllowlist(scope));
+      if (typeof legacySwmGraphAllowlist?.has !== 'function') {
+        throw new Error('legacy SWM graph allowlist is malformed');
+      }
+    } catch (cause) {
+      fail(
+        'catalog-native-receiver-history',
+        'cold bootstrap could not prove omitted legacy SWM materialization',
+        cause,
+      );
+    }
+  }
   if (
-    existingGraphs.length > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1
-    || existingGraphs.some((graph) => !allowedGraphs.has(graph))
+    existingGraphs.length
+      > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 + legacySwmGraphAllowlist.size
+    || omittedGraphs.some((graph) => !legacySwmGraphAllowlist.has(graph))
   ) {
     fail(
       'catalog-native-receiver-history',
@@ -2034,36 +2182,137 @@ async function assertColdBootstrapHasNoOmittedSemanticStateV1(
     );
   }
 
-  const metaGraph = contextGraphMetaUri(scope.contextGraphId);
-  let sealSubjects;
+  await assertNoOmittedAuthorSealsV1(store, scope, new Set(targets.map((target) => target.sealSubject)));
+}
+
+async function resolveLegacySwmBoundaryEvidenceV1(
+  scope: Readonly<AuthorCatalogScopeV1>,
+  resolveEvidence: Rfc64PublicCatalogNativeReceiverOptionsV1[
+    'resolveLegacySwmBoundaryEvidence'
+  ],
+  resolveLegacySwmGraphAllowlist: Rfc64PublicCatalogNativeReceiverOptionsV1[
+    'resolveColdBootstrapLegacySwmGraphAllowlist'
+  ],
+): Promise<Readonly<{
+  graphAllowlist: ReadonlySet<string>;
+  lateAssertionVersionByKaUal: ReadonlyMap<string, string>;
+}>> {
   try {
-    sealSubjects = await store.query(
-      `SELECT DISTINCT ?s WHERE { GRAPH <${metaGraph}> { `
-        + `?s <${ASSERTION_SEAL_PREDICATES.AUTHOR_ADDRESS}> `
-        + `${JSON.stringify(scope.authorAddress)} } } `
-        + `LIMIT ${MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1 + 1}`,
-      {
-        source: 'rfc64-cold-bootstrap-namespace-proof',
-        maxResponseBytes: 1024 * 1024,
-      },
-    );
+    if (resolveEvidence === undefined) {
+      return Object.freeze({
+        graphAllowlist: resolveLegacySwmGraphAllowlist === undefined
+          ? new Set<string>()
+          : new Set(await resolveLegacySwmGraphAllowlist(scope)),
+        lateAssertionVersionByKaUal: new Map<string, string>(),
+      });
+    }
+    return normalizeLegacySwmBoundaryEvidenceV1(scope, await resolveEvidence(scope));
   } catch (cause) {
     fail(
       'catalog-native-receiver-history',
-      'cold bootstrap could not prove the author-seal namespace is exact',
+      'receiver could not prove the durable legacy SWM boundary',
       cause,
     );
   }
-  if (
-    sealSubjects.type !== 'bindings'
-    || sealSubjects.bindings.length > MAX_AUTHOR_CATALOG_BUCKET_ROWS_V1
-    || sealSubjects.bindings.some(({ s }) => typeof s !== 'string' || !allowedSealSubjects.has(s))
-  ) {
+}
+
+async function acquireLegacySwmBoundaryReceiverLeaseV1(
+  scope: Readonly<AuthorCatalogScopeV1>,
+  acquireLease: Rfc64PublicCatalogNativeReceiverOptionsV1['acquireLegacySwmBoundaryLease'],
+  resolveEvidence: Rfc64PublicCatalogNativeReceiverOptionsV1['resolveLegacySwmBoundaryEvidence'],
+  resolveLegacySwmGraphAllowlist: Rfc64PublicCatalogNativeReceiverOptionsV1[
+    'resolveColdBootstrapLegacySwmGraphAllowlist'
+  ],
+  replay: boolean,
+): Promise<Readonly<{
+  evidence: Readonly<{
+    graphAllowlist: ReadonlySet<string>;
+    lateAssertionVersionByKaUal: ReadonlyMap<string, string>;
+  }>;
+  retireAppliedAssets: (assets: readonly Readonly<{
+    kaUal: string;
+    assertionVersion: string;
+  }>[]) => Promise<void>;
+  release: () => void;
+}>> {
+  if (acquireLease === undefined) {
+    return Object.freeze({
+      evidence: await resolveLegacySwmBoundaryEvidenceV1(
+        scope,
+        resolveEvidence,
+        resolveLegacySwmGraphAllowlist,
+      ),
+      retireAppliedAssets: async () => undefined,
+      release: () => undefined,
+    });
+  }
+  let lease: Awaited<ReturnType<NonNullable<typeof acquireLease>>> | undefined;
+  try {
+    lease = await acquireLease(scope, { replay });
+    if (
+      typeof lease?.retireAppliedAssets !== 'function'
+      || typeof lease?.release !== 'function'
+    ) {
+      throw new Error('legacy SWM boundary lease is malformed');
+    }
+    return Object.freeze({
+      evidence: normalizeLegacySwmBoundaryEvidenceV1(scope, lease.evidence),
+      retireAppliedAssets: lease.retireAppliedAssets,
+      release: lease.release,
+    });
+  } catch (cause) {
+    lease?.release?.();
     fail(
       'catalog-native-receiver-history',
-      'cold bootstrap found author-seal materialization omitted by the fetched exact head',
+      'receiver could not acquire the durable legacy SWM boundary lease',
+      cause,
     );
   }
+}
+
+function normalizeLegacySwmBoundaryEvidenceV1(
+  scope: Readonly<AuthorCatalogScopeV1>,
+  evidence: Readonly<{
+    graphAllowlist: ReadonlySet<string>;
+    lateAssertionVersionByKaUal: ReadonlyMap<string, string>;
+  }>,
+): Readonly<{
+  graphAllowlist: ReadonlySet<string>;
+  lateAssertionVersionByKaUal: ReadonlyMap<string, string>;
+}> {
+  if (
+    typeof evidence?.graphAllowlist?.[Symbol.iterator] !== 'function'
+    || typeof evidence?.lateAssertionVersionByKaUal?.[Symbol.iterator] !== 'function'
+  ) {
+    throw new Error('legacy SWM boundary evidence is malformed');
+  }
+  const graphAllowlist = new Set<string>();
+  for (const graph of evidence.graphAllowlist) {
+    if (typeof graph !== 'string') {
+      throw new Error('legacy SWM graph allowlist entry is malformed');
+    }
+    graphAllowlist.add(graph);
+  }
+  const lateAssertionVersionByKaUal = new Map<string, string>();
+  for (const [kaUal, assertionVersion] of evidence.lateAssertionVersionByKaUal) {
+    const identity = assertCanonicalDeterministicUalV1(kaUal);
+    assertCanonicalDecimalU64(
+      assertionVersion,
+      'legacy SWM boundary assertionVersion',
+    );
+    if (
+      identity.chainId !== scope.networkId
+      || identity.agentAddress !== scope.authorAddress
+      || BigInt(assertionVersion) < 1n
+    ) {
+      throw new Error('legacy SWM version floor is outside the exact root author scope');
+    }
+    const previous = lateAssertionVersionByKaUal.get(identity.ual);
+    if (previous === undefined || BigInt(assertionVersion) > BigInt(previous)) {
+      lateAssertionVersionByKaUal.set(identity.ual, assertionVersion);
+    }
+  }
+  return Object.freeze({ graphAllowlist, lateAssertionVersionByKaUal });
 }
 
 function transitionLocationFromTarget(
@@ -2161,37 +2410,39 @@ async function activateExactPublicProjection(
 
   let readBack;
   try {
-    readBack = await readExactGraphPaged(store, swmGraph, {
+    readBack = await readExactGraph(store, swmGraph, {
+      profile: 'bounded-single-result',
+      askSizeFirst: true,
       expectedQuadCount: expectedTripleCount,
       maxQuadCount: expectedTripleCount,
-      maxNQuadsBytes: projectionBytes.byteLength,
+      // The store may return a term in a longer form than the canonical one.
+      maxNQuadsBytes: projectionReadBackByteLimitV1(projectionText, expectedTripleCount),
       outputGraph: '',
       queryOptions: { source: 'rfc64-public-catalog-native-post-read' },
     });
   } catch (cause) {
     fail('catalog-native-receiver-activation', 'exact SWM post-read failed', cause);
   }
-  const readBackText = `${quadsToNQuads(readBack)}\n`;
-  if (readBackText !== projectionText) {
+  if (!readBackHoldsProjectionV1(projectionBytes, readBack)) {
+    const readBackText = `${quadsToNQuads(readBack).split('\n').sort().join('\n')}\n`;
     const digest = (value: string) => createHash('sha256').update(value).digest('hex');
-    const setEqual = canonicalQuadSetV1(quads) === canonicalQuadSetV1(readBack);
-    if (!setEqual) {
-      fail(
-        'catalog-native-receiver-activation',
-        `exact SWM post-read differs from verified projection for ${kaUal}`
-          + ` expectedTriples=${expectedTripleCount} actualTriples=${readBack.length}`
-          + ` expectedBytes=${Buffer.byteLength(projectionText)}`
-          + ` actualBytes=${Buffer.byteLength(readBackText)}`
-          + ` expectedSha256=${digest(projectionText)}`
-          + ` actualSha256=${digest(readBackText)}`
-          + ` canonicalSetEqual=${setEqual}`,
-      );
-    }
+    fail(
+      'catalog-native-receiver-activation',
+      `exact SWM post-read differs from verified projection for ${kaUal}`
+        + ` expectedTriples=${expectedTripleCount} actualTriples=${readBack.length}`
+        + ` expectedBytes=${Buffer.byteLength(projectionText)}`
+        + ` actualBytes=${Buffer.byteLength(readBackText)}`
+        + ` expectedSha256=${digest(projectionText)}`
+        + ` actualSha256=${digest(readBackText)}`
+        + ' canonicalSetEqual=false',
+    );
   }
   await assertExactAuthorSealPostRead(store, sealBinding);
   return {
     swmGraph,
-    publicQuadsDigest: workspacePublicQuadsDigest(graphQuads),
+    // The digest of what the store holds, in the store's own spelling: later
+    // reads of this graph and of its verified copy are compared with it.
+    publicQuadsDigest: workspacePublicQuadsDigest(readBack),
     evidence: Object.freeze({
       kaId: row.kaId,
       catalogRowDigest: sealBinding.catalogRowDigest,
@@ -2208,7 +2459,7 @@ async function assertExactAuthorSealPostRead(
   store: TripleStore,
   binding: VerifiedCatalogSealBindingSnapshotV1,
 ): Promise<void> {
-  const expected = [...binding.sealRows].sort(compareQuads);
+  const expected = binding.sealRows;
   let result;
   try {
     result = await store.query(
@@ -2236,30 +2487,13 @@ async function assertExactAuthorSealPostRead(
       object: row.o,
       graph: binding.placement.metaGraph,
     };
-  }).sort(compareQuads);
-  const normalizedActual = actual.map(canonicalizeAuthorSealStoreRoundTripRowV1);
-  const normalizedExpected = expected.map(canonicalizeAuthorSealStoreRoundTripRowV1);
-  if (quadsToNQuads(normalizedActual) !== quadsToNQuads(normalizedExpected)) {
+  });
+  if (!holdsSealRowsV1(actual, expected)) {
     fail(
       'catalog-native-receiver-activation',
       'author-seal post-read differs from verified seal',
     );
   }
-}
-
-function compareQuads(
-  left: { subject: string; predicate: string; object: string; graph: string },
-  right: { subject: string; predicate: string; object: string; graph: string },
-): number {
-  return left.predicate.localeCompare(right.predicate)
-    || left.object.localeCompare(right.object)
-    || left.subject.localeCompare(right.subject)
-    || left.graph.localeCompare(right.graph);
-}
-
-/** RDF graph equality is set equality; triple insertion does not retain row order. */
-function canonicalQuadSetV1(quads: readonly Readonly<Quad>[]): string {
-  return [...new Set(quads.map(quadToNQuad))].sort().join('\n');
 }
 
 export function rfc64CatalogSignatureVariantDigestV1(

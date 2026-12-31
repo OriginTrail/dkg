@@ -1,7 +1,20 @@
+import { assertSafeGraphIriForSparql } from './metadata-iri.js';
+import { GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES } from './graph-knowledge-asset-controls.js';
+import { rdfLiteralLexicalValue } from './graph-metadata-envelope.js';
+export { readConfirmedGraphKnowledgeAssetMetadataEnvelope, readGraphKnowledgeAssetMetadataEnvelope } from './graph-metadata-reader.js';
+export { GRAPH_KNOWLEDGE_ASSET_ENVELOPE_PREDICATES, parseConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  parseGraphKnowledgeAssetMetadataEnvelope, type ConfirmedGraphKnowledgeAssetMetadataEnvelope,
+  type ConfirmedGraphKnowledgeAssetMetadataRead, type GraphKnowledgeAssetMetadataRead } from './graph-metadata-envelope.js';
+import { readStoredAssertionVersions } from './materialization-assertion-version.js';
+import { isPartOfRootScopedAsset } from './root-scoped-metadata.js';
 import { formatUncheckedWorkspaceOperationSubject } from './workspace-metadata-subjects.js';
+import { nextEventId } from './assertion-lifecycle-events.js';
+import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
+export { generateAssertionWrittenMetadata, type AssertionWrittenMeta } from './assertion-lifecycle-events.js';
 import { ENTITY_SHARE_METADATA_PREDICATES as ENTITY_SHARE } from './entity-share-metadata.js';
+import { shareAuthorRow } from './share-author-record.js';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
-import { deleteByPatternWithoutCount, GraphManager, LOCAL_TRUSTED_KA_CONTROLS_GRAPH } from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, GraphManager, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, tryUpdateWithTouchedGraphs } from '@origintrail-official/dkg-storage';
 import {
   validateSubGraphName,
   isSafeIri,
@@ -17,7 +30,6 @@ import {
   DKG_ROOT_ENTITY_LEGACY,
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   createGraphKnowledgeAssetScope,
-  knowledgeAssetLayerGraphUri,
   toAgentDid,
 } from '@origintrail-official/dkg-core';
 import type { AssertionState } from '@origintrail-official/dkg-core';
@@ -44,17 +56,13 @@ const DKG = 'http://dkg.io/ontology/';
 const PROV = 'http://www.w3.org/ns/prov#';
 const XSD = 'http://www.w3.org/2001/XMLSchema#';
 const MATERIALIZED_VERSION_PRED = `${DKG}materializedVersion`;
-const LOCAL_TRUSTED_KA_CONTROL_PREDICATES = new Set([
-  `${DKG}accessPolicy`,
-  `${DKG}allowedPeer`,
-  `${DKG}publisherPeerId`,
-]);
+const LOCAL_TRUSTED_KA_CONTROL_PREDICATES = new Set(GRAPH_KNOWLEDGE_ASSET_LOCAL_CONTROL_PREDICATES);
 const LOCAL_TRUSTED_KA_ANCHOR_PREDICATES = new Set([
   `${DKG}assertionVersion`,
   `${DKG}merkleRoot`,
 ]);
-const LOCAL_TRUSTED_KA_UAL_PREDICATE = `${DKG}kaUal`;
-const LOCAL_TRUSTED_KA_SIDECAR_PREDICATES = new Set([
+export const LOCAL_TRUSTED_KA_UAL_PREDICATE = `${DKG}kaUal`;
+export const LOCAL_TRUSTED_KA_SIDECAR_PREDICATES = new Set([
   ...LOCAL_TRUSTED_KA_CONTROL_PREDICATES,
   ...LOCAL_TRUSTED_KA_ANCHOR_PREDICATES,
 ]);
@@ -205,12 +213,6 @@ function assertSafeSubGraphNameForSparql(subGraphName: string): void {
   if (!v.valid) throw new Error(`Unsafe sub-graph name for SPARQL: ${v.reason}`);
 }
 
-function assertSafeGraphIriForSparql(graphIri: string): void {
-  // GRAPH <...> must not allow delimiter/control chars that can alter query structure.
-  if (/[<>"{}|^`\\\s]/.test(graphIri)) {
-    throw new Error(`Unsafe graph IRI for SPARQL query: "${graphIri}"`);
-  }
-}
 
 /**
  * Generate RDF metadata triples for a Knowledge Collection.
@@ -414,24 +416,6 @@ export function generateGraphKnowledgeAssetMetadata(
   return generateGraphKnowledgeAssetMetadataV1(meta, state);
 }
 
-export interface ConfirmedGraphKnowledgeAssetMetadataEnvelope {
-  assertionVersion: string;
-  publicTripleCount: number;
-  privateTripleCount: number;
-  privateMerkleRoot?: Uint8Array;
-  assertionGraph: string;
-  subGraphName?: string;
-  merkleRoot: Uint8Array;
-  /** Present for receipt-backed finalization; absent for locally chain-authenticated sync. */
-  transactionHash?: string;
-  batchId: bigint;
-}
-
-export type ConfirmedGraphKnowledgeAssetMetadataRead =
-  | { state: 'absent' }
-  | { state: 'invalid' }
-  | { state: 'confirmed'; envelope: ConfirmedGraphKnowledgeAssetMetadataEnvelope };
-
 export interface LocallyTrustedKnowledgeAssetControlAnchor {
   readonly assertionVersion: string;
   readonly merkleRoot: Uint8Array;
@@ -441,16 +425,6 @@ export interface LocallyTrustedKnowledgeAssetControlEnvelope {
   accessPolicy: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers: string[];
   publisherPeerId: string;
-}
-
-function rdfLiteralLexicalValue(value: string): string | undefined {
-  const match = /^("(?:\\.|[^"\\])*")/.exec(value);
-  if (!match) return undefined;
-  try {
-    return JSON.parse(match[1]);
-  } catch {
-    return undefined;
-  }
 }
 
 function canonicalMetadataObject(predicate: string, value: string): string {
@@ -466,187 +440,20 @@ function canonicalMetadataObject(predicate: string, value: string): string {
   return `literal:${literal}`;
 }
 
-function metadataObjectsByPredicate(
-  rows: ReadonlyArray<{ predicate: string; object: string }>,
-): Map<string, string[]> {
-  const objects = new Map<string, string[]>();
-  for (const row of rows) {
-    const values = objects.get(row.predicate) ?? [];
-    values.push(row.object);
-    objects.set(row.predicate, values);
-  }
-  return objects;
-}
-
-async function readGraphKnowledgeAssetMetadataObjects(
-  store: TripleStore,
-  contextGraphId: string,
-  ual: string,
-): Promise<Map<string, string[]> | undefined> {
-  const metaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
-  assertSafeGraphIriForSparql(metaGraph);
+function localControlEntrySubject(ual: string, version: bigint, root: string): string {
   assertSafeGraphIriForSparql(ual);
-  const result = await store.query(
-    `SELECT ?predicate ?object WHERE {
-      GRAPH <${metaGraph}> { <${ual}> ?predicate ?object }
-    }`,
-  );
-  if (result.type !== 'bindings') {
-    throw new Error('Graph-scoped metadata SELECT expected a bindings result');
-  }
-  if (result.bindings.length === 0) return undefined;
-  if (result.bindings.some((row) =>
-    row['predicate'] === undefined || row['object'] === undefined)) {
-    throw new Error('Graph-scoped metadata SELECT returned an incomplete binding');
-  }
-  const rows = result.bindings.map((row) => ({
-    predicate: row['predicate']!,
-    object: row['object']!,
-  }));
-  const objects = metadataObjectsByPredicate(rows);
-  return (objects.get(`${DKG}contentScopeVersion`) ?? []).length > 0
-    ? objects
-    : undefined;
-}
-
-function singleMetadataObject(
-  objects: Map<string, string[]>,
-  predicate: string,
-): string | undefined {
-  const values = objects.get(predicate) ?? [];
-  return values.length === 1 ? values[0] : undefined;
-}
-
-function unsignedIntegerLiteral(value: string | undefined): bigint | undefined {
-  const lexical = value === undefined ? undefined : rdfLiteralLexicalValue(value);
-  if (lexical === undefined || !/^(0|[1-9]\d*)$/.test(lexical)) return undefined;
-  try {
-    return BigInt(lexical);
-  } catch {
-    return undefined;
-  }
-}
-
-function bytes32Literal(value: string | undefined): Uint8Array | undefined {
-  const lexical = value === undefined ? undefined : rdfLiteralLexicalValue(value);
-  const hex = lexical?.replace(/^0x/i, '');
-  if (hex === undefined || !/^[0-9a-fA-F]{64}$/.test(hex)) return undefined;
-  return Uint8Array.from(hex.match(/.{2}/g)!.map((pair) => Number.parseInt(pair, 16)));
-}
-
-/**
- * Read the immutable subset needed to recognize an exact, already-confirmed
- * graph-scoped Verifiable Memory assertion after its mutable workspace head has been lost.
- * Structural drift is reported separately from absence; store failures throw.
- */
-export async function readConfirmedGraphKnowledgeAssetMetadataEnvelope(
-  store: TripleStore,
-  input: { contextGraphId: string; ual: string },
-): Promise<ConfirmedGraphKnowledgeAssetMetadataRead> {
-  const objects = await readGraphKnowledgeAssetMetadataObjects(
-    store,
-    input.contextGraphId,
-    input.ual,
-  );
-  if (!objects) return { state: 'absent' };
-
-  const scopeVersion = unsignedIntegerLiteral(singleMetadataObject(
-    objects,
-    `${DKG}contentScopeVersion`,
-  ));
-  const assertionVersion = unsignedIntegerLiteral(singleMetadataObject(
-    objects,
-    `${DKG}assertionVersion`,
-  ));
-  const publicTripleCount = unsignedIntegerLiteral(singleMetadataObject(
-    objects,
-    `${DKG}publicTripleCount`,
-  ));
-  const privateTripleCount = unsignedIntegerLiteral(singleMetadataObject(
-    objects,
-    `${DKG}privateTripleCount`,
-  ));
-  const batchId = unsignedIntegerLiteral(singleMetadataObject(objects, `${DKG}batchId`));
-  const merkleRoot = bytes32Literal(singleMetadataObject(objects, `${DKG}merkleRoot`));
-  const privateRootValues = objects.get(`${DKG}privateMerkleRoot`) ?? [];
-  const privateMerkleRoot = privateRootValues.length === 1
-    ? bytes32Literal(privateRootValues[0])
-    : undefined;
-  const assertionGraph = singleMetadataObject(objects, `${DKG}assertionGraph`);
-  const kaUal = singleMetadataObject(objects, `${DKG}kaUal`);
-  const status = rdfLiteralLexicalValue(
-    singleMetadataObject(objects, `${DKG}status`) ?? '',
-  );
-  const transactionHashValues = objects.get(`${DKG}transactionHash`) ?? [];
-  const transactionHash = transactionHashValues.length === 1
-    ? rdfLiteralLexicalValue(transactionHashValues[0])?.trim()
-    : undefined;
-  const subGraphValues = objects.get(`${DKG}subGraphName`) ?? [];
-  const subGraphName = subGraphValues.length === 1
-    ? rdfLiteralLexicalValue(subGraphValues[0])
-    : undefined;
-
-  if (
-    scopeVersion !== BigInt(GRAPH_KA_CONTENT_SCOPE_VERSION)
-    || assertionVersion === undefined
-    || publicTripleCount === undefined
-    || publicTripleCount > BigInt(Number.MAX_SAFE_INTEGER)
-    || privateTripleCount === undefined
-    || privateTripleCount > BigInt(Number.MAX_SAFE_INTEGER)
-    || batchId === undefined
-    || merkleRoot === undefined
-    || assertionGraph === undefined
-    || kaUal !== input.ual
-    || status !== 'confirmed'
-    || transactionHashValues.length > 1
-    || (transactionHashValues.length === 1
-      && (transactionHash === undefined || !/^0x[0-9a-fA-F]{64}$/.test(transactionHash)))
-    || privateRootValues.length > 1
-    || (privateRootValues.length === 1 && privateMerkleRoot === undefined)
-    || (privateTripleCount > 0n) !== (privateMerkleRoot !== undefined)
-    || (publicTripleCount === 0n && privateTripleCount === 0n)
-    || subGraphValues.length > 1
-    || (subGraphValues.length === 1 && subGraphName === undefined)
-  ) {
-    return { state: 'invalid' };
-  }
-
-  let scope: ReturnType<typeof createGraphKnowledgeAssetScope>;
-  try {
-    if (subGraphName !== undefined) assertSafeSubGraphNameForSparql(subGraphName);
-    scope = createGraphKnowledgeAssetScope(input.ual, assertionVersion);
-    assertSafeGraphIriForSparql(assertionGraph);
-  } catch {
-    return { state: 'invalid' };
-  }
-  const expectedAssertionGraph = knowledgeAssetLayerGraphUri(
-    input.contextGraphId,
-    MemoryLayer.VerifiableMemory,
-    scope,
-    subGraphName,
-  );
-  if (assertionGraph !== expectedAssertionGraph) return { state: 'invalid' };
-
-  return {
-    state: 'confirmed',
-    envelope: {
-      assertionVersion: assertionVersion.toString(),
-      publicTripleCount: Number(publicTripleCount),
-      privateTripleCount: Number(privateTripleCount),
-      ...(privateMerkleRoot ? { privateMerkleRoot } : {}),
-      assertionGraph,
-      ...(subGraphName ? { subGraphName } : {}),
-      merkleRoot,
-      ...(transactionHash ? { transactionHash } : {}),
-      batchId,
-    },
-  };
+  const entry = `${ual}/_local_controls/${version}/${root}`;
+  assertSafeGraphIriForSparql(entry);
+  return entry;
 }
 
 /**
  * Persist one validated local-control entry. Both the rolling-compatible
  * metadata-quad API and the typed envelope API terminate here; neither needs
  * to adapt through the other.
+ *
+ * It replaces an entry of the same version and root: with the settings of two
+ * writers in it, nobody could read it. Entries of other versions or roots stay.
  */
 async function writeLocallyTrustedKnowledgeAssetControlEntry(
   store: TripleStore,
@@ -655,9 +462,7 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   root: string,
   sidecarQuads: readonly Quad[],
 ): Promise<void> {
-  assertSafeGraphIriForSparql(ual);
-  const entry = `${ual}/_local_controls/${version}/${root}`;
-  assertSafeGraphIriForSparql(entry);
+  const entry = localControlEntrySubject(ual, version, root);
   const controls = sidecarQuads.map((quad) => ({
     ...quad,
     subject: entry,
@@ -673,7 +478,7 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
   if (storedVersion !== version || storedRoot !== root) {
     throw new Error('Locally trusted KA control entry does not match its assertion anchor');
   }
-  await store.insert([
+  const rows = [
     ...controls,
     {
       subject: entry,
@@ -681,10 +486,16 @@ async function writeLocallyTrustedKnowledgeAssetControlEntry(
       object: ual,
       graph: LOCAL_TRUSTED_KA_CONTROLS_GRAPH,
     },
-  ]);
+  ];
+  await replaceSubjectAtomicallyOrFallback(
+    store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, entry, rows, { source: 'publisher.localControls.replace' });
 }
 
-/** Persist locally authored access controls outside sync-visible metadata. */
+/**
+ * Persist locally authored access controls outside sync-visible metadata. For
+ * this node's own publish or update: its settings replace the entry of the same
+ * version and root, which can be the one of a received share.
+ */
 export async function replaceLocallyTrustedKnowledgeAssetControls(
   store: TripleStore,
   ual: string,
@@ -711,7 +522,9 @@ export async function replaceLocallyTrustedKnowledgeAssetControls(
 /**
  * Replace one receiver-authenticated local control envelope directly. The
  * caller supplies only the assertion anchor and controls; visible KA metadata
- * is deliberately not part of this local-only persistence contract.
+ * is deliberately not part of this local-only persistence contract. An entry
+ * of the same version and root is replaced: a caller that must not do that
+ * asks first ({@link hasLocalControlEntry}).
  */
 export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
   store: TripleStore,
@@ -729,11 +542,7 @@ export async function replaceLocallyTrustedKnowledgeAssetControlEnvelope(
   await writeLocallyTrustedKnowledgeAssetControlEntry(store, scope.ual, version, root, [
     mq(scope.ual, `${DKG}assertionVersion`, intLit(BigInt(scope.assertionVersion)), graph),
     mq(scope.ual, `${DKG}merkleRoot`, lit(root), graph),
-    mq(scope.ual, `${DKG}accessPolicy`, lit(controls.accessPolicy), graph),
-    mq(scope.ual, `${DKG}publisherPeerId`, lit(controls.publisherPeerId), graph),
-    ...[...new Set(controls.allowedPeers)].sort().map((peerId) => (
-      mq(scope.ual, `${DKG}allowedPeer`, lit(peerId), graph)
-    )),
+    ...localControlRows(scope.ual, controls),
   ]);
 }
 
@@ -746,16 +555,50 @@ export async function readLocallyTrustedKnowledgeAssetControls(
   options: QueryOptions = {},
 ): Promise<Quad[]> {
   assertSafeGraphIriForSparql(metaGraph);
+  return visibleControlRows(await pickLocallyTrustedControlEntry(store, ual, incomingMetadataQuads, options), metaGraph, ual);
+}
+
+export const visibleControlRows = (entry: { rows: Quad[] } | undefined, metaGraph: string, ual: string): Quad[] => (entry?.rows ?? [])
+  .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
+  .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+
+/**
+ * The version that the access settings in an asset's record belong to, when the
+ * record came once more through sync: that of the local entry they were taken
+ * from. Without an entry it is the recorded version.
+ */
+export async function readKnowledgeAssetControlsVersion(
+  store: TripleStore,
+  metaGraph: string,
+  ual: string,
+  options: QueryOptions = {},
+): Promise<bigint | undefined> {
+  assertSafeGraphIriForSparql(metaGraph);
   assertSafeGraphIriForSparql(ual);
-  const incomingVersion = parseControlVersion(
-    readControlAnchor(incomingMetadataQuads, `${DKG}assertionVersion`, 'assertionVersion'),
-  );
-  const incomingRoot = normalizeControlRoot(
-    readControlAnchor(incomingMetadataQuads, `${DKG}merkleRoot`, 'merkleRoot'),
-  );
-  const predicates = [...LOCAL_TRUSTED_KA_SIDECAR_PREDICATES]
-    .map((predicate) => `<${predicate}>`)
-    .join('\n');
+  const read = async (name: string): Promise<Quad[]> => {
+    const result = await store.query(
+      `SELECT ?object WHERE { GRAPH <${metaGraph}> { <${ual}> <${DKG}${name}> ?object } }`, options,
+    );
+    return result.type === 'bindings' ? result.bindings.map(({ object }) => mq(ual, `${DKG}${name}`, object!, metaGraph)) : [];
+  };
+  const versions = await read('assertionVersion');
+  if (versions.length !== 1) return undefined;
+  const roots = await read('merkleRoot');
+  const entry = roots.length === 1
+    ? await pickLocallyTrustedControlEntry(store, ual, [...versions, ...roots], options) : undefined;
+  return entry?.version ?? parseControlVersion(versions[0]!.object);
+}
+
+/** The newest local entry of the incoming version or an older one. */
+async function pickLocallyTrustedControlEntry(
+  store: TripleStore,
+  ual: string,
+  incomingMetadataQuads: readonly Quad[],
+  options: QueryOptions,
+): Promise<{ version: bigint; rows: Quad[] } | undefined> {
+  assertSafeGraphIriForSparql(ual);
+  const pick = controlEntryPicker(incomingMetadataQuads);
+  const predicates = [...LOCAL_TRUSTED_KA_SIDECAR_PREDICATES].map((predicate) => `<${predicate}>`).join('\n');
   const result = await store.query(`
     SELECT ?entry ?predicate ?object WHERE {
       GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> {
@@ -765,18 +608,23 @@ export async function readLocallyTrustedKnowledgeAssetControls(
       }
     }
   `, options);
-  if (result.type !== 'bindings') return [];
+  return result.type === 'bindings' ? pick(result.bindings) : undefined;
+}
+
+/** Picks the entry that goes with this metadata from the rows (`entry`, `predicate`, `object`) of all entries of its asset. */
+export const controlEntryPicker = (incoming: readonly Quad[]) => {
+  const incomingVersion = parseControlVersion(readControlAnchor(incoming, `${DKG}assertionVersion`, 'assertionVersion'));
+  const incomingRoot = normalizeControlRoot(readControlAnchor(incoming, `${DKG}merkleRoot`, 'merkleRoot'));
+  return (bindings: ReadonlyArray<Record<string, string>>) => pickControlEntry(bindings, incomingVersion, incomingRoot);
+};
+
+function pickControlEntry(
+  bindings: ReadonlyArray<Record<string, string>>, incomingVersion: bigint, incomingRoot: string,
+): { version: bigint; rows: Quad[] } | undefined {
   const rowsByEntry = new Map<string, Quad[]>();
-  for (const row of result.bindings) {
+  for (const row of bindings) {
     const predicate = row.predicate?.replace(/^<|>$/g, '');
-    if (
-      !row.entry
-      || !predicate
-      || row.object === undefined
-      || !LOCAL_TRUSTED_KA_SIDECAR_PREDICATES.has(predicate)
-    ) {
-      continue;
-    }
+    if (!row.entry || !predicate || row.object === undefined || !LOCAL_TRUSTED_KA_SIDECAR_PREDICATES.has(predicate)) continue;
     const rows = rowsByEntry.get(row.entry) ?? [];
     rows.push({
       subject: row.entry,
@@ -799,16 +647,38 @@ export async function readLocallyTrustedKnowledgeAssetControls(
     if (sidecarVersion === incomingVersion && sidecarRoot !== incomingRoot) continue;
     candidates.push({ version: sidecarVersion, rows });
   }
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) return undefined;
   const highestVersion = candidates.reduce(
     (highest, candidate) => candidate.version > highest ? candidate.version : highest,
     candidates[0]!.version,
   );
   const highest = candidates.filter((candidate) => candidate.version === highestVersion);
-  if (highest.length !== 1) return [];
-  return highest[0]!.rows
-    .filter((quad) => LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate))
-    .map((quad) => ({ ...quad, subject: ual, graph: metaGraph }));
+  return highest.length === 1 ? highest[0] : undefined;
+}
+
+/** Resolve this KA's trusted sidecar and replace peer-provided control rows in one step. */
+export async function overlayLocallyTrustedKnowledgeAssetControls(
+  store: TripleStore,
+  metaGraph: string,
+  ual: string,
+  incomingMetadata: readonly Quad[],
+  options: QueryOptions = {},
+): Promise<Quad[]> {
+  if (incomingMetadata.some((quad) => quad.subject !== ual || quad.graph !== metaGraph)) {
+    throw new Error('Locally trusted KA control overlay requires one asset in one metadata graph');
+  }
+  const locallyTrustedControls = await readLocallyTrustedKnowledgeAssetControls(
+    store,
+    metaGraph,
+    ual,
+    incomingMetadata,
+    options,
+  );
+  if (locallyTrustedControls.length === 0) return [...incomingMetadata];
+  return [
+    ...incomingMetadata.filter((quad) => !LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(quad.predicate)),
+    ...locallyTrustedControls,
+  ];
 }
 
 /**
@@ -830,8 +700,86 @@ export async function readLocallyTrustedKnowledgeAssetControlEnvelope(
     incomingMetadataQuads,
     options,
   );
-  if (rows.length === 0) return undefined;
+  return rows.length === 0 ? undefined : decodeLocallyTrustedControlRows(rows);
+}
 
+/** Read the control entry of exactly one version and root. An older version's entry never stands in for it. */
+export async function readLocalControlEntry(
+  store: TripleStore,
+  ual: string,
+  assertionVersion: string,
+  merkleRoot: string,
+  options: QueryOptions = {},
+): Promise<LocallyTrustedKnowledgeAssetControlEnvelope | undefined> {
+  return readLocalControls(
+    store,
+    localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot)),
+    options,
+  );
+}
+
+/** Whether there is a control entry of exactly one version and root, also one that cannot be read. */
+export async function hasLocalControlEntry(
+  store: TripleStore, ual: string, assertionVersion: string, merkleRoot: string,
+): Promise<boolean> {
+  const entry = localControlEntrySubject(ual, parseControlVersion(assertionVersion), normalizeControlRoot(merkleRoot));
+  const result = await store.query(`ASK { GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> { <${entry}> ?predicate ?object } }`,
+    { source: 'publisher.localControls.has' });
+  return result.type === 'boolean' && result.value;
+}
+
+/** Read the controls that this node keeps under one subject of its own settings graph. Unclear ones count as none. */
+export async function readLocalControls(
+  store: TripleStore,
+  subject: string,
+  options: QueryOptions = {},
+): Promise<LocallyTrustedKnowledgeAssetControlEnvelope | undefined> {
+  assertSafeGraphIriForSparql(subject);
+  const result = await store.query(`
+    SELECT ?predicate ?object WHERE {
+      GRAPH <${LOCAL_TRUSTED_KA_CONTROLS_GRAPH}> { <${subject}> ?predicate ?object }
+    }
+  `, options);
+  const rows = result.type !== 'bindings' ? [] : result.bindings.flatMap((row) => {
+    const predicate = row.predicate?.replace(/^<|>$/g, '');
+    return predicate && row.object !== undefined && LOCAL_TRUSTED_KA_CONTROL_PREDICATES.has(predicate)
+      ? [mq(subject, predicate, row.object, LOCAL_TRUSTED_KA_CONTROLS_GRAPH)]
+      : [];
+  });
+  if (rows.length === 0) return undefined;
+  try {
+    validateLocallyTrustedControlRows(rows);
+  } catch {
+    return undefined;
+  }
+  return decodeLocallyTrustedControlRows(rows);
+}
+
+/** Replace the controls that this node keeps under one subject of its own settings graph. */
+export async function replaceLocalControls(
+  store: TripleStore,
+  subject: string,
+  controls: LocallyTrustedKnowledgeAssetControlEnvelope,
+  options: QueryOptions & { source: string },
+): Promise<void> {
+  assertSafeGraphIriForSparql(subject);
+  const rows = localControlRows(subject, controls);
+  validateLocallyTrustedControlRows(rows);
+  await replaceSubjectAtomicallyOrFallback(store, LOCAL_TRUSTED_KA_CONTROLS_GRAPH, subject, rows, options);
+}
+
+function localControlRows(subject: string, controls: LocallyTrustedKnowledgeAssetControlEnvelope): Quad[] {
+  const graph = LOCAL_TRUSTED_KA_CONTROLS_GRAPH;
+  return [
+    mq(subject, `${DKG}accessPolicy`, lit(controls.accessPolicy), graph),
+    mq(subject, `${DKG}publisherPeerId`, lit(controls.publisherPeerId), graph),
+    ...[...new Set(controls.allowedPeers)].sort().map((peerId) => (
+      mq(subject, `${DKG}allowedPeer`, lit(peerId), graph)
+    )),
+  ];
+}
+
+function decodeLocallyTrustedControlRows(rows: readonly Quad[]): LocallyTrustedKnowledgeAssetControlEnvelope {
   const lexicalValues = (predicate: string): string[] => [...new Set(
     rows
       .filter((quad) => quad.predicate === predicate)
@@ -1115,6 +1063,8 @@ export interface KnowledgeAssetShareMetadata {
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
   agentAddress?: string;
+  /** An author the share names without a proof; see `share-author-record.ts`. */
+  claimedAgentAddress?: string;
   timestamp: Date;
   subGraphName?: string;
 }
@@ -1168,12 +1118,7 @@ export function generateKnowledgeAssetShareMetadata(
     mq(subject, `${DKG}publicQuadsCount`, intLit(meta.publicTripleCount), swmMetaGraph),
     mq(subject, `${DKG}privateTripleCount`, intLit(privateTripleCount), swmMetaGraph),
     mq(subject, `${DKG}publisherPeerId`, lit(meta.publisherPeerId), swmMetaGraph),
-    mq(
-      subject,
-      `${PROV}wasAttributedTo`,
-      meta.agentAddress ? agentDid(meta.agentAddress) : lit(meta.publisherPeerId),
-      swmMetaGraph,
-    ),
+    shareAuthorRow(subject, { ...meta, publisherLiteral: lit(meta.publisherPeerId) }, swmMetaGraph),
     mq(subject, `${DKG}publishedAt`, dateLit(meta.timestamp), swmMetaGraph),
   ];
   if (privateMerkleRoot?.length === 32) {
@@ -1246,14 +1191,17 @@ export async function updateMetaMerkleRoot(
   // Prefer a single SPARQL DELETE/INSERT to avoid an intermediate
   // state with no dkg:merkleRoot when update succeeds.
   try {
-    await store.query(
+    const updated = await tryUpdateWithTouchedGraphs(
+      store,
       `DELETE { GRAPH <${metaGraph}> { <${ual}> <${DKG}merkleRoot> ?oldRoot } }
        INSERT { GRAPH <${metaGraph}> { <${ual}> <${DKG}merkleRoot> ${rootLiteral} } }
        WHERE  { GRAPH <${metaGraph}> { OPTIONAL { <${ual}> <${DKG}merkleRoot> ?oldRoot } } }`,
+      [metaGraph],
+      { writtenGraphs: [metaGraph] },
     );
-    return;
+    if (updated) return;
   } catch {
-    // Some backends may not support SPARQL updates via query().
+    // Some backends may not support SPARQL updates.
     // Fallback preserves correctness by inserting first, then pruning old roots.
   }
 
@@ -1299,7 +1247,6 @@ const SKOLEM_INFIX = '/.well-known/genid/';
 // writes, and have every writer refuse to apply a state OLDER than what is
 // already materialised. This gives the projection the same ordering guarantee
 // the chain log already has, regardless of interleaving.
-const ASSERTION_VERSION_PRED = `${DKG}assertionVersion`;
 
 export interface MaterializedVersion {
   blockNumber: number;
@@ -1351,19 +1298,8 @@ export async function shouldApplyMaterialization(
   if (incomingAssertionVersion !== undefined) {
     assertSafeGraphIriForSparql(metaGraph);
     assertSafeGraphIriForSparql(ual);
-    const assertionVersions = await store.query(
-      `SELECT ?v WHERE { GRAPH <${metaGraph}> { <${ual}> <${ASSERTION_VERSION_PRED}> ?v } }`,
-      options,
-    );
-    if (assertionVersions.type === 'bindings') {
-      for (const row of assertionVersions.bindings) {
-        const raw = row.v;
-        const lexical = raw?.match(/^"([^"\\]*(?:\\.[^"\\]*)*)"(?:\^\^.*|@.*)?$/)?.[1] ?? raw;
-        if (lexical === undefined || !/^\d+$/.test(lexical)) {
-          throw new Error(`Invalid stored assertionVersion metadata for ${ual}: ${raw ?? '<missing>'}`);
-        }
-        if (BigInt(lexical) > incomingAssertionVersion) return false;
-      }
+    for (const version of await readStoredAssertionVersions(store, metaGraph, ual, options)) {
+      if (version > incomingAssertionVersion) return false;
     }
   }
   const current = await readMaterializedVersion(store, metaGraph, ual, options);
@@ -1545,8 +1481,9 @@ async function _restateKaPartitionLocked(opts: {
   //    `<ual>/<n> partOf <ual>` (still present in pre-upgrade local stores
   //    and on replicas synced from older nodes).
   const rootsToPurge = new Set<string>(payloadByRoot.keys());
+  // sparql-scan-allow: R4 -- one asset's rows: its parts are bound by partOf, the predicates by VALUES
   const priorRes = await store.query(
-    `SELECT DISTINCT ?root WHERE { GRAPH <${metaGraph}> {
+    `SELECT DISTINCT ?ka ?root WHERE { GRAPH <${metaGraph}> {
        VALUES ?entityPred { <${DKG_ROOT_ENTITY_LEGACY}> <${DKG_ENTITY}> }
        { ?ka <${DKG}partOf> <${ual}> . ?ka ?entityPred ?root . }
        UNION
@@ -1555,8 +1492,9 @@ async function _restateKaPartitionLocked(opts: {
   );
   if (priorRes.type === 'bindings') {
     for (const row of priorRes.bindings) {
+      const ka = row['ka'];
       const r = row['root'];
-      if (r) rootsToPurge.add(r);
+      if (r && (!ka || isPartOfRootScopedAsset(ka, ual))) rootsToPurge.add(r);
     }
   }
   for (const root of rootsToPurge) {
@@ -1574,7 +1512,7 @@ async function _restateKaPartitionLocked(opts: {
   if (priorKaRes.type === 'bindings') {
     for (const row of priorKaRes.bindings) {
       const ka = row['ka'];
-      if (ka && ka !== ual) await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: ka });
+      if (ka && isPartOfRootScopedAsset(ka, ual)) await deleteByPatternWithoutCount(store, { graph: metaGraph, subject: ka });
     }
   }
   for (const pred of [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY, `${DKG}privateMerkleRoot`, `${DKG}privateTripleCount`]) {
@@ -1714,7 +1652,7 @@ async function _restateLabelGraphForUpdateLocked(opts: {
     for (const row of priorRes.bindings) {
       const ka = row['ka'];
       const root = row['root'];
-      if (ka && root) priorKaRows.push({ ka, root });
+      if (ka && root && (ka === ual || isPartOfRootScopedAsset(ka, ual))) priorKaRows.push({ ka, root });
     }
   }
 
@@ -2072,11 +2010,6 @@ INSERT { GRAPH <${metaGraph}> { <${lifecycleUri}> <${pred}> ${lit(bare)} } }
 WHERE  { GRAPH <${metaGraph}> { OPTIONAL { <${lifecycleUri}> <${pred}> ?old } } }`;
 }
 
-let eventCounter = 0;
-function nextEventId(): string {
-  return `${Date.now().toString(36)}-${(++eventCounter).toString(36)}`;
-}
-
 export interface AssertionCreatedMeta {
   contextGraphId: string;
   agentAddress: string;
@@ -2358,6 +2291,8 @@ export interface AssertionDiscardedMeta {
   assertionName: string;
   subGraphName?: string;
   timestamp: Date;
+  /** Where the asset was, if not in working memory: the share it was discarded from had expired. */
+  fromLayer?: MemoryLayer;
 }
 
 export function generateAssertionDiscardedMetadata(meta: AssertionDiscardedMeta, opts?: LifecycleMetadataOptions): { insert: Quad[]; delete: Quad[] } {
@@ -2376,12 +2311,14 @@ export function generateAssertionDiscardedMetadata(meta: AssertionDiscardedMeta,
       // dangling edge in lite mode.
       mq(subject, `${PROV}wasInvalidatedBy`, eventUri, metaGraph),
       // RFC ka-metadata-trim Phase 2: no `dkg:fromLayer`/`dkg:toLayer`
-      // (AssertionDiscarded ⇒ WM→none, derived by the history reader) and no
-      // `prov:wasAssociatedWith` (subject `prov:wasAttributedTo` fallback).
+      // (AssertionDiscarded ⇒ WM→none, derived by the history reader; an
+      // expired share names its layer) and no `prov:wasAssociatedWith`
+      // (subject `prov:wasAttributedTo` fallback).
       mq(eventUri, `${RDF}type`, `${PROV}Activity`, metaGraph),
       mq(eventUri, `${RDF}type`, `${DKG}AssertionDiscarded`, metaGraph),
       mq(eventUri, `${PROV}startedAtTime`, dateLit(meta.timestamp), metaGraph),
       mq(eventUri, `${PROV}used`, subject, metaGraph),
+      ...(meta.fromLayer ? [mq(eventUri, `${DKG}fromLayer`, lit(meta.fromLayer), metaGraph)] : []),
     );
   }
   if (meta.subGraphName) {

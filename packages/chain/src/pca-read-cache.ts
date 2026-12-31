@@ -13,20 +13,20 @@ export class PcaReadCache {
 
   private readonly agentAccountIdLookups = new KeyedSingleFlight<string, string>();
 
-  private readonly accountInfoCache = new ReadThroughTtlCache<string, V10PublishingConvictionAccountInfo | null>({
-    ttlMs: (value) => (value === null ? 0 : PcaReadCache.READ_TTL_MS),
+  // Cache chain values, never the fail-soft interpretation of a read error.
+  private readonly accountInfoCache = new ReadThroughTtlCache<string, V10PublishingConvictionAccountInfo>({
+    ttlMs: PcaReadCache.READ_TTL_MS,
   });
 
   async getAgentAccountId(
     agent: string,
-    strict: boolean,
     load: (normalizedAgent: string) => Promise<bigint>,
   ): Promise<bigint> {
     const normalized = this.normalizeAgent(agent);
     if (!normalized) return 0n;
     return this.agentAccountIdLookups.run(
       normalized.cacheKey,
-      `${normalized.cacheKey}:${strict ? 'strict' : 'soft'}`,
+      normalized.cacheKey,
       () => load(normalized.address),
     );
   }
@@ -34,8 +34,8 @@ export class PcaReadCache {
   async getAccountInfo(
     accountId: bigint,
     extended: boolean,
-    load: () => Promise<V10PublishingConvictionAccountInfo | null>,
-  ): Promise<V10PublishingConvictionAccountInfo | null> {
+    load: () => Promise<V10PublishingConvictionAccountInfo>,
+  ): Promise<V10PublishingConvictionAccountInfo> {
     const key = this.accountInfoCacheKey(accountId, extended);
     return this.accountInfoCache.getOrLoad(key, key, load);
   }
@@ -61,11 +61,8 @@ export class PcaReadCache {
 
   private invalidatePcaAccountInfo(accountId?: bigint): void {
     if (accountId == null || accountId <= 0n) return;
-    for (const key of [
-      this.accountInfoCacheKey(accountId, false),
-      this.accountInfoCacheKey(accountId, true),
-    ]) {
-      this.accountInfoCache.invalidate(key);
+    for (const extended of [false, true]) {
+      this.accountInfoCache.invalidate(this.accountInfoCacheKey(accountId, extended));
     }
   }
 

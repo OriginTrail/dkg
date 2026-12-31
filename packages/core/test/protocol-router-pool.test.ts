@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   ProtocolRouter,
   isProtocolUnsupportedError,
@@ -422,23 +422,15 @@ describe('ProtocolRouter pooled overlay', () => {
   });
 
   it('overall send timeoutMs is shared across pool + one-shot fallback (Codex #560 round 4)', async () => {
-    // Slow pool failure → fall-through to one-shot. Total elapsed
-    // wall-clock MUST stay under `timeoutMs`, not 2x.
+    // The pool fails late and the one-shot never answers. The send must end
+    // with its one budget, not a whole budget after the pool failed.
     const fixture = makeRouterFixture({
       onDial: async (_peer, protocols) => {
         if (protocols === POOLED_MESSAGE_PROTOCOL) {
-          // Simulate a slow pool failure that consumes ~half the
-          // overall budget.
-          await new Promise((r) => setTimeout(r, 150));
+          await new Promise((r) => setTimeout(r, 1_000));
           throw new Error('no valid addresses');
         }
-        // One-shot succeeds quickly.
-        const s = new FakeStream();
-        queueMicrotask(() => {
-          s.feed(new TextEncoder().encode('shot-resp'));
-          s.endRemote();
-        });
-        return s;
+        return new FakeStream();
       },
     });
     fixture.router.enablePooling('/dkg/10.0.1/message', {
@@ -448,18 +440,12 @@ describe('ProtocolRouter pooled overlay', () => {
     });
 
     const started = Date.now();
-    const resp = await fixture.router.send(
-      PEER_NEW,
-      '/dkg/10.0.1/message',
-      new TextEncoder().encode('x'),
-      { timeoutMs: 500 },
-    );
-    const elapsed = Date.now() - started;
-    expect(new TextDecoder().decode(resp)).toBe('shot-resp');
-    // Total wall-clock MUST be well under 2 * timeoutMs (the bug
-    // shape) — we allow some headroom for the one-shot path's own
-    // retry budget but cap at 750ms to fail loudly on a regression.
-    expect(elapsed).toBeLessThan(750);
+    await expect(
+      fixture.router.send(PEER_NEW, '/dkg/10.0.1/message', new TextEncoder().encode('x'), { timeoutMs: 1_500 }),
+    ).rejects.toThrow();
+    // With a budget of its own the one-shot would end after 2,500 ms.
+    expect(Date.now() - started).toBeLessThan(2_300);
+    expect(fixture.dialedProtocols.map(({ protocols }) => protocols)).toEqual([POOLED_MESSAGE_PROTOCOL, '/dkg/10.0.1/message']);
 
     await fixture.router.closePooling();
   });
@@ -511,7 +497,7 @@ describe('ProtocolRouter pooled overlay', () => {
     const fixture = makeRouterFixture({
       onDial: async (_peer, protocols) => {
         if (protocols === POOLED_MESSAGE_PROTOCOL) {
-          // Pool burns ~half the overall budget then fails recoverably.
+          // The pool uses up a part of the budget, then fails recoverably.
           await new Promise((r) => setTimeout(r, 200));
           throw new Error('no valid addresses');
         }
@@ -527,19 +513,14 @@ describe('ProtocolRouter pooled overlay', () => {
       peerIdFromString: (s) => ({ toString: () => s }) as unknown,
     });
 
-    const started = Date.now();
+    // The one-shot is tried at 200 and 700 ms. The backoff after that would
+    // last until 1,700 ms: the budget has to end it, not the next attempt.
     await expect(
       fixture.router.send(PEER_NEW, '/dkg/10.0.1/message', new TextEncoder().encode('x'), {
-        timeoutMs: 400,
+        timeoutMs: 1_200,
       }),
-    ).rejects.toThrow();
-    const elapsed = Date.now() - started;
-    // Total elapsed must respect the 400ms budget — the bug shape
-    // would let one-shot's 500ms backoff push us to ~900ms.
-    expect(elapsed).toBeLessThan(650);
-    // The first one-shot attempt should have run; the SECOND
-    // attempt's backoff aborts on overall deadline.
-    expect(oneShotAttempts).toBeGreaterThanOrEqual(1);
+    ).rejects.toThrow(/backoff aborted by overall deadline/);
+    expect(oneShotAttempts).toBe(2);
 
     await fixture.router.closePooling();
   });
@@ -1483,5 +1464,51 @@ describe('ProtocolRouter pooled inbound handler', () => {
     inboundStream.endRemote();
     await inboundRun;
     await router.closePooling();
+  });
+});
+
+describe('ProtocolRouter pooled overlay tells the payload submitted', () => {
+  it('as the pool writes its frame: not while the pool dials, nor behind an earlier request to the peer', async () => {
+    let finishDial!: () => void;
+    const dialHeld = new Promise<void>((resolve) => { finishDial = resolve; });
+    const fixture = makeRouterFixture({
+      onDial: async () => {
+        await dialHeld;
+        return new FakeStream();
+      },
+    });
+    fixture.router.enablePooling('/dkg/10.0.1/message', {
+      keepaliveIntervalMs: 0,
+      idleTimeoutMs: 0,
+      peerIdFromString: (s) => ({ toString: () => s }) as unknown,
+    });
+    const told: string[] = [];
+    const send = (name: string) => fixture.router.send(PEER_NEW, '/dkg/10.0.1/message', new TextEncoder().encode(name), {
+      onPayloadSubmitted: () => {
+        told.push(name);
+        throw new Error('a failing hook');
+      },
+    });
+
+    const first = send('a');
+    const second = send('b');
+    await vi.waitFor(() => expect(fixture.dialedProtocols).toHaveLength(1));
+    await flush();
+    expect(told).toEqual([]);
+
+    finishDial();
+    await vi.waitFor(() => expect(told).toEqual(['a']));
+    await flush();
+    expect(told).toEqual(['a']);
+    const stream = fixture.streamsByCall[0]!;
+    stream.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('A')));
+    expect(new TextDecoder().decode(await first)).toBe('A');
+
+    await vi.waitFor(() => expect(told).toEqual(['a', 'b']));
+    stream.feed(encodeFrame(FrameType.RESPONSE, new TextEncoder().encode('B')));
+    expect(new TextDecoder().decode(await second)).toBe('B');
+    expect(fixture.dialedProtocols).toHaveLength(1);
+
+    await fixture.router.closePooling();
   });
 });

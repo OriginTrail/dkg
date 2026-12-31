@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "GH-3502",
+  "method": "guard-mutation",
+  "sourceCommit": "7e64e1558b587e0ec2a2ee276ee3420c4770a8f9",
+  "production": {
+    "file": "packages/agent/src/dkg-agent-swm-change-notice.ts",
+    "sha256": "2966c3d313b2066231f86e998905689b1102c150bb3b9edd0aff463144926b48"
+  },
+  "test": {
+    "file": "packages/agent/test/rfc64-catalog-head-replay-peers.test.ts",
+    "sha256": "c7262d3e17c3a4ac7135e54d889113d9efe30a7fe145cd9e0041c441c09d525d",
+    "fullName": "an agent answering a peer's replay request it cannot serve now GH-3502: a change before the first replay after an empty owner restart triggers the real notice receiver"
+  },
+  "mutation": {
+    "old": "onNewFollower: (contextGraphId, peerId) => this.swmChangeNotifierV1().afterNewFollower(contextGraphId, peerId),",
+    "new": "onNewFollower: () => {},"
+  },
+  "red": {
+    "file": "test-policy/incidents/evidence/GH-3502/red.json",
+    "sha256": "eeaaebc3f34f4e2c80526a9e020f2e6a0d0bfd652fdf1257aa52147d236f33b7"
+  },
+  "green": {
+    "file": "test-policy/incidents/evidence/GH-3502/green.json",
+    "sha256": "dfdc6696079ca7406f4cf843905c60a438671a4e5fef85c0d4bde32719dd3f54"
+  },
+  "fixtures": [
+    {
+      "file": "packages/agent/test/_helpers/rfc64-rollout-agent-harness.ts",
+      "sha256": "61ad25099d30786ce01a94de87c2f756b12f60119f37e1a1e89d83b7ff0180c4"
+    },
+    {
+      "file": "packages/agent/test/_helpers/rfc64-live-replay-pair.ts",
+      "sha256": "2db4d5d94c6a8900ea2aae373b4a3d3a9cecab22a4f3f14a9d0dc6631792c901"
+    }
+  ]
+}

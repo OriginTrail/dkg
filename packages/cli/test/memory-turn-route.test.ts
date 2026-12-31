@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SubGraphLookupUnavailableError, SubGraphNotFoundError, SUB_GRAPH_NOT_FOUND_CODE } from '@origintrail-official/dkg-publisher';
 import { handleMemoryRoutes } from '../src/daemon/routes/memory.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -68,7 +69,7 @@ function buildTurnCtx(body: unknown, agent: Record<string, any>, requestAgentAdd
 }
 
 describe('/api/memory/turn route', () => {
-  it('writes lifecycle-backed turns in the authenticated agent lane', async () => {
+  it.each([undefined, 'wm'])('writes layer %s only to the authenticated WM lane', async (layer) => {
     const requestAgentAddress = '0x00000000000000000000000000000000000000aa';
     const create = vi.fn(async (
       _contextGraphId: string,
@@ -87,10 +88,12 @@ describe('/api/memory/turn route', () => {
         return contextGraphId === 'cg';
       },
       assertion: { create, write },
+      store: { insert: vi.fn(async () => undefined) },
     };
     const { ctx, res } = buildTurnCtx({
       contextGraphId: 'cg',
       markdown: '# Agent lane turn',
+      layer,
       subGraphName: 'team-memory',
       turnId: 'turn-1',
     }, agent, requestAgentAddress);
@@ -99,6 +102,7 @@ describe('/api/memory/turn route', () => {
 
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
+    expect(body.layer).toBe('wm');
     expect(body.graph).toBe(`graph:${requestAgentAddress}:team-memory`);
     expect(create).toHaveBeenCalledWith(
       'cg',
@@ -116,5 +120,67 @@ describe('/api/memory/turn route', () => {
       ]),
       { subGraphName: 'team-memory', agentAddress: requestAgentAddress },
     );
+    // Whose file it is.
+    expect(agent.store.insert).toHaveBeenCalledExactlyOnceWith([{
+      subject: `did:dkg:context-graph:cg/team-memory/assertion/${requestAgentAddress}/${body.assertionName}`,
+      predicate: 'http://dkg.io/ontology/mdIntermediateHash', object: '"abc123"', graph: 'did:dkg:context-graph:cg/_meta',
+    }]);
   });
+
+  it.each([
+    ['nobody holds with 400 SUB_GRAPH_NOT_FOUND', 400, {
+      refusal: new SubGraphNotFoundError('cg', 'team-memory', 'none of the 1 peer(s) of the context graph asked holds it'),
+      body: { code: SUB_GRAPH_NOT_FOUND_CODE, error: expect.stringContaining('Sub-graph "team-memory" has not been registered in context graph "cg"') },
+    }],
+    ['its owner has not answered for with a retryable 503', 503, {
+      refusal: new SubGraphLookupUnavailableError('cg', 'team-memory', 'the node of the graph\'s owner could not be reached'),
+      body: { code: 'SUB_GRAPH_LOOKUP_UNAVAILABLE', retryable: true, error: expect.stringContaining('in half a minute') },
+    }],
+  ])('answers a turn into a sub-graph %s, not 500 (#3293)', async (_name, status, { refusal, body }) => {
+    const requestAgentAddress = '0x00000000000000000000000000000000000000aa';
+    const write = vi.fn(async () => undefined);
+    const agent = {
+      peerId: 'default-peer',
+      resolveAgentByToken: vi.fn((token: string | undefined) =>
+        token === 'agent-token' ? requestAgentAddress : undefined),
+      async listContextGraphs() {
+        return [{ id: 'cg', name: 'cg', subscribed: true, synced: true }];
+      },
+      async contextGraphExists(contextGraphId: string) {
+        return contextGraphId === 'cg';
+      },
+      assertion: {
+        create: vi.fn(async () => {
+          throw refusal;
+        }),
+        write,
+      },
+    };
+    const { ctx, res } = buildTurnCtx({
+      contextGraphId: 'cg',
+      markdown: '# Agent lane turn',
+      subGraphName: 'team-memory',
+      turnId: 'turn-2',
+    }, agent, requestAgentAddress);
+
+    await handleMemoryRoutes(ctx);
+
+    expect(res.statusCode).toBe(status);
+    expect(JSON.parse(res.body)).toMatchObject(body);
+    expect(write).not.toHaveBeenCalled();
+  });
+  it.each(['swm', 'vm', null, 'shared'])('rejects layer %s before file or lifecycle writes', async layer => {
+    const address = '0x00000000000000000000000000000000000000aa';
+    const create = vi.fn(); const write = vi.fn();
+    const agent = { peerId: 'peer', contextGraphExists: async () => true,
+      listContextGraphs: async () => [{ id: 'cg', subscribed: true, synced: true }],
+      assertion: { create, write } };
+    const { ctx, res } = buildTurnCtx({ contextGraphId: 'cg', markdown: '# Turn', layer }, agent, address);
+    await handleMemoryRoutes(ctx);
+    expect(res.statusCode).toBe(400);
+    expect(JSON.parse(res.body).error).toContain('only supports layer:"wm"');
+    expect(ctx.fileStore.put).not.toHaveBeenCalled();
+    expect(create).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled();
+  });
+
 });

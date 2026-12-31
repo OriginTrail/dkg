@@ -34,7 +34,7 @@ vi.mock('../src/ui/stores/projects.js', () => ({
   useProjectsStore: (sel: (s: any) => unknown) => sel({ setActiveProject: vi.fn() }),
 }));
 vi.mock('../src/ui/stores/tabs.js', () => ({
-  useTabsStore: () => ({ openTab: vi.fn() }),
+  useTabsStore: Object.assign(() => ({ openTab: vi.fn() }), { getState: () => ({ activeTabId: 'dashboard', openTab: vi.fn() }) }),
 }));
 
 // Imported AFTER the mocks are declared (hoisting keeps the mocks first).
@@ -118,6 +118,12 @@ describe('NotificationsPane — interaction + a11y (happy-dom)', () => {
     expect(deny).toHaveBeenCalledTimes(1);
   });
 
+  it('a join request from a separator-only agent name renders a "?" avatar instead of crashing', () => {
+    render(makeFeed({ joinRequests: [joinItem({ agentName: '_' })] }));
+    expect(container.querySelector('.v10-notif-agent')?.textContent).toBe('?');
+    expect(container.textContent).toContain('wants to join');
+  });
+
   it('Escape inside the Deny-confirm cancels the confirm (does not reject)', () => {
     const deny = vi.fn(async (): Promise<ActionResult> => ({ ok: true }));
     render(makeFeed({ joinRequests: [joinItem()], deny }));
@@ -152,6 +158,21 @@ describe('NotificationsPane — interaction + a11y (happy-dom)', () => {
     // Row still present (join title visible) + a Retry affordance appeared.
     expect(container.textContent).toContain('Join request');
     expect(buttonByText(/Retry/)).toBeTruthy();
+  });
+
+  it('Retry runs the failed action again', async () => {
+    const results: ActionResult[] = [{ ok: false, error: 'HTTP 503', roleError: false }, { ok: true }];
+    const approve = vi.fn(async (): Promise<ActionResult> => results.shift()!);
+    render(makeFeed({ joinRequests: [joinItem()], approve }));
+    await act(async () => {
+      buttonByText(/^Approve$/)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      buttonByText(/Retry/)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(approve).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('Approved');
+    expect(buttonByText(/Retry/)).toBeFalsy();
   });
 
   it('role-error failure surfaces the no-longer-curator copy', async () => {

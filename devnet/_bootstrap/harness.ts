@@ -15,6 +15,8 @@
  *     - its own freshly-created context graphs / sub-graphs.
  *   NEVER remove a real node's operational wallet, transfer a node's identity,
  *   or pollute the shared `devnet-test` CG with state a later suite depends on.
+ *   One exception: v10-rs-wallet-rotation takes a wallet off node 1's identity and
+ *   puts it back. If it is stopped in between, restarting node 1 registers it again.
  *
  * TIME-WARP INVARIANT:
  *   evm_increaseTime advances the SHARED chain clock irreversibly and breaks
@@ -31,9 +33,13 @@ import {
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { ethers } from 'ethers';
+import { AUTHORITY_CODE, askWithAuthorityRetry } from '../../scripts/lib/qa/authority-retry.mjs';
+import { devnetRpc } from './devnet-rpc.js';
+import { devnetProvider } from './gas-margin-provider.js';
+import { selectBindings, type SparqlBindingCell } from './select-response.js';
 
 export const REPO_ROOT = resolve(import.meta.dirname, '../..');
-export const RPC = process.env.DEVNET_RPC ?? 'http://127.0.0.1:8545';
+export const RPC = devnetRpc();
 export const DEVNET_DIR = join(REPO_ROOT, '.devnet');
 export const CONTEXT_GRAPH = 'devnet-test';
 
@@ -274,8 +280,7 @@ export interface KaLifecycleOptions {
  * suite keeps its own node/env/timeout mechanics — while this helper owns the
  * argument contract and the stdout contract (`Status:`, `KA ID:`, `Tx hash:`).
  * Throws on a non-zero exit of either step. Status/kaId ASSERTIONS stay with
- * callers: accepted statuses differ per scenario (e.g. tentative-tolerant
- * suites). `status` is returned lowercased; `kaId` is undefined when no
+ * callers. `status` is returned lowercased; `kaId` is undefined when no
  * "KA ID:" line was printed.
  */
 export async function runKaPublishLifecycle(
@@ -315,7 +320,8 @@ export async function runKaPublishLifecycle(
   };
 }
 
-const PUBLISH_OK = ['confirmed', 'finalized', 'tentative'];
+// A publish counts when the chain has it. A `tentative` one did not reach it.
+const PUBLISH_OK = ['confirmed', 'finalized'];
 let publishSeq = 0;
 
 export async function publishViaCli(
@@ -399,6 +405,7 @@ async function loadContractAddresses(
   const addrs: Record<string, string> = {
     Hub: hubAddress,
     DKGKnowledgeAssets: await getAsset('DKGKnowledgeAssets'),
+    ContextGraphStorage: await getAsset('ContextGraphStorage'),
     DKGPublishingConvictionNFT: await get('DKGPublishingConvictionNFT'),
     Token: await get('Token'),
     EpochStorageV8: await get('EpochStorageV8'),
@@ -412,7 +419,6 @@ async function loadContractAddresses(
   // Optional contracts (present only after the relevant PR's deploy script ran).
   for (const opt of [
     'ContextGraphs',
-    'ContextGraphStorage',
     'ContextGraphWaiverStorage',
     'PublishingConviction', // upgradeable logic (registerAgents/clearAgents live here, not the NFT wrapper)
     'PublishingConvictionStorage',
@@ -471,7 +477,7 @@ export async function detectDevnet(nodeCount = 6): Promise<DevnetState | null> {
   const hubAddress: string = contractsJson.contracts?.Hub?.evmAddress ?? contractsJson.Hub;
   if (!hubAddress) return null;
 
-  const provider = new ethers.JsonRpcProvider(RPC, { chainId: 31337, name: 'localhost' });
+  const provider = devnetProvider(RPC);
   const { hub, addrs } = await loadContractAddresses(provider, hubAddress);
 
   const rssAbi = JSON.parse(
@@ -514,7 +520,7 @@ export async function nextNonce(
 }
 
 export async function setEth(
-  state: DevnetState,
+  state: Pick<DevnetState, 'provider'>,
   address: string,
   eth = '100',
 ): Promise<void> {
@@ -529,7 +535,7 @@ export async function setEth(
  * Token = Ownable, ERC20, AccessControl → ERC20 _balances mapping at slot 1.
  */
 export async function fundTrac(
-  state: DevnetState,
+  state: Pick<DevnetState, 'provider' | 'token'>,
   address: string,
   trac: bigint,
 ): Promise<void> {
@@ -566,7 +572,7 @@ export async function createFreshPca(
   opts: { committedTrac?: bigint; primaryNode?: bigint } = {},
 ): Promise<FreshPca> {
   const committed = opts.committedTrac ?? ethers.parseEther('500000');
-  const admin = ethers.Wallet.createRandom().connect(state.provider);
+  const admin = new ethers.Wallet(ethers.Wallet.createRandom().privateKey, state.provider);
   await setEth(state, admin.address, '100');
   await fundTrac(state, admin.address, committed + ethers.parseEther('100000'));
 
@@ -635,6 +641,24 @@ export async function postJson(
   path: string,
   body: unknown,
 ): Promise<{ status: number; json: any }> {
+  const { status, json } = await postAnswer(node, path, body);
+  return { status, json };
+}
+
+/** Only a marked pre-admission 503 is safe to repeat while a new graph propagates. */
+export async function subscribeToGraph(node: DevnetNode, contextGraphId: string) {
+  return askWithAuthorityRetry(
+    () => postAnswer(node, '/api/context-graph/subscribe', { contextGraphId }),
+    { codes: [AUTHORITY_CODE] },
+  );
+}
+
+/** One POST, with the `Retry-After` of its answer. */
+async function postAnswer(
+  node: DevnetNode,
+  path: string,
+  body: unknown,
+): Promise<{ status: number; json: any; retryAfter: string | null }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (node.authToken) headers.Authorization = `Bearer ${node.authToken}`;
   const res = await fetchRetry(`http://127.0.0.1:${node.apiPort}${path}`, {
@@ -648,7 +672,7 @@ export async function postJson(
   } catch {
     /* non-JSON */
   }
-  return { status: res.status, json };
+  return { status: res.status, json, retryAfter: res.headers.get('retry-after') };
 }
 
 /** HTTP DELETE to a node API path (auth header + tolerant JSON parse), mirroring
@@ -673,63 +697,37 @@ export async function httpDelete(
   return { status: res.status, json };
 }
 
-/**
- * A single SPARQL result binding cell from the DKG daemon's /api/query. It arrives
- * either as an already-formatted N-Triples term STRING (`"v"@en`, `"v"^^<dt>`,
- * `<iri>`, `_:b`) or as a structured SPARQL-JSON object. Suites must NOT re-hedge
- * this union inline — route every cell through `normTerm` / `valueOf` / `lexical` /
- * `unwrapIri` below (the single typed boundary, per otReviewAgent #1397).
- */
-export type SparqlBindingCell =
-  | string
-  | {
-      value?: string;
-      datatype?: string;
-      type?: 'literal' | 'uri' | 'bnode' | string;
-      'xml:lang'?: string;
-      lang?: string;
-    };
-
-const XSD_STRING = 'http://www.w3.org/2001/XMLSchema#string';
-
-/**
- * Normalize a binding cell to its full N-Triples object-term string, preserving the
- * datatype/lang suffix (the form the V10 leaf canon consumes). Idempotent on cells
- * already in term-string form; elides the redundant xsd:string datatype.
- */
-export function normTerm(x: SparqlBindingCell | undefined | null): string {
-  if (typeof x === 'string') return x;
-  const o = x ?? {};
-  if (o.value === undefined) return '';
-  const lang = o['xml:lang'] ?? o.lang;
-  if (lang) return `"${o.value}"@${lang}`;
-  if (o.datatype && o.datatype !== XSD_STRING) return `"${o.value}"^^<${o.datatype}>`;
-  if (o.type === 'uri' || o.type === 'bnode') return o.value;
-  return /^["_<]/.test(o.value) ? o.value : `"${o.value}"`;
-}
-
-/** Bare string value of a cell (for IRI / non-literal columns that carry no suffix). */
-export function valueOf(x: SparqlBindingCell | undefined | null): string {
-  return typeof x === 'string' ? x : (x?.value ?? '');
-}
-
-/** Lexical form only: strip the surrounding quotes + any datatype/lang suffix. */
-export function lexical(x: SparqlBindingCell | undefined | null): string {
-  const t = valueOf(x);
-  const m = /^"((?:[^"\\]|\\.)*)"/.exec(t);
-  return m ? m[1] : t;
-}
-
-/** Strip the surrounding `<…>` from an IRI term (→ bare URN/URI), else pass through. */
-export function unwrapIri(x: SparqlBindingCell | undefined | null): string {
-  const t = valueOf(x);
-  return t.startsWith('<') && t.endsWith('>') ? t.slice(1, -1) : t;
-}
+// The binding cell type and its normalizers live in ./select-response.ts (the one owner of
+// how a SELECT answer is read); they are re-exported here so suites keep importing them from
+// the harness.
+export { lexical, normTerm, unwrapIri, valueOf } from './select-response.js';
+export type { SparqlBindingCell } from './select-response.js';
 
 export interface QueryOpts {
   contextGraphId?: string;
   view?: string;
   subGraphName?: string;
+  /**
+   * Working Memory assertion to read (`view: 'working-memory'`), e.g.
+   * `'chat-turns'` in `agent-context`. Omitted from the request when unset, so a
+   * query without it reads exactly what it always did.
+   */
+  assertionName?: string;
+}
+
+/**
+ * The `POST /api/query` request body for `sparql` and `opts`: each option that
+ * is set is sent, each that is not is left out, in a fixed key order. Exported
+ * so the request shape every devnet suite relies on is pinned by a test
+ * (`harness-query.test.ts`) without a devnet.
+ */
+export function buildQueryBody(sparql: string, opts: QueryOpts = {}): Record<string, unknown> {
+  const body: Record<string, unknown> = { sparql };
+  if (opts.contextGraphId) body.contextGraphId = opts.contextGraphId;
+  if (opts.view) body.view = opts.view;
+  if (opts.subGraphName) body.subGraphName = opts.subGraphName;
+  if (opts.assertionName) body.assertionName = opts.assertionName;
+  return body;
 }
 
 /**
@@ -738,32 +736,48 @@ export interface QueryOpts {
  * `{ var: <n-triples-term-string> }` map (e.g. `{ name: '"Foo"' }`). THROWS on
  * an unrecognised 200 shape so a wrapper regression can't masquerade as 0 rows
  * (mirrors v10-core-flows `queryBindings`, otReviewAgent #1258).
+ *
+ * The node's retryable authority 503 is sent again the way a client that follows
+ * the route's contract does (`scripts/lib/qa/authority-retry.mjs`), and fails the
+ * call only once the retries run out.
  */
 export async function queryNode(
   node: DevnetNode,
   sparql: string,
   opts: QueryOpts = {},
 ): Promise<Array<Record<string, SparqlBindingCell>>> {
-  const body: Record<string, unknown> = { sparql };
-  if (opts.contextGraphId) body.contextGraphId = opts.contextGraphId;
-  if (opts.view) body.view = opts.view;
-  if (opts.subGraphName) body.subGraphName = opts.subGraphName;
-  const { status, json } = await postJson(node, '/api/query', body);
+  const { status, json } = await askWithAuthorityRetry(
+    () => postAnswer(node, '/api/query', buildQueryBody(sparql, opts)),
+    {
+      onRetry: ({ retry, delayMs }) => console.warn(
+        `[harness] node${node.num}: read authority unavailable, query retry ${retry} in ${delayMs} ms`,
+      ),
+    },
+  );
   if (status !== 200) {
-    throw new Error(`query on node${node.num} failed (${status}): ${JSON.stringify(json)}`);
+    const error = new Error(`query on node${node.num} failed (${status}): ${JSON.stringify(json)}`);
+    throw Object.assign(error, { retryable: status === 503 && json?.retryable === true });
   }
-  const bindings =
-    json?.result?.bindings ?? // current daemon shape
-    json?.results?.bindings ?? // SPARQL 1.1 JSON
-    json?.bindings; // legacy flat
-  if (!Array.isArray(bindings)) {
-    throw new Error(
-      `unrecognised /api/query response shape on node${node.num}: ${JSON.stringify(json).slice(0, 300)}`,
-    );
-  }
-  return bindings as Array<Record<string, SparqlBindingCell>>;
+  // The envelopes and the rows are read by the shared module (see select-response.ts), in its
+  // lenient reading: rows exactly as the daemon sent them, rejected only when no envelope
+  // holds an array.
+  return selectBindings(json, {
+    strict: false,
+    reject: () => {
+      throw new Error(
+        `unrecognised /api/query response shape on node${node.num}: ${JSON.stringify(json).slice(0, 300)}`,
+      );
+    },
+  });
 }
 
+/** "Not yet": a 503 that the node marks `retryable`, or the same error of an agent in this process. */
+export const isNotYet = (err: unknown): boolean => (err as { retryable?: boolean } | null)?.retryable === true;
+
+/**
+ * Probe until it gives a value. A query that ends in "not yet" is asked again until the
+ * limit, and the failure then names that answer; every other error ends the wait at once.
+ */
 export async function waitFor<T>(
   label: string,
   timeoutMs: number,
@@ -771,10 +785,17 @@ export async function waitFor<T>(
   probe: () => Promise<T | null>,
 ): Promise<T> {
   const deadline = Date.now() + timeoutMs;
+  let last = '';
   while (Date.now() < deadline) {
-    const v = await probe();
-    if (v) return v;
+    try {
+      const v = await probe();
+      if (v) return v;
+      last = '';
+    } catch (err) {
+      if (!isNotYet(err)) throw err;
+      last = `; last answer: ${(err as Error).message}`;
+    }
     await sleep(intervalMs);
   }
-  throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}`);
+  throw new Error(`timed out after ${timeoutMs}ms waiting for: ${label}${last}`);
 }

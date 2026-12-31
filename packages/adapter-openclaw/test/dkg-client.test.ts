@@ -1,5 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { DkgDaemonClient } from '../src/dkg-client.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DkgDaemonClient, DkgDaemonHttpError, DkgDaemonOutcomeUnknownError } from '../src/dkg-client.js';
+
+// The addresses that this computer has in these tests.
+vi.mock('node:os', async (original) => ({
+  ...await original<typeof import('node:os')>(),
+  networkInterfaces: () => ({ en0: [
+    { family: 'IPv4', address: '192.0.2.44' }, { family: 'IPv6', address: '2001:db8::44', scopeid: 0 },
+  ] }),
+}));
 
 describe('DkgDaemonClient', () => {
   let client: DkgDaemonClient;
@@ -38,6 +49,46 @@ describe('DkgDaemonClient', () => {
   it('should strip trailing slashes from base URL', () => {
     const c = new DkgDaemonClient({ baseUrl: 'http://localhost:9200///' });
     expect(c.baseUrl).toBe('http://localhost:9200');
+  });
+
+  it('uses the token of a node home only for that node', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dkg-client-home-'));
+    const token = (baseUrl: string) => new DkgDaemonClient({ baseUrl, dkgHome: home }).getAuthToken();
+    try {
+      writeFileSync(join(home, 'auth.token'), 'home-token\n');
+      expect(token('http://localhost:9300')).toBe('home-token');
+      expect(token('http://127.0.0.1:9200')).toBe('home-token');
+      expect(token('http://[::1]:9200')).toBe('home-token');
+      expect(token('http://node.example:9200')).toBeUndefined();
+
+      writeFileSync(join(home, 'config.json'), JSON.stringify({ apiHost: '192.0.2.7', apiPort: 9300 }));
+      expect(token('http://192.0.2.7:9300')).toBe('home-token');
+      expect(token('http://192.0.2.7:9200')).toBeUndefined();
+      expect(token('http://192.0.2.8:9300')).toBeUndefined();
+      expect(new DkgDaemonClient({ baseUrl: 'http://node.example:9200', dkgHome: home, apiToken: 'chosen' })
+        .getAuthToken()).toBe('chosen');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('uses the token of a node home at the addresses of this computer, whatever the home names', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dkg-client-home-'));
+    const token = (baseUrl: string) => new DkgDaemonClient({ baseUrl, dkgHome: home }).getAuthToken();
+    try {
+      writeFileSync(join(home, 'auth.token'), 'home-token\n');
+      for (const config of [undefined, { apiHost: '0.0.0.0' }, { apiHost: '192.0.2.7', apiPort: 9300 }]) {
+        if (config) writeFileSync(join(home, 'config.json'), JSON.stringify(config));
+        for (const own of ['http://0.0.0.0:9200', 'http://[::]:9200', 'http://192.0.2.44:9200', 'http://[2001:db8::44]:9200']) {
+          expect(token(own)).toBe('home-token');
+        }
+        for (const other of ['http://192.0.2.45:9200', 'http://[2001:db8::45]:9200', 'http://192.0.2.44.example.com:9200']) {
+          expect(token(other)).toBeUndefined();
+        }
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('uses an explicit API token in authorization headers', async () => {
@@ -164,6 +215,20 @@ describe('DkgDaemonClient', () => {
     expect(body.sparql).toContain('SELECT');
   });
 
+  it('query should pass the view and semantics options', async () => {
+    fetchResponses.push(
+      new Response(JSON.stringify({ result: { type: 'bindings', bindings: [] }, semantics: 'merged' }), { status: 200 }),
+    );
+
+    const response = await client.query('SELECT ?s WHERE { ?s ?p ?o }', {
+      contextGraphId: 'cg', view: 'verifiable-memory', semantics: 'merged',
+    });
+
+    const body = JSON.parse(fetchCalls[0][1]?.body as string);
+    expect(body).toMatchObject({ contextGraphId: 'cg', view: 'verifiable-memory', semantics: 'merged' });
+    expect(response.semantics).toBe('merged');
+  });
+
   it('query should pass contextGraphId option', async () => {
     fetchResponses.push(
       new Response(JSON.stringify({}), { status: 200 }),
@@ -186,6 +251,20 @@ describe('DkgDaemonClient', () => {
       contextGraphId: 'agent-context',
       quads,
     });
+  });
+
+  it('forwards only the selected WM namespace without changing the bearer or shared reads', async () => {
+    const scoped = new DkgDaemonClient({ apiToken: 'test-client' });
+    for (const addr of [undefined, 'second-agent']) {
+      fetchResponses.push(new Response('{}'));
+      await scoped.query('ASK {}', { contextGraphId: 'agent-context', view: 'working-memory', agentAddress: addr });
+      const init = fetchCalls.at(-1)![1]!;
+      expect(init.headers).toMatchObject({ Authorization: 'Bearer test-client' });
+      expect(JSON.parse(String(init.body)).agentAddress).toBe(addr);
+    }
+    fetchResponses.push(new Response('{}'));
+    await scoped.query('ASK {}');
+    expect(JSON.parse(String(fetchCalls.at(-1)![1]!.body))).not.toHaveProperty('agentAddress');
   });
 
   it('query should forward view + agentAddress + assertionName for WM reads', async () => {
@@ -337,7 +416,9 @@ describe('DkgDaemonClient', () => {
 
   it('createAssertion should POST to /api/knowledge-assets', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(JSON.stringify({ assertionUri: 'urn:test:assertion:1' }), { status: 200 }),
+      new Response(JSON.stringify({
+        name: 'chat-turns', assertionUri: 'urn:test:assertion:1', alreadyExists: false, status: 'draft-open',
+      }), { status: 201 }),
     );
 
     const result = await client.createAssertion('agent-context', 'chat-turns');
@@ -352,7 +433,18 @@ describe('DkgDaemonClient', () => {
     expect(result).toEqual({ assertionUri: 'urn:test:assertion:1', alreadyExists: false });
   });
 
-  it('createAssertion should swallow 400 "already exists" into alreadyExists:true', async () => {
+  it('createAssertion reports a name that is taken with the URI of the asset that holds it', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({
+        name: 'chat-turns', assertionUri: 'urn:test:assertion:1', alreadyExists: true, status: 'draft-open',
+      }), { status: 201 }),
+    );
+
+    expect(await client.createAssertion('agent-context', 'chat-turns'))
+      .toEqual({ assertionUri: 'urn:test:assertion:1', alreadyExists: true });
+  });
+
+  it('createAssertion takes the "already exists" refusal of an older daemon as alreadyExists:true', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(JSON.stringify({ error: 'Assertion "chat-turns" already exists in context graph "agent-context"' }), { status: 400 }),
     );
@@ -644,7 +736,7 @@ describe('DkgDaemonClient', () => {
       new Response(JSON.stringify({}), { status: 200 }),
     );
 
-    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1' });
+    await client.storeChatTurn('session-1', 'Hello', 'Hi there', { turnId: 'turn-1', agentAddress: '0x0000000000000000000000000000000000000002' });
 
     const [url, opts] = fetchCalls[0];
     expect(url).toBe('http://localhost:9200/api/openclaw-channel/persist-turn');
@@ -654,6 +746,7 @@ describe('DkgDaemonClient', () => {
     expect(body.userMessage).toBe('Hello');
     expect(body.assistantReply).toBe('Hi there');
     expect(body.turnId).toBe('turn-1');
+    expect(body.agentAddress).toBe('0x0000000000000000000000000000000000000002');
   });
 
   // ---------------------------------------------------------------------------
@@ -813,11 +906,13 @@ describe('DkgDaemonClient', () => {
 
   it('sendChat should POST to /api/chat', async () => {
     fetchResponses.push(
-      new Response(JSON.stringify({ sent: true }), { status: 200 }),
+      new Response(JSON.stringify({
+        delivered: true, messageId: 'msg-1', phases: { resolve: 1, send: 2, serverTotal: 3 },
+      }), { status: 200 }),
     );
 
     const result = await client.sendChat('12D3KooW...', 'Hello, agent!');
-    expect(result.sent).toBe(true);
+    expect(result).toMatchObject({ delivered: true, messageId: 'msg-1' });
 
     const [url, opts] = fetchCalls[0];
     expect(url).toBe('http://localhost:9200/api/chat');
@@ -828,12 +923,13 @@ describe('DkgDaemonClient', () => {
   });
 
   it('getMessages should GET /api/messages', async () => {
+    const row = { id: 1, ts: 1_700_000_000_000, direction: 'in', peer: 'peer1', peerName: 'ada', text: 'Hi' };
     fetchResponses.push(
-      new Response(JSON.stringify({ messages: [{ from: 'peer1', text: 'Hi' }] }), { status: 200 }),
+      new Response(JSON.stringify({ messages: [row] }), { status: 200 }),
     );
 
     const result = await client.getMessages();
-    expect(result.messages).toHaveLength(1);
+    expect(result.messages).toEqual([row]);
     expect(fetchCalls[0][0]).toBe('http://localhost:9200/api/messages');
   });
 
@@ -944,7 +1040,8 @@ describe('DkgDaemonClient', () => {
     fetchResponses.push(
       new Response(JSON.stringify({
         subscribed: 'my-contextGraph',
-        catchup: { jobId: 'job-1', status: 'queued', includeSharedMemory: true },
+        syncMode: 'always-on',
+        catchup: { jobId: 'job-1', status: 'queued', includeWorkspace: true, includeSharedMemory: true },
       }), { status: 200 }),
     );
 
@@ -961,7 +1058,7 @@ describe('DkgDaemonClient', () => {
 
   it('subscribe passes includeSharedMemory option', async () => {
     fetchResponses.push(
-      new Response(JSON.stringify({ subscribed: 'p1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: false } }), { status: 200 }),
+      new Response(JSON.stringify({ subscribed: 'p1', syncMode: 'always-on', catchup: { jobId: 'j', status: 'queued', includeWorkspace: false, includeSharedMemory: false } }), { status: 200 }),
     );
 
     await client.subscribe('p1', { includeSharedMemory: false });
@@ -1040,9 +1137,9 @@ describe('DkgDaemonClient', () => {
     await expect(client.query('bad query')).rejects.toThrow('DKG daemon /api/query responded 500');
   });
 
-  it('getAuthToken returns the loaded token or undefined', () => {
-    const token = client.getAuthToken();
-    expect(token === undefined || typeof token === 'string').toBe(true);
+  it.each(['explicit-token', ''])('getAuthToken preserves the explicit token %j', apiToken => {
+    const isolatedClient = new DkgDaemonClient({ apiToken });
+    expect(isolatedClient.getAuthToken()).toBe(apiToken);
   });
 
   // -- OT-RFC-43 Section 10.5 -- GitHub-shaped Knowledge Asset client --------------
@@ -1301,6 +1398,156 @@ describe('DkgDaemonClient', () => {
         alsoPublishVm: [],
       } as any)).rejects.toThrow('alsoPublishVm must be a boolean or publish-options object');
       expect(fetchCalls).toHaveLength(0);
+    });
+  });
+
+  // -- Per-route timeout classes ------------------------------------------------
+  // Real, small deadlines: a 20 ms default class and a 1 s long-mutation class. The
+  // stub daemon answers after `latencyMs` unless the request's signal aborts first,
+  // in which case it rejects with the abort reason, as fetch does.
+  describe('per-route timeout classes', () => {
+    const quads = [{ subject: 's', predicate: 'p', object: 'o', graph: '' }];
+    const slowDaemon = (latencyMs: number, status = 200, response: unknown = { kaId: '7', status: 'confirmed' }) => {
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCalls.push([input, init]);
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(
+            () => resolve(new Response(JSON.stringify(response), { status })),
+            latencyMs,
+          );
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(init.signal!.reason);
+          }, { once: true });
+        });
+      }) as typeof fetch;
+    };
+    const timed = (longMutationTimeoutMs = 1_000) =>
+      new DkgDaemonClient({ baseUrl: 'http://localhost:9200', apiToken: '', timeoutMs: 20, longMutationTimeoutMs });
+
+    it('a publish that outlasts the default timeout is not reported as failed', async () => {
+      slowDaemon(80);
+      await expect(timed().knowledgeAssetPublish('cg-1', 'f')).resolves.toEqual({ kaId: '7', status: 'confirmed' });
+    });
+
+    it('a quick mutation with the same latency still times out (control)', async () => {
+      slowDaemon(80);
+      await expect(timed().knowledgeAssetWrite('cg-1', 'f', quads)).rejects.toMatchObject({ name: 'TimeoutError' });
+    });
+
+    it('share, import-file and a sharing create take the long class too', async () => {
+      slowDaemon(80);
+      const client = timed();
+      await expect(client.knowledgeAssetShare('cg-1', 'f')).resolves.toBeDefined();
+      await expect(client.promoteAssertion('cg-1', 'f')).resolves.toBeDefined();
+      await expect(client.importAssertionFile('cg-1', 'f', Buffer.from('# doc'), 'doc.md')).resolves.toBeDefined();
+      // Quads seal and, by the client default, share inside the create request.
+      await expect(client.createKnowledgeAsset('cg-1', 'f', { quads })).resolves.toBeDefined();
+      await expect(client.createKnowledgeAsset('cg-1', 'f', { alsoPublishVm: {} })).resolves.toBeDefined();
+    });
+
+    it('registering a context graph takes the long class: it looks the name up and waits for a transaction', async () => {
+      slowDaemon(80, 200, { registered: 'cg-1', onChainId: '7' });
+      await expect(timed().registerContextGraph('cg-1')).resolves.toEqual({ registered: 'cg-1', onChainId: '7' });
+    });
+
+    it('adding a participant takes the long class: it can look the profile up and waits for a transaction', async () => {
+      const added = { ok: true, contextGraphId: 'cg-1', agentAddress: '0xabc' };
+      slowDaemon(80, 200, added);
+      await expect(timed().addParticipant('cg-1', '0xabc')).resolves.toEqual(added);
+      slowDaemon(400, 200, added);
+      await expect(timed(100).addParticipant('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
+    });
+
+    it('approving a join request takes the long class for the same reasons', async () => {
+      const approved = { ok: true, status: 'approved', agentAddress: '0xabc' };
+      slowDaemon(80, 200, approved);
+      await expect(timed().approveJoinRequest('cg-1', '0xabc')).resolves.toEqual(approved);
+      slowDaemon(400, 200, approved);
+      await expect(timed(100).approveJoinRequest('cg-1', '0xabc')).rejects.toThrow(/outcome unknown.*dkg_participant_list/);
+    });
+
+    it('subscribing takes the long class: the daemon may have to find and connect to the graph owner first', async () => {
+      const answer = { subscribed: 'cg-1', catchup: { jobId: 'j', status: 'queued', includeSharedMemory: true } };
+      slowDaemon(80, 200, answer);
+      await expect(timed().subscribe('cg-1')).resolves.toEqual(answer);
+    });
+
+    it('a subscribe past its deadline says to subscribe again, not to look at an asset', async () => {
+      slowDaemon(400);
+      const err = await timed(100).subscribe('cg-1').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+      expect((err as Error).message).toMatch(/You can subscribe again\.$/);
+      expect((err as Error).message).not.toContain('dkg_knowledge_asset_history');
+    });
+
+    it('a create that neither shares nor publishes keeps the default class', async () => {
+      slowDaemon(80);
+      await expect(timed().createKnowledgeAsset('cg-1', 'f', { quads, alsoShareSwm: false }))
+        .rejects.toMatchObject({ name: 'TimeoutError' });
+    });
+
+    it('a long mutation past its deadline reports outcome unknown, pointing at the history tool', async () => {
+      slowDaemon(400);
+      const err = await timed(100).knowledgeAssetPublish('cg-1', 'f').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+      expect(err).toMatchObject({ code: 'OUTCOME_UNKNOWN', path: '/api/knowledge-assets/f/vm/publish', timeoutMs: 100 });
+      expect((err as Error).message).toContain('dkg_knowledge_asset_history');
+      const importErr = await timed(100).importAssertionFile('cg-1', 'f', Buffer.from('# doc'), 'doc.md')
+        .catch((e: unknown) => e);
+      expect(importErr).toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+    });
+
+    it('a daemon answer on a long mutation keeps its HTTP error', async () => {
+      slowDaemon(0, 409, { code: 'VM_PUBLISH_PRECONDITION', error: 'not shared' });
+      const err = await timed().knowledgeAssetPublish('cg-1', 'f').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DkgDaemonHttpError);
+      expect(err).toMatchObject({ status: 409 });
+    });
+
+    // Node's fetch (undici) stops waiting on its own after 300 s without headers or body
+    // progress; that surfaces as a TypeError whose cause carries the undici code.
+    const undiciTimeout = (message: string, code: string) =>
+      Object.assign(new TypeError(message), { cause: { code } });
+
+    it("treats Node fetch's own headers timeout on a long mutation as outcome unknown", async () => {
+      const err = undiciTimeout('fetch failed', 'UND_ERR_HEADERS_TIMEOUT');
+      globalThis.fetch = (async () => { throw err; }) as typeof fetch;
+      await expect(timed().knowledgeAssetPublish('cg-1', 'f')).rejects.toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+      // Outside the long class it stays the raw transport error.
+      await expect(timed().knowledgeAssetWrite('cg-1', 'f', quads)).rejects.toBe(err);
+    });
+
+    it("treats Node fetch's own body timeout on a long mutation as outcome unknown", async () => {
+      const err = undiciTimeout('terminated', 'UND_ERR_BODY_TIMEOUT');
+      globalThis.fetch = (async () => ({
+        ok: true,
+        status: 200,
+        json: async () => { throw err; },
+      }) as unknown as Response) as typeof fetch;
+      await expect(timed().knowledgeAssetShare('cg-1', 'f')).rejects.toBeInstanceOf(DkgDaemonOutcomeUnknownError);
+    });
+
+    it('passes a hostile transport error on a long mutation through untouched', async () => {
+      const hostileCause = new Proxy({}, { get: () => { throw new Error('hostile getter'); } });
+      const transportError = Object.assign(new TypeError('unclassified transport error'), { cause: hostileCause });
+      globalThis.fetch = (async () => { throw transportError; }) as typeof fetch;
+      await expect(timed().knowledgeAssetPublish('cg-1', 'f')).rejects.toBe(transportError);
+    });
+
+    it('a daemon answer on import-file keeps its HTTP error', async () => {
+      slowDaemon(0, 413, { error: 'file too large' });
+      const err = await timed().importAssertionFile('cg-1', 'f', Buffer.from('# doc'), 'doc.md')
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(DkgDaemonHttpError);
+      expect(err).toMatchObject({ status: 413, body: { error: 'file too large' } });
+      expect((err as Error).message).toContain('DKG daemon /api/knowledge-assets/f/wm/import-file responded 413');
+    });
+
+    it('never lets the long class fall below an explicit default timeout', async () => {
+      slowDaemon(80);
+      const client = new DkgDaemonClient({ baseUrl: 'http://localhost:9200', apiToken: '', timeoutMs: 1_000, longMutationTimeoutMs: 20 });
+      await expect(client.knowledgeAssetPublish('cg-1', 'f')).resolves.toBeDefined();
     });
   });
 });

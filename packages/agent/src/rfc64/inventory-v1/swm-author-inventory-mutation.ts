@@ -2,7 +2,8 @@ import {
   assertCanonicalDeterministicUalV1,
   canonicalizeSwmAuthorInventoryRowsBytesV1,
   compareSwmAuthorInventoryRowsV1,
-  parseCanonicalSwmAuthorInventoryRowsV1,
+  snapshotSwmAuthorInventoryRowV1,
+  snapshotLocalSwmInventoryRows,
   type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 
@@ -34,17 +35,19 @@ export function snapshotSwmAuthorInventoryMutationV1(
   const candidate = snapshotPlainDataRecordV1(mutation, 'SWM author inventory mutation');
   if (candidate.kind === 'upsert') {
     assertExactFieldSetV1(candidate, ['kind', 'row'], 'SWM author inventory upsert mutation');
-    const rows = parseCanonicalSwmAuthorInventoryRowsV1(
-      canonicalizeSwmAuthorInventoryRowsBytesV1([
-        candidate.row as SwmAuthorInventoryRowV1,
-      ]),
-    );
-    return Object.freeze({ kind: 'upsert' as const, row: rows[0]! });
+    const row = snapshotSwmAuthorInventoryRowV1(candidate.row);
+    return Object.freeze({ kind: 'upsert' as const, row });
   }
   if (candidate.kind === 'remove' && typeof candidate.kaUal === 'string') {
-    assertExactFieldSetV1(candidate, ['kind', 'kaUal'], 'SWM author inventory remove mutation');
+    const several = Array.isArray(candidate.moreKaUals);
+    assertExactFieldSetV1(candidate, several ? ['kind', 'kaUal', 'moreKaUals'] : ['kind', 'kaUal'],
+      'SWM author inventory remove mutation');
     const kaUal = assertCanonicalDeterministicUalV1(candidate.kaUal).ual;
-    return Object.freeze({ kind: 'remove' as const, kaUal });
+    if (!several) return Object.freeze({ kind: 'remove' as const, kaUal });
+    const moreKaUals = Object.freeze((candidate.moreKaUals as unknown[]).map(
+      (ual) => assertCanonicalDeterministicUalV1(ual as string).ual,
+    ));
+    return Object.freeze({ kind: 'remove' as const, kaUal, moreKaUals });
   }
   throw new TypeError('SWM author inventory mutation has an invalid payload');
 }
@@ -54,7 +57,7 @@ export function applySwmAuthorInventoryMutationV1(
   current: readonly SwmAuthorInventoryRowV1[],
   mutation: SwmAuthorInventoryMutationV1,
 ): SwmAuthorInventoryMutationPlanV1 {
-  const rows = [...current];
+  let rows = [...current];
   if (mutation.kind === 'upsert') {
     const index = rows.findIndex((row) => row.kaUal === mutation.row.kaUal);
     if (index >= 0 && rowsEqual(rows[index]!, mutation.row)) {
@@ -63,11 +66,11 @@ export function applySwmAuthorInventoryMutationV1(
     if (index >= 0) rows[index] = mutation.row;
     else rows.push(mutation.row);
   } else {
-    const index = rows.findIndex((row) => row.kaUal === mutation.kaUal);
-    if (index < 0) {
-      return Object.freeze({ status: 'absent' as const, rows: canonicalRows(rows) });
+    const removed = new Set<string>([mutation.kaUal, ...(mutation.moreKaUals ?? [])]);
+    rows = rows.filter((row) => !removed.has(row.kaUal));
+    if (rows.length !== current.length - removed.size) {
+      return Object.freeze({ status: 'absent' as const, rows: canonicalRows(current) });
     }
-    rows.splice(index, 1);
   }
   return Object.freeze({ status: 'applied' as const, rows: canonicalRows(rows) });
 }
@@ -88,9 +91,7 @@ function canonicalRows(
   rows: readonly SwmAuthorInventoryRowV1[],
 ): readonly SwmAuthorInventoryRowV1[] {
   const ordered = [...rows].sort(compareSwmAuthorInventoryRowsV1);
-  return parseCanonicalSwmAuthorInventoryRowsV1(
-    canonicalizeSwmAuthorInventoryRowsBytesV1(ordered),
-  );
+  return snapshotLocalSwmInventoryRows(ordered);
 }
 
 function rowsEqual(

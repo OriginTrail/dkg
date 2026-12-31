@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   assertExactKeys,
@@ -58,6 +58,52 @@ describe('RFC-64 sync wire object helpers', () => {
     expect(() => assertExactKeys(symbolRecord, ['value'], 'fixture')).toThrow(
       /symbol properties/,
     );
+  });
+
+  it('lets callers classify missing fields without rereading an untrusted record', () => {
+    const ownKeys = vi.fn(Reflect.ownKeys);
+    const descriptor = vi.fn(Object.getOwnPropertyDescriptor);
+    const missingError = new Error('required dependency missing');
+    const rejectMissingFields = vi.fn((_missing: readonly string[]): never => { throw missingError; });
+    const input = new Proxy({ kept: 1 }, { ownKeys, getOwnPropertyDescriptor: descriptor });
+    expect(() => snapshotExactDataRecord(input, ['kept', 'absent'], 'fixture', { rejectMissingFields }))
+      .toThrow(missingError);
+    expect(rejectMissingFields).toHaveBeenCalledExactlyOnceWith(['absent']);
+    expect(Object.isFrozen(rejectMissingFields.mock.calls[0]![0])).toBe(true);
+    expect(ownKeys).toHaveBeenCalledOnce();
+    expect(descriptor).not.toHaveBeenCalled();
+  });
+
+  it('keeps unknown and symbol fields ahead of missing-field classification', () => {
+    const rejectMissingFields = vi.fn((): never => { throw new Error('missing'); });
+    expect(() => snapshotExactDataRecord({ unexpected: 1 }, ['absent'], 'fixture', { rejectMissingFields }))
+      .toThrow(/unknown or missing fields/);
+    expect(() => snapshotExactDataRecord({ [Symbol('extra')]: 1 }, ['absent'], 'fixture', { rejectMissingFields }))
+      .toThrow(/symbol properties/);
+    expect(rejectMissingFields).not.toHaveBeenCalled();
+  });
+
+  it('validates exact keys independently of insertion/schema order and freezes the snapshot', () => {
+    const snapshot = snapshotExactDataRecord({ z: 1, a: 2 }, ['a', 'z'], 'fixture');
+    expect(snapshot).toEqual({ a: 2, z: 1 });
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    expect(Object.getPrototypeOf(snapshot)).toBe(null);
+    expect(() => snapshotExactDataRecord({ a: 1, z: 2 }, ['a', 'a'], 'fixture'))
+      .toThrow(/unknown or missing fields/);
+  });
+
+  it('keeps wide-schema validation exact, including duplicate schema keys', () => {
+    const keys = Array.from({ length: 32 }, (_, index) => `field${index}`);
+    const record = Object.fromEntries(keys.map((key, index) => [key, index]));
+    expect(snapshotExactDataRecord(record, [...keys].reverse(), 'fixture')).toEqual(record);
+    const duplicate = [...keys];
+    duplicate[31] = duplicate[0];
+    expect(() => snapshotExactDataRecord(record, duplicate, 'fixture'))
+      .toThrow(/unknown or missing fields/);
+    const substituted = { ...record, extra: true };
+    delete substituted.field0;
+    expect(() => snapshotExactDataRecord(substituted, keys, 'fixture'))
+      .toThrow(/unknown or missing fields/);
   });
 
   it('rejects non-enumerable and accessor property descriptors', () => {

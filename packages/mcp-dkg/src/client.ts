@@ -1,11 +1,15 @@
+import { normalizeProjectRows, type ProjectRow } from './project-row.js';
+export type { ProjectRow } from './project-row.js';
+import type { QueryArgs } from './query-args.js';
+import type { KnowledgeAssetShareResult } from './knowledge-asset-share.js';
 /**
- * Thin HTTP client for the DKG daemon. Mirrors the shape of
- * `scripts/lib/dkg-daemon.mjs` (so error messages / payload shapes stay
- * consistent with our Node scripts) but is TypeScript-typed and aware
- * of the v10 endpoint naming (`/api/context-graph/*` vs legacy
- * `/api/context-graph/*`).
+ * Typed HTTP client for the DKG daemon. Error messages and payload shapes
+ * follow `scripts/lib/dkg-daemon.mjs`.
  */
 import type { DkgConfig } from './config.js';
+import { heldBackTokenHelp, missingTokenHttpHint } from './auth-diagnostics.js';
+import { DkgHttpError, isNotReadyAnswer } from './http-error.js';
+export { DkgHttpError } from './http-error.js';
 import {
   classifySparqlOperation,
   serializeAgentListOptions,
@@ -19,6 +23,12 @@ import type {
   QueryCatalogReadResponse,
   QueryCatalogWriteQuad,
 } from '@origintrail-official/dkg-core/query-catalog';
+import {
+  daemonRetryRequest,
+  repeatDaemonRead,
+  resolveDaemonRequestDeadlines,
+  type DaemonRequestDeadlines,
+} from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
 export type { AgentListFilters, AgentListPageOptions } from '@origintrail-official/dkg-core';
 
@@ -101,15 +111,6 @@ function normalizeDaemonQueryResult(result: unknown, sparql: string): SparqlResu
   return { type: 'bindings', bindings };
 }
 
-export interface ProjectRow {
-  id: string;
-  name?: string;
-  description?: string;
-  role?: string;
-  layer?: string;
-  [k: string]: unknown;
-}
-
 export interface SubGraphRow {
   name: string;
   description?: string;
@@ -122,7 +123,24 @@ export interface DkgClientOptions {
   config: DkgConfig;
   /** Optional fetch implementation (mostly here for tests). */
   fetcher?: typeof fetch;
+  /** Deadline in ms for GET reads (default `DKG_API_READ_TIMEOUT_MS`, else 30 000). */
+  readTimeoutMs?: number;
+  /**
+   * Deadline in ms for every POST/PUT/DELETE, including the long Knowledge Asset
+   * mutations (default `DKG_API_LONG_TIMEOUT_MS`, else 240 000; never below
+   * `readTimeoutMs`).
+   */
+  longTimeoutMs?: number;
 }
+
+// The shared deadline constants, under the names this module publishes.
+export {
+  DAEMON_READ_TIMEOUT_MS as DKG_READ_TIMEOUT_MS,
+  DAEMON_LIST_READ_TIMEOUT_MS as DKG_LIST_READ_TIMEOUT_MS,
+  DAEMON_LONG_TIMEOUT_MS as DKG_LONG_TIMEOUT_MS,
+  DAEMON_READ_TIMEOUT_ENV as DKG_READ_TIMEOUT_ENV,
+  DAEMON_LONG_TIMEOUT_ENV as DKG_LONG_TIMEOUT_ENV,
+} from '@origintrail-official/dkg-core/daemon-request-deadlines';
 
 const CONTEXT_GRAPH_URI_PREFIX = 'did:dkg:context-graph:';
 
@@ -385,67 +403,128 @@ export interface PeerInfo {
   remoteAddrs: Array<string | null>;
 }
 
-export class DkgHttpError extends Error {
-  readonly status: number;
-  readonly body: unknown;
-  constructor(status: number, body: unknown, message: string) {
-    super(message);
-    this.name = 'DkgHttpError';
-    this.status = status;
-    this.body = body;
+/**
+ * A long Knowledge Asset mutation reached the daemon but no response arrived
+ * before the client deadline. The daemon does not abort the operation when the
+ * client disconnects, so it may still complete, and a blind retry can 409
+ * against it. Tools surface this as "outcome unknown", not as a failure.
+ */
+export class DkgOutcomeUnknownError extends Error {
+  readonly code = 'OUTCOME_UNKNOWN';
+  readonly method: string;
+  readonly route: string;
+  readonly timeoutMs: number;
+  constructor(method: string, route: string, timeoutMs: number) {
+    super(
+      `${method} ${route} did not respond within ${Math.round(timeoutMs / 1000)}s; outcome unknown. ` +
+      'The daemon keeps working after the client disconnects, so the operation may still complete. ' +
+      'Check dkg_knowledge_asset_history before retrying.',
+    );
+    this.name = 'DkgOutcomeUnknownError';
+    this.method = method;
+    this.route = route;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+type HttpMethod = 'GET' | 'POST' | 'PUT' | 'DELETE';
+
+/**
+ * Node's fetch (undici) stops waiting on its own after 300 s without response
+ * headers or body progress, rejecting with `fetch failed` / `terminated` and an
+ * `UND_ERR_HEADERS_TIMEOUT` / `UND_ERR_BODY_TIMEOUT` cause: the same unanswered
+ * request as the client deadline expiring.
+ */
+function isDispatcherTimeout(err: unknown): boolean {
+  try {
+    const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+    return code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT';
+  } catch {
+    return false;
   }
 }
 
 export class DkgClient {
   private readonly api: string;
-  private readonly token: string;
+  private readonly auth: DkgConfig;
   private readonly fetcher: typeof fetch;
+  private readonly deadlines: DaemonRequestDeadlines;
 
   constructor(opts: DkgClientOptions) {
     this.api = opts.config.api.replace(/\/$/, '');
-    this.token = opts.config.token;
+    this.auth = { ...opts.config };
     this.fetcher = opts.fetcher ?? globalThis.fetch;
+    this.deadlines = resolveDaemonRequestDeadlines(opts);
   }
 
   private async request<T = unknown>(
-    method: 'GET' | 'POST' | 'PUT' | 'DELETE',
+    method: HttpMethod,
     route: string,
     body?: unknown,
+    opts: { longMutation?: boolean; notReadyIsFinal?: boolean } = {},
   ): Promise<T> {
     const headers: Record<string, string> = {};
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    if (this.auth.token) headers['Authorization'] = `Bearer ${this.auth.token}`;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
 
-    const res = await this.fetcher(`${this.api}${route}`, {
-      method,
-      headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+    return this.withDeadline(method, route, opts.longMutation === true, async (signal) => {
+      const res = await this.fetcher(`${this.api}${route}`, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal,
+      });
+      const text = await res.text();
+      let parsed: unknown = undefined;
+      if (text) {
+        try { parsed = JSON.parse(text); } catch { parsed = { raw: text }; }
+      }
+      if (!res.ok) {
+        const detail = typeof parsed === 'object' && parsed && 'error' in parsed
+          ? (parsed as { error: unknown }).error
+          : parsed;
+        throw new DkgHttpError(
+          res.status,
+          parsed,
+          `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}${missingTokenHttpHint(res.status, this.auth.token, heldBackTokenHelp(this.auth))}`,
+          opts.notReadyIsFinal && isNotReadyAnswer(res.status, parsed) ? undefined : daemonRetryRequest({ method, path: route }, res, parsed),
+        );
+      }
+      return parsed as T;
     });
-    const text = await res.text();
-    let parsed: unknown = undefined;
-    if (text) {
-      try { parsed = JSON.parse(text); } catch { parsed = { raw: text }; }
+  }
+
+  /**
+   * Run one daemon request under the shared daemon policy's deadline for its
+   * method and route, which also covers the body and a read's repeats. A long
+   * Knowledge Asset mutation that times out reports
+   * {@link DkgOutcomeUnknownError}; other timeouts keep fetch's TimeoutError.
+   */
+  private async withDeadline<T>(
+    method: HttpMethod,
+    route: string,
+    longMutation: boolean,
+    run: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const timeoutMs = this.deadlines.timeoutMsFor({ method, path: route });
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      return await repeatDaemonRead({ method, path: route }, timeoutMs, () => run(signal));
+    } catch (err) {
+      if (longMutation && !(err instanceof DkgHttpError) && (signal.aborted || isDispatcherTimeout(err))) {
+        throw new DkgOutcomeUnknownError(method, route, timeoutMs);
+      }
+      throw err;
     }
-    if (!res.ok) {
-      const detail = typeof parsed === 'object' && parsed && 'error' in parsed
-        ? (parsed as { error: unknown }).error
-        : parsed;
-      throw new DkgHttpError(
-        res.status,
-        parsed,
-        `${method} ${route} → ${res.status}: ${typeof detail === 'string' ? detail : JSON.stringify(detail)}`,
-      );
-    }
-    return parsed as T;
   }
 
   // ── Listing endpoints ──────────────────────────────────────────
   async listProjects(): Promise<ProjectRow[]> {
-    const response = await this.request<{ contextGraphs?: ProjectRow[] }>(
+    const response = await this.request<{ contextGraphs?: unknown }>(
       'GET',
       '/api/context-graph/list',
     );
-    return response.contextGraphs ?? [];
+    return normalizeProjectRows(response.contextGraphs);
   }
 
   async listSubGraphs(contextGraphId: string): Promise<SubGraphRow[]> {
@@ -455,8 +534,7 @@ export class DkgClient {
   }
 
   // ── Query ──────────────────────────────────────────────────────
-  /**
-   * Memory-layer routing is controlled by `view` + `graphSuffix`:
+  /** Memory-layer routing is controlled by `view` + `graphSuffix`:
    *   view=undefined, graphSuffix=undefined  — WM (default, private)
    *   graphSuffix="_shared_memory"           — SWM
    *   graphSuffix="_shared_memory_meta"      — SWM metadata (UAL, owner, publisher)
@@ -470,50 +548,24 @@ export class DkgClient {
    * flag. Clients that want "give me VM" should pass `view:
    * "verifiable-memory"` (and optionally `verifiedGraph: "<graphName>"`).
    */
-  async query(args: {
-    sparql: string;
-    contextGraphId?: string;
-    subGraphName?: string;
-    graphSuffix?: '_shared_memory' | '_shared_memory_meta';
-    includeSharedMemory?: boolean;
-    view?: 'working-memory' | 'shared-working-memory' | 'verifiable-memory';
-    verifiedGraph?: string;
-    assertionName?: string;
-    /**
-     * Required for `view: "working-memory"` reads. The daemon scopes WM
-     * assertion-graph URIs to the agent's raw peer ID — DID-form values
-     * route to a non-existent namespace and silently return empty
-     * results. Pass the bare peer ID (strip any `did:dkg:agent:` prefix
-     * at the boundary; see `dkg_memory_search` for an example).
-     */
-    agentAddress?: string;
-    /**
-     * P-13: minimum trust level to admit into results. Only meaningful for
-     * `view: "verifiable-memory"`; silently ignored on WM/SWM views.
-     *
-     * The daemon currently implements only `SelfAttested` (0) and
-     * `Endorsed` (1) — the higher tiers are tracked by Q-1 (per-graph
-     * trust tagging) and will be accepted once that ships. Until then
-     * the daemon returns HTTP 400 on `PartiallyVerified` / `ConsensusVerified`,
-     * so the public client type only advertises the two values the
-     * server actually honours to avoid documented-yet-failing inputs.
-     */
-    minTrust?: 'SelfAttested' | 'Endorsed' | 0 | 1;
-  }): Promise<SparqlResult> {
+  async query(args: QueryArgs): Promise<SparqlResult & Pick<QueryResponse, 'denied'>> {
     const body: Record<string, unknown> = { sparql: args.sparql };
     const contextGraphId = optionalContextGraphId(args.contextGraphId);
     if (contextGraphId) body.contextGraphId = contextGraphId;
     if (args.subGraphName) body.subGraphName = args.subGraphName;
     if (args.graphSuffix) body.graphSuffix = args.graphSuffix;
     if (args.includeSharedMemory != null) body.includeSharedMemory = args.includeSharedMemory;
+    if (args.includeContextGraphPartitions != null) body.includeContextGraphPartitions = args.includeContextGraphPartitions;
+    if (args.includeSharedMemoryMeta != null) body.includeSharedMemoryMeta = args.includeSharedMemoryMeta;
     if (args.view != null) body.view = args.view;
+    if (args.semantics != null) body.semantics = args.semantics;
     if (args.verifiedGraph != null) body.verifiedGraph = args.verifiedGraph;
     if (args.assertionName) body.assertionName = args.assertionName;
     if (args.agentAddress) body.agentAddress = args.agentAddress;
     if (args.minTrust != null) body.minTrust = args.minTrust;
 
-    const r = await this.request<{ result?: unknown }>('POST', '/api/query', body);
-    return normalizeDaemonQueryResult(r.result, args.sparql);
+    const r = await this.request<{ result?: unknown } & Pick<QueryResponse, 'denied'>>('POST', '/api/query', body, { notReadyIsFinal: args.notReadyIsFinal });
+    return { ...normalizeDaemonQueryResult(r.result, args.sparql), ...(r.denied && { denied: r.denied }) };
   }
 
   // ── Query catalog ────────────────────────────────────────────
@@ -761,7 +813,7 @@ export class DkgClient {
   }
 
   /**
-   * Discard an assertion graph entirely (idempotent — a no-op on an
+   * Discard an assertion graph entirely (the daemon answers 404 for an
    * assertion that doesn't exist yet). Use this before re-writing an
    * assertion whose name you want to KEEP stable but whose contents
    * you want to *replace* rather than *merge*. Without this, the
@@ -990,35 +1042,42 @@ export class DkgClient {
     if (args.subGraphName) form.append('subGraphName', args.subGraphName);
 
     const headers: Record<string, string> = { Accept: 'application/json' };
-    if (this.token) headers.Authorization = `Bearer ${this.token}`;
-    const res = await this.fetcher(
-      `${this.api}/api/knowledge-assets/${encodeURIComponent(args.assertionName)}/wm/import-file`,
-      {
+    if (this.auth.token) headers.Authorization = `Bearer ${this.auth.token}`;
+    const route = `/api/knowledge-assets/${encodeURIComponent(args.assertionName)}/wm/import-file`;
+    return this.withDeadline('POST', route, true, async (signal) => {
+      const res = await this.fetcher(`${this.api}${route}`, {
         method: 'POST',
         headers,
         body: form,
-      },
-    );
-    if (!res.ok) {
-      const text = await res.text().catch(() => '');
-      let parsed: unknown = text;
-      try { parsed = JSON.parse(text); } catch { /* leave as raw text */ }
-      throw new DkgHttpError(
-        res.status,
-        parsed,
-        `POST /api/knowledge-assets/${args.assertionName}/wm/import-file → ${res.status}: ${text}`,
-      );
-    }
-    return res.json() as Promise<Record<string, unknown>>;
+        signal,
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        let parsed: unknown = text;
+        try { parsed = JSON.parse(text); } catch { /* leave as raw text */ }
+        throw new DkgHttpError(
+          res.status,
+          parsed,
+          `POST /api/knowledge-assets/${args.assertionName}/wm/import-file → ${res.status}: ${text}`,
+          daemonRetryRequest({ method: 'POST', path: route }, res, parsed),
+        );
+      }
+      return (await res.json()) as Record<string, unknown>;
+    });
   }
 
   /**
-   * Node status: peer ID, connected peers, multiaddrs, wallet addresses.
+   * Node status: peer ID, connected peers, multiaddrs.
    * Wraps `GET /api/status` (the same endpoint the OpenClaw adapter calls
    * at `getFullStatus`).
    */
   async getStatus(): Promise<Record<string, unknown>> {
     return this.request('GET', '/api/status');
+  }
+
+  /** A marketplace route for the node's agents, `/api/marketplace/agent{route}`; a refusal is a `DkgHttpError` with its body. */
+  async marketplaceAgent<T = unknown>(method: 'GET' | 'POST', route: string, body?: unknown): Promise<T> {
+    return this.request<T>(method, `/api/marketplace/agent${route}`, body);
   }
 
   /**
@@ -1040,7 +1099,8 @@ export class DkgClient {
    */
   async getWalletBalances(): Promise<{
     wallets: string[];
-    balances: Array<{ address: string; eth: string; trac: string; symbol: string }>;
+    /** `address` is null for a token other than the node operator's. */
+    balances: Array<{ address: string | null; eth: string; trac: string; symbol: string }>;
     chainId: string | null;
     rpcUrl: string | null;
     error?: string;
@@ -1158,12 +1218,10 @@ export class DkgClient {
    * custom `accessPolicy`/`publishPolicy` before publishing. The CG must exist
    * locally first (via `createContextGraph`).
    *
-   * Idempotent on already-registered: the daemon route returns HTTP 409
-   * when the CG is already on-chain; this wrapper catches that 409 and
-   * returns `{ alreadyRegistered: true }` so callers can branch on a
-   * typed signal rather than parsing error message text. Mirrors the
-   * `createAssertion` / `createContextGraph` shape — same convention,
-   * same idempotency contract.
+   * Idempotent on already-registered: this wrapper catches the daemon's HTTP
+   * 409 and returns `{ alreadyRegistered: true }`, a typed signal as in
+   * `createAssertion` / `createContextGraph`. `alreadyOnChain: true` says that
+   * the owner had registered it before and that no transaction was sent.
    */
   async registerContextGraph(args: {
     id: string;
@@ -1174,6 +1232,7 @@ export class DkgClient {
     registered: string;
     onChainId?: string;
     txHash?: string;
+    alreadyOnChain?: true;
     hint?: string;
     alreadyRegistered: boolean;
   }> {
@@ -1182,6 +1241,7 @@ export class DkgClient {
         registered: string;
         onChainId: string;
         txHash?: string;
+        alreadyOnChain?: true;
         hint?: string;
       }>('POST', '/api/context-graph/register', {
         id: normalizeContextGraphId(args.id),
@@ -1276,7 +1336,11 @@ export class DkgClient {
       // body shape (mirrors the cli ApiClient). `true`/`false` pass through.
       body.alsoPublishVm = createAlsoPublishVmPayload(args.alsoPublishVm);
     }
-    return this.request<Record<string, unknown>>('POST', '/api/knowledge-assets', body);
+    // Judged on the final body: the share default above runs the share inside
+    // this same request.
+    const longMutation = body.alsoShareSwm === true
+      || (body.alsoPublishVm !== undefined && body.alsoPublishVm !== false);
+    return this.request<Record<string, unknown>>('POST', '/api/knowledge-assets', body, { longMutation });
   }
 
   /** GET a KA's per-layer lifecycle state by name. */
@@ -1409,7 +1473,7 @@ export class DkgClient {
     entities?: string[] | 'all';
     /** @deprecated Unsealed Knowledge Asset shares are unsupported. */
     skipSeal?: boolean;
-  }): Promise<{ swmShared: boolean; promotedCount: number; sealed: boolean; publishReady: boolean }> {
+  }): Promise<KnowledgeAssetShareResult> {
     if (Array.isArray(args.entities)) {
       throw Object.assign(new Error('Knowledge Assets are shared atomically; root-entity selection is not supported'), {
         code: 'KA_ATOMIC_SHARE_REQUIRED',
@@ -1432,10 +1496,11 @@ export class DkgClient {
       contextGraphId: normalizeContextGraphId(args.contextGraphId),
     };
     if (args.subGraphName) body.subGraphName = args.subGraphName;
-    return this.request<{ swmShared: boolean; promotedCount: number; sealed: boolean; publishReady: boolean }>(
+    return this.request<KnowledgeAssetShareResult>(
       'POST',
       `/api/knowledge-assets/${encodeURIComponent(args.name)}/swm/share`,
       body,
+      { longMutation: true },
     );
   }
 
@@ -1455,6 +1520,7 @@ export class DkgClient {
       'POST',
       `/api/knowledge-assets/${encodeURIComponent(args.name)}/vm/publish`,
       body,
+      { longMutation: true },
     );
   }
 }

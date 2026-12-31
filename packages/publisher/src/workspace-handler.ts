@@ -1,13 +1,10 @@
+import { refuseRepeatFromOtherPeer, type SharedMemoryApplyOutcome, type WorkspaceSenderKeyReceiver, type WorkspaceSenderKeyDecryptor } from './workspace-sender-key-receive.js';
 import type { TripleStore, Quad } from '@origintrail-official/dkg-storage';
-import {
-  deleteByPatternWithoutCount,
-  GraphManager,
-  invalidateSwmMaterializationWitness,
-  tryReplaceGraphAtomically,
-} from '@origintrail-official/dkg-storage';
+import { deleteByPatternWithoutCount, GraphManager, PrivateContentStore, invalidateSwmMaterializationWitness } from '@origintrail-official/dkg-storage';
 import type { EventBus } from '@origintrail-official/dkg-core';
-import { DKGEvent, Logger, createOperationContext, logKaLifecycleEvent, contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetAgentAddressesEqual, knowledgeAssetLayerGraphUri, MemoryLayer } from '@origintrail-official/dkg-core';
+import { DKGEvent, Logger, createOperationContext, logKaLifecycleEvent, contextGraphDataUri, contextGraphMetaUri, DKG_ONTOLOGY, SYSTEM_CONTEXT_GRAPHS, DKG_ENTITY, DKG_ROOT_ENTITY_LEGACY, ENTITY_PRED_ALT, GRAPH_KA_CONTENT_SCOPE_VERSION, LegacyKnowledgeAssetReadOnlyError, createGraphKnowledgeAssetScope, knowledgeAssetAgentAddressesEqual, knowledgeAssetLayerGraphUri, MemoryLayer, isRfc64LegacySwmBoundaryRetirementInProgressError, isSparqlTermValidationError } from '@origintrail-official/dkg-core';
 import type { PhaseCallback } from './publisher.js';
+import { tryReplaceGraphWithDurableRootCompanionAtomically, type DurableRootAtomicCompanionResolver } from './durable-root-atomic-companion.js';
 import {
   decodeGossipEnvelope,
   decodeEncryptedWorkspacePayload,
@@ -19,34 +16,39 @@ import {
   assertSafeIri,
   assertSafeRdfTerm,
   validateSubGraphName,
-  contextGraphSubGraphUri,
   GOSSIP_ENVELOPE_FRESHNESS_MS,
   GOSSIP_ENVELOPE_VERSION,
   ENCRYPTED_WORKSPACE_ENVELOPE_TYPE,
   GOSSIP_TYPE_WORKSPACE_PUBLISH,
   GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED,
   SWM_SENDER_KEY_MESSAGE_TYPE,
-  assertNoUserAuthoredTrustLevelQuads,
 } from '@origintrail-official/dkg-core';
-import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspaceCASConditionMsg, WorkspacePublishRequestMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
+import type { EncryptedWorkspacePayloadMsg, GossipEnvelopeMsg, OperationContext, SwmSenderKeyMessageMsg, WorkspacePublishRequestMsg, WorkspaceCASConditionMsg, WorkspaceRecipientEncryptionKey } from '@origintrail-official/dkg-core';
 import { ethers } from 'ethers';
 import { validateCanonicalGraphScopedKnowledgeAssetPayload } from './validation.js';
+import { PrivateContentAccessRecords } from './private-content-access.js';
+import { assertNoReceivedProtocolMetadata } from './protocol-metadata.js';
+import { acceptIncomingPublicQuads } from './incoming-public-copy.js';
 import { withKeyedLocks, swmKaWriteLockKey } from './keyed-lock.js';
-import {
-  generateSubGraphRegistration,
-  replaceLocallyTrustedKnowledgeAssetControlEnvelope,
-} from './metadata.js';
+import { hasLocalControlEntry, readLocalControlEntry, replaceLocallyTrustedKnowledgeAssetControlEnvelope } from './metadata.js';
+import { ensureSubGraphRegistration } from './sub-graph-registration.js';
 import { parseSimpleNQuads } from './publish-handler.js';
-import {
-  storeKnowledgeAssetOperationPublicQuads,
-  storeKnowledgeAssetWorkspaceHead,
-  tryResolveKnowledgeAssetWorkspaceHead,
-} from './workspace-resolution.js';
-import type { WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
-import { workspacePublicQuadsDigest } from './workspace-snapshot-store.js';
+import { storeKnowledgeAssetOperationPublicQuads, storeKnowledgeAssetWorkspaceHead, tryResolveKnowledgeAssetWorkspaceHead } from './workspace-resolution.js';
+import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import { resolveWorkspaceEncryptionRequirement } from './workspace-encryption-policy.js';
-import { computeFlatKCRootV10 } from './merkle.js';
+import { legacyApplyDeclineReason, type LegacyApplyDecision } from './legacy-apply-decision.js';
+import { AGENT_ENVELOPE_INVALID, admitAgentSigner, retryAgentEnvelopeWithRefreshedGate } from './swm-write-gate-refresh.js';
+import type { AdmissionMetadata, AgentEnvelopeVerdict, SwmAgentGateRefreshOracle } from './swm-write-gate-refresh.js';
+import { holdsPublishedVersion, isPublishedContentHere, readPublishedVersionHere, shareContentRoot } from './published-version-here.js';
+import { isOwnerTieOfferRequest } from './owner-tie-offer-request.js';
+import { SharedMemoryAuthorSealKeeper } from './shared-memory-author-seal.js';
+import { refuseStatedShare, statedShareMessage } from './promoted-share-message.js';
+import type { ShareStatementTerms } from './share-author-statement.js';
+import { proveShareAuthor, type ContractAuthorSealOracle } from './share-author-proof.js';
+import { dropShareAuthorProof, shareGivesWay } from './share-author-record.js';
 import { workspaceHeadIncludesShareOperationId } from './workspace-operation-equivalence.js';
+import { storageAckOwedCopiesByScopeQuery } from './storage-ack-ledger.js';
+import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 
 interface WorkspaceGossipDecodeResult {
   request?: WorkspacePublishRequestMsg;
@@ -57,11 +59,21 @@ interface WorkspaceGossipDecodeResult {
   encrypted: boolean;
 }
 
-export type WorkspaceSenderKeyDecryptor = (
-  message: SwmSenderKeyMessageMsg,
-  contextGraphId: string,
-  ctx: OperationContext,
-) => Promise<Uint8Array>;
+/** Transport and policy evidence captured before applying a decoded request. */
+interface WorkspaceRequestApplyContext {
+  readonly contextGraphId: string;
+  readonly encodedSubGraphName: string | null;
+  readonly fromPeerId: string;
+  readonly ctx: OperationContext;
+  readonly onPhase?: PhaseCallback;
+  readonly envelope?: GossipEnvelopeMsg;
+  readonly signedPayload: Uint8Array;
+  readonly allowedPeers: string[] | null;
+  readonly trustedReplay: boolean;
+  readonly rostered: boolean;
+  /** The share comes from a member's record of it, not in an envelope. */
+  readonly byStatementOnly?: boolean;
+}
 
 type SharedMemoryLifecycleValue = string | number | bigint | (() => string | number | bigint | undefined);
 
@@ -131,6 +143,7 @@ function appliedSharedMemoryOutcome(
     cgId: fields.contextGraphId,
     shareOperationId: fields.shareOperationId,
     publisherPeerId: fields.publisherPeerId,
+    subGraphName: fields.subGraphName || undefined,
     insertedTriples,
   };
 }
@@ -143,99 +156,9 @@ export interface ContextGraphMetaOracleRecord {
   accessPolicy?: string;
 }
 
-/**
- * Outcome of one `SharedMemoryHandler.handle()` invocation. Added
- * in rc.9 PR-C (codex R3) so the new substrate fan-out receiver
- * (`PROTOCOL_SWM_UPDATE`) can distinguish "share applied
- * locally" from "receiver dropped the share for a stated reason"
- * — without it, the substrate ACKs every delivery as successful
- * even when the receiver silently `return;`-rejected (sender key
- * package hasn't arrived yet, peer not in allowlist, etc.) and
- * the sender's `sendReliable` records a `delivered` count that
- * misrepresents end-to-end success.
- *
- * The `retryable` flag tells the substrate caller whether the
- * rejection is something a future delivery attempt could
- * resolve:
- *
- *   - `retryable: false` — permanent rejection. Bad signature,
- *     peer not in allowlist, CAS conditions don't hold, payload
- *     malformed. A retry with the SAME payload won't apply
- *     either; the sender should NOT queue the share for retry
- *     (drop it). The pre-PR-C gossip behaviour was identical:
- *     drop silently, rely on sync-on-reconnect as the safety
- *     net.
- *   - `retryable: true` — transient rejection. Most commonly
- *     this is an UNEXPECTED throw caught by the outer try/catch
- *     in `handle()` (sender key state for the current epoch
- *     hasn't arrived yet, decryptor temporarily unavailable,
- *     triple-store hiccup). A retry once the local state has
- *     converged would likely succeed; the substrate caller
- *     SHOULD keep the share queued so it gets re-attempted.
- *
- * Gossip callers consume the `applied: true` variant — rc.9 PR-D
- * (SWM ack-quorum overlay) reads `cgId`, `shareOperationId` and
- * `publisherPeerId` to address the `PROTOCOL_SWM_SHARE_ACK`
- * message back to the original publisher. Substrate callers
- * consume `applied + retryable` to decide whether to ACK / throw /
- * return the rejection sentinel. The substrate path DOES NOT
- * emit a PROTOCOL_SWM_SHARE_ACK — the substrate response is
- * itself the ack signal at the substrate layer; the metadata
- * fields are populated regardless so a future receiver
- * (e.g. a sync-emitted apply) could choose its own ack policy.
- *
- * The metadata fields are optional because two early-return paths
- * (missing contextGraphId / pre-decode of the publish request)
- * applied successfully in a prior shape can't surface them
- * reliably; if a caller can't extract them from the outcome it
- * MUST fall back to NOT emitting an ack (silent best-effort, same
- * as pre-PR-D gossip behaviour).
- */
-export type SharedMemoryApplyOutcome =
-  | {
-      applied: true;
-      assetUal?: string;
-      /** Context graph the share applied into. Set on the apply path. */
-      cgId?: string;
-      /**
-       * Publisher-minted unique ID for the original share. Same
-       * value the sender keyed its `SwmAckQuorum` record on.
-       * Optional only because legacy callers shouldn't be forced
-       * to consume it; the apply path always sets it when known.
-       */
-      shareOperationId?: string;
-      /**
-       * libp2p peerId of the publisher (`request.publisherPeerId`,
-       * which the apply path enforces equals `fromPeerId`).
-       * Caller addresses the PROTOCOL_SWM_SHARE_ACK to this peer.
-       */
-      publisherPeerId?: string;
-      /**
-       * Number of N-Quads that were inserted into the SWM graph
-       * by this apply (i.e., `quads.length` after decode + decrypt).
-       *
-       * Distinct from "envelope was applied" (the boolean
-       * `applied` flag): one envelope can carry many quads, so
-       * callers aggregating per-triple counts (e.g. the LU-6
-       * host-catchup endpoint that reports `totalInsertedTriples`)
-       * MUST consume this field rather than counting `applied`
-       * booleans. Codex PR #610 R2 caught the undercount when
-       * `hostCatchup.appliedTotal` was being summed from envelope
-       * counts. Optional only because the false variant cannot
-       * carry it; the true variant always sets it from the same
-       * `quads.length` used in the success-path log line.
-       */
-      insertedTriples?: number;
-    }
-  | {
-      applied: false;
-      reason: string;
-      retryable: boolean;
-      assetUal?: string;
-      cgId?: string;
-      shareOperationId?: string;
-      publisherPeerId?: string;
-    };
+type ContextGraphMetaOracleRead = () => Promise<ContextGraphMetaOracleRecord | null>;
+
+export type { SharedMemoryApplyOutcome } from './workspace-sender-key-receive.js';
 
 /**
  * Structured rejection code for {@link SharedMemoryHandler.verifyHostModeEnvelopeAuthority}.
@@ -289,20 +212,26 @@ function seenShareOpKey(cgId: string, shareOperationId: string): string {
 export class SharedMemoryHandler {
   private readonly store: TripleStore;
   private readonly graphManager: GraphManager;
+  private readonly privateAccess: PrivateContentAccessRecords;
   private readonly eventBus: EventBus;
   /** Per-context-graph map of rootEntity → creatorPeerId. Shared with publisher when used by agent. */
   private readonly sharedMemoryOwnedEntities: Map<string, Map<string, string>> = new Map();
   private readonly writeLocks: Map<string, Promise<void>>;
   private readonly localAgentAddresses?: () => readonly string[] | Promise<readonly string[]>;
+  private readonly authorSeals: SharedMemoryAuthorSealKeeper;
+  private readonly contractAuthorSeal?: ContractAuthorSealOracle;
+  private readonly deploymentId?: () => string | undefined;
   private readonly contextGraphMetaOracle?: (
     contextGraphId: string,
   ) => Promise<ContextGraphMetaOracleRecord | null>;
+  /** Fresh gate for a signer the projected gate lacked; see `swm-write-gate-refresh.ts`. */
+  private readonly agentGateRefreshOracle?: SwmAgentGateRefreshOracle;
   /**
-   * LIVE on-chain proof that a CG's access policy is public (`0`).
+   * Authenticated proof that a CG's SWM is public-readable.
    *
    * The SWM encryption requirement must be decided from the SAME authority on
    * both sides of the wire. The SENDER decides with this predicate
-   * (`resolveWorkspaceRecipientsGated` -> `isContextGraphPublicOnChain`) and
+   * (`resolveWorkspaceRecipientsGated` -> `isContextGraphSwmPublic`) and
    * sends PLAINTEXT for a public CG regardless of any agent gate, because on a
    * public CG the allowlist governs PUBLISH AUTHORITY, not READ ACCESS — there
    * is nothing to keep confidential. Without the same predicate here, the
@@ -310,24 +239,28 @@ export class SharedMemoryHandler {
    * and permanently dropped those plaintext writes, which silently broke every
    * member->curator SWM share on a public/curated CG.
    *
-   * Returns true ONLY on a live public proof. Absent oracle, `false`, or a
+   * Returns true ONLY on an authenticated public proof: a live on-chain public
+   * policy or, for an unregistered graph, its accepted owner-signed public
+   * policy. Absent oracle, `false`, or a
    * throw all mean "not proven public" and keep the encryption requirement —
    * the same fail-closed discipline the sender uses, so a stale mapping or an
    * RPC flake can never become a plaintext-acceptance hole.
    */
-  private readonly publicAccessPolicyOnChainOracle?: (
+  private readonly publicAccessPolicyOracle?: (
     contextGraphId: string,
   ) => Promise<boolean>;
   /**
-   * Authority gate for the legacy live SHARE materialization path. A caller
-   * that has handed one CG to an exact catalog must return false so ambient
-   * gossip/substrate delivery cannot race partial state ahead of that catalog.
-   * Omitted means legacy apply remains allowed for backward compatibility.
+   * Authority gate for the legacy live SHARE path: false for a CG handed to an
+   * exact catalog, so ambient delivery cannot race partial state ahead of it;
+   * `null` while the node cannot tell yet (`LegacyApplyDecision`). Omitted
+   * means legacy apply remains allowed for backward compatibility.
    */
   private readonly legacyApplyAllowedOracle?: (
     contextGraphId: string,
     subGraphName: string | null,
-  ) => boolean | Promise<boolean>;
+  ) => LegacyApplyDecision | Promise<LegacyApplyDecision>;
+  private readonly isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
+  private readonly resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
   private readonly markContextGraphMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
   /**
    * OT-RFC-38 / LU-6 Phase B — chain-backed fallback for the agent
@@ -379,7 +312,7 @@ export class SharedMemoryHandler {
   private readonly workspaceRecipientPrivateKeys?: (
     contextGraphId: string,
   ) => readonly WorkspaceRecipientEncryptionKey[] | Promise<readonly WorkspaceRecipientEncryptionKey[]>;
-  private readonly workspaceSenderKeyDecryptor?: WorkspaceSenderKeyDecryptor;
+  private readonly workspaceSenderKeyReceiver?: WorkspaceSenderKeyReceiver;
   private readonly lifecycleLogOptions?: SharedMemoryLifecycleLogOptions;
   private readonly now: () => number;
   private readonly publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -445,27 +378,44 @@ export class SharedMemoryHandler {
       sharedMemoryOwnedEntities?: Map<string, Map<string, string>>;
       writeLocks?: Map<string, Promise<void>>;
       localAgentAddresses?: () => readonly string[] | Promise<readonly string[]>;
+      keepsAuthorSeals?: (contextGraphId: string) => boolean | Promise<boolean>;
+      contractAuthorSeal?: ContractAuthorSealOracle;
+      /** The deployment of this node's chain, over which authors state their shares. */
+      deploymentId?: () => string | undefined;
       contextGraphMetaOracle?: (
         contextGraphId: string,
       ) => Promise<ContextGraphMetaOracleRecord | null>;
+      /** Fresh gate for a signer the projected gate lacked; see `swm-write-gate-refresh.ts`. Optional. */
+      agentGateRefreshOracle?: SwmAgentGateRefreshOracle;
       /**
-       * Live on-chain public-access proof, mirroring the sender's
-       * `isContextGraphPublicOnChain`. Optional; when omitted the receiver
+       * Authenticated public-access proof (live on-chain policy, or an
+       * unregistered graph's accepted owner-signed policy), mirroring the
+       * sender's recipient resolver. Optional; when omitted the receiver
        * keeps the pre-existing (fail-closed) behaviour and requires
        * encryption for every agent-gated CG.
-       * See {@link SharedMemoryHandler#publicAccessPolicyOnChainOracle}.
+       * See {@link SharedMemoryHandler#publicAccessPolicyOracle}.
+       */
+      publicAccessPolicyOracle?: (
+        contextGraphId: string,
+      ) => Promise<boolean>;
+      /**
+       * @deprecated Use `publicAccessPolicyOracle`. Kept so existing callers
+       * keep their oracle: the proof it asks for is unchanged, only broader.
        */
       publicAccessPolicyOnChainOracle?: (
         contextGraphId: string,
       ) => Promise<boolean>;
       /**
-       * Return false when another authoritative synchronization rail owns this
-       * CG. The validated wire is declined permanently and is not materialized.
+       * False when another authoritative rail owns this CG: the wire is declined
+       * for good. `null` declines it for now (`LegacyApplyDecision`).
        */
       legacyApplyAllowedOracle?: (
         contextGraphId: string,
         subGraphName: string | null,
-      ) => boolean | Promise<boolean>;
+      ) => LegacyApplyDecision | Promise<LegacyApplyDecision>;
+      /** Whether this node publishes the asset right now, or has sent a transaction for it whose result it doesn't know. */
+      isPublishOpen?: (contextGraphId: string, kaUal: string) => Promise<boolean>;
+      resolveDurableRootAtomicCompanion?: DurableRootAtomicCompanionResolver;
       markContextGraphMetaDirtyFromQuads?: (quads: readonly Quad[]) => void;
       /**
        * OT-RFC-38 / LU-6 Phase B chain-backed agent-allowlist
@@ -489,6 +439,7 @@ export class SharedMemoryHandler {
         contextGraphId: string,
       ) => readonly WorkspaceRecipientEncryptionKey[] | Promise<readonly WorkspaceRecipientEncryptionKey[]>;
       workspaceSenderKeyDecryptor?: WorkspaceSenderKeyDecryptor;
+      workspaceSenderKeyReceiver?: WorkspaceSenderKeyReceiver;
       lifecycleLogOptions?: SharedMemoryLifecycleLogOptions;
       now?: () => number;
       publicSnapshotStore?: WorkspacePublicSnapshotStore;
@@ -517,20 +468,32 @@ export class SharedMemoryHandler {
   ) {
     this.store = store;
     this.graphManager = new GraphManager(store);
+    this.privateAccess = new PrivateContentAccessRecords(store, new PrivateContentStore(store, this.graphManager));
     this.eventBus = eventBus;
     if (options?.sharedMemoryOwnedEntities) {
       this.sharedMemoryOwnedEntities = options.sharedMemoryOwnedEntities;
     }
     this.writeLocks = options?.writeLocks ?? new Map();
     this.localAgentAddresses = options?.localAgentAddresses;
+    this.authorSeals = new SharedMemoryAuthorSealKeeper(store, this.log, options);
+    this.contractAuthorSeal = options?.contractAuthorSeal;
+    this.deploymentId = options?.deploymentId;
     this.contextGraphMetaOracle = options?.contextGraphMetaOracle;
-    this.publicAccessPolicyOnChainOracle = options?.publicAccessPolicyOnChainOracle;
+    this.agentGateRefreshOracle = options?.agentGateRefreshOracle;
+    this.publicAccessPolicyOracle = options?.publicAccessPolicyOracle
+      ?? options?.publicAccessPolicyOnChainOracle;
     this.legacyApplyAllowedOracle = options?.legacyApplyAllowedOracle;
+    this.isPublishOpen = options?.isPublishOpen;
+    this.resolveDurableRootAtomicCompanion =
+      options?.resolveDurableRootAtomicCompanion;
     this.markContextGraphMetaDirtyFromQuads = options?.markContextGraphMetaDirtyFromQuads;
     this.chainAgentGateOracle = options?.chainAgentGateOracle;
     this.beaconCuratorOracle = options?.beaconCuratorOracle;
     this.workspaceRecipientPrivateKeys = options?.workspaceRecipientPrivateKeys;
-    this.workspaceSenderKeyDecryptor = options?.workspaceSenderKeyDecryptor;
+    const legacySenderKeyDecryptor = options?.workspaceSenderKeyDecryptor;
+    this.workspaceSenderKeyReceiver = options?.workspaceSenderKeyReceiver ?? (legacySenderKeyDecryptor
+      ? async (message, contextGraphId, ctx, apply) => apply(await legacySenderKeyDecryptor(message, contextGraphId, ctx))
+      : undefined);
     this.lifecycleLogOptions = options?.lifecycleLogOptions;
     this.now = options?.now ?? (() => Date.now());
     this.publicSnapshotStore = options?.publicSnapshotStore;
@@ -859,6 +822,29 @@ export class SharedMemoryHandler {
   }
 
   /**
+   * Whether this workspace scope has a signed StorageACK copy still owed and
+   * absent from VM. A local self-ACK keeps the queued head, so its ledger
+   * operation need not appear among the head aliases.
+   */
+  private async headIsUnpromotedOwedAckCopy(
+    contextGraphId: string,
+    head: { readonly kaUal: string },
+    version: bigint,
+    subGraphName?: string,
+  ): Promise<boolean> {
+    const owed = await this.store.query(storageAckOwedCopiesByScopeQuery({
+      namespace: contextGraphId,
+      metaGraph: this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName),
+      kaUal: head.kaUal,
+      assertionVersion: version,
+    }), {
+      source: 'publisher.swm.graphScoped.owedAckCopy',
+    });
+    if (owed.type !== 'bindings' || owed.bindings.length === 0) return false;
+    return !await holdsPublishedVersion(this.store, contextGraphId, head.kaUal, version, 'publisher.swm.graphScoped.owedAckCopyPromoted');
+  }
+
+  /**
    * Enforce CAS conditions carried in a gossip message.
    * Must be called inside a write lock so no concurrent mutation can
    * interleave between the check and the subsequent write.
@@ -963,17 +949,9 @@ export class SharedMemoryHandler {
     options?: { trustedReplay?: boolean },
   ): Promise<SharedMemoryApplyOutcome> {
     const trustedReplay = options?.trustedReplay === true;
-    let ctx = createOperationContext('share');
-    // PR-C codex R5 (dropped review comment): protobuf decode
-    // failures are DETERMINISTIC — retrying the same wire bytes
-    // can't make a malformed envelope parse. Short-circuit
-    // decode errors as `retryable: false` so the substrate
-    // outbox drops them on the first attempt instead of burning
-    // the retry budget on log noise. The remaining body of
-    // `handle()` runs under the inner try whose catch defaults
-    // to `retryable: true` (dominated by I/O paths — sender
-    // key decryptor throws, store hiccups — see the catch
-    // block for details).
+    const ctx = createOperationContext('share');
+    // Malformed envelope bytes are terminal: retransmission cannot make them
+    // decodable. I/O failures in later authentication/application remain retryable.
     let decoded: WorkspaceGossipDecodeResult;
     try {
       onPhase?.('decode', 'start');
@@ -983,31 +961,22 @@ export class SharedMemoryHandler {
       this.log.warn(ctx, `SWM write rejected: protobuf decode failed: ${reason}`);
       return { applied: false, reason: `protobuf decode failed: ${reason}`, retryable: false };
     }
-    // PR-C codex R4 (dropped review comment): inside the inner
-    // try, `withWriteLocks` returns false for TWO distinct
-    // reasons — validation rejection (deterministic, payload
-    // can never apply) and CAS-not-met (TRANSIENT when SWM
-    // writes arrive out of order). The locked closure RETURNS its
-    // decision as data — applied, or rejected with a kind — so the
-    // impossible state "returned false with no rejection kind" is
-    // unrepresentable, and the kind -> retryability policy is one
-    // switch after the lock.
-    type SwmWriteDecision =
-      | { readonly applied: true }
-      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head'; readonly reason?: string };
-    const swmWriteApplied: SwmWriteDecision = { applied: true };
-    const rejectWithinLocks = (
-      kind: 'validation' | 'cas' | 'corrupt-head',
-      reason?: string,
-    ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
-    let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
+    let applicationOutcome: SharedMemoryApplyOutcome | undefined;
     try {
       const { envelope, signedPayload } = decoded;
       let request = decoded.request;
-      let contextGraphId = request?.contextGraphId ?? decoded.senderKeyMessage?.contextGraphId ?? envelope?.contextGraphId;
+      const contextGraphId = request?.contextGraphId ?? decoded.senderKeyMessage?.contextGraphId ?? envelope?.contextGraphId;
       if (!contextGraphId) {
         const reason = 'missing context graph id';
         this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        return { applied: false, reason, retryable: false };
+      }
+      // An LU-11 chunk envelope feeds host-mode ingest, which verifies it
+      // elsewhere. A member receives it on the same topic and has nothing to
+      // apply from it.
+      if (envelope?.type === GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED) {
+        const reason = `chunked envelope for context graph "${contextGraphId}" is for host-mode ingest`;
+        this.log.debug(ctx, `SWM write skipped: ${reason}`);
         return { applied: false, reason, retryable: false };
       }
 
@@ -1019,24 +988,22 @@ export class SharedMemoryHandler {
         ?? decoded.senderKeyMessage?.subGraphName
         ?? decoded.encryptedPayload?.subGraphName
         ?? null;
-      const declineNonAuthoritativeLegacyApply = (
-        subGraphName: string | null,
-      ): SharedMemoryApplyOutcome => {
-        const scope = subGraphName === null ? 'root scope' : `subgraph "${subGraphName}"`;
-        const reason = `legacy SWM apply is not authoritative for ${scope} of context graph "${contextGraphId}"`;
-        this.log.debug(ctx, `SWM write declined: ${reason}`);
-        return { applied: false, reason, retryable: false };
-      };
-      if (
-        this.legacyApplyAllowedOracle !== undefined
-        && !await this.legacyApplyAllowedOracle(contextGraphId, encodedSubGraphName)
-      ) {
-        return declineNonAuthoritativeLegacyApply(encodedSubGraphName);
-      }
+      // Still undecrypted, a write the gate declines for now can be offered again.
+      const declined = await this.declineUnlessLegacyApplies(contextGraphId, encodedSubGraphName, ctx);
+      if (declined) return declined;
 
-      const agentGateAddresses = await this.getContextGraphAgentGateAddresses(contextGraphId);
-      const allowedPeers = await this.getContextGraphAllowedPeers(contextGraphId);
-      const hasPrivateAccessPolicy = await this.contextGraphHasPrivateAccessPolicy(contextGraphId);
+      // One inbound envelope must be judged from one projected metadata read.
+      // Besides keeping the agent/peer/policy gates on a coherent snapshot,
+      // this matters when the injected oracle proves an approved private
+      // replica against finalized/live authority: the three consumers below
+      // must not repeat that authority read independently on the hot path.
+      const readProjectedMeta = this.createContextGraphMetaOracleRead(contextGraphId);
+      const agentGateAddresses = await withRpcUsageSite(
+        CG_AUTH_RPC_SITES.workspaceApply,
+        () => this.getContextGraphAgentGateAddresses(contextGraphId, readProjectedMeta),
+      );
+      const allowedPeers = await this.getContextGraphAllowedPeers(contextGraphId, readProjectedMeta);
+      const hasPrivateAccessPolicy = await this.contextGraphHasPrivateAccessPolicy(contextGraphId, readProjectedMeta);
 
       if (hasPrivateAccessPolicy && agentGateAddresses === null && allowedPeers === null) {
         const reason = `private context graph "${contextGraphId}" has no gossip allowlist`;
@@ -1051,27 +1018,23 @@ export class SharedMemoryHandler {
       }
 
       if (agentGateAddresses !== null) {
-        const verified = await this.verifyAgentEnvelope(envelope, signedPayload, contextGraphId, agentGateAddresses, ctx, {
-          // LU-6 host-catchup replay (PR #610 Codex round-2 #1): the
-          // 5-minute `GOSSIP_ENVELOPE_FRESHNESS_MS` window protects
-          // live gossip against replay attacks, but it BREAKS the
-          // host-catchup recovery path — a member that comes online
-          // hours/days after a curator wrote to SWM legitimately
-          // needs to replay envelopes whose timestamps are far older
-          // than the freshness window. Skipping the freshness check
-          // on trusted replays is safe because the (cryptographic)
-          // signature + decryption chain still verifies, and `seqno`
-          // monotonicity in the host catalog prevents re-applying
-          // already-seen entries. Without this skip, every aged
-          // host-catchup envelope returned `stale or invalid gossip
-          // timestamp` and the off-line member could never catch up.
+        const verdict = await this.verifyAgentEnvelope(envelope, signedPayload, contextGraphId, agentGateAddresses, ctx, {
+          // LU-6 host-catchup replay (PR #610 Codex round-2 #1): the 5-minute `GOSSIP_ENVELOPE_FRESHNESS_MS`
+          // window protects live gossip against replay, but a member that comes online hours/days after a curator
+          // wrote to SWM legitimately replays far older envelopes. Skipping the check on trusted replays is safe: the
+          // signature + decryption chain still verifies, and host catalog `seqno` monotonicity prevents re-applying.
           skipTimestampFreshness: trustedReplay,
         });
-        if (!verified) {
-          // verifyAgentEnvelope already logged the specific reason
-          // at WARN. Treated as permanent: a bad signature won't
-          // become good on retry.
-          return { applied: false, reason: 'agent envelope verification failed', retryable: false };
+        if (verdict.kind !== 'verified') {
+          // Logged at WARN. Invalid is permanent; a signer the projected gate lacked gets one fresh look.
+          const retry = await retryAgentEnvelopeWithRefreshedGate({
+            verdict, oracle: this.agentGateRefreshOracle, contextGraphId, fromPeerId, trustedReplay, allowedPeers,
+            localAgentAddresses: this.localAgentAddresses?.bind(this),
+            revokedAgents: await this.getContextGraphRevokedAgents(contextGraphId, await readProjectedMeta?.()),
+            readRefreshedMetadata: () => this.readAdmissionMetadata(contextGraphId),
+            logWarn: (message) => this.log.warn(ctx, message), logInfo: (message) => this.log.info(ctx, message),
+          });
+          if (!retry.accepted) return { applied: false, reason: 'agent envelope verification failed', retryable: retry.retryable };
         }
       } else if (trustedReplay && !hasPrivateAccessPolicy && !decoded.senderKeyMessage && !decoded.encryptedPayload) {
         // GH #1124 (otReviewAgent #1239) — PUBLIC-CG host-catchup forgery gate.
@@ -1093,9 +1056,9 @@ export class SharedMemoryHandler {
         // (contextGraphId / publisherPeerId / nquads) as a unit, and
         // verifyAgentEnvelope's `envelope.contextGraphId === contextGraphId`
         // check is the cross-CG bind. Freshness is skipped (aged catchup), but
-        // the signature still must hold. Scoped to `trustedReplay` so the LIVE
-        // public path — including the legacy unsigned-public producer — is
-        // unchanged. (publisherPeerId OWNERSHIP attribution is NOT recoverable on
+        // the signature still must hold. Scoped to `trustedReplay` because the
+        // LIVE public path is judged with the author of the share, in
+        // `proveShareAuthor` below. (publisherPeerId OWNERSHIP attribution is NOT recoverable on
         // catchup for an open-publish CG — see the residual note on the PR.)
         if (!envelope || !envelope.agentAddress || !ethers.isAddress(envelope.agentAddress)) {
           const reason = `public context graph "${contextGraphId}" host-catchup envelope is unsigned — refusing to replay`;
@@ -1106,7 +1069,7 @@ export class SharedMemoryHandler {
           envelope, signedPayload, contextGraphId, [ethers.getAddress(envelope.agentAddress)], ctx,
           { requireLocalMembership: false, skipTimestampFreshness: true },
         );
-        if (!selfConsistent) {
+        if (selfConsistent.kind !== 'verified') {
           return { applied: false, reason: 'public-CG host-catchup envelope failed signature verification', retryable: false };
         }
       }
@@ -1114,7 +1077,7 @@ export class SharedMemoryHandler {
       // Policy rationale lives in `workspace-encryption-policy.ts` (the
       // must-vs-may split and its fail-closed discipline). Local sequencing
       // note only: the probe is LAZY — evaluated solely when the CG is
-      // agent-gated, because the policy consumes provenPublicOnChain
+      // agent-gated, because the policy consumes provenPublic
       // exclusively behind `isAgentGated` and awaiting the chain RPC
       // unconditionally put ~30ms on the hot path of EVERY SWM gossip receive
       // (measured devnet regression: receive-apply 3ms -> 33ms flipped the
@@ -1123,8 +1086,11 @@ export class SharedMemoryHandler {
         resolveWorkspaceEncryptionRequirement({
           hasPrivateAccessPolicy,
           agentGateAddresses,
-          provenPublicOnChain: agentGateAddresses !== null
-            ? await this.isContextGraphProvenPublicOnChain(contextGraphId, ctx)
+          provenPublic: agentGateAddresses !== null
+            ? await withRpcUsageSite(
+              CG_AUTH_RPC_SITES.plaintextProbe,
+              () => this.isContextGraphProvenPublic(contextGraphId, ctx),
+            )
             : false,
         });
       if (requiresEncryptedPayload && !decoded.encryptedPayload && !decoded.senderKeyMessage) {
@@ -1133,13 +1099,17 @@ export class SharedMemoryHandler {
         return { applied: false, reason, retryable: false };
       }
 
+      const applyContext: WorkspaceRequestApplyContext = {
+        contextGraphId, encodedSubGraphName, fromPeerId, ctx, onPhase,
+        envelope, signedPayload, allowedPeers, trustedReplay, rostered: agentGateAddresses !== null,
+      };
       if (decoded.senderKeyMessage) {
         if (!supportsEncryptedPayload) {
           const reason = `Sender Key payload is only supported for private or agent-gated context graph "${contextGraphId}"`;
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        if (!this.workspaceSenderKeyDecryptor) {
+        if (!this.workspaceSenderKeyReceiver) {
           const reason = `no local Sender Key state decryptor for context graph "${contextGraphId}"`;
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           // Receiver-side init order: this branch fires when the
@@ -1154,19 +1124,22 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        // workspaceSenderKeyDecryptor THROWS when the sender key
-        // package hasn't arrived yet (or epoch state is missing).
-        // That throw falls through to the outer catch below and
-        // is classified as `retryable: true` — once the sender
-        // key package arrives, the same wire bytes apply cleanly.
-        const plaintext = await this.workspaceSenderKeyDecryptor(decoded.senderKeyMessage, contextGraphId, ctx);
-        request = decodeWorkspacePublishRequest(plaintext);
-        if (request.contextGraphId !== contextGraphId) {
-          const reason = `Sender Key decrypted payload contextGraphId "${request.contextGraphId}" does not match envelope "${contextGraphId}"`;
-          this.log.warn(ctx, `SWM write rejected: ${reason}`);
-          return { applied: false, reason, retryable: false };
-        }
-      } else if (decoded.encryptedPayload) {
+        return refuseRepeatFromOtherPeer(await this.workspaceSenderKeyReceiver(decoded.senderKeyMessage, contextGraphId, ctx, async plaintext => {
+          let decodedRequest: WorkspacePublishRequestMsg;
+          try { decodedRequest = decodeWorkspacePublishRequest(plaintext); }
+          catch (error) {
+            return { applied: false, retryable: false, reason: `Sender Key payload decode failed: ${error instanceof Error ? error.message : String(error)}` };
+          }
+          if (decodedRequest.contextGraphId !== contextGraphId) {
+            const reason = `Sender Key decrypted payload contextGraphId "${decodedRequest.contextGraphId}" does not match envelope "${contextGraphId}"`;
+            this.log.warn(ctx, `SWM write rejected: ${reason}`);
+            return { applied: false, reason, retryable: false };
+          }
+          applicationOutcome = await this.applyWorkspaceRequest(decodedRequest, applyContext);
+          return applicationOutcome;
+        }), applyContext, reason => this.log.warn(ctx, `SWM write rejected: ${reason}`));
+      }
+      if (decoded.encryptedPayload) {
         // Same must-vs-may split as the Sender-Key branch above: acceptance is
         // governed by whether the CG is gated at all, not by whether the local
         // chain probe currently proves it public.
@@ -1175,7 +1148,7 @@ export class SharedMemoryHandler {
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
         }
-        if (this.workspaceSenderKeyDecryptor) {
+        if (this.workspaceSenderKeyReceiver) {
           const reason = `legacy encrypted workspace payload is not accepted for Sender Key protected context graph "${contextGraphId}"`;
           this.log.warn(ctx, `SWM write rejected: ${reason}`);
           return { applied: false, reason, retryable: false };
@@ -1200,13 +1173,73 @@ export class SharedMemoryHandler {
         return { applied: false, reason, retryable: false };
       }
 
+      return await this.applyWorkspaceRequest(request, applyContext);
+    } catch (err) {
+      return this.failedWorkspaceApply(ctx, err, applicationOutcome && {
+        assetUal: applicationOutcome.assetUal, contextGraphId: applicationOutcome.cgId,
+        shareOperationId: applicationOutcome.shareOperationId, publisherPeerId: applicationOutcome.publisherPeerId,
+      });
+    }
+  }
+
+  /**
+   * Take a share that `fromPeerId` keeps a record of, as if its author had sent it here: when the author states exactly
+   * this share, with this content, and may write here by the graph's `settings`, which are read if not given. It is not sent on, and its sender gets no receipt.
+   */
+  async applyStatedShare(terms: ShareStatementTerms, statement: Uint8Array, quads: readonly Quad[], fromPeerId: string, settings?: ContextGraphMetaOracleRead): Promise<SharedMemoryApplyOutcome> {
+    const [ctx, contextGraphId, encodedSubGraphName] = [createOperationContext('share'), terms.contextGraphId, terms.subGraphName ?? null];
+    try {
+      const declined = await this.declineUnlessLegacyApplies(contextGraphId, encodedSubGraphName, ctx)
+        ?? refuseStatedShare(terms, await this.readAdmissionMetadata(contextGraphId, settings), (message) => this.log.warn(ctx, message));
+      return declined ?? await this.applyWorkspaceRequest(statedShareMessage(terms, statement, quads), {
+        contextGraphId, encodedSubGraphName, fromPeerId, ctx, signedPayload: new Uint8Array(), allowedPeers: null, trustedReplay: true, rostered: true, byStatementOnly: true,
+      });
+    } catch (err) {
+      return this.failedWorkspaceApply(ctx, err);
+    }
+  }
+
+  /** The answer to a write in a scope that takes none this way, or only later (`null`); nothing where it goes on. */
+  private async declineUnlessLegacyApplies(contextGraphId: string, subGraphName: string | null, ctx: OperationContext) {
+    const applies = this.legacyApplyAllowedOracle === undefined || await this.legacyApplyAllowedOracle(contextGraphId, subGraphName);
+    return applies === true ? undefined : this.declineNonAuthoritativeLegacyApply(contextGraphId, subGraphName, ctx, applies === null);
+  }
+
+  private declineNonAuthoritativeLegacyApply(contextGraphId: string, subGraphName: string | null, ctx: OperationContext, pending = false): SharedMemoryApplyOutcome {
+    const reason = legacyApplyDeclineReason(contextGraphId, subGraphName, pending);
+    this.log.debug(ctx, `SWM write declined: ${reason}`);
+    return { applied: false, reason, retryable: pending };
+  }
+
+  private failedWorkspaceApply(ctx: OperationContext, err: unknown, fields?: SharedMemoryLifecycleFields): SharedMemoryApplyOutcome {
+    const reason = err instanceof Error ? err.message : String(err);
+    this.log.error(ctx, `SWM handle failed: ${reason}`);
+    return isSparqlTermValidationError(err)
+      ? rejectedSharedMemoryOutcome(fields, reason, false, true)
+      : { ...failedSharedMemoryOutcome(fields, reason), ...(isRfc64LegacySwmBoundaryRetirementInProgressError(err) ? { fenced: true } : {}) };
+  }
+
+  private async applyWorkspaceRequest(request: WorkspacePublishRequestMsg, context: WorkspaceRequestApplyContext): Promise<SharedMemoryApplyOutcome> {
+    const { contextGraphId, encodedSubGraphName, fromPeerId, onPhase, envelope, signedPayload,
+      allowedPeers, trustedReplay, rostered } = context;
+    let ctx = context.ctx;
+    let verifiedLifecycleFields: SharedMemoryLifecycleFields | undefined;
+    type SwmWriteDecision =
+      | { readonly applied: true; readonly alreadyPublished?: true }
+      | { readonly applied: false; readonly kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority'; readonly reason?: string };
+    const swmWriteApplied: SwmWriteDecision = { applied: true };
+    const rejectWithinLocks = (
+      kind: 'validation' | 'cas' | 'corrupt-head' | 'deferred' | 'authority',
+      reason?: string,
+    ): SwmWriteDecision => ({ applied: false, kind, ...(reason === undefined ? {} : { reason }) });
+    try {
       const requestSubGraphName = request.subGraphName ?? null;
       if (
         requestSubGraphName !== encodedSubGraphName
         && this.legacyApplyAllowedOracle !== undefined
         && !await this.legacyApplyAllowedOracle(contextGraphId, requestSubGraphName)
       ) {
-        return declineNonAuthoritativeLegacyApply(requestSubGraphName);
+        return this.declineNonAuthoritativeLegacyApply(contextGraphId, requestSubGraphName, ctx);
       }
 
       if (request.operationId) {
@@ -1230,6 +1263,7 @@ export class SharedMemoryHandler {
         accessPolicy: wireAccessPolicy,
         allowedPeers: wireAllowedPeers,
       } = request;
+      const sealedShare = request;
       const shareOperationId = request.shareOperationId?.trim();
       const requestLifecycleFields: SharedMemoryLifecycleFields = {
         contextGraphId,
@@ -1290,7 +1324,11 @@ export class SharedMemoryHandler {
               return `${error.code}: ${error.message}`;
             })()
           : `UNSUPPORTED_KA_CONTENT_SCOPE_VERSION: ${wireScopeVersion}`;
-        this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        if (isOwnerTieOfferRequest(request)) {
+          this.log.debug(ctx, `SWM write skipped: an owner tie offer for context graph "${contextGraphId}" carries no content to apply`);
+        } else {
+          this.log.warn(ctx, `SWM write rejected: ${reason}`);
+        }
         return rejectOutcome(reason, false);
       }
       if ((manifest?.length ?? 0) !== 0) {
@@ -1378,44 +1416,40 @@ export class SharedMemoryHandler {
         outcome: 'received',
       });
 
-      await this.graphManager.ensureContextGraph(contextGraphId);
-
-      if (subGraphName) {
-        await this.graphManager.ensureSubGraph(contextGraphId, subGraphName);
-
-        const sgUri = contextGraphSubGraphUri(contextGraphId, subGraphName);
-        const metaGraph = `did:dkg:context-graph:${assertSafeIri(contextGraphId)}/_meta`;
-        const alreadyRegistered = await this.store.query(
-          `ASK { GRAPH <${metaGraph}> {
-            <${assertSafeIri(sgUri)}> a <http://dkg.io/ontology/SubGraph> ;
-              <http://schema.org/name> ${JSON.stringify(subGraphName)} ;
-              <http://dkg.io/ontology/createdBy> ?createdBy .
-          } }`,
-        );
-        if (alreadyRegistered.type !== 'boolean' || !alreadyRegistered.value) {
-          const regQuads = generateSubGraphRegistration({
-            contextGraphId,
-            subGraphName,
-            createdBy: publisherPeerId || 'swm-discovery',
-            timestamp: new Date(),
-          });
-          await this.store.insert(regQuads);
-          this.markContextGraphMetaDirtyFromQuads?.(regQuads);
-          this.log.info(ctx, `Auto-registered sub-graph "${subGraphName}" in context graph "${contextGraphId}" from SWM`);
-        }
-      }
-
-      const nquadsStr = new TextDecoder().decode(nquads);
       let quads: Quad[];
       try {
-        quads = parseSimpleNQuads(nquadsStr);
-        assertNoUserAuthoredTrustLevelQuads(quads);
+        quads = parseSimpleNQuads(new TextDecoder().decode(nquads));
+        assertNoReceivedProtocolMetadata(quads);
       } catch (error) {
         const reason = `INVALID_KA_RDF: ${error instanceof Error ? error.message : String(error)}`;
         this.log.warn(ctx, `SWM write rejected: ${reason}`);
         return rejectOutcome(reason, false);
       }
       onPhase?.('decode', 'end');
+
+      const author = await proveShareAuthor({ share: request, scope: contentScope, quads, delivery: { envelope, signedPayload },
+        rostered, envelopeVerified: rostered || trustedReplay, sender: publisherPeerId, contractAuthorSeal: this.contractAuthorSeal,
+        deploymentId: this.deploymentId?.(), byStatementOnly: context.byStatementOnly });
+      if (!author.accepted) {
+        this.log.warn(ctx, `SWM write rejected: neither the envelope nor the seal of ${contentScope.ual} proves its author`);
+        return rejectOutcome('agent envelope verification failed', author.retryable);
+      }
+
+      await this.graphManager.ensureContextGraph(contextGraphId);
+
+      if (subGraphName) {
+        await this.graphManager.ensureSubGraph(contextGraphId, subGraphName);
+        const registration = await ensureSubGraphRegistration(this.store, {
+          contextGraphId,
+          subGraphName,
+          createdBy: publisherPeerId || 'swm-discovery',
+          timestamp: new Date(),
+        });
+        if (registration.registered) {
+          this.markContextGraphMetaDirtyFromQuads?.(registration.quads);
+          this.log.info(ctx, `Auto-registered sub-graph "${subGraphName}" in context graph "${contextGraphId}" from SWM`);
+        }
+      }
 
       const expectedWireGraph = this.graphManager.dataGraphUri(contextGraphId);
       const swmGraph = knowledgeAssetLayerGraphUri(
@@ -1460,33 +1494,42 @@ export class SharedMemoryHandler {
         });
         onPhase?.('validate', 'end');
 
-        const normalized = quads.map((q) => ({ ...q, graph: swmGraph }));
-        const publicDigest = workspacePublicQuadsDigest(
-          normalized.map((quad) => ({ ...quad, graph: '' })),
-        );
+        // Validated as received; record and persist it in the form the store
+        // returns it in.
+        const normalized = acceptIncomingPublicQuads(quads).map((q) => ({ ...q, graph: swmGraph }));
         const operationTimestamp = new Date(Number(timestampMs));
         if (Number.isNaN(operationTimestamp.getTime())) {
           const reason = `invalid timestampMs ${String(timestampMs)}`;
           this.log.warn(ctx, `SWM validation rejected: ${reason}`);
           return rejectWithinLocks('validation', reason);
         }
+        const resolveRootCompanion = () => subGraphName === undefined
+          ? this.resolveDurableRootAtomicCompanion?.(Object.freeze({
+              contextGraphId,
+              kaUal: contentScope.ual,
+              assertionVersion: contentScope.assertionVersion,
+              shareOperationId,
+              authorSeal: sealedShare.authorSeal,
+            }))
+          : undefined;
+        const metaGraph = this.graphManager.sharedMemoryMetaUri(contextGraphId, subGraphName);
+        let replacedPublisher: string | undefined;
+        let root: Uint8Array | undefined;
+        const contentRoot = (): Uint8Array => root ??= shareContentRoot(normalized, privateMerkleRoot);
         const persistLocallyTrustedControls = async (): Promise<void> => {
-          const merkleRoot = computeFlatKCRootV10(
-            normalized.map((quad) => ({ ...quad, graph: '' })),
-            privateMerkleRoot?.length ? [privateMerkleRoot] : [],
-          );
+          // A version whose private part is here was written by this node, and so are its controls.
+          if ((privateTripleCount ?? 0) > 0 && await this.privateAccess.holds({ contextGraphId, scope: contentScope, subGraphName })) return;
+          const merkleRoot = contentRoot();
+          // A received share never replaces an entry, which can be the one of this node's own publish or update.
+          // Only the entry of the publisher whose share just gave way goes with that share.
+          const entry = [this.store, contentScope.ual, contentScope.assertionVersion, ethers.hexlify(merkleRoot)] as const;
+          if (await hasLocalControlEntry(...entry)
+            && (replacedPublisher === undefined || (await readLocalControlEntry(...entry))?.publisherPeerId !== replacedPublisher)) return;
           await replaceLocallyTrustedKnowledgeAssetControlEnvelope(
             this.store,
             contentScope.ual,
-            {
-              assertionVersion: contentScope.assertionVersion,
-              merkleRoot,
-            },
-            {
-              publisherPeerId,
-              accessPolicy: graphAccessPolicy,
-              allowedPeers: graphAllowedPeers,
-            },
+            { assertionVersion: contentScope.assertionVersion, merkleRoot },
+            { publisherPeerId, accessPolicy: graphAccessPolicy, allowedPeers: graphAllowedPeers },
           );
         };
         const incomingPrivateRootHex = privateMerkleRoot?.length
@@ -1518,12 +1561,12 @@ export class SharedMemoryHandler {
           const incomingVersion = BigInt(contentScope.assertionVersion);
           const currentVersion = BigInt(currentHead.assertionVersion);
           if (incomingVersion < currentVersion) {
-            const reason =
-              `STALE_KA_ASSERTION_VERSION: incoming=${incomingVersion}, current=${currentVersion}`;
+            const reason = `STALE_KA_ASSERTION_VERSION: incoming=${incomingVersion}, current=${currentVersion}`;
             this.log.warn(ctx, `SWM validation rejected: ${reason}`);
             return rejectWithinLocks('validation', reason);
           }
           if (incomingVersion === currentVersion) {
+            const publicDigest = workspacePublicQuadsDigest(normalized, currentHead.publicQuadsDigest);
             const sameAssertion =
               workspaceHeadIncludesShareOperationId(currentHead, shareOperationId) &&
               currentHead.publisherPeerId === publisherPeerId &&
@@ -1535,25 +1578,96 @@ export class SharedMemoryHandler {
               currentHead.access.accessPolicy === graphAccessPolicy &&
               currentHead.access.allowedPeers.slice().sort().join('\u0000') === graphAllowedPeers.join('\u0000');
             if (sameAssertion) {
-              // Exact replay: acknowledge idempotently without churning the
-              // graph or immutable operation snapshot. Refresh the local-only
-              // controls too, so a retry completes a prior head/sidecar tear.
+              if (
+                this.legacyApplyAllowedOracle !== undefined
+                && !await this.legacyApplyAllowedOracle(contextGraphId, subGraphName ?? null)
+              ) {
+                return rejectWithinLocks(
+                  'authority',
+                  `legacy SWM apply is not authoritative for ${subGraphName === undefined ? 'root scope' : `subgraph "${subGraphName}"`} of context graph "${contextGraphId}"`,
+                );
+              }
+              // A pre-upgrade or torn exact replay may have the graph/head but
+              // no late-boundary witness. Replacing the same verified bytes
+              // with the companion closes that gap atomically; without a
+              // companion the replay remains the old no-churn path.
+              const companion = resolveRootCompanion();
+              if (companion !== undefined) {
+                const replaced = await tryReplaceGraphWithDurableRootCompanionAtomically(
+                  this.store,
+                  swmGraph,
+                  normalized,
+                  companion,
+                  { source: 'publisher.swm.graphScopedReplay.atomicRootCompanion' },
+                );
+                if (!replaced) {
+                  throw Object.assign(
+                    new Error('Root SWM replay requires atomic graph/subject replacement support'),
+                    { code: 'SWM_ATOMIC_GRAPH_AND_SUBJECT_REPLACE_UNSUPPORTED' },
+                  );
+                }
+              }
+              // Refresh local-only controls so a retry completes a prior
+              // head/sidecar tear.
               await persistLocallyTrustedControls();
+              if (author.signedByAuthor) await dropShareAuthorProof(this.store, metaGraph, contextGraphId, shareOperationId);
+              await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
               return swmWriteApplied;
             }
-            const reason =
-              `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} ` +
-              'is already bound to a different operation or content digest';
+            // The later share stays, see shareGivesWay; a published one always does, and so does an owed one with the
+            // same content. An owed one with other content is left to the check below: there the share gets a later try.
+            const sameContent = currentHead.publicQuadsDigest === publicDigest && currentHead.privateMerkleRoot?.toLowerCase() === incomingPrivateRootHex;
+            const givesWay = author.signer !== undefined
+              && await shareGivesWay(this.store, metaGraph, contextGraphId, currentHead, {
+                author: contentScope.agentAddress, signer: author.signer, signedByAuthor: author.signedByAuthor === true,
+                samePublisher: currentHead.publisherPeerId === publisherPeerId, sameContent, signedAt: operationTimestamp })
+              && !(sameContent && await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName))
+              && !await holdsPublishedVersion(this.store, contextGraphId, contentScope.ual, currentVersion, 'publisher.swm.graphScoped.publishedSameVersion');
+            if (!givesWay) {
+              const reason = `CONFLICTING_KA_ASSERTION_VERSION: ${contentScope.ual} version ${incomingVersion} is already bound to a different operation or content digest`;
+              this.log.warn(ctx, `SWM validation rejected: ${reason}`);
+              return rejectWithinLocks('validation', reason);
+            }
+            replacedPublisher = currentHead.publisherPeerId;
+          }
+          if (!author.signedByAuthor && currentHead.publisherPeerId !== publisherPeerId) {
+            const reason = `KA_PUBLISHER_MISMATCH: ${contentScope.ual} is owned in SWM by ${currentHead.publisherPeerId}, not ${publisherPeerId}`;
             this.log.warn(ctx, `SWM validation rejected: ${reason}`);
             return rejectWithinLocks('validation', reason);
           }
-          if (currentHead.publisherPeerId !== publisherPeerId) {
-            const reason =
-              `KA_PUBLISHER_MISMATCH: ${contentScope.ual} is owned in SWM by ` +
-              `${currentHead.publisherPeerId}, not ${publisherPeerId}`;
-            this.log.warn(ctx, `SWM validation rejected: ${reason}`);
-            return rejectWithinLocks('validation', reason);
+          // Only the content that a transaction carries can be recorded once it is mined. No answer counts as open.
+          if (await this.isPublishOpen?.(contextGraphId, contentScope.ual).catch(() => true)) {
+            const reason = `KA_PUBLISH_OPEN: this node publishes ${contentScope.ual} version ${currentVersion}, and the result is not known yet`;
+            this.log.info(ctx, `SWM share deferred: ${reason}`);
+            return rejectWithinLocks('deferred', reason);
           }
+          // A core replaces the StorageACK copy it signed only once that
+          // version is in its VM (or the chain moved past it, which releases
+          // the copy). Defer the newer share meanwhile, like a head repair:
+          // the sender keeps it queued and it applies once the copy is
+          // promoted.
+          if (await this.headIsUnpromotedOwedAckCopy(contextGraphId, currentHead, currentVersion, subGraphName)) {
+            const reason = `OWED_STORAGE_ACK_COPY: ${contentScope.ual} version ${currentVersion} is a StorageACK `
+              + 'copy this node signed and has not promoted yet';
+            this.log.info(ctx, `SWM share deferred: ${reason}`);
+            return rejectWithinLocks('deferred', reason);
+          }
+        }
+        // The shares that waited for a node while it was off can arrive after the published state. An older version, or
+        // a copy of the published one, would then stand beside it until a cleanup finds it.
+        const incoming = BigInt(contentScope.assertionVersion);
+        const published = await readPublishedVersionHere(this.store, contextGraphId, contentScope.ual,
+          'publisher.swm.graphScoped.overtakenShare');
+        if (published !== undefined && published.version > incoming) {
+          const reason = `STALE_KA_ASSERTION_VERSION: incoming=${incoming}, and a later version is published`;
+          this.log.info(ctx, `SWM share not stored: ${reason}`);
+          return rejectWithinLocks('validation', reason);
+        }
+        if (!currentHead && await isPublishedContentHere(this.store, published, {
+          contextGraphId, subGraphName, kaUal: contentScope.ual, assertionVersion: contentScope.assertionVersion, publicTriples: normalized.length, merkleRoot: contentRoot,
+        }, 'publisher.swm.graphScoped.publishedContent')) {
+          this.log.info(ctx, `SWM share not stored: ${contentScope.ual} version ${incoming} is published here with this content`);
+          return { applied: true, alreadyPublished: true };
         }
 
         if (casConditions && casConditions.length > 0) {
@@ -1569,10 +1683,26 @@ export class SharedMemoryHandler {
           }
         }
 
-        const replacedAtomically = await tryReplaceGraphAtomically(
+        // Authority may change while envelope verification, policy reads, or
+        // the per-KA lock are pending. Re-check at the final pre-mutation
+        // boundary so the catalog receiver remains the sole root materializer.
+        if (
+          this.legacyApplyAllowedOracle !== undefined
+          && !await this.legacyApplyAllowedOracle(contextGraphId, subGraphName ?? null)
+        ) {
+          const scope = subGraphName === undefined ? 'root scope' : `subgraph "${subGraphName}"`;
+          return rejectWithinLocks(
+            'authority',
+            `legacy SWM apply is not authoritative for ${scope} of context graph "${contextGraphId}"`,
+          );
+        }
+
+        const rootCompanion = resolveRootCompanion();
+        const replacedAtomically = await tryReplaceGraphWithDurableRootCompanionAtomically(
           this.store,
           swmGraph,
           normalized,
+          rootCompanion,
           { source: 'publisher.swm.graphScopedReplace' },
         );
         if (!replacedAtomically) {
@@ -1603,20 +1733,6 @@ export class SharedMemoryHandler {
         await invalidateSwmMaterializationWitness(this.store, swmGraph, {
           source: 'publisher.swm.graphScopedReplace.witnessInvalidate',
         }).catch(() => {});
-        // The gossip envelope carries the verified author address
-        // (`verifyAgentEnvelope` above already cryptographically bound
-        // it to `recovered`); use it for SWM `prov:wasAttributedTo` so
-        // attribution survives peer-key rotation. Falls back to peer-ID
-        // literal in the writer if envelope agentAddress is missing or
-        // unparseable. See GH #748.
-        let senderAgentAddress: string | undefined;
-        if (envelope?.agentAddress && envelope.agentAddress.length > 0) {
-          try {
-            senderAgentAddress = ethers.getAddress(envelope.agentAddress);
-          } catch {
-            senderAgentAddress = undefined;
-          }
-        }
         await storeKnowledgeAssetOperationPublicQuads({
           store: this.store,
           graphManager: this.graphManager,
@@ -1630,7 +1746,10 @@ export class SharedMemoryHandler {
           publisherPeerId,
           accessPolicy: graphAccessPolicy,
           allowedPeers: graphAllowedPeers,
-          agentAddress: senderAgentAddress ?? contentScope.agentAddress,
+          // An agent address, so that the name survives peer-key rotation (GH #748).
+          agentAddress: author.agentAddress, claimedAgentAddress: author.claimedAgentAddress,
+          authorStatement: request.authorStatement,
+          authorProof: author.provenByStatement ? 'signed' : author.provenBySeal ? 'seal' : author.claimedAgentAddress ? 'none' : undefined,
           subGraphName,
           timestamp: operationTimestamp,
           publicSnapshotStore: this.publicSnapshotStore,
@@ -1649,11 +1768,14 @@ export class SharedMemoryHandler {
         // this assertion's locally recomputed root, only after the durable SWM
         // head has committed. Receipt recovery must fail closed without them.
         await persistLocallyTrustedControls();
+        await this.authorSeals.keep(ctx, sealedShare, contentScope, contentRoot, { envelope, signedPayload, signer: author.signer });
 
         return swmWriteApplied;
       });
 
       onPhase?.('store', 'end');
+      // The node has the content, so the sender is done. Nothing changed here that anybody waits to hear of.
+      if (decision.applied && decision.alreadyPublished) return appliedSharedMemoryOutcome(verifiedFields, 0);
       if (decision.applied) {
         // PR-A R1: only record the observation after the apply actually
         // succeeded — passing allowlist + sub-graph validation + CAS +
@@ -1690,10 +1812,26 @@ export class SharedMemoryHandler {
       // drop of a share that will apply once the head heals).
       const rejectionKind = decision.kind;
       switch (rejectionKind) {
+        case 'authority':
+          return rejectedSharedMemoryOutcome(
+            verifiedFields,
+            decision.reason ?? 'legacy SWM apply is no longer authoritative',
+            false,
+            true,
+          );
         case 'corrupt-head':
           return rejectedSharedMemoryOutcome(
             verifiedFields,
             `${decision.reason ?? 'CORRUPT_SWM_HEAD'} (transient: may apply after sync repair converges the head)`,
+            true,
+            true,
+          );
+        case 'deferred':
+          // The stored copy is healthy, and a result that is still to come decides. The sender's outbox tries again for a
+          // while, and after that a sync brings the share.
+          return rejectedSharedMemoryOutcome(
+            verifiedFields,
+            `${decision.reason ?? 'SWM_SHARE_DEFERRED'} (transient: may apply once that is settled)`,
             true,
             true,
           );
@@ -1719,21 +1857,7 @@ export class SharedMemoryHandler {
           return unreachable;
         }
       }
-    } catch (err) {
-      // PR-C codex R3: classify the catch path as `retryable: true`.
-      // The dominant production case here is `workspaceSenderKeyDecryptor`
-      // rejecting because the corresponding sender key package
-      // hasn't arrived for the epoch yet — once it does, the same
-      // wire bytes apply cleanly on the next attempt. Generic
-      // triple-store hiccups (`store.insert` worker timeouts,
-      // transient backend errors) similarly recover on retry.
-      // Genuinely permanent throws (malformed protobuf inside the
-      // try, etc.) will eventually exhaust the substrate outbox's
-      // retry budget and get dropped without operator action.
-      const reason = err instanceof Error ? err.message : String(err);
-      this.log.error(ctx, `SWM handle failed: ${reason}`);
-      return failedSharedMemoryOutcome(verifiedLifecycleFields, reason);
-    }
+    } catch (err) { return this.failedWorkspaceApply(ctx, err, verifiedLifecycleFields); }
   }
 
   private decodeWorkspaceGossipMessage(data: Uint8Array): WorkspaceGossipDecodeResult {
@@ -1882,8 +2006,15 @@ export class SharedMemoryHandler {
     if (!envelope) {
       return { accepted: false, reasonCode: 'UNSIGNED', reason: 'unsigned envelope (host mode requires agent-signed gossip)' };
     }
-    const agentGateAddresses = await this.getContextGraphAgentGateAddresses(contextGraphId);
-    const allowedPeers = await this.getContextGraphAllowedPeers(contextGraphId);
+    // Agent and peer gates are two views of the same authority snapshot. Read
+    // the injected projection once so an authority-backed oracle is not
+    // resolved twice for one host-mode envelope.
+    const readProjectedMeta = this.createContextGraphMetaOracleRead(contextGraphId);
+    const agentGateAddresses = await withRpcUsageSite(
+      CG_AUTH_RPC_SITES.hostEnvelope,
+      () => this.getContextGraphAgentGateAddresses(contextGraphId, readProjectedMeta),
+    );
+    const allowedPeers = await this.getContextGraphAllowedPeers(contextGraphId, readProjectedMeta);
 
     // GH #1124 — resolve "fully-open (self-publishable) CG" HERE rather than
     // trusting a caller flag: the caller injects the (forced-fresh, fail-closed)
@@ -1916,7 +2047,7 @@ export class SharedMemoryHandler {
       const selfConsistent = await this.verifyAgentEnvelope(
         envelope, signedPayload, contextGraphId, [ethers.getAddress(envelope.agentAddress)], ctx, { requireLocalMembership: false },
       );
-      if (!selfConsistent) {
+      if (selfConsistent.kind !== 'verified') {
         return { accepted: false, reasonCode: 'SIG_VERIFY_FAILED', reason: 'public-CG envelope failed signature/freshness verification' };
       }
       // A public self-signed host-mode entry is later applied via host catchup
@@ -1963,7 +2094,7 @@ export class SharedMemoryHandler {
       ctx,
       { requireLocalMembership: false },
     );
-    if (!verified) {
+    if (verified.kind !== 'verified') {
       return { accepted: false, reasonCode: 'SIG_VERIFY_FAILED', reason: 'agent envelope verification failed (see preceding WARN log)' };
     }
     return { accepted: true };
@@ -1997,10 +2128,10 @@ export class SharedMemoryHandler {
        */
       skipTimestampFreshness?: boolean;
     },
-  ): Promise<boolean> {
+  ): Promise<AgentEnvelopeVerdict> {
     if (!envelope) {
       this.log.warn(ctx, `SWM write rejected: unsigned workspace gossip for agent-gated context graph "${contextGraphId}"`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
 
     // OT-RFC-38 LU-11: accept both the legacy single-blob type
@@ -2014,25 +2145,25 @@ export class SharedMemoryHandler {
         && envelope.type !== GOSSIP_TYPE_WORKSPACE_PUBLISH_CHUNKED)
     ) {
       this.log.warn(ctx, `SWM write rejected: invalid gossip envelope type/version for context graph "${contextGraphId}"`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
     if (envelope.contextGraphId !== contextGraphId) {
       this.log.warn(ctx, `SWM write rejected: envelope contextGraphId "${envelope.contextGraphId}" does not match payload "${contextGraphId}"`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
     if (!envelope.signature || envelope.signature.length === 0) {
       this.log.warn(ctx, `SWM write rejected: missing agent signature for context graph "${contextGraphId}"`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
 
     const timestampMs = Date.parse(envelope.timestamp);
     if (!Number.isFinite(timestampMs)) {
       this.log.warn(ctx, `SWM write rejected: invalid gossip timestamp "${envelope.timestamp}"`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
     if (!options?.skipTimestampFreshness && Math.abs(this.now() - timestampMs) > GOSSIP_ENVELOPE_FRESHNESS_MS) {
       this.log.warn(ctx, `SWM write rejected: stale or invalid gossip timestamp "${envelope.timestamp}"`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
 
     let claimedAgent: string;
@@ -2061,31 +2192,23 @@ export class SharedMemoryHandler {
       recovered = ethers.verifyMessage(signingPayload, ethers.hexlify(envelope.signature));
     } catch (err) {
       this.log.warn(ctx, `SWM write rejected: invalid agent signature (${err instanceof Error ? err.message : String(err)})`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
 
     if (recovered.toLowerCase() !== claimedAgent.toLowerCase()) {
       this.log.warn(ctx, `SWM write rejected: recovered signer ${recovered} does not match envelope agent ${claimedAgent}`);
-      return false;
+      return AGENT_ENVELOPE_INVALID;
     }
 
-    const agentGateSet = new Set(agentGateAddresses.map((agent) => agent.toLowerCase()));
-    if (!agentGateSet.has(recovered.toLowerCase())) {
-      this.log.warn(ctx, `SWM write rejected: agent ${recovered} is not allowed for context graph "${contextGraphId}"`);
-      return false;
-    }
-
-    const requireLocalMembership = options?.requireLocalMembership !== false;
-    if (requireLocalMembership && this.localAgentAddresses) {
-      const localAgents = await this.localAgentAddresses();
-      const localAllowed = localAgents.some((agent) => agentGateSet.has(agent.toLowerCase()));
-      if (!localAllowed) {
-        this.log.warn(ctx, `SWM write rejected: local node has no allowed agent for context graph "${contextGraphId}"`);
-        return false;
-      }
-    }
-
-    return true;
+    // Authenticated; admission is separate so a fresh gate can re-admit the signer without verifying it again.
+    return admitAgentSigner({
+      signer: recovered,
+      contextGraphId,
+      agentGateAddresses,
+      requireLocalMembership: options?.requireLocalMembership !== false,
+      localAgentAddresses: this.localAgentAddresses?.bind(this),
+      logWarn: (message) => this.log.warn(ctx, message),
+    });
   }
 
   /**
@@ -2107,10 +2230,30 @@ export class SharedMemoryHandler {
   }
 
   /**
+   * Build a lazy request-local read of the projected context-graph metadata.
+   * Laziness preserves the RPC-usage context of the first gate that consumes
+   * it; promise memoization keeps every later gate on the same snapshot.
+   */
+  private createContextGraphMetaOracleRead(
+    contextGraphId: string,
+  ): ContextGraphMetaOracleRead | undefined {
+    const oracle = this.contextGraphMetaOracle;
+    if (oracle === undefined) return undefined;
+    let projected: Promise<ContextGraphMetaOracleRecord | null> | undefined;
+    return () => {
+      projected ??= oracle(contextGraphId);
+      return projected;
+    };
+  }
+
+  /**
    * Returns the peer allowlist for a context graph, or null if no allowlist
    * is set (open CG — all peers allowed).
    */
-  private async getContextGraphAllowedPeers(contextGraphId: string): Promise<string[] | null> {
+  private async getContextGraphAllowedPeers(
+    contextGraphId: string,
+    readProjectedMeta?: ContextGraphMetaOracleRead,
+  ): Promise<string[] | null> {
     // The oracle record is intentionally PARTIAL (OT-RFC-49 public
     // projection): a populated record does NOT imply every gate field
     // was projected. Short-circuit on the projection ONLY for the
@@ -2119,7 +2262,7 @@ export class SharedMemoryHandler {
     // complete snapshot here would let a projection that carried only
     // `accessPolicy`/agent fields skip the peer allowlist entirely
     // (returns null ⇒ "open CG — all peers allowed").
-    const projected = await this.contextGraphMetaOracle?.(contextGraphId);
+    const projected = await (readProjectedMeta?.() ?? this.contextGraphMetaOracle?.(contextGraphId));
     if (projected?.allowedPeers !== undefined) {
       const peers = [...new Set(projected.allowedPeers.filter((v): v is string => typeof v === 'string'))];
       return peers.length > 0 ? peers : null;
@@ -2139,12 +2282,33 @@ export class SharedMemoryHandler {
       .map(stripRdfLiteral);
   }
 
+  /** Revoked tombstones, lowercased: the projection when it carried the field, otherwise `_meta`.
+   * Applied to whichever source an allowlist comes from (a projected revocation kicks a store member). */
+  private async getContextGraphRevokedAgents(
+    contextGraphId: string,
+    projected: ContextGraphMetaOracleRecord | null | undefined,
+  ): Promise<ReadonlySet<string>> {
+    const revokedAgents = projected?.revokedAgents ?? await this.queryMetaAgents(contextGraphId, DKG_ONTOLOGY.DKG_REVOKED_AGENT);
+    return new Set(revokedAgents
+      .filter((v): v is string => typeof v === 'string' && ethers.isAddress(v))
+      .map((v) => v.toLowerCase()));
+  }
+
+  /** The revocations and peer allowlist of the metadata as it is now, from one projected read. */
+  private async readAdmissionMetadata(contextGraphId: string, read = this.createContextGraphMetaOracleRead(contextGraphId)): Promise<AdmissionMetadata> {
+    const revokedAgents = await this.getContextGraphRevokedAgents(contextGraphId, await read?.());
+    return { revokedAgents, allowedPeers: await this.getContextGraphAllowedPeers(contextGraphId, read) };
+  }
+
   /**
    * Returns the accepted SWM writer agent addresses for a context graph, or
    * null if the graph is not agent-gated. Includes DKG_ALLOWED_AGENT and
    * DKG_PARTICIPANT_AGENT metadata.
    */
-  private async getContextGraphAgentGateAddresses(contextGraphId: string): Promise<string[] | null> {
+  private async getContextGraphAgentGateAddresses(
+    contextGraphId: string,
+    readProjectedMeta?: ContextGraphMetaOracleRead,
+  ): Promise<string[] | null> {
     // The oracle record is intentionally PARTIAL (OT-RFC-49 public
     // projection): each gate field is resolved INDEPENDENTLY from the
     // projection-if-present-else-store, so a projection that carried
@@ -2154,20 +2318,8 @@ export class SharedMemoryHandler {
     // resolved separately and then subtracted — short-circuiting on a
     // whole truthy record here would let a partial projection fall
     // back to a *stale store allowlist with no revocation applied*.
-    const projected = await this.contextGraphMetaOracle?.(contextGraphId);
-
-    // Revoked tombstones: prefer the projection when it carried the
-    // field, otherwise read `_meta`. Applied to whichever source the
-    // allowlist comes from, so a projected revocation kicks a store-
-    // resolved member and vice versa.
-    const revoked = new Set<string>(
-      (projected?.revokedAgents !== undefined
-        ? projected.revokedAgents
-        : await this.queryMetaAgents(contextGraphId, DKG_ONTOLOGY.DKG_REVOKED_AGENT)
-      )
-        .filter((v): v is string => typeof v === 'string' && ethers.isAddress(v))
-        .map((v) => v.toLowerCase()),
-    );
+    const projected = await (readProjectedMeta?.() ?? this.contextGraphMetaOracle?.(contextGraphId));
+    const revoked = await this.getContextGraphRevokedAgents(contextGraphId, projected);
 
     // Resolve EACH allowlist field (allowed, participant) INDEPENDENTLY:
     // projection-if-that-specific-field-was-projected, else `_meta` store
@@ -2212,9 +2364,18 @@ export class SharedMemoryHandler {
     // the caller treats that as "not curated, reject defensively"
     // (`verifyHostModeEnvelopeAuthority`) which is the correct
     // failure mode.
-    if (this.chainAgentGateOracle) {
+    // Lifted out of `this` so the labelled closure below calls it directly.
+    // Safe because it is an INJECTED callback (assigned from options in the
+    // constructor), not a prototype method, so it has no `this` of its own to
+    // lose — but this is a G2-adjacent admission path, so the reason is written
+    // down rather than rediscovered.
+    const chainAgentGateOracle = this.chainAgentGateOracle;
+    if (chainAgentGateOracle) {
       try {
-        const chainAgents = await this.chainAgentGateOracle(contextGraphId);
+        const chainAgents = await withRpcUsageSite(
+          CG_AUTH_RPC_SITES.hostAdmit,
+          () => chainAgentGateOracle.call(this, contextGraphId),
+        );
         if (chainAgents && chainAgents.length > 0) {
           const normalised = chainAgents
             .filter((v) => ethers.isAddress(v))
@@ -2260,27 +2421,29 @@ export class SharedMemoryHandler {
   }
 
   /**
-   * True only on a LIVE on-chain proof that this CG's access policy is public.
+   * True only on an authenticated proof that this CG's access policy is
+   * public (live on-chain, or an unregistered graph's accepted owner-signed
+   * policy; see the oracle's wiring in the agent).
    *
    * Fail-closed by construction: no oracle, a `false` answer, or a throw all
    * yield `false` ("not proven public"), which keeps the encryption
-   * requirement. This mirrors the sender's `isContextGraphPublicOnChain` so the
+   * requirement. This mirrors the sender's `isContextGraphSwmPublic` so the
    * two sides of the wire cannot disagree about whether plaintext SWM is
    * acceptable. A throw is logged rather than swallowed silently — a
    * persistently failing probe means agent-gated public CGs keep rejecting
    * plaintext, which is safe but worth diagnosing.
    */
-  private async isContextGraphProvenPublicOnChain(
+  private async isContextGraphProvenPublic(
     contextGraphId: string,
     ctx: OperationContext,
   ): Promise<boolean> {
-    if (!this.publicAccessPolicyOnChainOracle) return false;
+    if (!this.publicAccessPolicyOracle) return false;
     try {
-      return await this.publicAccessPolicyOnChainOracle(contextGraphId);
+      return await this.publicAccessPolicyOracle(contextGraphId);
     } catch (err) {
       this.log.warn(
         ctx,
-        `public-access on-chain probe failed for "${contextGraphId}" — treating as NOT public `
+        `public-access probe failed for "${contextGraphId}" — treating as NOT public `
         + `(fail-closed: agent-gated SWM keeps requiring encryption): `
         + `${err instanceof Error ? err.message : String(err)}`,
       );
@@ -2288,7 +2451,10 @@ export class SharedMemoryHandler {
     }
   }
 
-  private async contextGraphHasPrivateAccessPolicy(contextGraphId: string): Promise<boolean> {
+  private async contextGraphHasPrivateAccessPolicy(
+    contextGraphId: string,
+    readProjectedMeta?: ContextGraphMetaOracleRead,
+  ): Promise<boolean> {
     if ((Object.values(SYSTEM_CONTEXT_GRAPHS) as string[]).includes(contextGraphId)) {
       return false;
     }
@@ -2297,7 +2463,7 @@ export class SharedMemoryHandler {
     // projected (`!== undefined`). The oracle record is PARTIAL, so a
     // record carrying only agent/peer fields must NOT be read as
     // "accessPolicy absent ⇒ not private"; fall back to the store.
-    const projected = await this.contextGraphMetaOracle?.(contextGraphId);
+    const projected = await (readProjectedMeta?.() ?? this.contextGraphMetaOracle?.(contextGraphId));
     if (projected?.accessPolicy !== undefined) {
       return projected.accessPolicy.trim().toLowerCase() === 'private';
     }

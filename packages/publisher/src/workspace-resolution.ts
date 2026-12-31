@@ -1,3 +1,5 @@
+import { earliestWorkspaceOperationTimestamp, isResolverWorkspaceOperationTimestamp } from './workspace-operation-timestamp.js';
+import { snapshotOperation } from './workspace-snapshot-lifecycle.js';
 import { workspaceOperationSubject, workspaceOperationPublicSliceSubject, workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
 export { workspaceKnowledgeAssetHeadSubject } from './workspace-metadata-subjects.js';
 import { ENTITY_SHARE_METADATA_PREDICATES as ENTITY_SHARE } from './entity-share-metadata.js';
@@ -7,6 +9,7 @@ import {
   GRAPH_KA_CONTENT_SCOPE_VERSION,
   MemoryLayer,
   assertSafeIri,
+  contextGraphOnChainIdBindingQuery,
   createGraphKnowledgeAssetScope,
   isSafeIri,
   knowledgeAssetLayerGraphUri,
@@ -23,10 +26,11 @@ import {
   generateShareMetadata,
   toHex,
 } from './metadata.js';
-import {
-  computePrivateRootV10 as computePrivateRoot,
-} from './merkle.js';
-import { workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
+import { computePrivateRootV10 as computePrivateRoot } from './merkle.js';
+import { shareAuthorProofRow, type ShareAuthorProof } from './share-author-record.js';
+import { shareStatementRows } from './share-author-statement.js';
+import { WorkspaceSnapshotIntegrityError } from './workspace-snapshot-error.js';
+import { publicQuadsUnderDigest, workspacePublicQuadsDigest, type WorkspacePublicSnapshotStore } from './workspace-snapshot-store.js';
 import {
   publisherWorkspaceOperationSemanticsKey,
   selectEquivalentWorkspaceOperation,
@@ -252,6 +256,8 @@ export interface ResolveKnowledgeAssetWorkspaceHeadParams {
   readonly contextGraphId: string;
   readonly kaUal: string;
   readonly subGraphName?: string;
+  /** Store lane, source label and cancellation for the head read. */
+  readonly queryOptions?: Parameters<TripleStore['query']>[1];
 }
 
 /**
@@ -441,11 +447,7 @@ function decodeWorkspaceOperationRows(input: {
     : undefined;
   const effectiveAccessPolicy = accessPolicy
     ?? (privateTripleCount > 0 ? 'ownerOnly' : 'public');
-  const publishedAtStamps = (input.operationValues.get(`${DKG}publishedAt`) ?? [])
-    .map((value) => Date.parse(stripLiteral(value)?.trim() ?? ''));
-  const publishedAtMs = publishedAtStamps.length === 0
-    ? undefined
-    : publishedAtStamps.reduce((min, ms) => Math.min(min, ms), Number.POSITIVE_INFINITY);
+  const publishedAtMs = earliestWorkspaceOperationTimestamp(input.operationValues.get(`${DKG}publishedAt`) ?? []);
   let operationVersion: bigint;
   try {
     operationVersion = parsePositiveBigIntLiteral(operation.required(`${DKG}assertionVersion`, 'assertionVersion'));
@@ -461,7 +463,7 @@ function decodeWorkspaceOperationRows(input: {
     !Number.isSafeInteger(publicTripleCount) || publicTripleCount < 0 ||
     !Number.isSafeInteger(privateTripleCount) || privateTripleCount < 0 ||
     !publisherPeerId ||
-    publishedAtStamps.some((ms) => !Number.isSafeInteger(ms) || ms < 0) ||
+    (publishedAtMs !== undefined && !isResolverWorkspaceOperationTimestamp(publishedAtMs)) ||
     operationUal !== ual ||
     operationVersion.toString() !== input.scope.assertionVersion ||
     (privateTripleCount > 0 && !/^0x[0-9a-f]{64}$/i.test(privateMerkleRoot ?? '')) ||
@@ -613,6 +615,7 @@ export async function resolveKnowledgeAssetWorkspaceHead(
     `{ <${assertSafeIri(subject)}> ?p ?o . BIND(<${assertSafeIri(subject)}> AS ?s) } UNION ` +
     `{ <${assertSafeIri(subject)}> <${DKG}shareOperationId> ?id . ` +
     `?op <${DKG}shareOperationId> ?id ; ?p ?o . BIND(?op AS ?s) } } }`,
+    params.queryOptions ?? { source: 'publisher.workspaceHead.acquire' },
   );
   if (acquisition.type !== 'bindings') {
     throw new Error(
@@ -785,7 +788,7 @@ export async function resolveWorkspaceSelection(params: {
   return quads;
 }
 
-export async function storeWorkspaceOperationPublicQuads(params: {
+type StoreWorkspaceOperationPublicQuadsParams = {
   store: TripleStore;
   graphManager: GraphManager;
   contextGraphId: string;
@@ -807,7 +810,9 @@ export async function storeWorkspaceOperationPublicQuads(params: {
   subGraphName?: string;
   timestamp?: Date;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
-}): Promise<void> {
+};
+
+export const storeWorkspaceOperationPublicQuads = snapshotOperation<StoreWorkspaceOperationPublicQuadsParams, void>(async params => {
   const roots = normalizeRoots(params.rootEntities);
   if (roots.length === 0) return;
 
@@ -892,30 +897,34 @@ export async function storeWorkspaceOperationPublicQuads(params: {
     // read-both (an explicit legacy ref row wins when present).
   }
   await params.store.insert(snapshotQuads);
-}
+});
 
 /**
  * Store one immutable public snapshot for one complete graph-scoped KA.
  * Metadata and snapshot count are constant in the number of RDF subjects.
  */
-export async function storeKnowledgeAssetOperationPublicQuads(params: {
+type StoreKnowledgeAssetOperationPublicQuadsParams = {
   store: TripleStore;
   graphManager: GraphManager;
   contextGraphId: string;
   shareOperationId: string;
   kaUal: string;
   assertionVersion: string | number | bigint;
-  quads: readonly Quad[];
+  quads: readonly Quad[]; /** The form its digest takes. */ digestAs?: string;
   privateMerkleRoot?: Uint8Array;
   privateTripleCount?: number;
   publisherPeerId?: string;
   accessPolicy?: 'public' | 'ownerOnly' | 'allowList';
   allowedPeers?: readonly string[];
-  agentAddress?: string;
+  agentAddress?: string; claimedAgentAddress?: string;
+  authorStatement?: Uint8Array;
+  authorProof?: ShareAuthorProof;
   subGraphName?: string;
   timestamp?: Date;
   publicSnapshotStore?: WorkspacePublicSnapshotStore;
-}): Promise<void> {
+};
+
+export const storeKnowledgeAssetOperationPublicQuads = snapshotOperation<StoreKnowledgeAssetOperationPublicQuadsParams, void>(async params => {
   const scope = createGraphKnowledgeAssetScope(params.kaUal, params.assertionVersion);
   const subGraphName = normalizeOptionalSubGraphName(params.subGraphName);
   const workspaceMetaGraph = params.graphManager.sharedMemoryMetaUri(
@@ -929,10 +938,10 @@ export async function storeKnowledgeAssetOperationPublicQuads(params: {
   const publisherPeerId = params.publisherPeerId?.trim() || 'unknown';
   const timestamp = params.timestamp ?? new Date();
   const normalizedQuads = params.quads.map((quad) => ({ ...quad, graph: '' }));
-  const digest = workspacePublicQuadsDigest(normalizedQuads);
+  const { digest, quads: rowsOfDigest } = publicQuadsUnderDigest(normalizedQuads, params.digestAs);
   let snapshotGraph: string | undefined;
   if (params.publicSnapshotStore) {
-    await params.publicSnapshotStore.putSnapshot({ digest, quads: normalizedQuads });
+    await params.publicSnapshotStore.putSnapshot({ digest, quads: rowsOfDigest });
   } else {
     snapshotGraph = workspaceKnowledgeAssetOperationSnapshotGraph(
       params.contextGraphId,
@@ -961,28 +970,22 @@ export async function storeKnowledgeAssetOperationPublicQuads(params: {
       publisherPeerId,
       accessPolicy: params.accessPolicy,
       allowedPeers: params.allowedPeers,
-      agentAddress: params.agentAddress?.trim() || undefined,
+      agentAddress: params.agentAddress?.trim() || undefined, claimedAgentAddress: params.claimedAgentAddress,
       timestamp,
       subGraphName,
     },
     workspaceMetaGraph,
   );
-  metadata.push({
-    subject: operationSubject,
-    predicate: `${DKG}publicQuadsDigest`,
-    object: lit(digest),
-    graph: workspaceMetaGraph,
-  });
+  metadata.push(
+    { subject: operationSubject, predicate: `${DKG}publicQuadsDigest`, object: lit(digest), graph: workspaceMetaGraph },
+    ...shareStatementRows(params.contextGraphId, params.shareOperationId, params.authorStatement, workspaceMetaGraph, normalizedQuads),
+    ...(params.authorProof ? [shareAuthorProofRow(params.contextGraphId, params.shareOperationId, params.authorProof, workspaceMetaGraph)] : []),
+  );
   if (snapshotGraph) {
-    metadata.push({
-      subject: operationSubject,
-      predicate: `${DKG}publicSnapshotGraph`,
-      object: snapshotGraph,
-      graph: workspaceMetaGraph,
-    });
+    metadata.push({ subject: operationSubject, predicate: `${DKG}publicSnapshotGraph`, object: snapshotGraph, graph: workspaceMetaGraph });
   }
   await params.store.insert(metadata);
-}
+});
 
 /** Resolve and integrity-check a complete graph-scoped KA operation snapshot. */
 export async function resolveKnowledgeAssetOperationPublicQuads(params: {
@@ -1018,6 +1021,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
         OPTIONAL { <${assertSafeIri(subject)}> <${DKG}publisherPeerId> ?publisherPeerId }
       }
     } LIMIT 1`,
+    { source: 'publisher.workspaceSnapshot.read' },
   );
   if (result.type !== 'bindings') {
     throw new Error(
@@ -1037,7 +1041,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
       );
     }
     if (existence.value) {
-      throw new Error(
+      throw new WorkspaceSnapshotIntegrityError(
         `Immutable graph-scoped public snapshot metadata is corrupt for ` +
         `share operation ${params.shareOperationId}`,
       );
@@ -1053,14 +1057,14 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   const actualUal = stripLiteral(row?.['kaUal'])?.trim() ?? '';
   const actualVersion = stripLiteral(row?.['assertionVersion'])?.trim() ?? '';
   if (scopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION) {
-    throw new Error(`Share operation ${params.shareOperationId} is not graph-scoped v2`);
+    throw new WorkspaceSnapshotIntegrityError(`Share operation ${params.shareOperationId} is not graph-scoped v2`);
   }
   const actualScope = createGraphKnowledgeAssetScope(actualUal, actualVersion);
   if (
     actualScope.ual !== expectedScope.ual ||
     actualScope.assertionVersion !== expectedScope.assertionVersion
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Graph-scoped public snapshot identity mismatch for share operation ${params.shareOperationId}`,
     );
   }
@@ -1076,7 +1080,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     || !Number.isSafeInteger(expectedCount)
     || expectedCount < 0
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
       `share operation ${params.shareOperationId}`,
     );
@@ -1095,7 +1099,7 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
     }
   } else if (snapshotGraph) {
     if (!isSafeIri(snapshotGraph)) {
-      throw new Error(
+      throw new WorkspaceSnapshotIntegrityError(
         `Immutable graph-scoped public snapshot metadata is corrupt for ` +
         `share operation ${params.shareOperationId}: unsafe snapshot graph`,
       );
@@ -1121,9 +1125,9 @@ export async function resolveKnowledgeAssetOperationPublicQuads(params: {
   }
   if (
     quads.length !== expectedCount ||
-    workspacePublicQuadsDigest(quads) !== expectedDigest
+    workspacePublicQuadsDigest(quads, expectedDigest) !== expectedDigest
   ) {
-    throw new Error(
+    throw new WorkspaceSnapshotIntegrityError(
       `Immutable graph-scoped public snapshot is missing or corrupt for ` +
       `share operation ${params.shareOperationId}`,
     );
@@ -1510,7 +1514,7 @@ async function resolveCompactWorkspaceOperationPublicQuads(params: {
       missingRoots.push(root);
       continue;
     }
-    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads);
+    const snapshotDigest = workspacePublicQuadsDigest(snapshotQuads, expectedDigest);
     if (snapshotDigest !== expectedDigest || snapshotQuads.length !== expectedCount) {
       staleRoots.push(root);
       continue;
@@ -1586,10 +1590,8 @@ async function resolveOnChainContextGraphId(params: {
   store: TripleStore;
   contextGraphId: string;
 }): Promise<string | undefined> {
-  const ontologyGraph = 'did:dkg:context-graph:ontology';
-  const contextGraphUri = `did:dkg:context-graph:${params.contextGraphId}`;
   const result = await params.store.query(
-    `SELECT ?id WHERE { GRAPH <${ontologyGraph}> { <${contextGraphUri}> <https://dkg.network/ontology#ContextGraphOnChainId> ?id } } LIMIT 1`,
+    contextGraphOnChainIdBindingQuery(params.contextGraphId),
   );
   if (result.type !== 'bindings' || result.bindings.length === 0) return undefined;
   const value = stripLiteral(result.bindings[0]?.['id']);

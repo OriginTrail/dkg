@@ -1,17 +1,20 @@
 import {
   assertCanonicalDigest,
-  canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1,
+  encodeSignedLocalSwmInventoryHead,
   computeSwmAuthorInventoryScopeDigestV1,
   deriveSwmAuthorInventoryScopeFromHeadV1,
   type EvmAddressV1,
-  type SwmAuthorInventorySnapshotV1,
+  type LocalSwmInventorySnapshot,
 } from '@origintrail-official/dkg-core';
 
 import {
   type SwmAuthorInventoryErrorFactoryV1,
   type SwmAuthorInventoryMutationV1,
 } from './swm-author-inventory-contracts.js';
-import type { VerifiedSwmAuthorInventoryCommitInputV1 } from './swm-author-inventory-auth-v1.js';
+import type {
+  VerifiedMergeSwmAuthorInventoryCommitInputV1,
+  VerifiedSwmAuthorInventoryCommitInputV1,
+} from './swm-author-inventory-auth-v1.js';
 import {
   digest32ToSqlBlobV1,
   evmAddressToSqlBlobV1,
@@ -25,9 +28,25 @@ export interface EncodedSwmAuthorInventoryKeyV1 {
 /** Immutable plan observed once at the caller boundary and reused through recovery. */
 export interface PreparedSwmAuthorInventoryCommitV1
   extends EncodedSwmAuthorInventoryKeyV1 {
-  readonly snapshot: SwmAuthorInventorySnapshotV1;
+  readonly snapshot: LocalSwmInventorySnapshot;
   readonly mutation: SwmAuthorInventoryMutationV1;
   readonly mutationKind: SwmAuthorInventoryMutationV1['kind'];
+  readonly mutationKaUal: string;
+  readonly expectedHead: Uint8Array | null;
+  readonly signedHeadEnvelope: Uint8Array;
+}
+
+/**
+ * Prepared exact-merge plan. The compatibility replay marker deliberately uses
+ * `remove` plus a UAL present in the resulting snapshot. Such metadata cannot
+ * describe a valid ordinary remove transition, while satisfying v1 schemas
+ * whose CHECK constraint only admits `upsert` and `remove`.
+ */
+export interface PreparedMergeSwmAuthorInventoryCommitV1
+  extends EncodedSwmAuthorInventoryKeyV1 {
+  readonly snapshot: LocalSwmInventorySnapshot;
+  readonly mergeRows: LocalSwmInventorySnapshot['rows'];
+  readonly mutationKind: 'remove';
   readonly mutationKaUal: string;
   readonly expectedHead: Uint8Array | null;
   readonly signedHeadEnvelope: Uint8Array;
@@ -73,12 +92,51 @@ export function prepareSwmAuthorInventoryCommitV1(
       mutationKind: mutation.kind,
       mutationKaUal: mutation.kind === 'upsert' ? mutation.row.kaUal : mutation.kaUal,
       expectedHead,
-      signedHeadEnvelope: canonicalizeSignedSwmAuthorInventoryHeadEnvelopeBytesV1(head),
+      signedHeadEnvelope: encodeSignedLocalSwmInventoryHead(head),
     });
   } catch (cause) {
     throw error(
       'swm-inventory-input',
       'verified SWM author inventory CAS input cannot be encoded for persistence',
+      { cause },
+    );
+  }
+}
+
+export function prepareMergeSwmAuthorInventoryCommitV1(
+  input: VerifiedMergeSwmAuthorInventoryCommitInputV1,
+  error: SwmAuthorInventoryErrorFactoryV1,
+): PreparedMergeSwmAuthorInventoryCommitV1 {
+  try {
+    const { snapshot, mergeRows } = input;
+    const { head } = snapshot;
+    const scope = deriveSwmAuthorInventoryScopeFromHeadV1(head.payload);
+    const key = encodeSwmAuthorInventoryKeyV1(
+      computeSwmAuthorInventoryScopeDigestV1(scope),
+      head.payload.authorAddress,
+      error,
+    );
+    let expectedHead: Uint8Array | null = null;
+    if (input.expectedCurrentHeadDigest !== null) {
+      expectedHead = digest32ToSqlBlobV1(input.expectedCurrentHeadDigest);
+    }
+    const markerRow = snapshot.rows[0];
+    if (markerRow === undefined || mergeRows.length === 0) {
+      throw new Error('exact merge and resulting inventory must both be non-empty');
+    }
+    return Object.freeze({
+      ...key,
+      snapshot,
+      mergeRows,
+      mutationKind: 'remove' as const,
+      mutationKaUal: markerRow.kaUal,
+      expectedHead,
+      signedHeadEnvelope: encodeSignedLocalSwmInventoryHead(head),
+    });
+  } catch (cause) {
+    throw error(
+      'swm-inventory-input',
+      'verified SWM author inventory exact merge cannot be encoded for persistence',
       { cause },
     );
   }

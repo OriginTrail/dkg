@@ -16,6 +16,8 @@ export interface FinalizedVmLoopbackAssetV1 {
   readonly authorAddress: EvmAddressV1;
   readonly kaId: string;
   readonly publisherAddress: EvmAddressV1;
+  /** Who owns the asset now. Left out, a question for the owner is an error. */
+  readonly ownerAddress?: EvmAddressV1;
 }
 
 export interface FinalizedVmLoopbackFixtureConfigV1 {
@@ -32,6 +34,7 @@ export interface FinalizedVmLoopbackFixtureConfigV1 {
   readonly networkId: NetworkIdV1;
   readonly onChainContextGraphId: string;
   readonly ownerAddress: EvmAddressV1;
+  readonly participantAgents?: readonly EvmAddressV1[];
   readonly publishPolicy: 0 | 1;
 }
 
@@ -57,6 +60,7 @@ const KNOWLEDGE_ASSET_INTERFACE = new ethers.Interface([
   'function getLatestMerkleRoot(uint256 id) view returns (bytes32)',
   'function getLatestMerkleRootAuthor(uint256 id) view returns (address)',
   'function getLatestMerkleRootPublisher(uint256 id) view returns (address)',
+  'function ownerOf(uint256 tokenId) view returns (address)',
 ]);
 
 /** Mock adapter whose chain identity matches the loopback finalized-RPC lane. */
@@ -100,7 +104,7 @@ export class FinalizedVmLoopbackMockChainAdapterV1 extends MockChainAdapter {
         ? null
         : this.#fixture.ownerAddress.toLowerCase(),
       publishAuthorityAccountId: '0',
-      participantAgents: Object.freeze([]),
+      participantAgents: Object.freeze([...(this.#fixture.participantAgents ?? [])]),
       nameHash: this.#fixture.nameHash.toLowerCase(),
       ownershipEra: '0',
       policyVersion: '0',
@@ -158,7 +162,7 @@ function finalizedVmEthCallResult(
       assertContextGraphCall('getContextGraph', data, fixture.onChainContextGraphId);
       return CONTEXT_GRAPH_INTERFACE.encodeFunctionResult('getContextGraph', [
         fixture.ownerAddress,
-        [],
+        fixture.participantAgents ?? [],
         0n,
         fixture.active,
         1n,
@@ -223,6 +227,11 @@ function finalizedVmEthCallResult(
         [asset.publisherAddress],
       );
     }
+    case KNOWLEDGE_ASSET_INTERFACE.getFunction('ownerOf')!.selector: {
+      const { ownerAddress } = readAssetCall('ownerOf', data, assets);
+      if (ownerAddress === undefined) throw new Error('the owner can\'t be read');
+      return KNOWLEDGE_ASSET_INTERFACE.encodeFunctionResult('ownerOf', [ownerAddress]);
+    }
     default:
       throw new Error(`unexpected finalized VM eth_call selector ${selector}`);
   }
@@ -241,6 +250,7 @@ const KNOWLEDGE_ASSET_SELECTORS = new Set([
   'getLatestMerkleRoot',
   'getLatestMerkleRootAuthor',
   'getLatestMerkleRootPublisher',
+  'ownerOf',
 ].map((method) => KNOWLEDGE_ASSET_INTERFACE.getFunction(method)!.selector));
 
 function assertCallTarget(actual: string, expected: EvmAddressV1, label: string): void {

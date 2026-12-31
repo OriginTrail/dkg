@@ -9,7 +9,12 @@ import { Contract } from 'ethers';
 import type { ApprovalPolicy, ContextGraphRegistryScanCursorStore } from './chain-adapter.js';
 import type { ContextGraphAuthorityHistoryStore } from './context-graph-authority-history.js';
 import type { ContextGraphAuthorityIndexStore } from './context-graph-authority-index-checkpoint.js';
+import type { ContextGraphAuthorityIndexBootstrap } from './context-graph-authority-index-snapshot.js';
+import type { ChainEventLogStore } from './chain-index/index.js';
+import type { ChainEventLogBindingSource } from './chain-event-log-binding.js';
+import type { EventScanFile } from './incremental-event-scan.js';
 import type { RpcRequestAdmission } from './rpc-request-transport.js';
+import type { OperationalSignerSource } from './evm-signer.js';
 
 export interface EVMAdapterBaseConfig {
   rpcUrl: string;
@@ -22,10 +27,6 @@ export interface EVMAdapterBaseConfig {
    * rpcUrl/rpcUrls, which may be private operator/provider endpoints.
    */
   walletRpcUrls?: string[];
-  /** Primary operational wallet key (used for identity registration, staking, etc.) */
-  privateKey: string;
-  /** Additional operational wallet keys for parallel transaction submission. */
-  additionalKeys?: string[];
   hubAddress: string;
   /** Optional TRAC token contract override. When omitted, resolve from Hub.Token. */
   tokenAddress?: string;
@@ -47,6 +48,34 @@ export interface EVMAdapterBaseConfig {
    * of 1 gives no successor-block buffer. Defaults to 1.
    */
   finalityConfirmations?: number;
+  /**
+   * `chain.boundedAuthorityReads` — allow the node's own event index to answer
+   * Context Graph authority reads whose caller asked for bounded freshness.
+   *
+   * Defaults to `false`. Turning it on lets those reads be served locally when
+   * the index can prove coverage, lineage and freshness at its anchor, which
+   * removes the repeated `getContextGraph` call behind query, sync and
+   * reconciliation. It never applies to a read that asked to be live — key
+   * issuance, plaintext downgrade and roster mutation are unaffected — and a
+   * read the index declines falls through to the chain.
+   *
+   * It exists as a switch so that a suspect index can be taken out of the
+   * answer without a deploy. That covers these reads only: the agent's
+   * read-only host and sync checks, and its reconcile passes, ask the index
+   * themselves (`finalized-index-or-live`) and may be allowed by it either way.
+   */
+  boundedAuthorityReads?: boolean;
+  /**
+   * `chain.indexTickMs` (T): how long one completed finalized Context Graph
+   * authority projection answers reads before the next read refreshes it, in
+   * milliseconds. After a FAILED refresh the previous projection keeps
+   * answering until it is `min(max(3T, 15s), 5m)` old, then reads fail closed.
+   * A positive integer; defaults to 6000. Values above five minutes do not
+   * extend cache service past the RFC-64 accepted-authority interval. Affects
+   * only the durable authority index, so it is inert without
+   * `localContextGraphAuthorityIndexStore`.
+   */
+  indexTickMs?: number;
   /**
    * Optional operator cap for transaction fee-per-gas fields (wei). Applied to
    * EIP-1559 maxFee/maxPriorityFee and legacy gasPrice after ethers populates a
@@ -104,6 +133,12 @@ export interface EVMAdapterBaseConfig {
    */
   contextGraphRegistryScanCursorStore?: ContextGraphRegistryScanCursorStore;
   /**
+   * Optional file for the grants the marketplace found in the chain's logs, and how far it read them. With it,
+   * `listBuyerAccounts` and `grantDigest` go on from there after a restart instead of from the contract's first block.
+   * Not used on a local test chain.
+   */
+  buyerGrantsFile?: EventScanFile;
+  /**
    * Optional durable finalized authority-history checkpoints. This explicitly
    * named composition input must point to process-owned local storage; the
    * structural interface itself does not pretend to enforce locality.
@@ -116,6 +151,30 @@ export interface EVMAdapterBaseConfig {
    * retain the legacy per-graph reader.
    */
   localContextGraphAuthorityIndexStore?: ContextGraphAuthorityIndexStore;
+  /** Trusted core seed plus a bounded local tail; requires a local index store. */
+  contextGraphAuthorityIndexBootstrap?: ContextGraphAuthorityIndexBootstrap;
+  /**
+   * Durable backing for the node's ONE chain log. Supplying it is what makes
+   * an adapter OWN the tick: it builds the index runtime, starts the single
+   * background pass, and binds itself to the result.
+   *
+   * There must be exactly one such adapter per process — the daemon gives the
+   * store only to the agent's adapter (`lifecycle.ts`), never to the per-wallet
+   * publisher adapters (`publisher-runner.ts:createPublisherWalletChain`) —
+   * because a second one would be the second scanner this log exists to
+   * delete. An adapter without it keeps every pre-log path exactly as it was.
+   */
+  chainEventLogStore?: ChainEventLogStore;
+  /**
+   * Late-bound read-only access to the ONE log owned by another adapter in
+   * this process. Intended for publisher-wallet adapters: they borrow the
+   * owning adapter's current generation without receiving its store/runtime.
+   *
+   * This source is authoritative over `attachChainEventLog`, including while
+   * it returns `undefined` during cold start, rotation/rebuild, or shutdown.
+   * A source and `chainEventLogStore` are mutually exclusive.
+   */
+  chainEventLogBindingSource?: ChainEventLogBindingSource;
   /**
    * Funding-aware publish wallet selection: minimum NATIVE gas balance (wei) an
    * operational wallet must hold to be PREFERRED when selecting the publish
@@ -135,7 +194,8 @@ export interface EVMAdapterBaseConfig {
   minPublisherTracWei?: bigint;
 }
 
-export interface EVMAdapterConfig extends EVMAdapterBaseConfig {
+/** Every adapter option except where its operational wallets come from. */
+export interface EVMAdapterOptions extends EVMAdapterBaseConfig {
   /** Admin wallet key used for profile/key-management transactions. */
   adminPrivateKey?: string;
   /**
@@ -145,6 +205,13 @@ export interface EVMAdapterConfig extends EVMAdapterBaseConfig {
    */
   allowNoAdminSigner?: boolean;
 }
+
+/**
+ * EVM adapter configuration: the options plus exactly one source of
+ * operational wallets, local keys (`privateKey`, optionally `additionalKeys`)
+ * or external `signers`.
+ */
+export type EVMAdapterConfig = EVMAdapterOptions & OperationalSignerSource;
 
 export interface ContractCache {
   hub: Contract;

@@ -25,6 +25,7 @@
  *    surfaces the error alongside (mirrors useAssertionLifecycleEvents).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CoalescingRecurringTask } from '@origintrail-official/dkg-core/dist/coalescing-recurring-task.js';
 import {
   markNotificationsRead,
   approveJoinRequest,
@@ -37,8 +38,10 @@ import {
 // mock mode (withFallback). approve/reject/markRead are called directly on the
 // real api, matching the existing PendingJoinRequestsSection pattern.
 import { api } from '../api-wrapper.js';
-import { useNodeEvents } from './useNodeEvents.js';
+import { announceJoinDecision, useNodeEvents } from './useNodeEvents.js';
 import { useVisibilityPolling } from './useVisibilityPolling.js';
+import { CURATOR_ONLY, couldNot } from '../lib/error-copy.js';
+import { truncateAddress } from '../lib/format.js';
 
 /** The daemon's benign "this request was already approved/denied (here or in
  *  another tab/curator)" signal. The pane treats it as success → "Already
@@ -246,8 +249,19 @@ export function classifyActionError(err: unknown): ActionResult {
   }
   // The daemon's owner assertion throws "Only the context graph creator can
   // manage invitations" (and the parallel "…join requests" for reject, G1).
-  const roleError = /context graph creator|manage (invitations|join requests)|curator/i.test(msg);
+  const roleError = CURATOR_ONLY.test(msg);
   return { ok: false, error: msg, roleError };
+}
+
+/** What the Share dialog and the Overview say when an approve or reject didn't go through.
+ *  `handled`: it was decided elsewhere, so the list on screen is out of date. */
+export interface JoinRequestFailure { handled: boolean; text: string }
+
+export function joinRequestFailure(action: 'approve' | 'reject', agentAddress: string, err: unknown): JoinRequestFailure {
+  const who = truncateAddress(agentAddress);
+  return classifyActionError(err).ok
+    ? { handled: true, text: `The request from ${who} was already handled.` }
+    : { handled: false, text: couldNot(`${action} ${who}`, err, `${action} join requests`) };
 }
 
 export function useNotificationsFeed(): UseNotificationsFeed {
@@ -260,29 +274,29 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   // Track whether we've ever loaded successfully, so a refresh failure keeps
   // the last-known-good payload instead of blanking the pane.
   const hasDataRef = useRef(false);
-
-  const load = useCallback(() => {
-    api.fetchNotificationsFeed()
-      .then((resp) => {
+  const taskRef = useRef<CoalescingRecurringTask | null>(null);
+  useEffect(() => {
+    const task = new CoalescingRecurringTask({
+      closingMessage: 'Notification feed unmounted',
+      runPass: async signal => {
+        const resp = await api.fetchNotificationsFeed();
+        if (signal.aborted) return;
         hasDataRef.current = true;
         setData(resp);
         setRefreshError(false);
         setStatus(resp.scopeUnknown ? 'identity-pending' : 'ready');
-      })
-      .catch(() => {
-        // Last-known-good: keep prior rows if we have them. A WARM failure
-        // (already have data) keeps status 'ready' — which is what preserves
-        // the cached list — and raises `refreshError` so the pane still shows
-        // its inline retry banner (status alone can't, since 'ready' is what
-        // keeps the list — Codex R2-5). A COLD failure (nothing loaded yet) is
-        // the hard error state.
-        if (hasDataRef.current) {
-          setRefreshError(true);
-        } else {
-          setStatus('error');
-        }
-      });
+      },
+      onError: () => {
+        if (task.closed) return;
+        // Keep last-known-good rows visible on a warm refresh failure.
+        if (hasDataRef.current) setRefreshError(true);
+        else setStatus('error');
+      },
+    });
+    taskRef.current = task;
+    return () => { taskRef.current = null; void task.close(); };
   }, []);
+  const load = useCallback(() => { taskRef.current?.request(); }, []);
 
   // 60s visibility-aware poll (pauses while the tab is hidden), with an
   // immediate load on mount — same cadence the old Header used.
@@ -312,7 +326,8 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   useNodeEvents(
     useCallback(
       (event) => {
-        if (event.type === 'notification') debouncedLoad();
+        // After its own approve or deny the feed loads straight away.
+        if (event.type === 'notification' && event.from !== 'bell') debouncedLoad();
       },
       [debouncedLoad],
     ),
@@ -358,6 +373,7 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   const approve = useCallback(async (cgId: string, agentAddress: string): Promise<ActionResult> => {
     try {
       await approveJoinRequest(cgId, agentAddress);
+      announceJoinDecision('join_approved', cgId, 'bell');
       // Do NOT remove the row here — let the reconciled feed drop it. Refresh
       // so the pinned row disappears and the badge updates.
       load();
@@ -372,6 +388,7 @@ export function useNotificationsFeed(): UseNotificationsFeed {
   const deny = useCallback(async (cgId: string, agentAddress: string): Promise<ActionResult> => {
     try {
       await rejectJoinRequest(cgId, agentAddress);
+      announceJoinDecision('join_rejected', cgId, 'bell');
       load();
       return { ok: true };
     } catch (err) {

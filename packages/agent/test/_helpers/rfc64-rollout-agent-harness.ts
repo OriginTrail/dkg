@@ -1,9 +1,15 @@
+import type { Rfc64PersistenceV1 } from '../../src/rfc64/persistence-v1.js';
+import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  assertCanonicalDigest, assertSignedAuthorCatalogHeadEnvelopeV1, deriveAuthorCatalogScopeFromHeadV1,
+  assertUnsignedContextGraphPolicyEnvelopeV1,
   computeNetworkId,
+  computeAuthorCatalogScopeDigestV1,
+  type TimestampMsV1,
   type CatalogSealDeploymentProfileV1,
   type ContextGraphIdV1,
   type EvmAddressV1,
@@ -12,6 +18,8 @@ import {
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 
+import { computeRfc64AppliedInventoryDigestV1 } from
+  '../../src/rfc64/public-catalog-inventory-completeness-v1.js';
 import { DKGAgent } from '../../src/index.js';
 import {
   buildOpenOwnerContextGraphPolicyV1,
@@ -25,7 +33,7 @@ export const RFC64_ROLLOUT_AUTHOR = RFC64_ROLLOUT_AUTHOR_WALLET.address
   .toLowerCase() as EvmAddressV1;
 export const RFC64_ROLLOUT_NETWORK_ID = 'otp:20430' as NetworkIdV1;
 export const RFC64_ROLLOUT_CONTEXT_GRAPH_ID = (
-  '0x1111111111111111111111111111111111111111/rollout-authority'
+  `${RFC64_ROLLOUT_AUTHOR}/rollout-authority`
 ) as ContextGraphIdV1;
 export const RFC64_ROLLOUT_KAV10 = (
   '0x4444444444444444444444444444444444444444'
@@ -36,27 +44,34 @@ export const RFC64_ROLLOUT_DEPLOYMENT = Object.freeze({
   assertedAtKav10Address: RFC64_ROLLOUT_KAV10,
 }) as CatalogSealDeploymentProfileV1;
 
-export function rfc64RolloutPolicyEnvelope() {
-  return unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
+export function rfc64RolloutPolicyEnvelope(ownerAddress: EvmAddressV1 = RFC64_ROLLOUT_AUTHOR,
+  contextGraphId = RFC64_ROLLOUT_CONTEXT_GRAPH_ID) {
+  const envelope = unsignedOpenContextGraphPolicyEnvelopeV1(buildOpenOwnerContextGraphPolicyV1({
     networkId: RFC64_ROLLOUT_NETWORK_ID,
-    contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
-    ownerAddress: RFC64_ROLLOUT_AUTHOR,
+    contextGraphId, ownerAddress,
   }));
+  assertUnsignedContextGraphPolicyEnvelopeV1(envelope);
+  return envelope;
 }
 
 export function rfc64RolloutActivation(
   mode: 'legacy' | 'shadow' | 'catalog',
   killSwitch = false,
+  { policies, retryIntervalMs = 1_000 }: {
+    policies?: readonly ReturnType<typeof rfc64RolloutPolicyEnvelope>[];
+    retryIntervalMs?: number;
+  } = {},
 ): Rfc64PublicCatalogActivationInputV1 {
+  const envelopes = policies ?? [rfc64RolloutPolicyEnvelope()];
   return {
     deploymentProfile: RFC64_ROLLOUT_DEPLOYMENT,
     rollout: {
       killSwitch,
-      contextGraphModes: { [RFC64_ROLLOUT_CONTEXT_GRAPH_ID]: mode },
+      contextGraphModes: Object.fromEntries(envelopes.map(({ payload }) => [payload.contextGraphId, mode])),
     },
     bootstrap: {
-      acceptedPublicPolicies: [{ policyEnvelope: rfc64RolloutPolicyEnvelope(), targets: [] }],
-      retryIntervalMs: 1_000,
+      acceptedPublicPolicies: envelopes.map(policyEnvelope => ({ policyEnvelope, targets: [] })),
+      retryIntervalMs,
     },
   };
 }
@@ -101,6 +116,7 @@ export function createRfc64RolloutAgentHarness() {
       store: new OxigraphStore(persistentStorePath),
       syncSharedMemoryOnConnect: false,
       syncReconcilerEnabled: false,
+      vmReconcilerEnabled: false,
       syncOnConnectEnabled: false,
       durableSyncEnabled: false,
       agentProfileHeartbeatMs: 0,
@@ -152,4 +168,47 @@ export function createRfc64RolloutAgentHarness() {
   };
 
   return { createDataDir, startAgent, stopAgent, restartAgent, cleanup };
+}
+
+export async function applyOpenReplayGenesis(provider: DKGAgent) {
+  const signer = Object.freeze({
+    address: RFC64_ROLLOUT_AUTHOR,
+    signMessage: (digest: Uint8Array) => RFC64_ROLLOUT_AUTHOR_WALLET.signMessage(digest),
+  });
+  const publication = await provider.publishOpenAuthorCatalogGenesisV1({
+    networkId: RFC64_ROLLOUT_NETWORK_ID,
+    contextGraphId: RFC64_ROLLOUT_CONTEXT_GRAPH_ID,
+    author: signer,
+    peers: [],
+    issuedAt: '1773900000000' as TimestampMsV1,
+    catalogIssuerDelegationEffectiveAt: '1773899999000' as TimestampMsV1,
+    catalogIssuerDelegationExpiresAt: '1893456000000' as TimestampMsV1,
+  });
+  const { rfc64PersistenceV1: persistence } = provider as unknown as { rfc64PersistenceV1?: Rfc64PersistenceV1 };
+  if (!persistence) throw new Error('test provider has no RFC-64 persistence');
+  const stored = await persistence.controlObjects.getVerifiedObject({
+    objectDigest: publication.headObjectDigest, signatureVariantDigest: publication.announcement.signatureVariantDigest,
+    verifyIssuerSignature: verifyControlEnvelopeIssuerSignatureV1,
+  });
+  if (!stored) throw new Error('published genesis missing from control object store');
+  assertSignedAuthorCatalogHeadEnvelopeV1(stored.envelope);
+  assertCanonicalDigest(stored.envelope.objectDigest);
+  const head = stored.envelope.payload;
+  const scope = deriveAuthorCatalogScopeFromHeadV1(head);
+  const { totalRows } = head;
+  if (totalRows !== '0') throw new Error('expected an empty genesis');
+  const catalogScopeDigest = computeAuthorCatalogScopeDigestV1(scope);
+  const applied = persistence.inventory.compareAndSwapAppliedCatalogHeadV1({
+    catalogScopeDigest,
+    authorAddress: scope.authorAddress,
+    expectedCurrentCatalogHeadDigest: null,
+    currentCatalogHeadDigest: stored.envelope.objectDigest,
+    appliedInventoryDigest: computeRfc64AppliedInventoryDigestV1({
+      catalogScopeDigest,
+      rows: [],
+    }),
+    catalogVersion: head.version,
+    inventoryRowCount: totalRows,
+  }).snapshot;
+  return Object.freeze({ provider, persistence, publication, scope, applied });
 }

@@ -48,12 +48,12 @@ const LOOPBACK_IFACE: NetworkInterfaceInfo = {
 };
 
 const TAILSCALE_IFACE: NetworkInterfaceInfo = {
-  address: '100.99.142.87',
+  address: '100.64.0.10',
   netmask: '255.255.255.255',
   family: 'IPv4',
   mac: '00:00:00:00:00:00',
   internal: false,
-  cidr: '100.99.142.87/32',
+  cidr: '100.64.0.10/32',
 };
 
 describe('classifyMultiaddr — per-class smoke tests', () => {
@@ -66,7 +66,7 @@ describe('classifyMultiaddr — per-class smoke tests', () => {
     ['/ip4/10.0.0.1/tcp/4001',        'rfc1918'],
     ['/ip4/172.20.0.1/tcp/4001',      'rfc1918'],
     ['/ip4/192.168.1.1/tcp/4001',     'rfc1918'],
-    ['/ip4/100.99.142.87/tcp/4001',   'cgnat'],   // beacon-01 Tailscale case
+    ['/ip4/100.100.0.10/tcp/4001',    'cgnat'],   // beacon-01 Tailscale case
     ['/ip4/100.63.0.1/tcp/4001',      'public'],  // 100.63.x.x is OUTSIDE CGNAT range
     ['/ip4/100.128.0.1/tcp/4001',     'public'],  // 100.128.x.x is also OUTSIDE CGNAT range
     ['/ip4/127.0.0.1/tcp/4001',       'loopback'],
@@ -149,7 +149,7 @@ describe('classifyMultiaddr — wildcards delegate to host interfaces', () => {
 describe('checkCoreRelayPrereqs — 7 canonical cases from the plan', () => {
   it('case 1: Tailscale-only beacon-01 reproduces a degraded result with cgnat reason', () => {
     const result = checkCoreRelayPrereqs({
-      listenAddresses: ['/ip4/100.99.142.87/tcp/4001'],
+      listenAddresses: ['/ip4/100.64.0.10/tcp/4001'],
       hostInterfaces: [TAILSCALE_IFACE, LOOPBACK_IFACE],
       announceAddresses: [],
       nodeRole: 'core',
@@ -157,7 +157,7 @@ describe('checkCoreRelayPrereqs — 7 canonical cases from the plan', () => {
     expect(result.looksDegraded).toBe(true);
     expect(result.publicListenAddresses).toEqual([]);
     expect(result.nonRoutableAddresses).toEqual([
-      { addr: '/ip4/100.99.142.87/tcp/4001', class: 'cgnat' },
+      { addr: '/ip4/100.64.0.10/tcp/4001', class: 'cgnat' },
     ]);
     expect(result.reasons[0]).toContain('1 cgnat');
   });
@@ -284,7 +284,7 @@ describe('checkCoreRelayPrereqs — 7 canonical cases from the plan', () => {
 
   it('literal public announce does not rescue CGNAT-only listeners', () => {
     const result = checkCoreRelayPrereqs({
-      listenAddresses: ['/ip4/100.99.142.87/tcp/4001'],
+      listenAddresses: ['/ip4/100.64.0.10/tcp/4001'],
       hostInterfaces: [TAILSCALE_IFACE],
       announceAddresses: ['/ip4/8.8.8.8/tcp/4001'],
       nodeRole: 'core',
@@ -372,7 +372,7 @@ describe('checkCoreRelayPrereqs — additional safety cases', () => {
     // one summary "N class1, M class2, …" tells the story at a glance.
     const result = checkCoreRelayPrereqs({
       listenAddresses: [
-        '/ip4/100.99.142.87/tcp/4001',
+        '/ip4/100.64.0.10/tcp/4001',
         '/ip4/100.64.0.5/tcp/4001',
         '/ip4/192.168.1.1/tcp/4001',
         '/ip4/127.0.0.1/tcp/4001',

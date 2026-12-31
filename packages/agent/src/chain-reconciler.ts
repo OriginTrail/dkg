@@ -25,9 +25,15 @@
 
 import {
   type CursorState,
+  type ScanStep,
   recordCompletion,
   absorbConfirmed,
+  absorbReread,
+  advanceScan,
+  finishScan,
   ordinalsToReconcile,
+  ordinalsToReread,
+  restartScan,
 } from './reconcile-cursor.js';
 export {
   VmReconcileDispatcher,
@@ -46,14 +52,12 @@ export {
  *     leave for the next sweep.
  */
 export type OrdinalOutcome =
-  | { status: 'reconciled'; blockNumber: number }
-  | { status: 'already'; blockNumber: number }
+  | { status: 'reconciled'; blockNumber: number; kaId: bigint }
+  | { status: 'already'; blockNumber: number; kaId: bigint }
   | { status: 'pending'; recovery?: OrdinalRecoveryTarget }
   | { status: 'skip' };
 
 export interface OrdinalRecoveryTarget {
-  localCgId: string;
-  onChainCgId: string;
   ordinal: number;
   ual: string;
   merkleRoot: string;
@@ -85,14 +89,24 @@ export interface PendingOrdinalRecoveryResult {
    * the fair scan moving through unvisited ordinals.
    */
   cooldownOnly?: boolean;
+  /** No peer work ran because node-local sync admission was unavailable. */
+  localAdmissionDeferred?: boolean;
+  /** The first ordinal that the per-CG cooldown held back while the pass asked for new assets alone. */
+  heldBackOrdinal?: number;
 }
 
 type PendingOrdinalRecoveryDisposition =
-  | { kind: 'not-attempted' }
-  | { kind: 'cooldown'; continuationOrdinal: number | undefined }
   | { kind: 'ordinal-continuation'; continuationOrdinal: number }
-  | { kind: 'provider-continuation' }
-  | { kind: 'exhausted' };
+  | {
+    kind: 'not-attempted' | 'cooldown' | 'local-admission';
+    /**
+     * Where the executor would go on: it left some of the pass's ordinals that
+     * it could have worked on. One that waits out its own backoff is not such.
+     */
+    continuationOrdinal?: number;
+  }
+  /** It left some only when the cooldown held them back. */
+  | { kind: 'provider-continuation' | 'exhausted'; continuationOrdinal?: number };
 
 /**
  * Normalize the recovery executor's compatibility result once at its boundary.
@@ -102,18 +116,14 @@ type PendingOrdinalRecoveryDisposition =
 function recoveryDisposition(
   result: PendingOrdinalRecoveryResult,
 ): PendingOrdinalRecoveryDisposition {
-  if (result.cooldownOnly === true) {
-    return { kind: 'cooldown', continuationOrdinal: result.continuationOrdinal };
-  }
-  if (result.attemptedOrdinals.length === 0) return { kind: 'not-attempted' };
-  if (result.continuationOrdinal !== undefined) {
-    return {
-      kind: 'ordinal-continuation',
-      continuationOrdinal: result.continuationOrdinal,
-    };
-  }
-  if (result.hasImmediateRecoveryWork) return { kind: 'provider-continuation' };
-  return { kind: 'exhausted' };
+  const { continuationOrdinal, heldBackOrdinal } = result;
+  if (result.localAdmissionDeferred === true) return { kind: 'local-admission', continuationOrdinal };
+  if (result.cooldownOnly === true) return { kind: 'cooldown', continuationOrdinal };
+  // The scan treats what the cooldown held back as after a pass that it stopped altogether.
+  if (result.attemptedOrdinals.length === 0) return { kind: 'not-attempted', continuationOrdinal: heldBackOrdinal ?? continuationOrdinal };
+  if (continuationOrdinal !== undefined) return { kind: 'ordinal-continuation', continuationOrdinal: heldBackOrdinal ?? continuationOrdinal };
+  if (result.hasImmediateRecoveryWork) return { kind: 'provider-continuation', continuationOrdinal: heldBackOrdinal };
+  return { kind: 'exhausted', continuationOrdinal: heldBackOrdinal };
 }
 
 export interface ChainReconcilerDeps {
@@ -131,14 +141,25 @@ export interface ChainReconcilerDeps {
    * chain) — the agent reuses it as the materialization version AND echoes it
    * back as the completion's observation block, so the watermark only commits
    * after `confirmationDepth` blocks of real chain progress past observation
-   * (reorg-safe without a per-ordinal registration-block lookup).
+   * (reorg-safe without a per-ordinal registration-block lookup). Where it is
+   * the chain index's block, a copy the agent still has to verify is verified
+   * at a head read from the chain, and completes at the later of the two.
    */
   reconcileOrdinal: (
     localCgId: string,
     onChainCgId: bigint,
     ordinal: number,
     headBlock: number | undefined,
+    context?: { readonly headOrdinal: number },
   ) => Promise<OrdinalOutcome>;
+  /**
+   * The assets at these ordinals now, `undefined` for one that could not be
+   * read. Asked once per completed ordinal, after its wait and before the
+   * watermark passes it, for up to {@link REREAD_BATCH} together. It has to be
+   * the chain's answer: an index that has not seen a reorg yet would confirm the
+   * asset that the reorg replaced. Without it only the wait counts.
+   */
+  readKaIds?: (onChainCgId: bigint, ordinals: readonly number[]) => Promise<readonly (bigint | undefined)[]>;
   /** Maximum ordinals attempted before yielding the global VM worker. */
   maxOrdinalsPerPass?: number;
   /** Maximum ordinal reconciliations allowed to run concurrently in one pass. */
@@ -152,6 +173,11 @@ export interface ChainReconcilerDeps {
    * make the current head useful quickly without starving durable history.
    */
   recentOrdinalsPerPass?: number;
+  /**
+   * The outstanding ordinals that no asked peer has and that wait for their next
+   * turn. A pass leaves them out, so they cost no look and slow down no other.
+   */
+  restingOrdinals?: (localCgId: string, onChainCgId: bigint) => (ordinal: number) => boolean;
   /**
    * Fetch one exact batch containing only locally-missing KAs, then re-run
    * local verification for those ordinals. Undefined preserves scan-only
@@ -172,7 +198,32 @@ export interface ChainReconcilerDeps {
   persistWatermark: (localCgId: string, watermark: number) => void;
   /** Confirmation depth (blocks) before a completed ordinal advances the watermark. */
   confirmationDepth: number;
+  /** Time a completed ordinal waits as well, for chains with fast blocks. None by default. */
+  confirmationAgeMs?: number;
+  /** Monotonic clock for `confirmationAgeMs`; `performance.now` by default. */
+  now?: () => number;
   log: (msg: string) => void;
+  /**
+   * Observation only: receives the wall clock of this slice's serial stages
+   * when it completes. Never consulted by scheduling or cursor policy.
+   */
+  observePassTimings?: (timings: ReconcilePassTimings) => void;
+}
+
+/** Ordinals read again together: what one grouped chain request carries. */
+const REREAD_BATCH = 64;
+
+/** Observation-only wall clock of one reconcile slice's serial stages. */
+export interface ReconcilePassTimings {
+  /** `getKCCount`. */
+  readonly headReadMs: number;
+  /** `getHeadBlock`. */
+  readonly blockReadMs: number;
+  /** Ordinal scan: per-ordinal chain membership read and local classification. */
+  readonly scanMs: number;
+  /** `recoverPendingOrdinals`: curator, peer readiness, sizing, exchange, post-fetch. */
+  readonly recoverMs: number;
+  readonly totalMs: number;
 }
 
 export interface ReconcileResult {
@@ -181,6 +232,8 @@ export interface ReconcileResult {
   reconciled: number;
   pending: number;
   processed: number;
+  /** Missing positions that this pass left out because their assets rest. */
+  resting?: number;
   /**
    * True when the bounded inventory has more work under the historical result
    * contract. Retained for package-subpath compatibility; new scheduler code
@@ -192,6 +245,10 @@ export interface ReconcileResult {
   shouldContinueImmediately: boolean;
   /** True when this pass stopped because its captured chain binding changed. */
   staleTarget: boolean;
+  /** Internal bounded retry signal; local pressure is not peer evidence. */
+  localAdmissionDeferred?: boolean;
+  /** This pass asked peers for missing assets, so it used node-local sync admission. */
+  recoveryAttempted?: boolean;
 }
 
 interface OrdinalPassPlan {
@@ -204,15 +261,15 @@ interface OrdinalPassPlan {
   /** True when this pass deliberately sampled both ends of the inventory. */
   usesRecentLane: boolean;
   hasUnvisitedCandidates: boolean;
-  /** Next cursor derived exclusively from the oldest-side slice. */
-  historicalContinuationOrdinal: number;
   /** Priority comparator for the bounded exact-recovery queue. */
   compareRecoveryTargets: (left: OrdinalRecoveryTarget, right: OrdinalRecoveryTarget) => number;
-  /** Derive the next durable scan cursor without conflating recovery order. */
-  nextScanOrdinal: (input: {
-    watermark: number;
-    recovery: PendingOrdinalRecoveryDisposition;
-  }) => number | undefined;
+  /**
+   * Where the durable scan goes on after this pass, without conflating recovery
+   * order. Undefined when it has reached the head and starts again.
+   */
+  scanAfter: (recovery: PendingOrdinalRecoveryDisposition) => ScanStep | undefined;
+  /** Where it goes on when the pass failed after dispatching ordinals up to this one. */
+  scanAfterFailure: (highestDispatched: number) => ScanStep;
 }
 
 /**
@@ -248,6 +305,7 @@ function planOrdinalPass(
   const recentOrdinalSet = new Set(recentOrdinals);
   const usesRecentLane = recentOrdinals.length > 0;
   const hasUnvisitedCandidates = candidates.length > ordinals.length;
+  // Derived exclusively from the oldest-side slice.
   const historicalContinuationOrdinal = historicalOrdinals.length > 0
     ? historicalOrdinals[historicalOrdinals.length - 1]! + 1
     : watermark;
@@ -257,38 +315,65 @@ function planOrdinalPass(
     ordinals,
     usesRecentLane,
     hasUnvisitedCandidates,
-    historicalContinuationOrdinal,
     compareRecoveryTargets: (left, right) => {
       const leftRecent = recentOrdinalSet.has(left.ordinal);
       const rightRecent = recentOrdinalSet.has(right.ordinal);
       if (leftRecent !== rightRecent) return leftRecent ? -1 : 1;
       return leftRecent ? right.ordinal - left.ordinal : left.ordinal - right.ordinal;
     },
-    nextScanOrdinal: ({
-      watermark: currentWatermark,
-      recovery,
-    }) => {
+    scanAfter: (recovery) => {
+      // The executor names a place to go on when it had no request left for
+      // some of the pass, and says when another peer can be asked at once. Then
+      // all of the pass counts, also an ordinal that one peer did not have: the
+      // next cycle asks another peer for it.
+      const leftOver = recovery.continuationOrdinal !== undefined || recovery.kind === 'provider-continuation'
+        ? ordinals
+        : [];
+      if (recovery.kind === 'local-admission') {
+        // Retry the same historical slice after local capacity becomes usable.
+        // A never-started fetch cannot move this cursor past untouched KAs.
+        return { next: historicalOrdinals[0] ?? watermark, leftOver };
+      }
       if (usesRecentLane) {
-        return hasUnvisitedCandidates
-          ? Math.max(currentWatermark, historicalContinuationOrdinal)
-          : currentWatermark;
+        // Both lanes are full, so some candidates are always left for later passes.
+        return { next: historicalContinuationOrdinal, leftOver };
       }
-      if (recovery.kind === 'ordinal-continuation') {
-        return Math.max(currentWatermark, recovery.continuationOrdinal);
+      if (recovery.continuationOrdinal !== undefined && recovery.kind !== 'not-attempted') {
+        return { next: recovery.continuationOrdinal, leftOver };
       }
-      if (
-        recovery.kind === 'cooldown'
-        && recovery.continuationOrdinal !== undefined
-      ) {
-        return Math.max(currentWatermark, recovery.continuationOrdinal);
-      }
-      if (!hasUnvisitedCandidates) return currentWatermark;
-      if (ordinals.length > 0) {
-        return Math.max(currentWatermark, historicalContinuationOrdinal);
-      }
-      return undefined;
+      return hasUnvisitedCandidates
+        ? { next: historicalContinuationOrdinal, leftOver }
+        : undefined;
     },
+    scanAfterFailure: (highestDispatched) => ({
+      next: Math.min(highestDispatched + 1, historicalContinuationOrdinal),
+      leftOver: ordinals,
+    }),
   };
+}
+
+/**
+ * Keep the verified completions of a pass that is about to reject. They wait
+ * in `ahead` like any out-of-order completion, and the next pass absorbs them
+ * through the usual contiguity and confirmation-depth gate. Without this, one
+ * ordinal that keeps throwing re-reads its settled siblings on every pass.
+ * True when there was any that did not wait there yet.
+ */
+function holdCompletedOrdinals(
+  state: CursorState,
+  ordinals: readonly number[],
+  outcomes: ReadonlyMap<number, OrdinalOutcome>,
+  observedAtMs: number,
+): boolean {
+  let held = false;
+  for (const ordinal of ordinals) {
+    const outcome = outcomes.get(ordinal);
+    if (outcome?.status !== 'reconciled' && outcome?.status !== 'already') continue;
+    if (ordinal < state.watermark || state.ahead.has(ordinal)) continue;
+    state.ahead.set(ordinal, { blockNumber: outcome.blockNumber, kaId: outcome.kaId, observedAtMs });
+    held = true;
+  }
+  return held;
 }
 
 /**
@@ -304,7 +389,12 @@ export async function reconcileContextGraph(
   localCgId: string,
   onChainCgId: bigint,
 ): Promise<ReconcileResult> {
+  const passStartedAt = performance.now();
+  const observePass = (timings: ReconcilePassTimings): void => {
+    try { deps.observePassTimings?.(timings); } catch { /* observation only */ }
+  };
   const head = await deps.getKCCount(onChainCgId);
+  const headReadMs = performance.now() - passStartedAt;
   const before = state.watermark;
 
   // The persisted contiguous watermark is durable completeness evidence. If
@@ -312,7 +402,11 @@ export async function reconcileContextGraph(
   // work. A watermark ahead of the observed head is surfaced by the caller as
   // an evidence mismatch, but is equally non-actionable in this pass.
   if (before >= head) {
-    state.scanOrdinal = before;
+    restartScan(state);
+    observePass({
+      headReadMs, blockReadMs: 0, scanMs: 0, recoverMs: 0,
+      totalMs: performance.now() - passStartedAt,
+    });
     return {
       head,
       watermark: before,
@@ -331,33 +425,59 @@ export async function reconcileContextGraph(
   // synthetic version block for chain-backed data.
   let headBlock: number | undefined;
   let headUnavailable = false;
+  const blockStartedAt = performance.now();
+  const now = deps.now ?? (() => performance.now());
+  const age = { nowMs: now(), minimumMs: deps.confirmationAgeMs ?? 0 };
   try {
     headBlock = await deps.getHeadBlock();
   } catch (err) {
     headUnavailable = true;
     deps.log(`reconcile ${localCgId}: getHeadBlock failed, holding watermark (${err instanceof Error ? err.message : String(err)})`);
   }
+  const blockReadMs = performance.now() - blockStartedAt;
+  let scanMs = 0;
+  let recoverMs = 0;
 
   // Re-absorb any depth-held ordinals as the head advances — a long-running
   // node makes progress on confirmation-depth-blocked ordinals even with no
   // new completions this pass. Skipped when the head is unobservable.
-  if (headBlock !== undefined) absorbConfirmed(state, headBlock, deps.confirmationDepth);
+  let staleTarget = false;
+  const readKaIds = headBlock !== undefined && deps.confirmationDepth > 0 ? deps.readKaIds : undefined;
+  if (headBlock !== undefined && !readKaIds) absorbConfirmed(state, headBlock, deps.confirmationDepth, age);
+  while (headBlock !== undefined && readKaIds) {
+    const due = ordinalsToReread(state, head, headBlock, deps.confirmationDepth, age, REREAD_BATCH);
+    if (due.length === 0) break;
+    const kaIds = await readKaIds(onChainCgId, due);
+    if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
+      staleTarget = true;
+      break;
+    }
+    const dropped = absorbReread(state, due, kaIds);
+    if (dropped.length > 0) {
+      deps.log(`reconcile ${localCgId}: the chain has another asset now at ${dropped.join(', ')}, looking there again`);
+    }
+    if (state.watermark <= due[due.length - 1]!) break;
+  }
 
   let reconciled = 0;
   let processed = 0;
-  let staleTarget = false;
   let recovery: PendingOrdinalRecoveryDisposition = { kind: 'not-attempted' };
-  const outstandingBefore = ordinalsToReconcile(state, head);
+  const rests = deps.restingOrdinals?.(localCgId, onChainCgId);
+  const missingBefore = ordinalsToReconcile(state, head);
+  const outstandingBefore = rests ? missingBefore.filter((ordinal) => !rests(ordinal)) : missingBefore;
+  const resting = missingBefore.length - outstandingBefore.length;
   const configuredLimit = deps.maxOrdinalsPerPass;
   const passLimit = configuredLimit === undefined
     ? Number.POSITIVE_INFINITY
     : Math.max(1, Math.floor(configuredLimit));
   const scanStart = Math.max(state.watermark, state.scanOrdinal);
-  let candidates = outstandingBefore.filter((ordinal) => ordinal >= scanStart);
+  // The few positions that are asked for in turns have their place in one pass, wherever the last one ended.
+  const inOnePass = resting > 0 && outstandingBefore.length <= passLimit;
+  let candidates = outstandingBefore.filter((ordinal) => inOnePass || ordinal >= scanStart);
   if (candidates.length === 0 && outstandingBefore.length > 0) {
     // A prior slice reached the observed head. A later periodic pass starts a
     // fresh cycle from the first still-missing contiguous gap.
-    state.scanOrdinal = state.watermark;
+    restartScan(state);
     candidates = outstandingBefore;
   }
   const requestedRecent = Number.isFinite(deps.recentOrdinalsPerPass)
@@ -374,7 +494,7 @@ export async function reconcileContextGraph(
     hasUnvisitedCandidates,
   } = passPlan;
   if (headUnavailable) {
-    state.scanOrdinal = state.watermark;
+    restartScan(state);
   } else {
     const configuredConcurrency = deps.maxOrdinalConcurrency;
     const ordinalConcurrency = configuredConcurrency === undefined
@@ -384,6 +504,17 @@ export async function reconcileContextGraph(
     let nextOrdinalIndex = 0;
     let workerFailed = false;
     let workerError: unknown;
+    // Dispatch walks `ordinals` in ascending order, so every ordinal of this
+    // pass up to the highest one dispatched has an outcome or has thrown.
+    let highestDispatched: number | undefined;
+    // A rejected pass keeps what it proved: its completions wait in `ahead`,
+    // and the scan resumes past what it dispatched, so the ordinals that threw
+    // or stayed pending are retried with the next cycle like any other gap.
+    const keepRejectedPassProgress = (): void => {
+      const progressed = holdCompletedOrdinals(state, ordinals, outcomes, now());
+      if (highestDispatched === undefined) return;
+      advanceScan(state, passPlan.scanAfterFailure(highestDispatched), progressed);
+    };
 
     const runOrdinalWorker = async (): Promise<void> => {
       // Contain failures instead of racing them: a thrown ordinal must not
@@ -402,7 +533,14 @@ export async function reconcileContextGraph(
             return;
           }
           const ordinal = ordinals[index]!;
-          const outcome = await deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock);
+          highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
+          const outcome = await deps.reconcileOrdinal(
+            localCgId,
+            onChainCgId,
+            ordinal,
+            headBlock,
+            { headOrdinal: head },
+          );
           processed += 1;
           if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
             staleTarget = true;
@@ -419,8 +557,13 @@ export async function reconcileContextGraph(
     };
 
     const workerCount = Math.min(ordinalConcurrency, ordinals.length);
+    const scanStartedAt = performance.now();
     await Promise.all(Array.from({ length: workerCount }, () => runOrdinalWorker()));
-    if (workerFailed) throw workerError;
+    scanMs = performance.now() - scanStartedAt;
+    if (workerFailed) {
+      if (!staleTarget) keepRejectedPassProgress();
+      throw workerError;
+    }
 
     const recoveryTargets = ordinals
       .map((ordinal) => outcomes.get(ordinal))
@@ -435,12 +578,23 @@ export async function reconcileContextGraph(
       // ordinal order, so this changes latency rather than correctness.
       .sort(passPlan.compareRecoveryTargets);
     if (!staleTarget && recoveryTargets.length > 0 && deps.recoverPendingOrdinals) {
-      const recoveryResult = await deps.recoverPendingOrdinals(
-        localCgId,
-        onChainCgId,
-        recoveryTargets,
-        headBlock,
-      );
+      let recoveryResult: PendingOrdinalRecoveryResult;
+      const recoverStartedAt = performance.now();
+      try {
+        recoveryResult = await deps.recoverPendingOrdinals(
+          localCgId,
+          onChainCgId,
+          recoveryTargets,
+          headBlock,
+        );
+        recoverMs = performance.now() - recoverStartedAt;
+      } catch (error) {
+        // Recovery is the longest await; keep progress only under the same binding.
+        const stillCurrent = !deps.isTargetCurrent
+          || await Promise.resolve(deps.isTargetCurrent(localCgId, onChainCgId)).catch(() => false);
+        if (stillCurrent) keepRejectedPassProgress();
+        throw error;
+      }
       // Recovery is the longest await in the pass; the binding can be repaired
       // while it runs. Outcomes recovered under the old binding must never
       // advance or persist cursor state for the rebound CG, so re-check before
@@ -459,26 +613,35 @@ export async function reconcileContextGraph(
     // reads, store verification, and independent per-KA materializations ran in
     // parallel. This preserves the contiguous-watermark contract and makes the
     // observable result deterministic.
+    // The wait starts here, not at the head read: a fetch from peers can take
+    // minutes, and its ordinals are read again after it.
+    const completedAtMs = now();
+    if (!staleTarget && readKaIds) holdCompletedOrdinals(state, ordinals, outcomes, completedAtMs);
     if (!staleTarget) for (const ordinal of ordinals) {
       const outcome = outcomes.get(ordinal);
       if (!outcome) continue;
       if (outcome.status === 'reconciled' || outcome.status === 'already') {
         reconciled += 1;
+        if (readKaIds) continue;
         // With a known head, apply the reorg-depth gate; otherwise (no chain
         // head) absorb as soon as contiguous (depth 0) using the registration
         // block as a self-consistent head.
         recordCompletion(
           state,
-          { ordinal, blockNumber: outcome.blockNumber },
+          { ordinal, blockNumber: outcome.blockNumber, observedAtMs: completedAtMs },
           headBlock ?? outcome.blockNumber,
           headBlock !== undefined ? deps.confirmationDepth : 0,
+          { ...age, nowMs: completedAtMs },
         );
       }
     }
   }
 
+  const missing = ordinalsToReconcile(state, head);
+  const pending = missing.length;
+  let startsOver = false;
   if (staleTarget || headUnavailable) {
-    state.scanOrdinal = state.watermark;
+    restartScan(state);
   } else {
     // The recovery executor consumes recent targets first and therefore its
     // continuation is ordered by recovery priority, not by chain ordinal. It
@@ -487,30 +650,27 @@ export async function reconcileContextGraph(
     // Advance only from the oldest-side slice. The recovery continuation still
     // contributes to the continuation decision below, while pending outcomes
     // remain in the inventory and are revisited on a later historical cycle.
-    const nextScanOrdinal = passPlan.nextScanOrdinal({
-      watermark: state.watermark,
-      recovery,
-    });
-    if (nextScanOrdinal !== undefined) state.scanOrdinal = nextScanOrdinal;
+    // Those that the executor had no request left for are remembered, so that
+    // the next cycle does not wait for a sweep to get to them.
+    const step = passPlan.scanAfter(recovery);
+    if (step) advanceScan(state, step, reconciled > 0);
+    else startsOver = finishScan(state, rests ? missing.filter((ordinal) => !rests(ordinal)) : missing, reconciled > 0);
   }
 
-  const pending = ordinalsToReconcile(state, head).length;
   const recoveryAttempted = recovery.kind === 'ordinal-continuation'
     || recovery.kind === 'provider-continuation'
     || recovery.kind === 'exhausted';
-  const hasImmediateRecoveryContinuation = recovery.kind === 'ordinal-continuation'
-    || recovery.kind === 'provider-continuation';
+  // Work that goes on at once, also after a pass that completed nothing itself.
+  const goesOnAtOnce = recovery.kind === 'ordinal-continuation'
+    || recovery.kind === 'provider-continuation'
+    || startsOver;
   const hasMore = !headUnavailable
     && !staleTarget
     && recovery.kind !== 'cooldown'
-    && (
-      recoveryAttempted
-        ? hasImmediateRecoveryContinuation
-          || hasUnvisitedCandidates
-        : hasUnvisitedCandidates
-    );
+    && recovery.kind !== 'local-admission'
+    && (goesOnAtOnce || hasUnvisitedCandidates);
   const shouldContinueImmediately = staleTarget
-    || (hasMore && (reconciled > 0 || hasImmediateRecoveryContinuation));
+    || (hasMore && (reconciled > 0 || goesOnAtOnce));
 
   if (state.watermark !== before) {
     deps.persistWatermark(localCgId, state.watermark);
@@ -519,15 +679,22 @@ export async function reconcileContextGraph(
     deps.log(`reconcile ${localCgId}: watermark held at ${state.watermark} (head=${head}, processed=${processed}, reconciled=${reconciled}, pending=${pending}${headUnavailable ? ', headUnavailable' : ''})`);
   }
 
+  observePass({
+    headReadMs, blockReadMs, scanMs, recoverMs,
+    totalMs: performance.now() - passStartedAt,
+  });
   return {
     head,
     watermark: state.watermark,
     reconciled,
     pending,
     processed,
+    ...(resting > 0 ? { resting } : {}),
     hasMore,
     shouldContinueImmediately,
     staleTarget,
+    ...(recovery.kind === 'local-admission' ? { localAdmissionDeferred: true } : {}),
+    ...(recoveryAttempted ? { recoveryAttempted: true } : {}),
   };
 }
 
@@ -557,6 +724,47 @@ export class RecentUalSet {
   deleteByPrefix(prefix: string, except?: string): void {
     for (const key of this.seen.keys()) {
       if (key !== except && key.startsWith(prefix)) this.seen.delete(key);
+    }
+  }
+}
+
+/** Bounded, expiring evidence map for optimization-only reconcile leases. */
+export class RecentReconcileEvidenceMap<T> {
+  private readonly seen = new Map<string, { value: T; expiresAt: number }>();
+
+  constructor(
+    private readonly max = 1000,
+    private readonly ttlMs = 5 * 60_000,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  get(key: string): T | undefined {
+    const entry = this.seen.get(key);
+    if (entry === undefined) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.seen.delete(key);
+      return undefined;
+    }
+    return entry.value;
+  }
+
+  set(key: string, value: T): void {
+    this.seen.delete(key);
+    this.seen.set(key, { value, expiresAt: this.now() + this.ttlMs });
+    while (this.seen.size > this.max) {
+      const oldest = this.seen.keys().next().value;
+      if (oldest === undefined) break;
+      this.seen.delete(oldest);
+    }
+  }
+
+  delete(key: string): void {
+    this.seen.delete(key);
+  }
+
+  deleteByPrefix(prefix: string): void {
+    for (const key of this.seen.keys()) {
+      if (key.startsWith(prefix)) this.seen.delete(key);
     }
   }
 }

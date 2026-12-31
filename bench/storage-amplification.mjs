@@ -179,7 +179,7 @@ function buildGuidance(results) {
     return measurement.bytesPerRetainedAsset;
   });
   return {
-    basis: 'Observed local Oxigraph persisted snapshots; reconciliation disabled',
+    basis: 'Observed local Oxigraph persisted snapshots with short string literals and reconciliation disabled',
     bytesPerRetainedAsset: {
       minimumObserved: Math.min(...values),
       maximumObserved: Math.max(...values),

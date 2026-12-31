@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, beforeAll, afterAll } from 'vitest';
 import {
   OxigraphStore,
-  BlazegraphStore,
+  BlazegraphStore, BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromSparqlEndpoint,
   SparqlHttpStore,
   GraphManager,
   PrivateContentStore,
@@ -16,6 +16,9 @@ import {
 } from '../src/index.js';
 import {
   contextGraphDataGraphUri,
+  contextGraphDataUri,
+  contextGraphMetaUri,
+  contextGraphSubGraphMetaUri,
   contextGraphSharedMemoryMetaUri,
   contextGraphSharedMemoryUri,
   sharedMemoryReadBothFilter,
@@ -62,7 +65,7 @@ function tripleStoreConformanceSuite(name: string, factory: () => Promise<Triple
         graph: 'http://ex.org/g',
       };
       await store.insert([q]);
-      expect(await store.countQuads()).toBeGreaterThanOrEqual(1);
+      expect(await store.countQuads()).toBe(1);
       await store.delete([q]);
       expect(await store.countQuads('http://ex.org/g')).toBe(0);
     });
@@ -234,18 +237,17 @@ tripleStoreConformanceSuite('SparqlHttpStore (oxigraph-server, in-process)', asy
   });
 });
 
-// BlazegraphStore conformance runs only when Blazegraph is reachable.
-// Set BLAZEGRAPH_URL=http://127.0.0.1:9999/bigdata/namespace/test/sparql to enable.
-const blazeUrl = process.env.BLAZEGRAPH_URL;
-if (blazeUrl) {
-  tripleStoreConformanceSuite('BlazegraphStore', async () => new BlazegraphStore(blazeUrl));
+// Run the SAME suite on Blazegraph where CI has one (BLAZEGRAPH_TEST_URL), in a namespace of its own: every case starts from an empty store.
+const blazegraphUrl = process.env.BLAZEGRAPH_TEST_URL;
+if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !blazegraphUrl) throw new Error('Blazegraph endpoint required');
+if (blazegraphUrl) {
+  const manager = new BlazegraphNamespaceManager({ namespaceApiUrl: blazegraphNamespaceApiUrlFromSparqlEndpoint(blazegraphUrl), requestTimeoutMs: 20_000 });
+  let own: Awaited<ReturnType<typeof manager.acquireMany>> = [];
+  beforeAll(async () => { own = await manager.acquireMany([`conformance-${process.pid}-${Date.now()}`]); }, 60_000);
+  afterAll(async () => { await manager.disposeAll(own); }, 60_000);
+  const empty = async (store: BlazegraphStore) => { await store.update('DROP ALL'); return store; };
+  tripleStoreConformanceSuite('BlazegraphStore', () => empty(new BlazegraphStore(own[0]!.sparqlUrl)));
 }
-// NOTE: previously this branch ran `it.skip('requires a running Blazegraph …', () => {})`
-// as a placeholder to surface the skip in the reporter. That empty stub added
-// one "skipped" counter but carried no assertion, so it only existed to
-// decorate the output. The conformance suite above is what actually exercises
-// Blazegraph when `BLAZEGRAPH_URL` is set, so the placeholder was noise —
-// removed to keep the suite strictly assertion-backed.
 
 // ---------------------------------------------------------------------------
 // Adapter registry / factory tests
@@ -443,6 +445,51 @@ describe('GraphManager', () => {
     ]);
     const cgs = await gm.listContextGraphs();
     expect(cgs.sort()).toEqual(['test1', 'test2']);
+  });
+
+  it('lists slash-bearing roots from authoritative declarations without promoting subgraphs', async () => {
+    const ontologyGraph = contextGraphDataUri('ontology');
+    const rootId = 'owner/name';
+    const curatedRootId = 'curator/curated';
+    const subGraphId = 'owner/subgraph';
+    await store.insert([
+      {
+        subject: contextGraphDataUri(rootId),
+        predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+        object: 'https://dkg.network/ontology#ContextGraph',
+        graph: ontologyGraph,
+      },
+      {
+        subject: contextGraphDataUri(rootId),
+        predicate: 'http://schema.org/name',
+        object: '"Named root"',
+        graph: contextGraphDataUri(rootId),
+      },
+      {
+        subject: contextGraphDataUri(curatedRootId),
+        predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+        object: 'http://dkg.io/ontology/ContextGraph',
+        graph: contextGraphMetaUri(curatedRootId),
+      },
+      {
+        subject: contextGraphDataUri(subGraphId),
+        predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type',
+        object: 'https://dkg.network/ontology#SubGraph',
+        graph: contextGraphSubGraphMetaUri('owner', 'subgraph'),
+      },
+      {
+        subject: contextGraphDataUri('plain-root'),
+        predicate: 'http://schema.org/name',
+        object: '"Storage only"',
+        graph: contextGraphSharedMemoryUri('plain-root'),
+      },
+    ]);
+
+    const cgs = await gm.listContextGraphs();
+    expect(cgs).toContain(rootId);
+    expect(cgs).toContain(curatedRootId);
+    expect(cgs).toContain('plain-root');
+    expect(cgs).not.toContain(subGraphId);
   });
 
   it('keeps listSubGraphs as a deprecated compatibility shim', async () => {

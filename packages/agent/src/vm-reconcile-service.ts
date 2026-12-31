@@ -8,7 +8,11 @@
  * route-consumed error taxonomy constructed by the DKGAgent service layer.
  */
 
-export type VmReconcileTriggerSource = 'live' | 'periodic';
+/**
+ * What an automatic pass runs for: news of the graph or work that goes on (`live`), the graph's turn in the sweep
+ * (`periodic`), or missing assets that are new on chain and due (`new-asset`). The last kind fetches nothing older.
+ */
+export type VmReconcileTriggerSource = 'live' | 'periodic' | 'new-asset';
 export type VmReconcileSource = VmReconcileTriggerSource | 'manual';
 export type ContextGraphReconcileStatus = 'current' | 'progress' | 'pending' | 'watermark-ahead';
 
@@ -33,6 +37,15 @@ export class ContextGraphOnChainIdUnresolvedError extends Error {
     this.name = 'ContextGraphOnChainIdUnresolvedError';
   }
 }
+
+/**
+ * The finalized authority index holds no current on-chain id for the graph's
+ * name. This cause, unlike the parent's others, is the chain's own answer, and
+ * it repeats until the name is registered, so the scheduling runtime spaces the
+ * periodic sweep's retries (see `internal/vm-reconcile-absent-target-backoff.ts`).
+ * Callers and routes see the parent: same code, name and message.
+ */
+export class ContextGraphNameAbsentError extends ContextGraphOnChainIdUnresolvedError {}
 
 export class VmReconcileUnavailableError extends Error {
   readonly code = 'VmReconcileUnavailable';

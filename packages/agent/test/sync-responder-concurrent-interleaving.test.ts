@@ -3,6 +3,7 @@ import {
   ChangelogStore,
   GraphSetIndexStore,
   OxigraphStore,
+  sparqlEngineOf,
   type Quad,
 } from '@origintrail-official/dkg-storage';
 import {
@@ -95,6 +96,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** Assert a durable-meta page read exact subjects and no sorted or skipped scan of the graph. */
+function watchSubjectLookupPage(store: OxigraphStore, graph: string, expectedRows: number) {
+  const originalQuery = store.query.bind(store);
+  let lookups = 0;
+  store.query = (async (sparql: string, options?: unknown) => {
+    const normalized = sparql.replace(/\s+/g, ' ').trim();
+    const result = await originalQuery(sparql, options as never);
+    if (normalized.includes(`<${graph}>`)) {
+      expect(normalized).not.toMatch(/\bORDER BY\b|\bOFFSET\b/);
+      if (normalized.includes('VALUES ?s {')) {
+        lookups += 1;
+        expect(result.type === 'bindings' ? result.bindings.length : -1).toBe(expectedRows);
+      }
+    }
+    return result;
+  }) as OxigraphStore['query'];
+  return { assertObserved: () => expect(lookups).toBe(1) };
+}
+
 function watchBoundedPageQuery(
   store: OxigraphStore,
   graph: string,
@@ -104,6 +124,7 @@ function watchBoundedPageQuery(
   const originalQuery = store.query.bind(store);
   let observedPageQueries = 0;
   store.query = (async (sparql: string) => {
+    let limit = expectedLimit;
     const normalized = sparql.replace(/\s+/g, ' ').trim();
     const isTargetPageQuery = /^SELECT (?:DISTINCT )?\?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY');
@@ -111,16 +132,29 @@ function watchBoundedPageQuery(
       normalized.includes(`VALUES ?g { <${graph}>`) && normalized.includes('ORDER BY');
     if (isTargetPageQuery || isTargetMultiGraphPageQuery) {
       observedPageQueries++;
-      expect(normalized).toMatch(/ORDER BY \?g \?s \?p \?o|ORDER BY \?s \?p \?o/);
+      expect(normalized).toMatch(/ORDER BY (\?g )?\?s \?p /);
       const expectedOffsets: readonly number[] = typeof expectedOffset === 'number'
         ? [expectedOffset]
         : expectedOffset;
-      expect(expectedOffsets.some((offset) => normalized.includes(`OFFSET ${offset}`))).toBe(true);
-      expect(normalized).toContain(`LIMIT ${expectedLimit}`);
+      const offset = Number(/\bOFFSET (\d+)/.exec(normalized)?.[1] ?? 0);
+      const usesExpectedOffset = expectedOffsets.includes(offset);
+      // Oversized exact-graph sessions may seek from the previous page's
+      // cursor instead of repeating a large OFFSET.  Keep requiring the
+      // established offset for ordinary bounded reads while recognizing the
+      // explicit RDF-term cursor predicate used by the new path.
+      const usesExactGraphCursor = normalized.includes('STR(?s)') &&
+        normalized.includes('?s =') && normalized.includes('FILTER');
+      // Before a release these tests also run with Blazegraph in the store's place.
+      // It skips by number, up to the row of the cursor.
+      const skipsToCursor = sparqlEngineOf(store) === 'blazegraph' && expectedOffsets.includes(offset + 1);
+      expect(usesExpectedOffset || usesExactGraphCursor || skipsToCursor).toBe(true);
+      // A page after a cursor begins with the row of the cursor.
+      if (usesExactGraphCursor || !usesExpectedOffset) limit += 1;
+      expect(normalized).toContain(`LIMIT ${limit}`);
     }
     const result = await originalQuery(sparql);
     if ((isTargetPageQuery || isTargetMultiGraphPageQuery) && result.type === 'bindings') {
-      expect(result.bindings.length).toBeLessThanOrEqual(expectedLimit);
+      expect(result.bindings.length).toBeLessThanOrEqual(limit);
     }
     return result;
   }) as OxigraphStore['query'];
@@ -683,6 +717,65 @@ describe('sync responder pagination interleaving', () => {
     expect(new Set(linesFromNquads(`${first}\n${second}`)).size).toBe(3);
   });
 
+  it('serves a fresh graph-scoped KA assertion graph once and never its legacy snapshot locator', async () => {
+    const store = new OxigraphStore();
+    const cgId = 'graph-backed-swm-data-ttl';
+    const swmGraph = `did:dkg:context-graph:${cgId}/_shared_memory`;
+    const swmMetaGraph = `${swmGraph}_meta`;
+    const ual = 'did:dkg:testnet:20430/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1';
+    const assertionGraph = `${swmGraph}/0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/1`;
+    const shareOperationId = 'graph-backed-op';
+    const operationSubject = `urn:dkg:share:${cgId}:${shareOperationId}`;
+    const headSubject = `${ual}#dkg-swm-head`;
+    const snapshotGraph = `did:dkg:context-graph:${cgId}`
+      + `/_shared_memory_snapshots/_/${shareOperationId}/ka`;
+    const now = new Date().toISOString();
+    const int = (value: number) =>
+      `"${value}"^^<http://www.w3.org/2001/XMLSchema#integer>`;
+    const graphScopedRows: Quad[] = [
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}contentScopeVersion`, object: int(GRAPH_KA_CONTENT_SCOPE_VERSION) },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}contextGraphId`, object: `"${cgId}"` },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}kaUal`, object: ual },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}assertionVersion`, object: int(1) },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}shareOperationId`, object: `"${shareOperationId}"` },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}publishedAt`, object: `"${now}"^^<http://www.w3.org/2001/XMLSchema#dateTime>` },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type', object: `${DKG_NS}WorkspaceOperation` },
+      { graph: swmMetaGraph, subject: operationSubject, predicate: `${DKG_NS}publicSnapshotGraph`, object: snapshotGraph },
+      { graph: swmMetaGraph, subject: headSubject, predicate: `${DKG_NS}contentScopeVersion`, object: int(GRAPH_KA_CONTENT_SCOPE_VERSION) },
+      { graph: swmMetaGraph, subject: headSubject, predicate: `${DKG_NS}kaUal`, object: ual },
+      { graph: swmMetaGraph, subject: headSubject, predicate: `${DKG_NS}assertionVersion`, object: int(1) },
+      { graph: swmMetaGraph, subject: headSubject, predicate: `${DKG_NS}shareOperationId`, object: `"${shareOperationId}"` },
+      { graph: swmMetaGraph, subject: headSubject, predicate: `${DKG_NS}assertionGraph`, object: assertionGraph },
+      { graph: assertionGraph, subject: 'urn:graph-backed:root', predicate: `${DKG_NS}label`, object: '"graph-backed"' },
+      { graph: assertionGraph, subject: 'urn:legacy:root', predicate: `${DKG_NS}label`, object: '"legacy"' },
+      { graph: snapshotGraph, subject: 'urn:graph-backed:root', predicate: `${DKG_NS}label`, object: '"must-not-serve"' },
+      // Put the same physical graph in the legacy root plan as well. Exact V2
+      // admission must win without duplicating the legacy root closure.
+      ...workspaceOpQuads(cgId, 'legacy-op', 'urn:legacy:root', swmMetaGraph, now),
+    ];
+    await store.insert(graphScopedRows);
+
+    const cap = registerTestSyncHandler(store, {
+      sharedMemoryTtlMs: 30 * 24 * 60 * 60 * 1000,
+      syncPageSize: 50,
+    });
+    const out = await cap.invoke({
+      contextGraphId: cgId,
+      includeSharedMemory: true,
+      phase: 'data',
+      offset: 0,
+      limit: 50,
+      syncSessionId: 'graph-backed-swm-data-session',
+    });
+
+    expect(lineGraphsFromNquads(out)).toEqual(new Set([assertionGraph]));
+    expect(linesFromNquads(out)).toHaveLength(2);
+    expect(new Set(linesFromNquads(out)).size).toBe(2);
+    expect(out).toContain('"graph-backed"');
+    expect(out).toContain('"legacy"');
+    expect(out).not.toContain('"must-not-serve"');
+  });
+
   it('falls back to store-bounded delta paging for an oversized sinceBatchId snapshot', async () => {
     const store = new OxigraphStore();
     const cgId = 'oversized-delta';
@@ -850,12 +943,11 @@ describe('sync responder pagination interleaving', () => {
     });
     await store.insert(rows);
 
-    // The durable-meta read is store-bounded (subject-membership filter pushed
-    // into the store via EXISTS), so a deep page is a paged store query. Durable
-    // meta reads `limit + 1` rows to detect a subject straddling the page
-    // boundary (#1788) and serves at most `limit` when the boundary is clean, so
-    // the store query's LIMIT is 6 here while the served page stays 5.
-    const probe = watchBoundedPageQuery(store, metaGraph, 90, 6);
+    // The durable-meta read is store-bounded: a deep page looks up exactly the
+    // subjects it covers (whole subjects, #1788) from the plan of admitted
+    // subjects, so the store returns the five served rows and is never asked to
+    // sort or skip the metadata graph.
+    const probe = watchSubjectLookupPage(store, metaGraph, 5);
     const cap = registerTestSyncHandler(store, { syncPageSize: 5 });
     const out = await cap.invoke({
       contextGraphId: cgId,
@@ -907,7 +999,7 @@ describe('sync responder pagination interleaving', () => {
     expect(lineGraphsFromNquads(out)).toEqual(new Set([cgPrefix, fallbackGraph]));
   });
 
-  it('builds a reusable durable-data snapshot from bounded unordered exact-graph reads', async () => {
+  it('builds a reusable durable-data snapshot from a bounded unordered exact-graph batch', async () => {
     const store = new OxigraphStore();
     const cgId = 'single-query-durable-fallback';
     const cgPrefix = `did:dkg:context-graph:${cgId}`;
@@ -928,15 +1020,15 @@ describe('sync responder pagination interleaving', () => {
     store.query = (async (sparql: string) => {
       const normalized = sparql.replace(/\s+/g, ' ').trim();
       if (
-        /^SELECT \?g \?s \?p \?o WHERE \{/.test(normalized) &&
+        normalized.startsWith('SELECT ?g ?s ?p ?o WHERE {') &&
         normalized.includes('VALUES ?g') &&
         normalized.includes('ORDER BY ?g ?s ?p ?o')
       ) {
         throw new Error(`durable fallback must not globally sort graph rows: ${normalized}`);
       }
       if (
-        /^SELECT \?s \?p \?o WHERE \{/.test(normalized) &&
-        (normalized.includes(`GRAPH <${cgPrefix}>`) || normalized.includes(`GRAPH <${fallbackGraph}>`))
+        normalized.startsWith('SELECT ?g ?s ?p ?o WHERE {') &&
+        normalized.includes(`VALUES ?g { <${cgPrefix}> <${fallbackGraph}>`)
       ) {
         exactGraphRowLoads++;
         expect(normalized).not.toContain('ORDER BY');
@@ -965,7 +1057,7 @@ describe('sync responder pagination interleaving', () => {
     });
 
     expect(exactGraphCounts).toBe(2);
-    expect(exactGraphRowLoads).toBe(2);
+    expect(exactGraphRowLoads).toBe(1);
     expect(first).toContain('"row-000"');
     expect(first).not.toContain('"row-001"');
     expect(second).toContain('"row-001"');

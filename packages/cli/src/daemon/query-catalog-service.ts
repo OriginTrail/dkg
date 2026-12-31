@@ -1,10 +1,12 @@
 import { createHash } from 'node:crypto';
 import type { DKGAgent } from '@origintrail-official/dkg-agent';
+import { isContextGraphReadAuthorityUnavailable } from './http-utils.js';
 import {
   CONTEXT_GRAPH_QUERY_SUBGRAPH,
   queryCatalogBindingValue,
   queryCatalogScopeGraphUri,
   queryCatalogSubGraphFromScopeGraph,
+  queryCatalogProfileUri,
 } from '@origintrail-official/dkg-core/query-catalog';
 import {
   canonicalizeObjectTermForHash,
@@ -17,6 +19,7 @@ import type {
   QueryResult as StoreQueryResult,
   StoreWorkPriority,
 } from '@origintrail-official/dkg-storage';
+import { historyForWrite } from './history-for-write.js';
 
 const PROFILE_NS = 'http://dkg.io/ontology/profile/';
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type';
@@ -64,12 +67,24 @@ export class QueryCatalogWriteConflictError extends Error {
 }
 
 export interface QueryCatalogReadOptions {
+  /**
+   * One catalog of the already-authorized Context Graph, by its slug as a read returns it or as it was written. A slug
+   * that reads as a returned one is taken for that, so `my%20catalog` is the catalog written as `my catalog`; the one
+   * written as `my%20catalog` is returned, and selected, as `my%2520catalog`.
+   */
+  catalogSlug?: string;
   signal?: AbortSignal;
   priority?: StoreWorkPriority;
   source?: string;
   callerAgentAddress?: string;
   /** Temporary read-old bridge for canary data written before this rewrite. */
   includeLegacyDirectGraph?: boolean;
+  /**
+   * Read a shared-memory layer that is not ready yet as empty, instead of
+   * failing. Only for a list that is shown: a write's collision check, an
+   * approval or a sale must not take "not ready" for "not there".
+   */
+  sharedMemoryOptional?: boolean;
 }
 
 export interface QueryCatalogWriteOptions {
@@ -98,7 +113,20 @@ export function legacyContextGraphQueryCatalogGraphUri(contextGraphId: string): 
   return `did:dkg:context-graph:${contextGraphId}/meta/query-catalog`;
 }
 
-export function buildContextGraphQueryCatalogSelect(graph: string = '?g'): string {
+/**
+ * A catalog's slug as written, from the form its IRI escapes it in, which is the form a read returns: unescaped once,
+ * and only when escaping it again gives that form back, so a slug given as written stays as it is.
+ */
+export function queryCatalogSlugAsWritten(slug: string): string {
+  try {
+    const written = decodeURIComponent(slug);
+    return encodeURIComponent(written) === slug ? written : slug;
+  } catch {
+    return slug;
+  }
+}
+
+export function buildContextGraphQueryCatalogSelect(graph: string = '?g', catalogIri?: string): string {
   return `PREFIX prof: <${PROFILE_NS}>
 PREFIX schema: <http://schema.org/>
 SELECT ?q ?scopeGraph ?subGraph ?catalog ?name ?description ?sparql ?resultColumn ?queryParameters ?executionView ?view ?rank ?catalogScopeGraph ?catalogSubGraph ?catalogName ?catalogDescription ?catalogRank
@@ -109,7 +137,7 @@ WHERE {
     OPTIONAL { ?q prof:scopeGraph ?scopeGraph }
     OPTIONAL { ?q prof:forSubGraph ?subGraph }
     FILTER(BOUND(?scopeGraph) || BOUND(?subGraph))
-    OPTIONAL { ?q prof:inCatalog ?catalog }
+    ${catalogIri ? `VALUES ?catalog { <${catalogIri}> }\n    ?q prof:inCatalog ?catalog .` : 'OPTIONAL { ?q prof:inCatalog ?catalog }'}
     OPTIONAL { ?q prof:displayName ?name }
     OPTIONAL { ?q schema:description ?description }
     OPTIONAL { ?q prof:resultColumn ?resultColumn }
@@ -152,7 +180,9 @@ export async function readContextGraphQueryCatalogBindings(
   contextGraphId: string,
   options: QueryCatalogReadOptions = {},
 ): Promise<Array<Record<string, unknown>>> {
-  const query = buildContextGraphQueryCatalogSelect();
+  const catalogIri = options.catalogSlug === undefined ? undefined
+    : queryCatalogProfileUri(contextGraphId, 'catalog', queryCatalogSlugAsWritten(options.catalogSlug));
+  const query = buildContextGraphQueryCatalogSelect('?g', catalogIri);
   const baseOptions = {
     contextGraphId,
     subGraphName: QUERY_CATALOG_META_SUBGRAPH,
@@ -166,18 +196,29 @@ export async function readContextGraphQueryCatalogBindings(
     'shared-working-memory',
     'verifiable-memory',
   ];
-  const layerReads = views.map(async (view) => bindingsFromAgentResult(await agent.query(query, {
-    ...baseOptions,
-    view,
-    ...(view === 'working-memory' && options.callerAgentAddress
-      ? { agentAddress: options.callerAgentAddress }
-      : {}),
-  })));
+  const layerReads = views.map(async (view) => {
+    try {
+      return bindingsFromAgentResult(await agent.query(query, {
+        ...baseOptions,
+        view,
+        ...(view === 'working-memory' && options.callerAgentAddress
+          ? { agentAddress: options.callerAgentAddress }
+          : {}),
+      }));
+    } catch (error) {
+      // Shared memory that is not ready yet, shortly after a start, need not
+      // hide the saved queries of the other layers.
+      if (view !== 'shared-working-memory' || !options.sharedMemoryOptional
+        || !isContextGraphReadAuthorityUnavailable(error)) throw error;
+      options.signal?.throwIfAborted();
+      return [];
+    }
+  });
 
   const legacyRead = options.includeLegacyDirectGraph === false
     ? Promise.resolve([] as Array<Record<string, unknown>>)
     : agent.store.query(
-      buildContextGraphQueryCatalogSelect(`<${legacyContextGraphQueryCatalogGraphUri(contextGraphId)}>`),
+      buildContextGraphQueryCatalogSelect(`<${legacyContextGraphQueryCatalogGraphUri(contextGraphId)}>`, catalogIri),
       {
         signal: options.signal,
         priority: options.priority,
@@ -553,7 +594,8 @@ export async function writeContextGraphQueryCatalog(
       await agent.createSubGraph(contextGraphId, QUERY_CATALOG_META_SUBGRAPH);
     }
 
-    const existing = await agent.assertion.history(
+    const existing = await historyForWrite(
+      agent,
       contextGraphId,
       assertionName,
       assertionOptions,

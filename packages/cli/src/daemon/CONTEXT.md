@@ -14,7 +14,7 @@ Examples: `routes/epcis.ts`, `routes/status.ts`.
 
 **Route plugin**:
 A fork-supplied npm package (or absolute-path module) that exports a
-`RoutePlugin` object — `{ name, handle(ctx) }`. The loader accepts the
+`RoutePlugin` object — `{ name, routes, handle(ctx) }`. The loader accepts the
 shape as the module's default export, a named `plugin` export, or
 `module.exports` (CJS). Loaded at daemon startup and dispatched as the
 last step in the route group chain. Lets forks add HTTP endpoints without
@@ -54,7 +54,7 @@ explicitly claims HEAD so liveness probes never reach plugins). Other methods
 go through auth. Plugins do not get a per-plugin auth surface — finer-grained
 policy reads `ctx.actor.authentication` / `ctx.actor.effectiveAgentAddress`
 (or the deprecated plugin projections while migrating). See
-`ARCHITECTURE.md` "Auth boundary — `httpAuthGuard`" for the full breakdown.
+`docs/ARCHITECTURE.md` "Auth boundary — `httpAuthGuard`" for the full breakdown.
 
 **Operator state**:
 Per-install daemon state in `~/.dkg/` — PID file, log file, API port marker,
