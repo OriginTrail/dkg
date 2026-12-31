@@ -3,7 +3,6 @@
 import type { Logger, OperationContext } from '@origintrail-official/dkg-core';
 
 import { rememberBounded } from '../bounded-map.js';
-import type { Rfc64PublicCatalogTransportErrorCodeV1 } from '../rfc64/public-catalog-transport-v1.js';
 
 /**
  * GH#3081 — how long a confirmed publication's RFC-64 catalog placement takes, and how many
@@ -31,7 +30,7 @@ import type { Rfc64PublicCatalogTransportErrorCodeV1 } from '../rfc64/public-cat
  * cooldown, the next pass) and the attempt, broken down by phase; `otherMs` is the attempt time no
  * phase claims (lock waits, lane and inventory reads, marker deletion). The fan-out of a committed
  * head is not part of an attempt: the upsert hands the head to the catalog service's delivery
- * owner and returns, so a line's announce phase and peer counts stay at zero and the fan-out
+ * owner and returns. Delivery has a separate clock and the fan-out
  * writes its own `rfc64_catalog_head_delivery` line.
  */
 
@@ -43,7 +42,6 @@ const MAX_TRACKED_ENTRIES = 512;
  * says how many markers there are, so the count stays exact at every pass start however many.
  */
 const MAX_OWED_TRACKED = 4_096;
-const POLICY_DENIED_CODE: Rfc64PublicCatalogTransportErrorCodeV1 = 'catalog-transport-policy-denied';
 
 export const CATALOG_PLACEMENT_PHASES = [
   /** `rfc64CatalogCoversConfirmedSwmRowV1`: a verified applied-state load outside the lock. */
@@ -56,8 +54,6 @@ export const CATALOG_PLACEMENT_PHASES = [
   'successor',
   /** The applied-head compare-and-swap. */
   'cas',
-  /** Zero: the committed head is handed off for delivery; its fan-out runs outside the attempt. */
-  'announce',
 ] as const;
 
 export type CatalogPlacementPhase = typeof CATALOG_PLACEMENT_PHASES[number];
@@ -68,12 +64,6 @@ export interface CatalogPlacementAssetV1 {
   readonly assertionVersion: string;
 }
 
-/** An announcement's delivery; a failure's `code` is the transport's own typed classification. */
-export interface CatalogPlacementDeliveryV1 {
-  readonly announcedPeers: readonly unknown[];
-  readonly failedPeers: readonly Readonly<{ readonly code?: Rfc64PublicCatalogTransportErrorCodeV1 }>[];
-}
-
 /** What one admitted attempt recorded, read by the waiters it releases. */
 export interface CatalogPlacementAttemptRecordV1 {
   readonly admittedAt: number;
@@ -81,9 +71,6 @@ export interface CatalogPlacementAttemptRecordV1 {
   failed?: boolean;
   covered?: boolean;
   readonly phaseMs: Record<CatalogPlacementPhase, number>;
-  peers: number;
-  failedPeers: number;
-  deniedPeers: number;
 }
 
 /** What the supervisor holds for the attempt it admitted. */
@@ -117,8 +104,6 @@ export interface CatalogPlacementAttemptV1 {
   measure<T>(phase: CatalogPlacementPhase, work: () => Promise<T>, startedAt?: number): Promise<T>;
   /** The coverage check's answer, apart from its duration. */
   covered(covered: boolean): void;
-  /** The announcement's delivery counts, apart from its duration. */
-  announced(delivery: CatalogPlacementDeliveryV1): void;
 }
 
 /** One observer call, and the placement request it made. */
@@ -176,7 +161,6 @@ export const INERT_CATALOG_PLACEMENT_ATTEMPT_V1: CatalogPlacementAttemptV1 = Obj
   now: () => 0,
   measure: <T>(_phase: unknown, work: () => Promise<T>) => work(),
   covered: () => {},
-  announced: () => {},
 });
 
 const INERT_ADMISSION: CatalogPlacementAdmissionV1 = Object.freeze({
@@ -253,9 +237,6 @@ export class CatalogPlacementTimingV1 {
         admittedAt: this.#sources.clock(),
         phaseMs: Object.fromEntries(CATALOG_PLACEMENT_PHASES.map((phase) => [phase, 0])) as
           Record<CatalogPlacementPhase, number>,
-        peers: 0,
-        failedPeers: 0,
-        deniedPeers: 0,
       };
       const admission: CatalogPlacementAdmissionV1 = {
         attempt: this.#recorder(record),
@@ -365,11 +346,6 @@ export class CatalogPlacementTimingV1 {
       covered: (covered) => observe(() => {
         record.covered = covered;
       }),
-      announced: (delivery) => observe(() => {
-        record.peers += delivery.announcedPeers.length + delivery.failedPeers.length;
-        record.failedPeers += delivery.failedPeers.length;
-        record.deniedPeers += delivery.failedPeers.filter(({ code }) => code === POLICY_DENIED_CODE).length;
-      }),
     };
     return Object.freeze(recorder);
   }
@@ -469,9 +445,6 @@ function describeWaitV1(wait: Readonly<{
     ]),
     ['otherMs', attempt === undefined || attemptEndedAt === undefined
       ? '-' : ms(attemptEndedAt - attempt.admittedAt - phaseTotal)],
-    ['peers', attempt === undefined ? '-' : String(attempt.peers)],
-    ['failedPeers', attempt === undefined ? '-' : String(attempt.failedPeers)],
-    ['deniedPeers', attempt === undefined ? '-' : String(attempt.deniedPeers)],
     ['covered', attempt?.covered === undefined ? '-' : String(attempt.covered)],
     ['cooldownSkips', requestedAt === undefined ? '-' : String(wait.cooldownSkips)],
   ];

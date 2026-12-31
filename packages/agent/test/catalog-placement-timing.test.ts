@@ -29,7 +29,6 @@ import type { Rfc64FinalizedPrivatePlacementRepairV1 } from
   '../src/rfc64/finalized-private-placement-repair-store-v1.js';
 
 const ASSET = Object.freeze({ kaUal: 'did:dkg:otp:20430/0x1111111111111111111111111111111111111111/7', assertionVersion: '3' });
-const DENIED = 'catalog-transport-policy-denied' as const;
 
 function harness(logThresholdMs = 0) {
   const clock = { now: 0 };
@@ -81,23 +80,19 @@ describe('catalog placement timing', () => {
     await until('state', 36_000);
     await until('successor', 44_000);
     await until('cas', 44_010);
-    attempt.announced(await attempt.measure('announce', async () => {
-      clock.now = 154_010;
-      return { announcedPeers: ['peer-a'], failedPeers: [{ code: DENIED }, { code: DENIED }, {}] };
-    }));
-    clock.now = 154_100;
+    clock.now = 44_100;
     admission.end('completed');
     wait.observer.released(admission);
-    clock.now = 154_101;
+    clock.now = 44_101;
     wait.end(log);
 
     expect(lines).toHaveLength(1);
     expect(lines[0]!.ctx.sourceOperationId).toBe('job-7');
     expect(lines[0]!.message).toBe(
       `rfc64_catalog_placement_wait ual=${ASSET.kaUal} version=3 lane=finalized-private source=job-7 `
-      + 'observerCall=1 outcome=completed totalMs=154101 requestMs=1200 queueMs=30000 attemptMs=122900 '
-      + 'coverageMs=1800 assetMs=500 stateMs=2500 successorMs=8000 casMs=10 announceMs=110000 otherMs=90 '
-      + 'peers=4 failedPeers=3 deniedPeers=2 covered=false cooldownSkips=0',
+      + 'observerCall=1 outcome=completed totalMs=44101 requestMs=1200 queueMs=30000 attemptMs=12900 '
+      + 'coverageMs=1800 assetMs=500 stateMs=2500 successorMs=8000 casMs=10 otherMs=90 '
+      + 'covered=false cooldownSkips=0',
     );
   });
 
@@ -201,22 +196,17 @@ describe('catalog placement timing', () => {
     expect(timing.queueStatus({ count: 0, oldestRequestedAt: undefined }, false).cooldownSkips).toBe(3);
   });
 
-  it('counts policy denials from the transport\'s typed code, never from the failure text', () => {
+  it('leaves delivery fields to the separate head delivery record', () => {
     const { timing, lines, log } = harness();
     const wait = timing.beginWait(ASSET, createOperationContext('publish'));
     wait.requested();
     const admission = timing.admit();
-    const { attempt } = admission;
-    const failures = [
-      { error: 'the peer refused this announcement', code: DENIED },
-      { error: '[catalog-transport-policy-denied] text alone is display, not evidence' },
-      { error: 'catalog-head announcement returned an invalid acknowledgement', code: 'catalog-transport-wire' as const },
-    ];
-    attempt.announced({ announcedPeers: [], failedPeers: failures });
     admission.end('completed');
     wait.observer.released(admission);
     wait.end(log);
-    expect(fields(lines[0]!.message)).toMatchObject({ peers: '3', failedPeers: '3', deniedPeers: '1' });
+    for (const field of ['peers', 'failedPeers', 'deniedPeers', 'announceMs']) {
+      expect(fields(lines[0]!.message)).not.toHaveProperty(field);
+    }
   });
 
   it('charges a phase that rejects to that phase, and passes the rejection through', async () => {
@@ -464,7 +454,6 @@ describe('catalog placement timing', () => {
       const admission = timing.admit();
       const { attempt } = admission;
       attempt.covered(false);
-      attempt.announced({ announcedPeers: [], failedPeers: [] });
       admission.end('failed');
       timing.cooldownSkipped();
       wait.observer.cooldownSkipped();
