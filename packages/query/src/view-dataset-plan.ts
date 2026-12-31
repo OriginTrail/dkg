@@ -11,7 +11,7 @@ import {
 } from '@origintrail-official/dkg-storage';
 import type { QueryOptions } from './query-engine.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteReady, boundByGraphDataset, needsCallerGraphBinding, prepareCallerGraphAssignments } from './sparql-graph-dataset.js';
+import { withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteReady, boundByGraphDataset, needsCallerGraphBinding, prepareConstrainedGraphBlocks } from './sparql-graph-dataset.js';
 import { bindCallerGraphsBeforeRead, callerGraphBranchesFit, emptyCallerGraphOperands } from './sparql-caller-graph-read.js';
 import { constrainGraphVariablesToAllowedSet, requireGraphScopeRewrite } from './sparql-graph-scope.js';
 import type { PreparedGraphScope } from './sparql-graph-scope.js';
@@ -190,7 +190,7 @@ export function prepareMergedNamedGraphs(
   scope: PreparedGraphScope, graphs: readonly string[], engine: SparqlEngineFamily | null,
 ): PreparedGraphScope {
   if (graphs.length === 0) return emptyCallerGraphOperands(scope);
-  const constrained = prepareCallerGraphAssignments(engine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
+  const constrained = prepareConstrainedGraphBlocks(engine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(scope, graphs,
     { boundByDataset: boundByGraphDataset(engine, scope, graphs), allowDefaultGraphPatterns: true })));
   const bound = needsCallerGraphBinding(constrained, engine)
     && (engine !== 'oxigraph' || callerGraphBranchesFit(constrained, graphs))
