@@ -60,8 +60,9 @@ function requireNonNegativeSafeIntegerMs(value: unknown, label: string): number 
 export function resolveStorageAckTiming(
   storageAck?: StorageAckTimingInput | ResolvedStorageAckTiming | null,
   label = 'storageAck',
-  { fallbackHandlerDeadlineMs, environmentDeadline }: {
+  { fallbackHandlerDeadlineMs, fallbackSendTimeoutMs, environmentDeadline }: {
     fallbackHandlerDeadlineMs?: number;
+    fallbackSendTimeoutMs?: number;
     environmentDeadline?: string;
   } = {},
 ): ResolvedStorageAckTiming {
@@ -81,7 +82,7 @@ export function resolveStorageAckTiming(
     `${label}.handlerDeadlineMs`,
   );
   const sendOverride = requirePositiveSafeIntegerMs(
-    storageAck?.sendTimeoutMs,
+    storageAck?.sendTimeoutMs === undefined ? fallbackSendTimeoutMs : storageAck.sendTimeoutMs,
     `${label}.sendTimeoutMs`,
   );
   const maxConcurrentCollections = requirePositiveSafeIntegerMs(

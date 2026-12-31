@@ -256,6 +256,7 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     if (agent) {
       await agent.stop().catch(() => undefined);
       agent = null;
@@ -1078,17 +1079,13 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
 
   it.each([[0, 70_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', String(handlerDeadlineMs));
-    try {
-      const boot = await bootProviderAgent({
-        storageAckHandlerDeadlineMs: 55_000,
-        storageAckTiming: { handlerDeadlineMs: 30_000, sendTimeoutMs: 70_000, maxConcurrentCollections: 1 },
-        ackHandlerDeadlineMs: 30_000,
-      });
-      agent = boot.agent;
-      expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    const boot = await bootProviderAgent({
+      storageAckHandlerDeadlineMs: 55_000,
+      storageAckTiming: { handlerDeadlineMs: 30_000, sendTimeoutMs: 70_000, maxConcurrentCollections: 1 },
+      ackHandlerDeadlineMs: 30_000,
+    });
+    agent = boot.agent;
+    expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
   });
 
   it('preserves a zero legacy deadline with independent collection concurrency and a fallback', async () => {
@@ -1108,48 +1105,55 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
         fallbackHandlerDeadlineMs: 55_000, environmentDeadline: String(deadline),
       });
       vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-      try {
-        const boot = await bootProviderAgent({ storageAckTiming: timing });
-        agent = boot.agent;
-        expect(boot.internals.config.storageAckTiming).toEqual(timing);
-        const sendRequestOwned = vi.fn(async () => ({ delivered: true, response: new Uint8Array([9]) }));
-        boot.internals.messenger = { sendRequestOwned };
-        boot.internals.createV10ACKProvider('test-cg');
-        const deps = capturedAckCollectorDeps[0] as ACKCollectorDepsCapture;
-        const payload = new Uint8Array([1]);
-        await deps.sendP2P!('peer-a', '/dkg/test/storage-ack', payload);
-        expect(sendRequestOwned).toHaveBeenCalledWith('peer-a', '/dkg/test/storage-ack', payload, { timeoutMs });
-      } finally {
-        vi.unstubAllEnvs();
-      }
+      const boot = await bootProviderAgent({ storageAckTiming: timing });
+      agent = boot.agent;
+      expect(boot.internals.config.storageAckTiming).toEqual(timing);
+      const sendRequestOwned = vi.fn(async () => ({ delivered: true, response: new Uint8Array([9]) }));
+      boot.internals.messenger = { sendRequestOwned };
+      boot.internals.createV10ACKProvider('test-cg');
+      const deps = capturedAckCollectorDeps[0] as ACKCollectorDepsCapture;
+      const payload = new Uint8Array([1]);
+      await deps.sendP2P!('peer-a', '/dkg/test/storage-ack', payload);
+      expect(sendRequestOwned).toHaveBeenCalledWith('peer-a', '/dkg/test/storage-ack', payload, { timeoutMs });
     },
   );
 
   it.each([undefined, { maxConcurrentCollections: 2 }])(
     'validates the legacy deadline with timing %j even when the environment overrides it', async storageAckTiming => {
       vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-      try {
-        await expect(DKGAgent.create({
-          name: 'ACKInvalidLegacy', ackHandlerDeadlineMs: -1, storageAckTiming,
-        })).rejects.toThrow(/ackHandlerDeadlineMs must be a non-negative/);
-        const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0, storageAckTiming });
-        agent = boot.agent;
-        expect(boot.internals.config.storageAckTiming.handlerDeadlineMs).toBe(65_000);
-      } finally {
-        vi.unstubAllEnvs();
-      }
+      await expect(DKGAgent.create({
+        name: 'ACKInvalidLegacy', ackHandlerDeadlineMs: -1, storageAckTiming,
+      })).rejects.toThrow(/ackHandlerDeadlineMs must be a non-negative/);
+      const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0, storageAckTiming });
+      agent = boot.agent;
+      expect(boot.internals.config.storageAckTiming.handlerDeadlineMs).toBe(65_000);
     },
   );
 
   it('does not let the environment hide a conflict between explicit handler aliases', async () => {
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-    try {
-      await expect(DKGAgent.create({
-        name: 'ACKHandlerConflict', ackHandlerDeadlineMs: 65_000, storageAckTiming: { handlerDeadlineMs: 30_000 },
-      })).rejects.toThrow(/DKGAgentConfig\.storageAckTiming must not conflict/);
-    } finally {
-      vi.unstubAllEnvs();
-    }
+    await expect(DKGAgent.create({
+      name: 'ACKHandlerConflict', ackHandlerDeadlineMs: 65_000, storageAckTiming: { handlerDeadlineMs: 30_000 },
+    })).rejects.toThrow(/DKGAgentConfig\.storageAckTiming must not conflict/);
+  });
+
+  it('preserves the legacy sender with a concurrency-only timing block', async () => {
+    const boot = await bootProviderAgent({
+      storageAckTiming: { maxConcurrentCollections: 3 }, ackSendTimeoutMs: 60_000,
+    });
+    agent = boot.agent;
+    expect(boot.internals.config.storageAckTiming).toMatchObject({ maxConcurrentCollections: 3, sendTimeoutMs: 60_000 });
+  });
+
+  it('validates a legacy sender against the environment deadline even with nested concurrency', async () => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+    const storageAckTiming = { maxConcurrentCollections: 3 };
+    await expect(DKGAgent.create({
+      name: 'ACKShortSender', storageAckTiming, ackSendTimeoutMs: 60_000,
+    })).rejects.toThrow(/sendTimeoutMs must be at least 5000ms/);
+    const boot = await bootProviderAgent({ storageAckTiming, ackSendTimeoutMs: 80_000 });
+    agent = boot.agent;
+    expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs: 65_000, sendTimeoutMs: 80_000 });
   });
 
   it('checks a legacy sender against the fallback deadline', async () => {

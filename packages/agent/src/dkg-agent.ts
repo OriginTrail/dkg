@@ -722,9 +722,10 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
   }
 
   const timing = resolveStorageAckTiming(
-    config.storageAckTiming ?? { sendTimeoutMs: config.ackSendTimeoutMs },
+    config.storageAckTiming,
     'DKGAgentConfig.storageAckTiming',
     {
+      fallbackSendTimeoutMs: config.ackSendTimeoutMs,
       fallbackHandlerDeadlineMs: config.ackHandlerDeadlineMs === undefined
         ? config.storageAckHandlerDeadlineMs : config.ackHandlerDeadlineMs,
       environmentDeadline: process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
@@ -737,7 +738,7 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
       'DKGAgentConfig.ackSendTimeoutMs',
       { allowZero: false },
     );
-    if (config.ackSendTimeoutMs !== timing.sendTimeoutMs) {
+    if (config.storageAckTiming?.sendTimeoutMs !== undefined && config.ackSendTimeoutMs !== timing.sendTimeoutMs) {
       throwStorageAckTimingConflict();
     }
   }
