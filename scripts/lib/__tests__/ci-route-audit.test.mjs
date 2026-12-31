@@ -147,6 +147,9 @@ test('the inspector warns on omissions and fails the replay step on incomplete e
       if (request === `compare/${pin}...${branch}`) return { status: 'ahead' };
       if (request.startsWith('rules/branches/')) return [];
       if (fault === 'truncated' && request.startsWith('git/trees/')) return { ...fixture(request), truncated: true };
+      if (fault === 'unavailable' && request === `contents/scripts/ci/plan-ci.mjs?ref=${commit}`) {
+        throw new GitHubApiError(request, 503);
+      }
       if (fault === 'missing' && request === `contents/scripts/lib/ci-routing.mjs?ref=${pin}`) {
         throw new GitHubApiError(request, 404);
       }
@@ -172,6 +175,13 @@ test('the inspector warns on omissions and fails the replay step on incomplete e
   assert.match(report, /4 paths would miss checks/);
   assert.match(report, /config-saves.ts.*evm:chain/);
   assert.match(report, /rotate all four pins/);
+  // A failed read outside the two planner modules still makes the shared
+  // inspection incomplete. Stop before staging either planner.
+  assert.equal(await run('unavailable'), 1);
+  assert.equal(checks().freshness.status, 'error');
+  assert.match(checks().routes.error, /503/);
+  assert.ok(!requested.some((endpoint) => endpoint.startsWith('git/trees/')));
+  assertReads();
   assert.equal(await run('missing'), 1);
   assertReads();
   assert.equal(checks().freshness.status, 'fail');

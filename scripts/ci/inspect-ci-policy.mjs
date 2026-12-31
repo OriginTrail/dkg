@@ -350,6 +350,9 @@ export async function runCiPolicyInspector(argv, { token = process.env.GH_TOKEN,
         const get = (endpoint) => load(`repos/${snapshot.policy.repository}/${endpoint}`);
         const head = await protectedTip(snapshot.controller.freshnessBranch, get);
         snapshot = await inspectCiPolicyFreshness({ inspection: snapshot, revision: head.commit, requestJson: load });
+        if (snapshot.checks.freshness.status === 'error') {
+          throw new Error(`incomplete controller evidence: ${snapshot.checks.freshness.error}`);
+        }
         const details = await inspectCiRoutes(snapshot, get);
         snapshot.checks.routes = checkResult(details.omissions.length ? 'fail' : 'pass', details);
       } catch (error) {
