@@ -194,7 +194,16 @@ const PINNED_DIGESTS: Record<string, string> = {
   // Digests recomputed post-merge from the combined ABI.
   // Re-pinned (vendored ABI sync): +event
   // `ContextGraphRegistrationDepositWaived(uint256,uint256,address)` from evm-module/abi.
-  ContextGraphs:                'c39fb7faf81da5f26782c80d53da2686d63e94fd3db419acb99f5b46b35d3cf8',
+  // Re-pinned for OT-RFC-76 (ContextGraphs 10.1.0, a PCA only pays): +publisher
+  // lists (`createContextGraphWithPublishers`, `addPublishers`, `removePublishers`,
+  // `getPublishers`, `isAuthorizedAuthor`, `contextGraphPublisherStorage`), the
+  // one-time fill (`fillExistingGraphPublishers`, `addExistingGraphPublishers`,
+  // `closeExistingGraphFill`, event `ExistingGraphPublisherFillTruncated`), errors
+  // `AuthorNotContextGraphPublisher` / `EmptyPublisherList` /
+  // `ExistingGraphFillClosed`; the PCA curator errors (`PCANotResolvable`,
+  // `PCAAccountDoesNotExist`, `PCAAuthorityMismatch`) and
+  // `NotContextGraphOwnerOrAuthority` leave the facade ABI.
+  ContextGraphs:                'da6c73e2f02bd43dbb08cef177423d1cfc823480ecb1b5ba547883e02cf7560f',
   // Repinned: decoupled sampling list (10.0.6). Adds getSamplingKaCount/At
   // (the compacted per-CG list the within-CG draw + keeper use) alongside the
   // RandomSampling-gated `swapRemoveSamplingKnowledgeAssetAt` pruning primitive
@@ -394,6 +403,25 @@ describe('ABI pin digest — detects silent contract surface drift [CH-5]', () =
 });
 
 describe('ABI content sanity — required event/error surfaces are present [CH-5 / CH-6]', () => {
+  it('ContextGraphs keeps the read roster and publisher list in distinct ordered tuple slots', () => {
+    const abi = JSON.parse(readFileSync(join(ABI_DIR, 'ContextGraphs.json'), 'utf8')) as AbiEntry[];
+    const create = abi.find((entry) => entry.type === 'function' && entry.name === 'createContextGraphWithPublishers');
+    expect(create?.inputs).toEqual([
+      expect.objectContaining({
+        type: 'tuple',
+        components: [
+          ['participantAgents', 'address[]'],
+          ['publishers', 'address[]'],
+          ['metadataBatchId', 'uint256'],
+          ['accessPolicy', 'uint8'],
+          ['publishPolicy', 'uint8'],
+          ['sponsorAccountId', 'uint256'],
+          ['nameHash', 'bytes32'],
+        ].map(([name, type]) => expect.objectContaining({ name, type })),
+      }),
+    ]);
+  });
+
   it('PublishingConviction keeps coverPublishingCost input names ABI-stable', () => {
     const abi = JSON.parse(
       readFileSync(join(ABI_DIR, 'PublishingConviction.json'), 'utf8'),

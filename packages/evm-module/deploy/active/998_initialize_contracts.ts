@@ -186,6 +186,21 @@ const func: DeployFunction = async function (hre: HardhatRuntimeEnvironment) {
 
     const Hub = await hre.ethers.getContractAt('Hub', hubAddress);
 
+    // The new store has no prior state. The first registration must switch
+    // the facade and refresh KAL's cached facade address in this same batch.
+    if (newContracts.some((entry) => entry.name === 'ContextGraphPublisherStorage')) {
+      if (await Hub['isContract(string)']('ContextGraphPublisherStorage')) {
+        throw new Error('OT-RFC-76: publisher storage is already registered. Refusing to replace it.');
+      }
+      const facade = newContracts.find((entry) => entry.name === 'ContextGraphs')?.addr;
+      const kal = newContracts.find((entry) => entry.name === 'KnowledgeAssetsLifecycle')?.addr
+        ?? await Hub.getContractAddress('KnowledgeAssetsLifecycle');
+      const initialized = new Set(contractsForReinitialization.map((addr) => String(addr).toLowerCase()));
+      if (!facade || !initialized.has(String(facade).toLowerCase()) || !initialized.has(String(kal).toLowerCase())) {
+        throw new Error('OT-RFC-76: the Hub switch must register ContextGraphs and initialize both it and KnowledgeAssetsLifecycle.');
+      }
+    }
+
     // Right before the transaction is printed or sent: a marketplace storage the Hub names that it would register a
     // new one in place of is started over only where that is allowed, behind the write barrier of a
     // ServiceSpendingStorage, which step 000 checked first. A refusal prints and sends nothing.
