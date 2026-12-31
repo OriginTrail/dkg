@@ -99,6 +99,23 @@ describe('readEmptyGraphBlocks', () => {
     expect(read(`ASK { ${inside('GRAPH <urn:g> {}')} }`)).toBe(`ASK { ${inside(held('<urn:g>'))} }`);
   });
 
+  it('names the graphs of a later list once, in front of the first block', () => {
+    const later = 'GRAPH ?h {} VALUES ?g { <urn:a> <urn:b> }';
+    expect(read(`SELECT * WHERE { GRAPH ?g {} GRAPH $g {} ${later} GRAPH ?g {} }`)).toBe(`SELECT * WHERE { VALUES ?g { <urn:a> <urn:b> } `
+      + `${held('?g')} ${held('$g', '0')} ${later.replace('GRAPH ?h {}', held('?h', '1'))} ${held('?g', '2')} }`);
+  });
+
+  it('reads a query with thousands of blocks and counts in one pass', () => {
+    const many = (text: string) => text.repeat(5_000);
+    const started = performance.now();
+    expect(read(`SELECT * WHERE { ${many('GRAPH ?g {} ')}VALUES ?g { ${many('<urn:a> ')}} }`).split('VALUES ?g')).toHaveLength(3);
+    expect(read(`ASK { FILTER EXISTS { ${many('GRAPH <urn:g> {} ')}} }`).split('?__dkgHeldSubject')).toHaveLength(5_001);
+    const counts = countRowsWithoutBindings(scope(`${many('SELECT (COUNT(*) AS ?n) WHERE { { ')}${FIXED}${many(' } }')}`)).source;
+    expect(counts.split('COUNT(1)')).toHaveLength(5_001);
+    // It takes half a second, and forty times as long when each block reads the whole query again.
+    expect(performance.now() - started).toBeLessThan(10_000);
+  });
+
   it('takes no name of the caller', () => {
     expect(read('SELECT ?__dkgHeldSubject WHERE { GRAPH ?__dkgHeldSubject {} }')).toBe(
       'SELECT ?__dkgHeldSubject WHERE { FILTER EXISTS { GRAPH ?__dkgHeldSubject { ?__dkgHeldSubject0 ?__dkgHeldPredicate ?__dkgHeldObject } } }');
