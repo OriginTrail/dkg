@@ -32,7 +32,7 @@ async function settled() {
     await answered();
   }
 }
-vi.advanceTimersByTimeAsync = async (ms) => {
+vi.taken = async (ms) => {
   await answered();
   // One long move would also pass the time limits of the calls that it starts on its way. So it goes in steps.
   const step = Math.max(1, Math.ceil(ms / 60));
