@@ -43,32 +43,28 @@ for (const name of ['advanceTimersToNextTimerAsync', 'runAllTimersAsync', 'runOn
     return vi;
   };
 }
-// Reading a long answer lets other work in with setImmediate, which has to go on when the clock stands still. So a test
-// that names no timers gets those that Vitest fakes by itself, without this one.
-const FAKED = ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance', 'hrtime'];
+/**
+ * What asks a server has to go on while a test holds the clock: Node's HTTP client, which uses these two for its answers
+ * and idle connections, and the reader of long answers. The built-in store needs neither of them. So their calls keep to
+ * the real clock, also when a test moves the time by minutes or counts the timers that are left.
+ */
+const ASKS_A_SERVER = /node:internal\/deps\/undici|\/packages\/storage\/(?:src|dist)\/sparql-tsv-query-result/;
 const useFakeTimers = vi.useFakeTimers;
-vi.useFakeTimers = (config) => {
-  useFakeTimers.call(vi, { ...config, toFake: config?.toFake ?? FAKED });
-  keepHttpClientOnTime();
+vi.useFakeTimers = (...config) => {
+  useFakeTimers.apply(vi, config);
+  for (const [name, real] of Object.entries({ setTimeout: realTimeout, setImmediate: nextTurn })) {
+    const faked = globalThis[name];
+    if (faked === real || faked.leavesTheServerAlone) continue;
+    const mixed = function mixed(...args) {
+      const caller = new Error().stack?.split('\n')[2] ?? '';
+      return (ASKS_A_SERVER.test(caller) ? real : faked).apply(this, args);
+    };
+    globalThis[name] = Object.defineProperties(mixed, {
+      ...Object.getOwnPropertyDescriptors(faked), leavesTheServerAlone: { value: true },
+    });
+  }
   return vi;
 };
-
-/**
- * Node's HTTP client times its requests and idle connections with the global `setTimeout`, which the built-in store never
- * needs. Those timers keep to the real clock. Otherwise a test that moves the clock by minutes would end its requests, and
- * one that counts the timers that are left would find these as well.
- */
-function keepHttpClientOnTime() {
-  const faked = globalThis.setTimeout;
-  if (faked === realTimeout || faked.keepsHttpClientOnTime) return;
-  const mixed = function setTimeout(...args) {
-    const caller = new Error().stack?.split('\n')[2];
-    return (caller?.includes('node:internal/deps/undici') ? realTimeout : faked).apply(this, args);
-  };
-  globalThis.setTimeout = Object.defineProperties(mixed, {
-    ...Object.getOwnPropertyDescriptors(faked), keepsHttpClientOnTime: { value: true },
-  });
-}
 
 afterAll(async () => {
   const names = state.made.splice(0);
