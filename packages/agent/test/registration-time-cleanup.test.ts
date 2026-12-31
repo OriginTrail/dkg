@@ -40,15 +40,18 @@ it('keeps the canonical survivor before a failed delete and retries safely after
   const cleanup = new RegistrationTimeCleanup();
   await expect(cleanup.step(store, now)).rejects.toThrow('busy');
   expect(await store.countQuads()).toBe(3);
-  expect(await cleanup.step(store, now)).toBe(2);
-  expect(await new RegistrationTimeCleanup().step(store, now)).toBe(0);
+  const restarted = new RegistrationTimeCleanup();
+  expect(await restarted.step(store, now)).toBe(2);
+  expect(await restarted.step(store, now)).toBe(0);
   expect(await store.countQuads()).toBe(1);
   await store.delete([time(0)]);
   expect(await store.countQuads()).toBe(0);
 });
 
 it('passes oversized unusable pages, reduces later valid values and reaches the next subject', async () => {
-  const malformed = Array.from({ length: 1025 }, (_, i) => ({ ...time(0), object: `"0bad${i}"` }));
+  // The boundary is a tab-prefixed literal. Its escaped RDF spelling
+  // sorts after a valid ISO date, its lexical value before the date.
+  const malformed = Array.from({ length: 1025 }, (_, i) => ({ ...time(0), object: `"\\tbad${i}"` }));
   await store.insert([...malformed, time(2), time(1), time(3, 'b'), time(4, 'b')]);
   const spy = vi.spyOn(store, 'query').mockResolvedValueOnce({
     type: 'bindings', bindings: malformed.map(({ subject: s, object: o }) => ({ s, o })),

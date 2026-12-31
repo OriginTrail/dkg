@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { DKG_ONTOLOGY, escapeSparqlLiteral, sparqlIri } from '@origintrail-official/dkg-core';
-import { rdfLiteralBody } from '@origintrail-official/dkg-rdf-utils';
+import { parseRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad, QueryOptions, TripleStore } from '@origintrail-official/dkg-storage';
 import { withoutAgentProfileUpdates } from './agent-profile-updates.js';
 import { isAgentRegistrationTime, planRegistrationWrites } from './agent-registration-time.js';
@@ -45,7 +45,7 @@ export class RegistrationTimeCleanup {
       this.after = subject;
       this.probe = undefined;
     } else {
-      const last = rdfLiteralBody(values.at(-1)!.object, { plainQuoted: true });
+      const last = parseRdfLiteralTerm(values.at(-1)!.object)?.value;
       if (last == null || last === after) throw new Error('No timestamp progress');
       this.probe = { subject, after: last };
     }
