@@ -5,6 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inspectJunitResults } from '../lib/junit-results.mjs';
+import { reportVitestFailure, vitestFailure } from './vitest-failure.mjs';
 import { coverageReceipt } from '../lib/coverage-artifacts.mjs';
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
@@ -95,7 +96,7 @@ export function buildVitestJunitInvocation(
   };
 }
 
-export function runVitestJunit(argv, { spawnProcess = spawnSync, repoRoot = REPO_ROOT, ...options } = {}) {
+export function runVitestJunit(argv, { spawnProcess = spawnSync, repoRoot = REPO_ROOT, diagnosticEnv = {}, ...options } = {}) {
   let invocation;
   try {
     invocation = buildVitestJunitInvocation(argv, { ...options, repoRoot });
@@ -108,35 +109,53 @@ export function runVitestJunit(argv, { spawnProcess = spawnSync, repoRoot = REPO
   fs.rmSync(invocation.outputPath, { force: true });
   const receiptPath = invocation.outputPath.replace(/\.xml$/, '.coverage.json');
   fs.rmSync(receiptPath, { force: true });
+  const failurePath = invocation.outputPath.replace(/\.xml$/, '.failure.json');
+  fs.rmSync(failurePath, { force: true });
+  function failed(code, reason, firstFailure) {
+    try {
+      const diagnostic = vitestFailure(invocation, firstFailure, reason, diagnosticEnv);
+      reportVitestFailure(diagnostic, failurePath, diagnosticEnv);
+    } catch {
+      // Diagnostic output must never replace the original failure code.
+      console.error('vitest-junit: unable to record the failure diagnostic');
+    }
+    return code;
+  }
   if (invocation.coverage) fs.rmSync(path.join(repoRoot, 'packages', invocation.laneName, 'coverage'), { recursive: true, force: true });
-  const result = spawnProcess(invocation.command, invocation.args, {
-    cwd: repoRoot,
-    env: process.env,
-    stdio: 'inherit',
-  });
+  let result;
+  try {
+    result = spawnProcess(invocation.command, invocation.args, {
+      cwd: repoRoot,
+      env: process.env,
+      stdio: 'inherit',
+    });
+  } catch (error) {
+    result = { error };
+  }
   if (result.error) {
     console.error(`vitest-junit: ${result.error.message}`);
-    return 2;
+    return failed(2, 'Vitest could not start. Check the package installation and runner logs.');
   }
   if (result.signal) {
     console.error(`vitest-junit: test process terminated by ${result.signal}`);
-    return 1;
+    return failed(1, 'Vitest was terminated by a signal. Check the runner logs and resource limits.');
   }
-  if (result.status !== 0) return result.status ?? 1;
-
+  const exit = result.status ?? 1;
   try {
-    const report = fs.statSync(invocation.outputPath);
-    if (!report.isFile() || report.size === 0) throw new Error('report is empty');
+    const report = fs.lstatSync(invocation.outputPath);
+    if (!report.isFile() || report.size === 0) throw new Error('report is empty or invalid');
+    if (exit && report.size > 32 * 1024 * 1024) throw new Error('failed report too large to diagnose');
     const execution = inspectJunitResults(fs.readFileSync(invocation.outputPath, 'utf8'));
+    if (exit) return failed(exit, 'Vitest exited with status ' + exit + ' despite passing cases. Check the runner logs.');
     if (invocation.coverage) fs.writeFileSync(receiptPath, JSON.stringify(coverageReceipt(repoRoot, invocation.laneName, invocation.shard, execution)));
   } catch (error) {
-    console.error(`vitest-junit: invalid results for ${invocation.output}: ${error.message}`);
-    return 1;
+    console.error(`vitest-junit: ${invocation.output}: ${String(error.message).replace(/[\r\n]/g, ' ').slice(0, 360)}`);
+    return failed(exit || 1, 'Missing or invalid test results. Check the JUnit report, coverage files and runner logs.', error.firstFailure);
   }
   return 0;
 }
 
 const invokedPath = process.argv[1] ? pathToFileURL(path.resolve(process.argv[1])).href : '';
 if (invokedPath === import.meta.url) {
-  process.exitCode = runVitestJunit(process.argv.slice(2));
+  process.exitCode = runVitestJunit(process.argv.slice(2), { diagnosticEnv: process.env });
 }
