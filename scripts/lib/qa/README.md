@@ -350,7 +350,7 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
   the comparison with the built-in store these cases are skipped, because they would only ask Blazegraph once more.
 - **A store that opens in another process** stays what the test names, for example when it starts a whole node. For those the
   local networks have Blazegraph nodes.
-- **A control runs first on every machine**, once with each store (`blazegraph-tests/works.control.mjs`). It fails when
+- **A control runs first on every machine**, once with each store (`blazegraph-tests/*.control.mjs`). It fails when
   the tests would quietly use the built-in store, when the comparison wouldn't use it, or when a clock that a test moves
   doesn't wait for the store. Then nothing else runs there.
 

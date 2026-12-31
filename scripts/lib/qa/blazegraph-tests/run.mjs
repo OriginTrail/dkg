@@ -91,10 +91,11 @@ export async function runFiles({ files, known, server, root, work, minutes, keep
 
   const behaves = async (store) => {
     const { results } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, store, limit: 5 });
-    const [{ cases, errors } = { cases: [], errors: ['no result'] }] = Object.values(results);
+    const ran = Object.values(results);
+    const cases = ran.flatMap((one) => one.cases);
     const behaved = controlBehaves(cases, store);
-    const shows = [...cases.map(({ name, state, message }) => `${name}: ${state}${message ? ` (${reasonOf(message)})` : ''}`), ...errors.map(reasonOf)];
-    note(`The control test ${behaved ? 'behaves' : 'does not behave'} as it should on ${store}${behaved ? '.' : `: ${shows.join('; ')}`}`);
+    const shows = [...cases.map(({ name, state, message }) => `${name}: ${state}${message ? ` (${reasonOf(message)})` : ''}`), ...ran.flatMap(({ errors }) => errors.map(reasonOf))];
+    note(`The control test ${behaved ? 'behaves' : 'does not behave'} as it should on ${store}${behaved ? '.' : `: ${shows.join('; ') || 'no result'}`}`);
     return behaved;
   };
   // The tests ask Blazegraph, and the comparison the built-in store. A run in which both are the same would excuse everything.

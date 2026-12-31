@@ -49,8 +49,8 @@ export function stateIn({ red, passed, skipped }, name) {
   return skipped.some((one) => isOrIn(name, one)) ? 'skipped' : 'gone';
 }
 
-/** How many cases the control test (`works.control.mjs`) has. */
-export const CONTROLS = 5;
+/** How many cases the control test has, in its two files (`*.control.mjs`). */
+export const CONTROLS = 6;
 /**
  * Whether the control test behaved on this store. On Blazegraph one case has to fail, because it finds none of two graphs
  * there. On the built-in store, with which a new failure is compared, every case passes.
@@ -160,7 +160,7 @@ export function nightPage({ commit, image, plan, machines, known, gone = [], all
   if (missing.length) problems.push(`${plural(missing.length, 'file')} did not finish.`);
   const nowhere = all('everywhere').filter(({ name }) => name === WHOLE_FILE || name.endsWith(GROUP));
   if (nowhere.length) problems.push(`${plural(new Set(nowhere.map(({ file }) => file)).size, 'file')} did not run as a whole with either store.`);
-  if (complete && withStore < known.withStore * 0.9) problems.push(`Only ${withStore} files opened a store, and it was ${known.withStore} when the list was made.`);
+  if (complete && withStore < known.withStore * 0.95) problems.push(`Only ${withStore} files opened a store, and it was ${known.withStore} when the list was made.`);
 
   const lines = ['# All test files on Blazegraph', '',
     `Commit ${commit}, ${image.split('@')[0]}. ${plural(cases, 'case')} ran in ${plural(judged.size, 'file')}, ${withStore} of which opened a store. ${plural(skipped, 'case')} were skipped. `

@@ -189,7 +189,7 @@ test('the reporter notes every case with what it says, and what failed outside o
 
 test('the control has to see its one failure on Blazegraph, which found nothing there, and none on Oxigraph', () => {
   const failing = { name: 'HAS TO FAIL on Blazegraph: finds two graphs', state: 'failed', message: 'AssertionError: expected [] to deeply equal [ …(2) ]' };
-  const passing = ['a', 'b', 'c', 'e'].map((name) => ({ name, state: 'passed' }));
+  const passing = ['a', 'b', 'c', 'e', 'f'].map((name) => ({ name, state: 'passed' }));
   assert.equal(controlBehaves([...passing, failing], 'blazegraph'), true);
   for (const cases of [[], passing, [failing], [...passing, { ...failing, name: 'finds two graphs' }], [...passing, { name: 'd', state: 'passed' }], [...passing, { name: 'd', state: 'passed' }, failing], [...passing, failing, failing],
     [...passing, { ...failing, state: 'passed' }], [...passing, { ...failing, message: 'Error: fetch failed' }], [...passing.slice(1), { name: 'a', state: 'skipped' }, failing], [...passing.slice(1), failing, failing]]) {
@@ -200,7 +200,9 @@ test('the control has to see its one failure on Blazegraph, which found nothing 
   for (const cases of [[], passing, [...passing, failing], [...passing, { ...found, state: 'skipped' }], [...passing.slice(1), { name: 'a', state: 'failed', message: "Error: expected 'blazegraph'" }, found]]) {
     assert.equal(controlBehaves(cases, 'oxigraph'), false, JSON.stringify(cases));
   }
-  const names = [...read('scripts/lib/qa/blazegraph-tests/works.control.mjs').matchAll(/^it\('([^']+)'/gm)].map(([, name]) => name);
+  const folder = 'scripts/lib/qa/blazegraph-tests';
+  const names = fs.readdirSync(path.join(root, folder)).filter((file) => file.endsWith('.control.mjs'))
+    .flatMap((file) => [...read(`${folder}/${file}`).matchAll(/^it\('([^']+)'/gm)].map(([, name]) => name));
   assert.deepEqual([names.length, names.filter((name) => name.startsWith('HAS TO FAIL')).length], [CONTROLS, 1]);
 });
 

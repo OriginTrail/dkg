@@ -28,8 +28,8 @@ for (const file of files) {
 writeFileSync(report, JSON.stringify(results));
 `;
 const CONTROL = {
-  'control on blazegraph': [{ a: '', b: '', c: '', d: '', 'HAS TO FAIL: e': 'AssertionError: expected [] to deeply equal [ 1 ]' }],
-  'control on oxigraph': [{ a: '', b: '', c: '', d: '', 'HAS TO FAIL: e': '' }],
+  'control on blazegraph': [{ a: '', b: '', c: '', d: '', f: '', 'HAS TO FAIL: e': 'AssertionError: expected [] to deeply equal [ 1 ]' }],
+  'control on oxigraph': [{ a: '', b: '', c: '', d: '', f: '', 'HAS TO FAIL: e': '' }],
 };
 const CONTROLS = ['control on blazegraph', 'control on oxigraph'];
 
