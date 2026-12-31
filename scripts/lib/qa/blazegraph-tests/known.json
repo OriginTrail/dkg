@@ -17,7 +17,8 @@
   "packages/storage/test/read-graph-kill-at-commit.test.ts": "Stops a process while the built-in store writes its file.",
   "packages/storage/test/read-graph-snapshot-import-restart.test.ts": "Reads a copy of the built-in store's file.",
   "packages/cli/test/publisher-offline-read-only.test.ts": "Opens the built-in store's file for reading only.",
-  "packages/cli/test/context-graph-restored-empty-vm.evm.test.ts": "Prepares the built-in store's file for a second process."
+  "packages/cli/test/context-graph-restored-empty-vm.evm.test.ts": "Prepares the built-in store's file for a second process.",
+  "packages/agent/test/vm-recovery-busy-peers.test.ts": "Asks the store all through hours of a moved clock. Over HTTP that takes a quarter of an hour, longer than its cases may."
  },
  "red": {
   "packages/agent/test/agent.part-15.test.ts": {
@@ -683,17 +684,6 @@
     "VM reconcile pass overtaken by a store of its graph's row > is not overtaken by what is stored about a graph while the node joins it",
     "VM reconcile pass overtaken by a store of its graph's row > leaves an operator request the error it always got",
     "VM reconcile pass overtaken by a store of its graph's row > starts the next pass after one delay and not at the sweep, on the row as it is now"
-   ]
-  },
-  "packages/agent/test/vm-recovery-busy-peers.test.ts": {
-   "clock": [
-    "asks 3 Cores that all stay busy no more often than before (BUSY after 0 ms)",
-    "asks a Core that is always busy a few times an hour, and one request serves all missing assets",
-    "asks a busy holder first in a pass that an operator starts during the pause",
-    "comes back to the only holder after the ordinary hold-off, once no other Core is left for the asset",
-    "fetches an asset from the last of several busy Cores",
-    "goes to the next Core after one BUSY, and nothing waits behind the asset",
-    "keeps asking busy Cores at the same pace when they stay busy for longer than half an hour"
    ]
   },
   "packages/agent/test/vm-recovery-member-batch-exchange.test.ts": {

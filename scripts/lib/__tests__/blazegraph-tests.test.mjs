@@ -70,13 +70,31 @@ test('all leaves out what the list says, and a file that is named itself runs an
 test('every file gets one machine, and the long ones are shared out first', () => {
   const files = Array.from({ length: 23 }, (_, index) => `packages/query/test/${String(index).padStart(2, '0')}.test.ts`);
   const configs = new Map(files.map((file) => [file, 'vitest.config.ts']));
-  const machines = planMachines(files, configs, { [files[3]]: 900, [files[7]]: 800, [files[9]]: 20 }, 3);
+  const machines = planMachines(files, configs, { [files[3]]: 900, [files[7]]: 800, [files[9]]: 20 }, 3, '22');
   assert.deepEqual(machines.map(({ machine }) => machine), [1, 2, 3]);
   assert.deepEqual(machines.flatMap((one) => one.files.map(({ file }) => file)).sort(), files);
   assert.deepEqual(machines[0].files, [{ file: files[3], config: 'vitest.config.ts', seconds: 900 }]);
   assert.deepEqual(machines[1].files.map(({ file }) => file), [files[7]]);
+  assert.ok(machines.every(({ node }) => node === '22'));
   assert.equal(planMachines(files.slice(0, 2), configs, {}, 20).length, 2);
   for (const count of [0, 41, 1.5, Number.NaN]) assert.throws(() => planMachines(files, configs, {}, count), /from 1 to 40/);
+});
+
+test('the files that need a newer Node get machines with the one that CI uses for them', () => {
+  const some = (name, count) => Array.from({ length: count }, (_, index) => `packages/${name}/test/${index}.test.ts`);
+  const nodes = (files, count) => {
+    const machines = planMachines(files, new Map(), {}, count, '22');
+    assert.deepEqual(machines.flatMap((one) => one.files.map(({ file }) => file)).sort(), [...files].sort());
+    for (const { node, files: own } of machines) assert.ok(own.every(({ file }) => file.startsWith('packages/cli/') === (node !== '22')));
+    return machines.map(({ node }) => node);
+  };
+  const { jobs: ci } = parse(read('.github/workflows/ci.yml'));
+  const newer = ci['bura-cli'].steps.find(({ uses }) => uses?.startsWith('actions/setup-node@')).with['node-version'];
+  assert.deepEqual(nodes([...some('agent', 30), ...some('cli', 10)], 4), ['22', '22', '22', newer]);
+  // Never without a machine of its kind, also when only one was asked for.
+  assert.deepEqual(nodes([...some('agent', 30), ...some('cli', 1)], 4), ['22', '22', '22', newer]);
+  assert.deepEqual(nodes([...some('agent', 1), ...some('cli', 30)], 1), ['22', newer]);
+  assert.deepEqual(nodes(some('cli', 3), 2), [newer, newer]);
 });
 
 test('files with the same config share a process, and a long one runs alone at the end', () => {
@@ -193,6 +211,7 @@ test('the nightly starts all files, only warns, and every job outlasts its steps
   const limits = jobs.tests.steps.map((step) => step['timeout-minutes']);
   assert.ok(limits.every(Number.isInteger), 'every step has a limit');
   assert.ok(jobs.tests['timeout-minutes'] > limits.reduce((sum, one) => sum + one, 0));
+  assert.equal(jobs.tests.steps.find(({ uses }) => uses?.startsWith('actions/setup-node@')).with['node-version'], '${{ matrix.node }}');
   const running = jobs.tests.steps.find(({ name }) => name === 'Run the tests');
   assert.ok(running['timeout-minutes'] >= Number(running.env.MINUTES) + 20);
 });

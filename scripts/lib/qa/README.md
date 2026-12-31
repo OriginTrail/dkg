@@ -330,7 +330,7 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
 
 - **Which files.** All of `agent`, `publisher`, `query`, `storage` and `cli`, and those of a few other packages that
   name a store (`WHOLE` and `SOME` in `blazegraph-tests/plan.mjs`). `skip` in the list below names those that can't work
-  there. One that you name yourself runs anyway.
+  there. One that you name yourself runs anyway. The files of `cli` run with the newer Node that CI uses for them.
 - **The list of known cases** is `blazegraph-tests/known.json`. It says which cases are red there, sorted by the reason.
   Most of them test something that only the built-in store has, or expect it to answer at once. `fault` and `open` are
   the ones to work on.

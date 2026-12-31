@@ -28,12 +28,12 @@ function plan([file]) {
     listFiles: (name, config) => discoverVitestFiles(join(root, 'packages', name), { config }),
   });
   const machines = planMachines(chosen(files, process.env.FILES || 'all', known().skip), files,
-    json(join(root, 'scripts/lib/qa/blazegraph-tests/seconds.json')), Number(process.env.MACHINES || 20));
+    json(join(root, 'scripts/lib/qa/blazegraph-tests/seconds.json')), Number(process.env.MACHINES || 20), readFileSync(join(root, '.nvmrc'), 'utf8').trim());
   save(file, machines);
-  for (const { machine, files: own } of machines) {
-    console.log(`Machine ${machine}: ${own.length} files, about ${Math.round(own.reduce((sum, { seconds }) => sum + seconds, 0) / 60)} minutes`);
+  for (const { machine, node, files: own } of machines) {
+    console.log(`Machine ${machine}, Node ${node}: ${own.length} files, about ${Math.round(own.reduce((sum, { seconds }) => sum + seconds, 0) / 60)} minutes`);
   }
-  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `machines=${JSON.stringify(machines.map(({ machine }) => machine))}\n`);
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `machines=${JSON.stringify(machines.map(({ machine, node }) => ({ machine, node })))}\n`);
 }
 
 async function run([file, number, out]) {

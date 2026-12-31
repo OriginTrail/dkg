@@ -6,6 +6,8 @@ import { join } from 'node:path';
 export const WHOLE = ['agent', 'publisher', 'query', 'storage', 'cli'];
 /** Of these only the files that name a store. */
 export const SOME = ['random-sampling', 'epcis', 'node-ui', 'mcp-dkg', 'adapter-openclaw'];
+/** CI runs the tests of this package with a newer Node, because programs need its WebAssembly. */
+const NEWER_NODE = { files: 'packages/cli/', version: '26.8.2' };
 const NAMES_A_STORE = /\b(?:OxigraphStore|createTripleStore|GraphManager)\b|\bDKGAgent\.create\(/;
 /** What a file takes when no earlier run has noted it. */
 const USUAL_SECONDS = 5;
@@ -51,18 +53,30 @@ export function chosen(files, choice, skip = {}) {
   return [...found];
 }
 
-/** The longest files first, each to the machine that has the least to do. */
-export function planMachines(files, configs, seconds, machines) {
+/**
+ * The longest files first, each to the machine that has the least to do. `node` is the usual version. The files that need
+ * a newer one get machines of their own, as many as their part of the work, and at least one.
+ */
+export function planMachines(files, configs, seconds, machines, node) {
   if (!Number.isInteger(machines) || machines < 1 || machines > 40) throw new Error('The number of machines must be a whole number from 1 to 40');
   const time = (file) => seconds[file] ?? USUAL_SECONDS;
-  const all = Array.from({ length: Math.min(machines, files.length) }, () => ({ seconds: 0, files: [] }));
-  for (const file of [...files].sort((a, b) => time(b) - time(a) || (a < b ? -1 : 1))) {
-    const next = all.reduce((least, one) => (one.seconds < least.seconds ? one : least));
-    next.seconds += time(file);
-    next.files.push(file);
-  }
-  return all.map(({ files: own }, index) => ({
+  const share = (own, count, version) => {
+    const all = Array.from({ length: Math.min(count, own.length) }, () => ({ node: version, seconds: 0, files: [] }));
+    for (const file of [...own].sort((a, b) => time(b) - time(a) || (a < b ? -1 : 1))) {
+      const next = all.reduce((least, one) => (one.seconds < least.seconds ? one : least));
+      next.seconds += time(file);
+      next.files.push(file);
+    }
+    return all;
+  };
+  const work = (own) => own.reduce((sum, file) => sum + time(file), 0);
+  const newer = files.filter((file) => file.startsWith(NEWER_NODE.files));
+  const usual = files.filter((file) => !newer.includes(file));
+  const forNewer = newer.length ? Math.max(1, Math.round((machines * work(newer)) / work(files))) : 0;
+  const all = [...share(usual, Math.max(1, machines - forNewer), node), ...share(newer, forNewer, NEWER_NODE.version)];
+  return all.map(({ node: version, files: own }, index) => ({
     machine: index + 1,
+    node: version,
     files: own.sort().map((file) => ({ file, config: configs.get(file), seconds: time(file) })),
   }));
 }
