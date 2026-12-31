@@ -194,11 +194,12 @@ type ChildScope = 'roots' | 'descendants' | ReadonlySet<string>;
 async function verifyMemberSnapshot(
   reader: ReturnType<typeof memberReader>, requirement: MemberCheck, expected?: Uint8Array,
 ): Promise<Status> {
-  const verify = (snapshot: SnapshotResult) => snapshot.kind === 'complete'
-    ? verifyPrivateMembers(snapshot, requirement, expected) : snapshot.kind;
+  const verify = (snapshot: PrivateSnapshot) => verifyPrivateMembers(snapshot, requirement, expected);
   const direct = await reader.readSnapshot(requirement, 'roots');
+  if (direct.kind !== 'complete') return direct.kind;
   const status = verify(direct);
-  if (status !== 'missing' || direct.kind !== 'complete' || !direct.quads.length) return status;
+  if (status !== 'mismatch') return status;
+  if (!direct.quads.length) return 'missing';
   const children = new Set<string>();
   let bytes = 0;
   let current = direct;
@@ -215,12 +216,16 @@ async function verifyMemberSnapshot(
     }
     if (children.size === before || bytes > MAX_CHILD_HINT_BYTES) break;
     const linked = await reader.readSnapshot(requirement, children);
+    if (linked.kind !== 'complete') return linked.kind;
     const linkedStatus = verify(linked);
-    if (linkedStatus !== 'missing' || linked.kind !== 'complete') return linkedStatus;
+    if (linkedStatus !== 'mismatch') return linkedStatus;
     current = linked;
   }
   // Older layouts can include disconnected or deeper skolem subjects.
-  return verify(await reader.readSnapshot(requirement, 'descendants'));
+  const full = await reader.readSnapshot(requirement, 'descendants');
+  if (full.kind !== 'complete') return full.kind;
+  const result = verify(full);
+  return result === 'mismatch' ? 'missing' : result;
 }
 
 function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard }: Route, ual: string) {
@@ -405,7 +410,9 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
   return { kind: 'complete', tokenLayout, invalidAnchor, members, paired, privateRoots, anchors, neighbors, quads };
 }
 
-function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status {
+// Missing evidence cannot be repaired by fetching more child statements.
+// Only a candidate payload mismatch warrants a wider read.
+function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberCheck, expected?: Uint8Array): Status | 'mismatch' {
   const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
   if (!members.size || (requirement === 'private' && !privateRoots.size)) return 'missing';
   if (!expected && snapshot.invalidAnchor) return 'unknown';
@@ -422,9 +429,7 @@ function verifyPrivateMembers(snapshot: PrivateSnapshot, requirement: MemberChec
     if (tokenLayout || paired.size ? absent.some(subject => !paired.has(subject)) : absent.length > privateRoots.size) continue;
     if ((root ?? ethers.hexlify(computeFlatKCRootV10(rows, commitments))) === wanted) return 'present';
   }
-  // The snapshot is complete. Unattributed overlap must reach verified
-  // recovery instead of retrying the same local read indefinitely.
-  return 'missing';
+  return 'mismatch';
 }
 
 const MAX_NEIGHBOR_EXCLUSIONS = 4;

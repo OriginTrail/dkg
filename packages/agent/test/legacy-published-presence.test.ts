@@ -299,6 +299,28 @@ describe('legacy published presence', () => {
     await expectLegacyCopy(target);
   });
 
+  it('stops after the root snapshot when public rows remain but the required commitment is gone', async () => {
+    const graph = contextGraphMetaUri(CG);
+    const root = ROWS[0]!;
+    await store.insert([
+      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph },
+      { subject: UAL, predicate: DKG + 'rootEntity', object: root.subject, graph },
+      { subject: UAL, predicate: DKG + 'privateMerkleRoot', object: `"${ethers.hexlify(chain.root)}"`, graph },
+    ]);
+    const query = store.query.bind(store);
+    const snapshots: string[] = [];
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
+      if (opts?.source !== 'agent.finalization.legacyPrivateMembers') return query(sparql, opts);
+      snapshots.push(sparql);
+      return { type: 'bindings', bindings: [
+        { kind: 'member', copy: PUBLISHED, root: root.subject, p: root.predicate, o: root.object },
+      ] };
+    });
+    expect(await legacyPublishedPresence(store, { ...asset, merkleRoot: chain.root })).toMatchObject({ status: 'missing' });
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).not.toContain('CONTAINS(STR(?root)');
+  });
+
   it.each([0, 1])('enforces the byte bound on ordinary private bindings (+%i)', async extra => {
     const graph = contextGraphMetaUri(CG);
     const secret = new Uint8Array(32).fill(39);
