@@ -564,6 +564,31 @@ describe('counting an unchanged recovery write', () => {
     expect(writes).toHaveBeenCalledTimes(3);
   });
 
+  it('counts a recovered page once across replay and again only after a row is lost', async () => {
+    const store = new OxigraphStore();
+    const recovered = { ...asset(), dataQuads: dataQuads(1, 65_536) };
+    const { run } = storeStep(recovered, store);
+    syncProgressUsage.reset();
+    try {
+      for (const expected of [1, 0, 1]) {
+        const accumulator = createDurableSyncAccumulator();
+        const consume = materializedAssetConsumer({
+          context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
+          materialize: run, accumulator, committedExactAssetUals: [],
+        });
+        await consume(recovered, Date.now() + 60_000);
+        expect(syncProgressUsage.take()).toMatchObject({ assetsStored: expected, storedGraphs: expected });
+        expect(accumulator.diagnosticsSnapshot()).toMatchObject({
+          verifiedHeldAssets: expected ? 0 : 1, insertedDataTriples: expected ? recovered.dataQuads.length : 0,
+        });
+        if (expected === 0) await store.delete([recovered.dataQuads.at(-1)!]);
+      }
+    } finally {
+      await store.close();
+      syncProgressUsage.reset();
+    }
+  }, 120_000);
+
   it('counts an asset that lacked a row or had a wrong value, and none that is older than the stored one', async () => {
     const store = new OxigraphStore();
     await storeStep(asset(2), store).run();
