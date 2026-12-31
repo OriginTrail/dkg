@@ -1,0 +1,3 @@
+packages/publisher test/async-lift-chain-proof-cadence.test.ts
+packages/agent test/new-asset-beside-its-listed-copy.test.ts
+packages/cli test/marketplace-offer-stopped-node.test.ts
