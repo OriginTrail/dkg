@@ -60,7 +60,7 @@ for (const name of ['advanceTimersToNextTimerAsync', 'runAllTimersAsync', 'runOn
  * also when that moves the time by minutes or counts the timers that are left. It takes the global functions at each call
  * and can't be handed others. Only the caller tells its timers from those of the code under test.
  */
-const HTTP_CLIENT = /node:internal\/deps\/undici/;
+const HTTP_CLIENT = /nobody/;
 const useFakeTimers = vi.useFakeTimers;
 vi.useFakeTimers = (...config) => {
   useFakeTimers.apply(vi, config);
