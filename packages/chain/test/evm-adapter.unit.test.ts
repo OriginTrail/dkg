@@ -4485,7 +4485,7 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
     expect(approveSender).toBe(walletB);
 
     expect(signSpy.calls).toHaveLength(1);
-    // R1/OBS-1: prepareAcrossProviders prepares (and the write signs) on the per-provider runner
+    // R1/OBS-1: prepareWithState prepares (and the write signs) on the per-provider runner
     // (signer.connect(providers[i])) — same key/ADDRESS as walletB, new object.
     // Assert the signer ADDRESS, not object identity (#870 "publish signed by
     // walletB, no mid-flight rotation" invariant is preserved).
@@ -4666,7 +4666,7 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
     expect(approveLabel).toBe('approve V10 update TRAC');
 
     expect(signSpy.calls).toHaveLength(1);
-    // R1/OBS-1: prepareAcrossProviders prepares (and the write signs) on the per-provider runner
+    // R1/OBS-1: prepareWithState prepares (and the write signs) on the per-provider runner
     // (signer.connect(providers[i])) — same key/ADDRESS as walletB, new object.
     // Assert the signer ADDRESS, not object identity (#870 "publish signed by
     // walletB, no mid-flight rotation" invariant is preserved).
@@ -6314,6 +6314,11 @@ const rawTooLowAllowanceRevert = () => {
 };
 
 describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#888/#896)', () => {
+  function prepareInLane(adapter: any, signer: ethers.Wallet, ...args: unknown[]) {
+    return adapter.withSerializedSignerWrite(signer, (ctx: unknown) =>
+      adapter.prepareV10WithAllowanceRecovery(signer, ...args, ctx), 'test preparation');
+  }
+
 
   it('applies 25% gas headroom to every concurrent V10 publish preparation', async () => {
     const { a } = makeRecoveryAdapter();
@@ -6328,13 +6333,13 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
       inFlight -= 1;
       return PREPARED_V10_TX;
     });
-    (a as any).prepareAcrossProviders = prepareAcross;
+    (a as any).prepareWithState = prepareAcross;
 
     await Promise.all([
-      (a as any).prepareV10WithAllowanceRecovery(
+      prepareInLane(a,
         signerA, {}, 'publish', {}, V10_KA_ADDRESS, 1n, 'label A',
       ),
-      (a as any).prepareV10WithAllowanceRecovery(
+      prepareInLane(a,
         signerB, {}, 'publish', {}, V10_KA_ADDRESS, 1n, 'label B',
       ),
     ]);
@@ -6350,9 +6355,9 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
   it('applies the same 25% gas headroom to V10 update preparation', async () => {
     const { a, signer } = makeRecoveryAdapter();
     const prepareAcross = recorder(async (..._args: unknown[]) => PREPARED_V10_TX);
-    (a as any).prepareAcrossProviders = prepareAcross;
+    (a as any).prepareWithState = prepareAcross;
 
-    await (a as any).prepareV10WithAllowanceRecovery(
+    await prepareInLane(a,
       signer, {}, 'update', {}, V10_KA_ADDRESS, 1n, 'label',
     );
 
@@ -6378,7 +6383,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
       )());
       const kaContract = connectable({ [method]: { populateTransaction: populate } });
 
-      const result = await (a as any).prepareV10WithAllowanceRecovery(
+      const result = await prepareInLane(a,
         signer,
         kaContract,
         method,
@@ -6410,7 +6415,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     )());
     const kaContract = connectable({ publish: { populateTransaction: populate } });
 
-    const result = await (a as any).prepareV10WithAllowanceRecovery(
+    const result = await prepareInLane(a,
       signer,
       kaContract,
       'publish',
@@ -6433,7 +6438,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     const kaContract = connectable({ publish: { populateTransaction: populate } });
 
     await expect(
-      (a as any).prepareV10WithAllowanceRecovery(
+      prepareInLane(a,
         signer, kaContract, 'publish', {}, V10_KA_ADDRESS, 0n, 'label',
       ),
     ).rejects.toThrow('TooLowAllowance');
@@ -6463,7 +6468,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     });
     const kaContract = connectable({ publish: { populateTransaction: populate } });
 
-    const result = await (a as any).prepareV10WithAllowanceRecovery(
+    const result = await prepareInLane(a,
       signer, kaContract, 'publish', {}, V10_KA_ADDRESS, 0n, 'label',
     );
 
@@ -6488,7 +6493,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     });
     const kaContract = connectable({ publish: { populateTransaction: populate } });
 
-    const result = await (a as any).prepareV10WithAllowanceRecovery(
+    const result = await prepareInLane(a,
       signer, kaContract, 'publish', {}, V10_KA_ADDRESS, 0n, 'label',
     );
 
@@ -6516,9 +6521,9 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
         if (call <= 2) throw r429();
         return PREPARED_V10_TX;
       });
-      (a as any).prepareAcrossProviders = prepareAcross;
+      (a as any).prepareWithState = prepareAcross;
 
-      const pending = (a as any).prepareV10WithAllowanceRecovery(
+      const pending = prepareInLane(a,
         signer, {}, 'publish', {}, V10_KA_ADDRESS, 1n, 'label',
       );
       await vi.advanceTimersByTimeAsync(RPC_PREPARATION_ENDPOINT_SET_RETRY_BACKOFF_MS);
@@ -6540,10 +6545,10 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
       code: 'RPC_REQUEST_GOVERNOR_QUEUE_FULL',
     });
     const prepareAcross = recorder(async () => { throw queueFull; });
-    (a as any).prepareAcrossProviders = prepareAcross;
+    (a as any).prepareWithState = prepareAcross;
 
     await expect(
-      (a as any).prepareV10WithAllowanceRecovery(
+      prepareInLane(a,
         signer, {}, 'publish', {}, V10_KA_ADDRESS, 1n, 'label',
       ),
     ).rejects.toBe(queueFull);
@@ -6559,7 +6564,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
 
     let thrown: any;
     try {
-      await (a as any).prepareV10WithAllowanceRecovery(
+      await prepareInLane(a,
         signer, kaContract, 'publish', {}, V10_KA_ADDRESS, 0n, 'label',
       );
     } catch (err) {
@@ -6581,7 +6586,7 @@ describe('prepareV10WithAllowanceRecovery — shared publish/update recovery (#8
     const kaContract = connectable({ update: { populateTransaction: populate } });
 
     await expect(
-      (a as any).prepareV10WithAllowanceRecovery(
+      prepareInLane(a,
         signer, kaContract, 'update', {}, V10_KA_ADDRESS, 0n, 'label',
       ),
     ).rejects.toThrow('NotBatchPublisher');

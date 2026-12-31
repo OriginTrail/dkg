@@ -263,7 +263,6 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'readProviderRetryingNull',
   'queryFilterWithFailover',
   'rebindContract',
-  'prepareAcrossProviders',
   'prepareWithState',
   'sendSignedTransactionAndWait',
   'sendContractTransaction',

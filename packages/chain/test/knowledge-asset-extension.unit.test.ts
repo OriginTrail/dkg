@@ -16,6 +16,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import { MockChainAdapter } from '../src/mock-adapter.js';
 import { NoChainAdapter } from '../src/no-chain-adapter.js';
@@ -30,9 +31,10 @@ const ONE = 10n ** 18n;
  * An EVM adapter whose chain reads and sends are stubbed: the asset holds `byteSize` bytes through `endEpoch`, at
  * `ask`. Each wallet holds what `funding` says by its lowercased address, and 1 ETH and 1 TRAC otherwise.
  */
-function stubbedAdapter(ask: bigint, byteSize: bigint, endEpoch: bigint, wallets: { additionalKeys?: string[]; funding?: Map<string, { native: bigint; trac: bigint }> } = {}) {
+function stubbedAdapter(ask: bigint, byteSize: bigint, endEpoch: bigint, wallets: { signerWrites?: SignerWriteRegistry; additionalKeys?: string[]; funding?: Map<string, { native: bigint; trac: bigint }> } = {}) {
   const adapter = new EVMChainAdapter({
     rpcUrl: 'http://127.0.0.1:59998', privateKey: KEY, hubAddress: '0x0000000000000000000000000000000000000001', chainId: 'evm:31337',
+    signerWrites: wallets.signerWrites,
     ...(wallets.additionalKeys ? { additionalKeys: wallets.additionalKeys } : {}),
   });
   const calls: { approvals: unknown[][]; sends: unknown[][] } = { approvals: [], sends: [] };
@@ -168,14 +170,27 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
   });
 
   it('is handed over once it is signed, before it is sent, and so are its speed-ups; what it spends is counted against the allowance', async () => {
-    const { adapter } = stubbedAdapter(10n ** 15n, 2_048n, 13n);
+    const signerWrites = new SignerWriteRegistry();
+    const { adapter } = stubbedAdapter(10n ** 15n, 2_048n, 13n, { signerWrites });
+    const { adapter: sibling } = stubbedAdapter(10n ** 15n, 2_048n, 13n, { signerWrites });
+    // One extension fits before the first adapter broadcasts. The same
+    // allowance no longer covers a second extension after a receipt timeout.
+    const signer = new ethers.Wallet(KEY);
+    const approve = vi.fn(async () => ({}));
+    const other = sibling as any;
+    delete other.ensureV10ApproveTrac;
+    other.contracts.token = { connect: () => ({}) };
     delete (adapter as unknown as { marketplaceSend?: unknown }).marketplaceSend;
     const tokenAmount = (10n ** 15n * 2_048n * 12n) / 1024n;
     const steps: unknown[] = [];
-    const prepare = vi.fn(async (..._args: unknown[]) => ({}));
+    other.readContractWith = async () => tokenAmount;
+    const checkAllowance = () => other.ensureV10ApproveTrac(signer, LIFECYCLE, tokenAmount, 'extend', false, approve);
+    await checkAllowance();
+    expect(approve).not.toHaveBeenCalled();
+    const prepare = vi.fn(async () => ({ transaction: { nonce: NONCE, to: LIFECYCLE }, signer }));
     Object.assign(adapter, {
       withHubStaleRetryAny: async (send: () => Promise<unknown>) => send(),
-      prepareWithState: prepare,
+      rpcFailover: { prepareTransaction: prepare },
       signPreparedTransaction: async () => ({ signedTx: '0xsigned', txHash: '0x01', nonce: NONCE }),
       broadcastSignedTransactionWithRetries: async (signedTx: string) => { steps.push(['sent', signedTx]); },
       createStuckTransactionRecovery: ({ beforeBroadcast }: { beforeBroadcast: unknown }) => beforeBroadcast,
@@ -191,7 +206,9 @@ describe('an extension whose answer was lost, on the EVM adapter', () => {
     expect(steps).toEqual([
       { kaId: '42', endEpoch: 13, tokenAmount: String(tokenAmount), signedTx: '0xsigned', txHashes: ['0x01'] }, ['sent', '0xsigned'], '0x02',
     ]);
-    expect(prepare.mock.calls[0]![5]).toEqual({ spendsTrac: tokenAmount });
+    expect(prepare).toHaveBeenCalledOnce();
+    await checkAllowance();
+    expect(approve).toHaveBeenCalledOnce();
     // It is sent only once the record is kept, and a record that cannot be kept sends nothing.
     for (const kept of [true, false]) {
       const writing = Promise.withResolvers<void>();

@@ -279,9 +279,8 @@ describe('the RPC population of a transaction is bounded, its signing request is
     cleanups.push(() => adapter.destroy());
     adapter.providers = providers;
     const contract = { connect: () => ({ doWrite: { populateTransaction: async () => ({ to: KAV, data: TX.data }) } }) };
-    const write = async () => adapter.signPreparedTransaction(
-      await adapter.prepareAcrossProviders(contract, 'doWrite', [], signer, 'publish'),
-    );
+    const write = () => adapter.withSerializedSignerWrite(signer, async (ctx: any) =>
+      adapter.signPreparedTransaction(await ctx.prepare(contract, 'doWrite', [], 'publish')), 'publish');
     return { write, bound, release };
   }
 

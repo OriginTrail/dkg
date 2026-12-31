@@ -1978,10 +1978,7 @@ export class EVMChainAdapterBase {
     kav10Address: string,
     tokenAmount: bigint,
     reapproveLabel: string,
-    ctx: Pick<SerializedSignerWriteContext, 'prepare' | 'sendContractTransaction'> = {
-      prepare: (contract, name, args, label, opts) => this.prepareAcrossProviders(contract, name, args, signer, label, opts),
-      sendContractTransaction: this.sendContractTransaction.bind(this),
-    },
+    ctx: Pick<SerializedSignerWriteContext, 'prepare' | 'sendContractTransaction'>,
   ): Promise<PreparedTransaction> {
     return prepareV10WriteWithAllowanceRecovery(method, signer.address, {
       prepare: () => ctx.prepare(
@@ -2152,18 +2149,6 @@ export class EVMChainAdapterBase {
    * runs `prepareSignerTransaction`), on an endpoint not behind what this node sent
    * (sent-nonces.ts). STRICTLY pre-signing: the caller owns signature, WAL and broadcast.
    */
-  protected async prepareAcrossProviders(
-    contract: Contract,
-    method: string,
-    args: readonly unknown[],
-    signer: EvmSigner,
-    label: string,
-    opts?: ContractWriteOptions,
-  ): Promise<PreparedTransaction> {
-    return this.signerWrites.withState(state =>
-      this.prepareWithState(contract, method, args, signer, label, opts, state));
-  }
-
   private async prepareWithState(
     contract: Contract, method: string, args: readonly unknown[], signer: EvmSigner,
     label: string, opts: ContractWriteOptions | undefined, { sent, spends }: BoundSignerWrites,
@@ -2268,7 +2253,7 @@ export class EVMChainAdapterBase {
     // Parent span for the whole send. Broadcast + receipt-wait open their own
     // nested spans/metrics (chain.tx_submit / chain.tx_wait) inside
     // sendSignedTransactionAndWait; preparation failover is counted inside
-    // prepareAcrossProviders.
+    // prepareWithState.
     return withSpan(
       'chain.tx_send',
       async (span) => {

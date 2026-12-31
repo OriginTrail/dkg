@@ -734,12 +734,12 @@ describe('remote signer failures are final for the transaction path', () => {
       connect: (provider: { endpoint: number }) => bound[provider.endpoint],
     } as never;
     const steps = adapter as unknown as {
-      prepareAcrossProviders(...args: unknown[]): Promise<PreparedTransaction>;
+      withSerializedSignerWrite<T>(signer: unknown,
+        fn: (ctx: { prepare(...args: unknown[]): Promise<PreparedTransaction> }) => Promise<T>, label: string): Promise<T>;
       signPreparedTransaction(prepared: PreparedTransaction): Promise<SignedTransactionEnvelope>;
     };
-    const write = async () => steps.signPreparedTransaction(
-      await steps.prepareAcrossProviders(contract, 'doWrite', [], signer, 'V10 publish'),
-    );
+    const write = () => steps.withSerializedSignerWrite(signer, async ctx =>
+      steps.signPreparedTransaction(await ctx.prepare(contract, 'doWrite', [], 'V10 publish')), 'V10 publish');
     return { write, contractPopulations };
   }
 
