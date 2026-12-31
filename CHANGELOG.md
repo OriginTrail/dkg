@@ -80,7 +80,8 @@ chain, so a node on 10.2.8 is updated and restarted without further steps.
   and later lists do not bring them back. (#4504)
 - A node reports a context graph as complete as soon as it has everything on its
   authors' signed lists, also when a share arrives after the list that brought it.
-  (#3128)
+  A graph that already shows as incomplete for this reason clears with its
+  author's next share. (#3128)
 - A share that another node can't take at that moment, for example because it is
   applying an author's list, arrives there within seconds. The sender tries again
   after about 5, 15 and 30 seconds, and every try reaches the other node. Before,
