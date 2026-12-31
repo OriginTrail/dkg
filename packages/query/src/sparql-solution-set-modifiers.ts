@@ -41,10 +41,24 @@ export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparq
     // ASK and CONSTRUCT can also consume a sliced SELECT. Deduplicate
     // its projected rows before slicing, independently of the outer form.
     const outerSelect = scope.operation === 'SELECT' && projection === outer;
-    if (projection.distinct || (!outerSelect && projection.sliceOffset === undefined)) continue;
-    const select = tokens[projection.index]!;
-    const end = tokens[projection.start - 1]!.end;
+    if (projection.distinct || (!outerSelect && projection.sliceTokenIndex === undefined)) continue;
+    const select = tokens[projection.selectTokenIndex]!;
+    const end = tokens[projection.projectionTokenIndex - 1]!.end;
     rewritten = rewritten.slice(0, select.end) + ' DISTINCT ' + rewritten.slice(end);
   }
   return rewritten === source ? scope : transitionGraphScope(scope, rewritten);
+}
+
+export function adaptBlazegraphAsk(routed: PreparedSparqlQuery): PreparedSparqlQuery {
+  // Blazegraph rejects solution modifiers on ASK. Apply them once to
+  // the already scoped rows, keeping the dataset clauses on the outer ASK.
+  if (routed.operation === 'ASK' && routed.where) {
+    const tail = routed.prepared.tokens[routed.where.closingTokenIndex + 1];
+    if (tail?.kind === 'word' && ['ORDER', 'LIMIT', 'OFFSET', 'GROUP', 'HAVING'].includes(tail.upper)) {
+      const { openEnd } = routed.where;
+      return transitionGraphScope(routed,
+        `${routed.source.slice(0, openEnd)} { SELECT * WHERE { ${routed.source.slice(openEnd)}\n} }`);
+    }
+  }
+  return routed;
 }

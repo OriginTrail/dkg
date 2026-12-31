@@ -1,6 +1,6 @@
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { transitionGraphScope } from './sparql-query-transition.js';
+import { adaptBlazegraphAsk } from './sparql-solution-set-modifiers.js';
 import { reportGraphScopeRewrite } from './query-scope-meters.js';
 import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
@@ -62,15 +62,5 @@ export async function resolveCombinedRouteScope(
 ): Promise<PreparedGraphScope> {
   const routed = reportGraphScopeRewrite(
     rewriteGraphSet(scope, await selectRouteGraphs(targets, options), 'distinct-values-union', options.engine));
-  // Blazegraph rejects solution modifiers on ASK. Apply them once to
-  // the already scoped rows, keeping the dataset clauses on the outer ASK.
-  if (options.engine === 'blazegraph' && routed.operation === 'ASK' && routed.where) {
-    const tail = routed.prepared.tokens[routed.where.closingTokenIndex + 1];
-    if (tail?.kind === 'word' && ['ORDER', 'LIMIT', 'OFFSET', 'GROUP', 'HAVING'].includes(tail.upper)) {
-      const { openEnd } = routed.where;
-      return transitionGraphScope(routed,
-        `${routed.source.slice(0, openEnd)} { SELECT * WHERE { ${routed.source.slice(openEnd)}\n} }`);
-    }
-  }
-  return routed;
+  return options.engine === 'blazegraph' ? adaptBlazegraphAsk(routed) : routed;
 }

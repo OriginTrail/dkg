@@ -1,6 +1,6 @@
 import { assertSafeIri } from '@origintrail-official/dkg-core';
 import {
-  isSparqlKeyword, readBindAssignment, readFilterExpressionEnd, readSparqlAssignment, type PreparedSparqlQuery,
+  isSparqlKeyword, readBindAssignment, visitGroupBindings, type PreparedSparqlQuery,
 } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
@@ -30,41 +30,6 @@ function assignsGraphVariable(scope: PreparedSparqlQuery, opening: number, closi
 }
 
 type Assignment = 'constant' | 'expression';
-
-/**
- * Visit the variables a group binds for the pattern around it: each assignment
- * `( … AS ?var )` (a BIND, or a subquery's projection or grouping), as
- * `constant` when it is a single IRI and `expression` otherwise, and every
- * other variable. The parts whose bindings stay inside them are left out: a
- * MINUS group, an EXISTS group, a FILTER constraint and an assignment's
- * expression.
- */
-function visitGroupBindings(
-  scope: PreparedSparqlQuery, opening: number, closing: number,
-  visit: (index: number, name: string, assignment?: Assignment) => void,
-): void {
-  const { tokens } = scope.prepared;
-  const braces = scope.structure.braces.matchingTokenIndexes;
-  const isSymbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
-  for (let index = opening + 1; index < closing; index++) {
-    let end = -1;
-    if ((isSparqlKeyword(tokens, index, 'MINUS') || isSparqlKeyword(tokens, index, 'EXISTS')) && isSymbol(index + 1, '{')) {
-      end = braces[index + 1] ?? -1;
-    } else if (isSparqlKeyword(tokens, index, 'FILTER')) {
-      end = readFilterExpressionEnd(scope, index);
-    } else if (isSymbol(index, '(')) {
-      const assignment = readSparqlAssignment(scope, index);
-      if (assignment) {
-        visit(assignment.targetIndex, assignment.name, assignment.kind);
-        end = assignment.closing;
-      }
-    } else {
-      const token = tokens[index];
-      if (token.kind === 'variable') visit(index, token.logicalValue.slice(1));
-    }
-    if (end > index) index = end;
-  }
-}
 
 /**
  * The assignments of each caller GRAPH ?var block to ?var that bind it for the

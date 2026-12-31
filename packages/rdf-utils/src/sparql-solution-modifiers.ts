@@ -17,16 +17,17 @@ function solutionModifierAt({ tokens }: ValidPreparedSparql, index: number) {
   if (token.upper === 'ORDER' && next?.kind === 'word' && next.upper === 'BY') return 'ORDER BY';
 }
 
+/** Half-open token ranges. Convert to source offsets only when rendering text. */
 export interface SolutionSelect {
-  readonly index: number;
-  readonly end: number;
-  readonly start: number;
+  readonly selectTokenIndex: number;
+  readonly endTokenIndex: number;
+  readonly projectionTokenIndex: number;
   readonly distinct: boolean;
   readonly wildcard: boolean;
   readonly children: SolutionSelect[];
-  sliceOffset?: number;
-  orderStart?: number;
-  values?: number;
+  sliceTokenIndex?: number;
+  orderTokenIndex?: number;
+  valuesTokenIndex?: number;
 }
 
 /** One lexical pass assigns each modifier to its own SELECT. Token
@@ -40,7 +41,7 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
   let modified = false;
   for (const [index, token] of prepared.tokens.entries()) {
     const depth = structure.braces.depthBefore[index]!;
-    while (parents.length && parents.at(-1)!.end <= index) parents.pop();
+    while (parents.length && parents.at(-1)!.endTokenIndex <= index) parents.pop();
     if (token.kind === 'word' && token.upper === 'SELECT' && !isSparqlWordPayload(prepared.tokens, index)) {
       const end = depth ? structure.braces.matchingTokenIndexes[index - 1] : prepared.tokens.length;
       if (end !== undefined && end > index) {
@@ -48,15 +49,17 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
         const start = index + (distinct || isSparqlKeyword(prepared.tokens, index + 1, 'REDUCED') ? 2 : 1);
         const first = prepared.tokens[start];
         const wildcard = first?.kind === 'symbol' && first.logicalValue === '*';
-        const entry: SolutionSelect = { index, end, start, distinct, wildcard, children: [] };
+        const entry: SolutionSelect = {
+          selectTokenIndex: index, endTokenIndex: end, projectionTokenIndex: start, distinct, wildcard, children: [],
+        };
         (parents.at(-1)?.children ?? roots).push(entry);
         parents.push(entry);
         selects.push(entry);
       }
     }
     const owner = parents.at(-1);
-    const ownClause = owner && structure.braces.depthBefore[owner.index] === depth;
-    if (ownClause && isSparqlKeyword(prepared.tokens, index, 'VALUES')) owner.values = index;
+    const ownClause = owner && structure.braces.depthBefore[owner.selectTokenIndex] === depth;
+    if (ownClause && isSparqlKeyword(prepared.tokens, index, 'VALUES')) owner.valuesTokenIndex = index;
     if (depth === 0 && isSparqlKeyword(prepared.tokens, index, 'VALUES')) {
       insertionOffset = Math.min(insertionOffset, token.start);
     }
@@ -70,15 +73,15 @@ export function readSolutionAnalysis(prepared: ValidPreparedSparql, structure: S
     modified = true;
     if (ownClause) {
       if (modifier === 'ORDER BY') {
-        owner.orderStart = index + 2;
+        owner.orderTokenIndex = index + 2;
       } else {
-        owner.sliceOffset ??= token.start;
+        owner.sliceTokenIndex ??= index;
       }
     }
   }
-  const outer = roots.find(entry => entry.index === prepared.prologue.endTokenIndex);
+  const outer = roots.find(entry => entry.selectTokenIndex === prepared.prologue.endTokenIndex);
   const nested = where ? (outer?.children ?? roots).filter(child =>
-    child.index > where.openingTokenIndex && child.end <= where.closingTokenIndex) : [];
+    child.selectTokenIndex > where.openingTokenIndex && child.endTokenIndex <= where.closingTokenIndex) : [];
   return {
     solutionPlan: { modified, roots, selects, outer, nested },
     solutionModifiers: { hasLimit, hasOffset, hasOrderBy, insertionOffset },

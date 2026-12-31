@@ -314,6 +314,32 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     } finally { sent.mockRestore(); }
   });
 
+  it('applies a replayed child tie-breaker before its slice and trailing VALUES', async () => {
+    const text = `SELECT ?s WHERE {
+      { SELECT ?s WHERE {
+        { SELECT REDUCED ?s WHERE { ?s <${NAME}> ?n } LIMIT 1 # choose the eligible row
+          VALUES ?n { "b" } }
+      } LIMIT 1 }
+      ?s <${NOTE}> ?note
+    }`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:b' }]);
+  });
+
+  it('evaluates a deterministic leaf once and restores both matching graphs', async () => {
+    const sent = vi.spyOn(store, 'query');
+    try {
+      const text = `SELECT ?s ?side WHERE {
+        { SELECT ?s WHERE { ?s <${VIA}> ?input } LIMIT 1 }
+        ?s <${VIA}> ?side
+      } ORDER BY ?side`;
+      expect(await rows(text, { contextGraphId: PROJECTED })).toEqual([
+        { s: 'urn:both', side: 'published' }, { s: 'urn:both', side: 'shared' },
+      ]);
+      const read = sent.mock.calls.find(([source]) => source.includes(VIA))![0];
+      expect(read.split(`<${VIA}> ?input`)).toHaveLength(2);
+    } finally { sent.mockRestore(); }
+  });
+
   it('does not restore a child result excluded before the parent offset', async () => {
     const nested = (slice: string) => rows(`SELECT ?s WHERE {
       { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ORDER BY ?s ${slice} } }
@@ -459,10 +485,10 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await first('ASC(?primary)')).toEqual([{ s: 'urn:item:a' }]);
   });
 
-  it('orders groups by their first hidden sort value in both directions', async () => {
+  it.each([[1, 10], [10, 1]])('orders groups in both directions with hidden keys %i then %i', async (a, b) => {
     const first = (direction: string) => rows(`SELECT ?s WHERE {
       { SELECT DISTINCT ?s WHERE { ?s <${NAME}> ?n
-        VALUES (?s ?key) { (<urn:item:a> 1) (<urn:item:a> 10) (<urn:item:b> 5) }
+        VALUES (?s ?key) { (<urn:item:a> ${a}) (<urn:item:a> ${b}) (<urn:item:b> 5) }
         FILTER(RAND() >= 0)
       } ORDER BY ${direction}(?key) LIMIT 1 }
       ?s <${KIND}> ?kind
@@ -643,6 +669,12 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     expect(await rows('SELECT ?n WHERE { { SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o } } }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
     // The nested SELECT hides ?s, and each of its rows still counts.
     expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { { SELECT ?p WHERE { ?s ?p ?o } } }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
+  });
+
+  it('counts a match present in two layers once before the ASK offset', async () => {
+    const ask = (offset: number) => rows(`ASK WHERE { ?s <${NAME}> ?name } OFFSET ${offset}`);
+    expect(await ask(5)).toEqual([{ result: 'true' }]);
+    expect(await ask(6)).toEqual([{ result: 'false' }]);
   });
 
   it('applies ASK offsets once across both layers', async () => {

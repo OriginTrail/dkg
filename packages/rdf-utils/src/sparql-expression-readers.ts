@@ -59,15 +59,15 @@ function readOrderTerm(scope: PreparedSparqlQuery, start: number, index: number)
 /** Yield variable-bearing ordering expressions once, excluding ASC/DESC wrappers.
  * An unreadable variable still matters to callers checking for hidden terms. */
 export function* orderExpressions(scope: PreparedSparqlQuery, entry: SolutionSelect) {
-  const { orderStart, sliceOffset, values, end } = entry;
+  const { orderTokenIndex: orderStart, sliceTokenIndex, valuesTokenIndex, endTokenIndex } = entry;
   if (orderStart === undefined) return;
   const { tokens } = scope.prepared;
-  const stop = sliceOffset ?? tokens[values ?? end]?.start ?? scope.source.length;
-  for (let i = orderStart; i < end && tokens[i]!.start < stop; i++) {
+  const stop = sliceTokenIndex ?? valuesTokenIndex ?? endTokenIndex;
+  for (let i = orderStart; i < stop; i++) {
     const token = tokens[i]!;
     if (token.kind !== 'variable') continue;
     const term = readOrderTerm(scope, orderStart, i);
-    if (!term || tokens[term.last]!.end > stop) {
+    if (!term || term.last >= stop) {
       yield { variables: [token.logicalValue.slice(1)], expression: undefined };
       continue;
     }
@@ -76,5 +76,47 @@ export function* orderExpressions(scope: PreparedSparqlQuery, entry: SolutionSel
       .filter(part => part.kind === 'variable').map(part => part.logicalValue.slice(1));
     yield { variables, expression: { from: tokens[first]!.start, to: tokens[last]!.end, descending } };
     i = last;
+  }
+}
+
+/**
+ * Visit the variables a group binds for the pattern around it: each assignment
+ * `( … AS ?var )` (a BIND, or a subquery's projection or grouping), as
+ * `constant` when it is a single IRI and `expression` otherwise, and every
+ * other variable. The parts whose bindings stay inside them are left out: a
+ * MINUS group, an EXISTS group, a FILTER constraint and an assignment's
+ * expression.
+ */
+export function visitGroupBindings(
+  scope: PreparedSparqlQuery, opening: number, closing: number,
+  visit: (index: number, name: string, assignment?: 'constant' | 'expression') => void,
+  // Projection analysis can substitute a resolved child and skip its private bindings.
+  childEnd?: (index: number) => number | undefined,
+): void {
+  const { tokens } = scope.prepared;
+  const braces = scope.structure.braces.matchingTokenIndexes;
+  const isSymbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
+  for (let index = opening + 1; index < closing; index++) {
+    const last = childEnd?.(index);
+    if (last !== undefined) {
+      index = last;
+      continue;
+    }
+    let end = -1;
+    if ((isSparqlKeyword(tokens, index, 'MINUS') || isSparqlKeyword(tokens, index, 'EXISTS')) && isSymbol(index + 1, '{')) {
+      end = braces[index + 1] ?? -1;
+    } else if (isSparqlKeyword(tokens, index, 'FILTER')) {
+      end = readFilterExpressionEnd(scope, index);
+    } else if (isSymbol(index, '(')) {
+      const assignment = readSparqlAssignment(scope, index);
+      if (assignment) {
+        visit(assignment.targetIndex, assignment.name, assignment.kind);
+        end = assignment.closing;
+      }
+    } else {
+      const token = tokens[index];
+      if (token.kind === 'variable') visit(index, token.logicalValue.slice(1));
+    }
+    if (end > index) index = end;
   }
 }

@@ -27,18 +27,20 @@ describe('SELECT projection and paging scope', () => {
   it('assigns slicing to the correct siblings and exports only visible variables', () => {
     const { scope, roots, selects, modified } = plan(`SELECT * WHERE {
       { SELECT DISTINCT ?s (STR(?hidden) AS ?label) WHERE { ?s ?p ?hidden } ORDER BY ?s LIMIT 1 }
-      { SELECT REDUCED * WHERE { ?s <urn:value> ?v } OFFSET 1 VALUES ?via { <urn:shared> } }
+      { SELECT REDUCED # projected
+        * WHERE { ?s <urn:value> ?v } OFFSET 1 # trailing
+        VALUES ?via { <urn:shared> } }
     } ORDER BY ?label`);
     expect(modified).toBe(true);
     expect(roots).toHaveLength(1);
-    expect(selects.map(({ distinct, wildcard, sliceOffset }) => [distinct, wildcard, sliceOffset !== undefined]))
+    expect(selects.map(({ distinct, wildcard, sliceTokenIndex }) => [distinct, wildcard, sliceTokenIndex !== undefined]))
       .toEqual([[false, true, false], [true, false, true], [false, true, true]]);
     const root = resolveSelectProjection(scope, roots[0]!);
     expect(root.children.map(c => c.outputs.map(out => out.logicalName)))
       .toEqual([['s', 'label'], ['s', 'v', 'via']]);
     expect(root.outputs.map(out => out.logicalName)).toEqual(['s', 'label', 'v', 'via']);
-    expect(root.entry.values).toBeUndefined();
-    expect(scope.prepared.tokens[root.children[1]!.entry.values!]?.logicalValue).toBe('VALUES');
+    expect(root.entry.valuesTokenIndex).toBeUndefined();
+    expect(scope.prepared.tokens[root.children[1]!.entry.valuesTokenIndex!]?.logicalValue).toBe('VALUES');
   });
 
   it('keeps order expressions, direction and dependencies scoped to their SELECT', () => {

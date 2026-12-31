@@ -1,4 +1,4 @@
-import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
+import { visitGroupBindings } from './sparql-expression-readers.js';
 import { readSolutionAnalysis, type SparqlSolutionModifiers, type SolutionSelect } from './sparql-solution-modifiers.js';
 import {
   isSparqlKeyword,
@@ -324,7 +324,7 @@ export function resolveSelectProjection(scope: PreparedSparqlQuery, entry: Solut
   const children = entry.children.map(child => resolveSelectProjection(scope, child));
   const { prepared, structure } = scope;
   const { tokens } = prepared;
-  const { index, start, end, wildcard } = entry;
+  const { selectTokenIndex: index, projectionTokenIndex: start, endTokenIndex: end, wildcard } = entry;
   const { where } = readSparqlQueryBoundaries(prepared, structure, {
     operationTokenIndex: index, endTokenIndex: end,
   });
@@ -356,37 +356,15 @@ export function selectBodyVariables(
   { entry, where, children }: Pick<ResolvedSelect, 'entry' | 'where' | 'children'>,
 ): SparqlQueryVariable[] {
   if (!where) return [];
-  const { values, end } = entry;
-  const { structure, prepared: { tokens } } = scope;
+  const { valuesTokenIndex, endTokenIndex } = entry;
   const { names, add } = variableCollector(scope);
-  const nested = new Map(children.map(child => [child.entry.index, child]));
-  for (let i = where.openingTokenIndex + 1; i < where.closingTokenIndex; i++) {
-    const child = nested.get(i);
-    if (child) {
-      for (const output of child.outputs) names.set(output.logicalName, output);
-      i = child.entry.end;
-      continue;
-    }
-    const token = tokens[i]!;
-    if (token.kind === 'symbol' && token.logicalValue === '{'
-      && (isSparqlKeyword(tokens, i - 1, 'EXISTS') || isSparqlKeyword(tokens, i - 1, 'MINUS'))) {
-      const close = structure.braces.matchingTokenIndexes[i]!;
-      if (close > i) i = close;
-      continue;
-    }
-    const filterEnd = readFilterExpressionEnd(scope, i);
-    if (filterEnd > i) {
-      i = filterEnd;
-      continue;
-    }
-    const assignment = readBindAssignment(scope, i);
-    if (assignment) {
-      add(assignment.targetIndex);
-      i = assignment.closing;
-      continue;
-    }
-    add(i);
-  }
-  if (values !== undefined) for (let i = values + 1; i < end; i++) add(i);
+  const nested = new Map(children.map(child => [child.entry.selectTokenIndex, child]));
+  visitGroupBindings(scope, where.openingTokenIndex, where.closingTokenIndex, add, index => {
+    const child = nested.get(index);
+    if (!child) return;
+    for (const output of child.outputs) names.set(output.logicalName, output);
+    return child.entry.endTokenIndex;
+  });
+  if (valuesTokenIndex !== undefined) for (let i = valuesTokenIndex + 1; i < endTokenIndex; i++) add(i);
   return [...names.values()];
 }

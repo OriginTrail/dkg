@@ -10,20 +10,25 @@ import { isSparqlKeyword, orderExpressions, readSparqlAssignment, resolveSelectP
 const MAX_SUBQUERY_BRANCHES = 128;
 
 interface SourceSpan { start: number; end: number }
-interface Operand extends SourceSpan {
-  plan: SelectPlan;
-  /** Original projected domain, including any display-only variable. */
-  minus?: string[];
-}
+type Operand = SourceSpan & (
+  | { kind: 'omit' }
+  | { kind: 'join'; plan: SelectPlan }
+  | { kind: 'minus'; plan: SelectPlan; domain: string[] }
+);
 interface ScopePlan extends SourceSpan { children: Operand[] }
-type SelectPlan = { kind: 'literal'; source: string } | {
+interface SelectLayout {
   head: SourceSpan;
-} & (
-  | { kind: 'direct'; projection: string; match: ScopePlan }
-  | { kind: 'once'; projection: string; prefix: SourceSpan; body: SourceSpan; closing: SourceSpan;
-      names: string[]; trailing: SourceSpan; sort: OriginSort }
-  | { kind: 'page'; page: PageProjection; match: ScopePlan;
-      modifiers: { before: SourceSpan; order: string; after: SourceSpan }; trailing: SourceSpan }
+  prefix: SourceSpan;
+  body: ScopePlan;
+  closing: SourceSpan;
+  order: SourceSpan;
+  slice: SourceSpan;
+  trailing: SourceSpan;
+}
+type SelectPlan = { kind: 'literal'; source: string } | SelectLayout & (
+  | { kind: 'direct'; projection: string }
+  | { kind: 'once'; projection: string; names: string[]; sort: OriginSort }
+  | { kind: 'page'; page: PageProjection; tieBreak: string }
 );
 
 interface PageProjection {
@@ -51,13 +56,13 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const { tokens } = scope.prepared;
   // VALUES and UNION can repeat an identical binding in a single graph.
   // Generate its ID per occurrence, before DISTINCT and the page boundary.
-  for (let i = where.openingTokenIndex + 1; i < entry.end; i++) {
+  for (let i = where.openingTokenIndex + 1; i < entry.endTokenIndex; i++) {
     if (isSparqlKeyword(tokens, i, 'VALUES') || isSparqlKeyword(tokens, i, 'UNION')) return;
   }
   // Only a standalone fresh identifier preserves the solution key.
   // Evaluate wrappers and conditionals before grouping by their result.
   const open = call - 1;
-  if (open < entry.start || tokens[open]!.raw !== '(') return;
+  if (open < entry.projectionTokenIndex || tokens[open]!.raw !== '(') return;
   const assignment = readSparqlAssignment(scope, open);
   if (!assignment?.standaloneCall || assignment.expressionStart !== call ||
       expressionCall(scope, call) !== 'fresh') return;
@@ -67,10 +72,10 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   const bind = isSparqlKeyword(tokens, open - 1, 'BIND');
   if (bind ? close + 1 !== where.closingTokenIndex : open >= where.openingTokenIndex) return;
   const omit = [{ start: tokens[bind ? open - 1 : open]!.start, end: tokens[close]!.end }];
-  for (let i = entry.start; i < entry.end; i++) {
+  for (let i = entry.projectionTokenIndex; i < entry.endTokenIndex; i++) {
     const token = tokens[i]!;
     if (token.kind !== 'variable' || token.logicalValue.slice(1) !== variable.logicalName || i === assignment.targetIndex) continue;
-    if (!bind || i >= where.openingTokenIndex || scope.structure.parentheses.depthBefore[i] !== scope.structure.parentheses.depthBefore[entry.index]) return;
+    if (!bind || i >= where.openingTokenIndex || scope.structure.parentheses.depthBefore[i] !== scope.structure.parentheses.depthBefore[entry.selectTokenIndex]) return;
     omit.unshift({ start: token.start, end: token.end });
   }
   const visible = new Set(outputs.map(output => output.logicalName));
@@ -79,44 +84,55 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   return { hidden, variable: variable.source, expression: scope.source.slice(tokens[open]!.start, tokens[close]!.end), omit };
 }
 
-// Scan the outermost replay once. A volatile call anywhere in a child
-// (including its ORDER BY) precludes replay of this parent altogether.
-// Consequently descendants of a successful replay need no further scan.
-function replayCall(scope: PreparedSparqlQuery, select: ResolvedSelect): number | 'unsafe' | undefined {
-  const { entry, where, children } = select;
-  let call: number | undefined;
-  for (let i = entry.start; i < (where?.closingTokenIndex ?? entry.end); i++) {
-    const kind = expressionCall(scope, i);
-    if (kind !== 'fresh' && kind !== 'volatile') continue;
-    if (call !== undefined || children.some(child => child.entry.index <= i && i < child.entry.end)) return 'unsafe';
-    call = i;
-  }
-  return call;
+type ReplayDecision =
+  | { kind: 'stable' }
+  | { kind: 'defer'; output: DeferredProjection }
+  | { kind: 'once' };
+
+interface AnalysedSelect {
+  select: ResolvedSelect;
+  children: AnalysedSelect[];
+  replay: ReplayDecision;
+  volatile: boolean;
 }
 
-function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect, replayed: boolean) {
-  const { entry, where, outputs } = select;
-  const call = replayed ? undefined : replayCall(scope, select);
-  const deferred = typeof call === 'number' ? deferredOutput(scope, select, call) : undefined;
-  const visible = outputs.map(output => output.source);
-  const names = visible.filter(name => name !== deferred?.variable);
-  const projection = entry.wildcard ? names.join(' ') + ' ' : '';
-  // Never evaluate a volatile expression twice.
-  // ORDER BY runs only in the winner. Anything volatile in the body
-  // must be evaluated once, never included in a graph-keyed DISTINCT.
-  const once = call !== undefined && !deferred;
-  if (once && (!where || !names.length || select.children.length)) {
-    throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+/** Analyse each token in its own SELECT. ORDER BY runs only in the
+ * winner, but rerunning the entire SELECT would evaluate that order again. */
+function analyseSelect(scope: PreparedSparqlQuery, select: ResolvedSelect): AnalysedSelect {
+  const children = select.children.map(child => analyseSelect(scope, child));
+  const { entry, where } = select;
+  const through = where?.closingTokenIndex ?? entry.endTokenIndex;
+  const calls: number[] = [];
+  let volatile = false, child = 0;
+  for (let i = entry.projectionTokenIndex; i < entry.endTokenIndex; i++) {
+    const nested = children[child];
+    if (nested && i === nested.select.entry.selectTokenIndex) {
+      child++;
+      i = nested.select.entry.endTokenIndex;
+      continue;
+    }
+    const kind = expressionCall(scope, i);
+    if (kind !== 'fresh' && kind !== 'volatile') continue;
+    volatile = true;
+    if (i < through) calls.push(i);
   }
-  if (once) return { kind: 'once' as const, names, projection };
-  // A generated ID distinguishes solutions even when their displayed
-  // columns agree. Keep the original solution key inside the page.
+  const descendant = children.some(nested => nested.volatile);
+  let replay: ReplayDecision = { kind: 'stable' };
+  if (descendant || calls.length) {
+    const output = !descendant && calls.length === 1 && entry.sliceTokenIndex !== undefined
+      ? deferredOutput(scope, select, calls[0]!) : undefined;
+    replay = output ? { kind: 'defer', output } : { kind: 'once' };
+  }
+  return { select, children, replay, volatile: volatile || descendant };
+}
+
+function pageProjection(select: ResolvedSelect, deferred?: DeferredProjection): PageProjection {
+  const visible = select.outputs.map(output => output.source);
+  const names = visible.filter(name => name !== deferred?.variable);
+  const projection = select.entry.wildcard ? names.join(' ') + ' ' : '';
   const hidden = deferred?.hidden ?? [];
-  const page: PageProjection = {
-    visible, keys: names.concat(hidden), deferred,
-    matchProjection: (hidden.length ? hidden.join(' ') + ' ' : '') + projection,
-  };
-  return { kind: 'page' as const, page };
+  return { visible, keys: names.concat(hidden), deferred,
+    matchProjection: (hidden.length ? hidden.join(' ') + ' ' : '') + projection };
 }
 
 /** When the parent is replayed its child pages are evaluated again.
@@ -124,25 +140,22 @@ function replayProjection(scope: PreparedSparqlQuery, select: ResolvedSelect, re
  * independently of scan order and the hidden source graph. */
 function replayOrder(entry: SolutionSelect, names: string[]): string {
   const keys = names.map(name => `ASC(${name}) ASC(STR(${name})) ASC(LANG(${name})) ASC(STR(DATATYPE(${name})))`);
-  return ` ${entry.orderStart !== undefined ? '' : 'ORDER BY '}${keys.join(' ')} `;
+  return ` ${entry.orderTokenIndex !== undefined ? '' : 'ORDER BY '}${keys.join(' ')} `;
 }
 
-interface OriginSort { bindings: string; aggregates: string; modifiers: string }
+interface OriginSort { bindings: string; aggregates: string; order: string }
 
 /** ORDER precedes projection. When a group has several hidden sort
  * values, use the first value in the requested direction. */
-function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, end: number, allocate: VariableAllocator): OriginSort {
-  const { source, prepared: { tokens } } = scope;
-  const where = select.where!;
-  const start = tokens[where.closingTokenIndex]!.end;
-  const plain = { bindings: '', aggregates: '', modifiers: source.slice(start, end) };
+function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, order: SourceSpan, allocate: VariableAllocator): OriginSort | undefined {
+  const { source } = scope;
+  const { start, end } = order;
+  const plain = { bindings: '', aggregates: '', order: source.slice(start, end) };
   const visible = new Set(select.outputs.map(output => output.logicalName));
   let hidden: { from: number; to: number; descending: boolean } | undefined;
   for (const { variables, expression } of orderExpressions(scope, select.entry)) {
     if (variables.every(name => visible.has(name))) continue;
-    if (hidden || !expression) {
-      throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
-    }
+    if (hidden || !expression) return;
     hidden = expression;
   }
   if (!hidden) return plain;
@@ -152,7 +165,7 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect, end: num
   return {
     bindings: `(${source.slice(from, to)} AS ${value})`,
     aggregates: `(${descending ? 'MAX' : 'MIN'}(${value}) AS ${key})`,
-    modifiers: source.slice(start, from) + key + source.slice(to, end),
+    order: source.slice(start, from) + key + source.slice(to, end),
   };
 }
 
@@ -171,63 +184,73 @@ function planLocalSubqueries(scope: PreparedSparqlQuery, allocate: VariableAlloc
   // Hide the graph at a page boundary only when the page fills the whole
   // outer group. Ordinary triple patterns on either side also need its key.
   function operand(entry: SolutionSelect) {
-    let open = entry.index - 1, close = entry.end;
+    let open = entry.selectTokenIndex - 1, close = entry.endTokenIndex;
     while (open > openingTokenIndex && scope.structure.braces.matchingTokenIndexes[open - 1] === close + 1) {
       open--;
       close++;
     }
     return { open, close };
   }
-  if (top.length === 1 && top[0]!.sliceOffset !== undefined && !top[0]!.children.length) {
+  if (top.length === 1 && top[0]!.sliceTokenIndex !== undefined && !top[0]!.children.length) {
     const span = operand(top[0]!);
     if (span.open === openingTokenIndex && span.close === closingTokenIndex) return;
   }
 
-  function planOperand(select: ResolvedSelect, replayed = false): Operand {
-    const { entry, outputs } = select;
+  type Mode = 'normal' | 'stable-order';
+  function planOperand(node: AnalysedSelect, mode: Mode): Operand {
+    const { entry, outputs } = node.select;
     const { open, close } = operand(entry);
     if (isSparqlKeyword(tokens, open - 1, 'MINUS')) {
-      // Replace the operator and all its braces. An empty domain can
-      // never remove a solution, so there is no right side to render.
-      const minus = outputs.map(output => output.source);
-      return { start: tokens[open - 1]!.start, end: tokens[close]!.end,
-        minus, plan: minus.length ? planSelect(select, replayed) : { kind: 'literal', source: '' } };
+      const span = { start: tokens[open - 1]!.start, end: tokens[close]!.end };
+      if (!outputs.length) return { ...span, kind: 'omit' };
+      return { ...span, kind: 'minus', domain: outputs.map(output => output.source), plan: planSelect(node, mode) };
     }
-    return { start: tokens[entry.index]!.start, end: tokens[entry.end]!.start, plan: planSelect(select, replayed) };
+    return { start: tokens[entry.selectTokenIndex]!.start, end: tokens[entry.endTokenIndex]!.start,
+      kind: 'join', plan: planSelect(node, mode) };
   }
 
-  function planSelect(select: ResolvedSelect, replayed: boolean): SelectPlan {
+  function planSelect({ select, children, replay }: AnalysedSelect, mode: Mode): SelectPlan {
     const { entry, where } = select;
-    const { index, end, start, wildcard: star, values } = entry;
-    const from = tokens[index]!.start, to = tokens[end]!.start;
+    const from = tokens[entry.selectTokenIndex]!.start, to = tokens[entry.endTokenIndex]!.start;
     if (!where) return { kind: 'literal', source: source.slice(from, to) };
-    const first = tokens[start]!;
-    const head = { start: from, end: first.start };
-    const rest = star ? first.end : first.start;
-    const planChildren = () => select.children.map(child => planOperand(child, replayed || entry.sliceOffset !== undefined));
-    if (entry.sliceOffset === undefined) return { head, kind: 'direct',
-      projection: star ? select.outputs.map(output => output.source).join(' ') + ' ' : '',
-      match: { start: rest, end: to, children: planChildren() } };
-    const route = replayProjection(scope, select, replayed);
-    const trailing = { start: values === undefined ? to : tokens[values]!.start, end: to };
+    const first = tokens[entry.projectionTokenIndex]!;
     const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
-    if (route.kind === 'once') return { head, ...route, trailing,
-      sort: originSort(scope, select, trailing.start, allocate),
-      prefix: { start: rest, end: opening.end },
-      body: { start: opening.end, end: closing.start },
+    const trailing = entry.valuesTokenIndex === undefined ? to : tokens[entry.valuesTokenIndex]!.start;
+    const sliced = entry.sliceTokenIndex !== undefined;
+    const slice = entry.sliceTokenIndex === undefined ? trailing : tokens[entry.sliceTokenIndex]!.start;
+    const childMode = sliced ? 'stable-order' : mode;
+    const layout: SelectLayout = {
+      head: { start: from, end: first.start },
+      prefix: { start: entry.wildcard ? first.end : first.start, end: opening.end },
+      body: { start: opening.end, end: closing.start, children: children.map(child => planOperand(child, childMode)) },
       closing: { start: closing.start, end: closing.end },
+      order: { start: closing.end, end: slice },
+      slice: { start: slice, end: trailing },
+      trailing: { start: trailing, end: to },
     };
-    const { keys: names } = route.page;
-    const matchEnd = closing.end;
-    const order = replayed && names.length ? replayOrder(entry, names) : '';
-    const insert = order ? entry.sliceOffset : to;
-    return { head, ...route, trailing,
-      match: { start: rest, end: matchEnd, children: planChildren() },
-      modifiers: { before: { start: matchEnd, end: insert }, order, after: { start: insert, end: to } },
-    };
+    const names = select.outputs.map(output => output.source);
+    const projection = entry.wildcard ? names.join(' ') + ' ' : '';
+    if (!sliced) return { ...layout, kind: 'direct', projection };
+
+    // A leaf can keep its origins in a single pass. A replayed child
+    // needs stable ordering, and a deferred ID needs its original key.
+    if (!children.length && names.length && mode === 'normal' && replay.kind !== 'defer') {
+      const sort = originSort(scope, select, layout.order, allocate);
+      if (sort) return { ...layout, kind: 'once', names, projection, sort };
+      if (replay.kind === 'once') {
+        throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
+      }
+    }
+    if (replay.kind === 'once') {
+      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+    }
+    const page = pageProjection(select, replay.kind === 'defer' ? replay.output : undefined);
+    const tieBreak = mode === 'stable-order' && page.keys.length ? replayOrder(entry, page.keys) : '';
+    return { ...layout, kind: 'page', page, tieBreak };
   }
 
-  return { start: openEnd, end: close, children: top.map(entry => planOperand(resolveSelectProjection(scope, entry))) };
+  return { start: openEnd, end: close, children: top.map(entry =>
+    planOperand(analyseSelect(scope, resolveSelectProjection(scope, entry)), 'normal')) };
 }
 
 function renderLocalSubqueries(
@@ -241,9 +264,9 @@ function renderLocalSubqueries(
     if (remaining < 0) throw new ScopedQueryViolationError(`nested ${kind} exceed the graph rewrite branch limit`);
   }
   function renderOperand(operand: Operand, copy: Copy): string {
-    const { plan, minus } = operand;
-    if (!minus) return renderSelect(plan, copy);
-    if (!minus.length) return '';
+    if (operand.kind === 'omit') return '';
+    if (operand.kind === 'join') return renderSelect(operand.plan, copy);
+    const { plan, domain: minus } = operand;
     reserve(minus.length, 'MINUS alternatives');
     // Graph identity alone cannot make two disjoint domains overlap.
     // Each emitted copy needs private marks, even inside a parent replay.
@@ -277,11 +300,14 @@ function renderLocalSubqueries(
     if (plan.kind === 'literal') return plan.source;
     const part = ({ start, end }: SourceSpan) => render(start, end, [], copy);
     const head = part(plan.head);
+    const trailing = part(plan.trailing);
+    const slice = part(plan.slice);
+    const matchBody = (mode: Copy, deferred?: DeferredProjection) =>
+      render(plan.prefix.start, plan.closing.end, plan.body.children, mode, deferred);
     if (plan.kind === 'direct') {
-      return `${head}${graph} ${plan.projection}${render(plan.match.start, plan.match.end, plan.match.children, copy)}`;
+      return `${head}${graph} ${plan.projection}${matchBody(copy)}${part(plan.order)}${slice}${trailing}`;
     }
     reserve(1, 'solution pages');
-    const trailing = part(plan.trailing);
     if (plan.kind === 'once') {
       const { projection, names } = plan;
       // Evaluate volatile filters once. Page the projected bindings with
@@ -290,20 +316,18 @@ function renderLocalSubqueries(
       const origins = allocate('__dkgOrigins');
       const outputs = names.join(' ');
       const origin = allocate('__dkgOrigin');
-      const { bindings, aggregates, modifiers } = plan.sort;
+      const { bindings, aggregates, order } = plan.sort;
       const matches = part(plan.prefix) + ' ' + access.origins(part(plan.body), origin) + ' ' + part(plan.closing);
       return `{ SELECT ${graph} ${outputs} WHERE {
         { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
           { ${head}${origin} ${bindings} ${projection}${matches} ${trailing} }
-        } GROUP BY ${outputs} ${modifiers} }
+        } GROUP BY ${outputs} ${order}${slice} }
         ${access.expand(graph)}
         FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
       } }`;
     }
-    const { match, modifiers } = plan;
     const { keys: names, visible, matchProjection, deferred } = plan.page;
-    const matchBody = (mode: Copy) => render(match.start, match.end, match.children, mode, deferred);
-    const body = matchBody(copy) + part(modifiers.before) + modifiers.order + part(modifiers.after);
+    const body = matchBody(copy, deferred) + part(plan.order) + plan.tieBreak + slice + trailing;
     // The distinct page owns its slice. Restore the graph of each selected
     // binding by matching the same terms AND the same boundness. Otherwise
     // an unbound winner would also match a losing bound row.
@@ -314,7 +338,7 @@ function renderLocalSubqueries(
     const outputs = names.join(' ');
     const page = `${head}${unit}${matchProjection}${body}`;
     const winner = names.length ? `SELECT ${outputs} ${deferred?.expression ?? ''} ${flags} WHERE { { ${page} } }` : page;
-    const matches = matchBody('match');
+    const matches = matchBody('match', deferred);
     const replay = `${head}${graph} ${matchProjection}${matches} ${trailing}`;
     const replayText = names.length ? `SELECT ${graph} ${outputs} ${flags} WHERE { { ${replay} } }` : replay;
     const joined = `{ ${winner} } { ${replayText} }`;
