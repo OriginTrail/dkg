@@ -53,7 +53,7 @@ test('only earlier observations of the same package, file and test on a differen
 
 test('malformed diagnostics, commands and markup cannot become trusted output', t => {
   const f = fixture(t);
-  f.write({ ...row, message: '</pre><script>\n::error::hello', command: 'untrusted command' });
+  f.write({ ...row, message: '</pre><script>\n\u2028\u2029\u202e::error::hello', command: 'untrusted command' });
   f.write({ ...row, lane: 'made-up' });
   fs.writeFileSync(path.join(f.dir, 'junk.failure.json'), '{');
   f.write({ ...row, test: 'x'.repeat(40000) });
@@ -61,7 +61,7 @@ test('malformed diagnostics, commands and markup cannot become trusted output', 
   assert.equal(records.invalid, 3);
   assert.equal(records.reports.length, 1);
   const text = failureSummary(records, run);
-  assert.doesNotMatch(text, /<script>|\n::error|untrusted command/);
+  assert.doesNotMatch(text, /<script>|[\u2028\u2029\u202e]|\n::error|untrusted command/);
   assert.throws(() => failureSummary(records, { ...run, runId: 'hello' }));
 });
 

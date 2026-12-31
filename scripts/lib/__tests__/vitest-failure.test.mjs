@@ -97,7 +97,10 @@ test('invalid or absent reports, process failures and inconsistent counts remain
     assert.equal(f.run(xml, result), code);
     assert.equal(fs.existsSync(f.receipt), false);
     const row = f.read();
-    if (xml !== failed) {
+    if (xml === failed) {
+      assert.equal(row.test, title);
+      assert.match(row.command, /DKG_PROPERTY_SEED=18606/);
+    } else {
       assert.equal(row.test, null);
       assert.match(row.command, /^node scripts\/ci\/run-vitest-lanes\.mjs --job tornado-core --row 0$/);
       assert.match(row.message, /missing|could not start|signal|exited/i);
@@ -151,6 +154,22 @@ test('replay validates seed and path together, handles signed seeds and rejects 
   const valid = vitestFailure(invocation, { file, test: title, message: '{ seed: -2147483648, path: "0" }' }, 'error', {});
   assert.equal(valid.seed, -2147483648);
   assert.equal(valid.path, '0');
+});
+
+test('a shortened, changed, file-only or file-less title cannot scope a property replay', () => {
+  const invocation = { laneName: 'storage', args: ['--config=vitest.unit.config.ts'] };
+  const message = '{ seed: 0, path: "1:2" }';
+  const command = 'pnpm --dir packages/storage exec vitest run --config vitest.unit.config.ts';
+  for (const [testName, display] of [
+    ['x'.repeat(361), 'x'.repeat(360)], ['two\u2028lines', 'two lines'], [file, file],
+  ]) {
+    const row = vitestFailure(invocation, { file, test: testName, message }, 'failed', {});
+    assert.equal(row.test, display);
+    assert.equal(row.command, command + ' ' + file);
+  }
+  const fileless = vitestFailure(invocation, { test: title, message }, 'failed', {});
+  assert.equal(fileless.test, title);
+  assert.equal(fileless.command, command);
 });
 
 test('a broken step summary cannot hide the original result or erase the diagnostic', t => {

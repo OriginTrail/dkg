@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { checkPackageCoverage } from './check-coverage.mjs';
+import { VITEST_COVERAGE_ARGS } from './run-vitest-junit.mjs';
 import { PACKAGE_SHARD_COUNTS } from '../lib/ci-lanes.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -20,7 +21,7 @@ export function preflight(args, { run = execFileSync, check = checkPackageCovera
   const options = { cwd: root, stdio: 'inherit' };
   const prefix = ['--dir', 'packages/' + name];
   if (name === 'adapter-prime-agent') run(pnpm, [...prefix, 'run', 'build:extension'], options);
-  run(pnpm, [...prefix, 'exec', 'vitest', 'run', '--coverage'], options);
+  run(pnpm, [...prefix, 'exec', 'vitest', 'run', ...VITEST_COVERAGE_ARGS], options);
   return check(name, { base });
 }
 

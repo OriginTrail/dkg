@@ -1,6 +1,7 @@
 import fs from 'node:fs';
+import { annotationData, singleLine, summaryText } from './github-diagnostics.mjs';
 
-const oneLine = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ').trim().slice(0, 360);
+const oneLine = value => singleLine(value).trim().slice(0, 360);
 const positive = value => /^[1-9]\d{0,14}$/.test(value ?? '') ? Number(value) : null;
 const safeFile = file => typeof file === 'string' && file.length <= 280
   && /^[a-zA-Z0-9_][\w./-]*\.[cm]?[jt]sx?$/.test(file) && !file.split('/').includes('..');
@@ -13,9 +14,19 @@ function propertyReplay(text) {
   return { seed: Number(match[1]), path: match[2] };
 }
 
-function replay(invocation, { file, test, seed, path }, env) {
+function focusedPattern(file, test, originalTitle) {
+  // Never run a truncated pattern or a property path against a whole suite.
+  if (!file || !test || test === file || test !== originalTitle) return null;
+  // Vitest matches the space-joined hierarchy. JUnit uses " > " between
+  // titles, but comparisons in a literal title can also contain it.
+  const pattern = test.split(' > ').map(title => title.replace(/[^a-zA-Z0-9 _-]/g,
+    ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))).join(' (?:> )?');
+  return '^' + pattern + '$';
+}
+
+function replay(invocation, { file, seed, path }, pattern, env) {
   const parts = [];
-  if (seed !== null && file && test && file !== test) {
+  if (pattern && seed !== null) {
     parts.push('DKG_PROPERTY_SEED=' + seed, 'DKG_PROPERTY_PATH=' + path);
     const runs = positive(env.DKG_PROPERTY_RUNS);
     if (runs && runs <= 100000) parts.push('DKG_PROPERTY_RUNS=' + runs);
@@ -28,14 +39,7 @@ function replay(invocation, { file, test, seed, path }, env) {
   const config = index >= 0 ? invocation.args[index + 1] : invocation.args.find(arg => arg.startsWith('--config='))?.slice(9);
   if (safeFile(config)) parts.push('--config', config);
   if (file) parts.push(file);
-  if (file && test && file !== test) {
-    // Vitest 4 matches the space-joined hierarchy. Its JUnit reporter uses
-    // " > " between titles. A literal comparison in a title can also use it.
-    // Encode punctuation as regex literals safe inside a POSIX single quote.
-    const pattern = test.split(' > ').map(title => title.replace(/[^a-zA-Z0-9 _-]/g,
-      ch => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))).join(' (?:> )?');
-    parts.push("-t '^" + pattern + "$'");
-  }
+  if (pattern) parts.push("-t '" + pattern + "'");
   return parts.join(' ');
 }
 
@@ -53,9 +57,8 @@ export function vitestFailure(invocation, failure, fallback, env = process.env) 
     message: oneLine(assertion || (message || body.trim()).split(/\r?\n|Counterexample:/)[0]) || fallback,
     ...propertyReplay(message + '\n' + body),
   };
-  // Never run a truncated pattern or a property path against a whole suite.
-  const focused = diagnostic.test === failure?.test ? diagnostic : { ...diagnostic, test: null };
-  return { ...diagnostic, command: replay(invocation, focused, env) };
+  const pattern = focusedPattern(diagnostic.file, diagnostic.test, failure?.test);
+  return { ...diagnostic, command: replay(invocation, diagnostic, pattern, env) };
 }
 
 export function reportVitestFailure(diagnostic, outputPath, env = process.env) {
@@ -66,11 +69,11 @@ export function reportVitestFailure(diagnostic, outputPath, env = process.env) {
   const link = runId ? ' [Run ' + runId + '](https://github.com/' + repository + '/actions/runs/' + runId + '/attempts/' + attempt + ')' : '';
   if (env.GITHUB_ACTIONS === 'true') {
     const target = file ? ',file=packages/' + lane + '/' + file : '';
-    console.log('::error title=' + title + target + '::' + details.join(' · ').replaceAll('%', '%25'));
+    console.log('::error title=' + title + target + '::' + annotationData(details.join(' · ')));
   }
   fs.writeFileSync(outputPath, JSON.stringify(diagnostic) + '\n', { flag: 'wx' });
   if (env.GITHUB_STEP_SUMMARY) {
-    const escaped = details.join('\n').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    const escaped = details.map(summaryText).join('\n');
     fs.appendFileSync(env.GITHUB_STEP_SUMMARY, ['### ' + title + link, '', '<pre>' + escaped + '</pre>', '',
       'Replay from the repository root', '', '~~~sh', command, '~~~', '', ''].join('\n'));
   }

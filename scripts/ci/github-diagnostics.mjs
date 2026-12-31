@@ -1,0 +1,8 @@
+// Keep untrusted test and coverage text on one line. Callers choose the field
+// length and insert their own line breaks between escaped summary fields.
+export const singleLine = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
+
+export const summaryText = value => singleLine(value)
+  .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+export const annotationData = value => singleLine(value).replaceAll('%', '%25');

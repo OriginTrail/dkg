@@ -1,5 +1,13 @@
 import { SaxesParser } from 'saxes';
 
+/** A complete, internally consistent report with one or more failed cases. */
+export class JunitFailure extends Error {
+  constructor(count, firstFailure) {
+    super('JUnit reports ' + count + ' failed cases');
+    this.firstFailure = firstFailure;
+  }
+}
+
 /** Require actual executed cases, not merely a nonempty XML file or suite header. */
 export function inspectJunitResults(xml) {
   const parser = new SaxesParser();
@@ -82,7 +90,7 @@ export function inspectJunitResults(xml) {
   });
   parser.write(xml).close();
   // Only a complete, consistent document may supply reproduction details.
-  if (failures || errors) throw Object.assign(new Error(`JUnit reports ${failures + errors} failed cases`), { firstFailure });
+  if (failures || errors) throw new JunitFailure(failures + errors, firstFailure);
   const executedTests = cases - skipped;
   if (!executedTests) throw new Error('JUnit contains no executed tests');
   return { executedTests, skippedTests: skipped };

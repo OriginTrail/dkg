@@ -4,12 +4,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { inspectJunitResults } from '../lib/junit-results.mjs';
+import { inspectJunitResults, JunitFailure } from '../lib/junit-results.mjs';
+import { singleLine } from './github-diagnostics.mjs';
 import { reportVitestFailure, vitestFailure } from './vitest-failure.mjs';
 import { coverageReceipt } from '../lib/coverage-artifacts.mjs';
 
 const SCRIPT_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIRECTORY, '../..');
+
+// Collect all measurements even below the package floor. checkPackageCoverage
+// enforces the policy after a successful run (and shard merging in CI).
+export const VITEST_COVERAGE_ARGS = [
+  '--coverage', '--coverage.thresholds.lines=0', '--coverage.thresholds.functions=0',
+  '--coverage.thresholds.branches=0', '--coverage.thresholds.statements=0',
+];
 
 function repositoryPath(relativePath, optionName, root) {
   if (!relativePath || path.isAbsolute(relativePath)) {
@@ -88,7 +96,7 @@ export function buildVitestJunitInvocation(
       'vitest',
       'run',
       ...testArguments,
-      ...(coverage ? ['--coverage', '--coverage.thresholds.lines=0', '--coverage.thresholds.functions=0', '--coverage.thresholds.branches=0', '--coverage.thresholds.statements=0'] : []),
+      ...(coverage ? VITEST_COVERAGE_ARGS : []),
       '--reporter=default',
       '--reporter=junit',
       `--outputFile.junit=${output}`,
@@ -149,8 +157,9 @@ export function runVitestJunit(argv, { spawnProcess = spawnSync, repoRoot = REPO
     if (exit) return failed(exit, 'Vitest exited with status ' + exit + ' despite passing cases. Check the runner logs.');
     if (invocation.coverage) fs.writeFileSync(receiptPath, JSON.stringify(coverageReceipt(repoRoot, invocation.laneName, invocation.shard, execution)));
   } catch (error) {
-    console.error(`vitest-junit: ${invocation.output}: ${String(error.message).replace(/[\r\n]/g, ' ').slice(0, 360)}`);
-    return failed(exit || 1, 'Missing or invalid test results. Check the JUnit report, coverage files and runner logs.', error.firstFailure);
+    console.error(`vitest-junit: ${invocation.output}: ${singleLine(error.message).slice(0, 360)}`);
+    return failed(exit || 1, 'Missing or invalid test results. Check the JUnit report, coverage files and runner logs.',
+      error instanceof JunitFailure ? error.firstFailure : undefined);
   }
   return 0;
 }

@@ -29,16 +29,13 @@ test('a measured changed-line shortfall gives an accurate local command and line
   });
 });
 
-test('package floors, invalid measurements and unsafe strings are handled separately', () => {
-  const floor = describeCoverageFailure(new CoverageShortfall('rdf-utils: functions coverage 92.56% is below 93%'),
-    { name: 'rdf-utils', base: 'HEAD; false' });
-  assert.equal(floor.command, 'node scripts/ci/coverage-preflight.mjs rdf-utils');
-  assert.equal(presentCoverageFailure(floor).annotations.length, 1);
-  const bad = describeCoverageFailure(new Error('missing shard\n::warning::%0A</pre><script>'));
+test('untrusted coverage text is contained in the annotation and summary', () => {
+  const bad = describeCoverageFailure(new Error('missing shard\n\u2028\u2029\u202e::warning::%0A</pre><script>'));
   const { summary, annotations } = presentCoverageFailure(bad);
   assert.match(summary, /evidence incomplete/);
-  assert.doesNotMatch(summary, /<script>/);
-  assert.doesNotMatch(annotations[0], /\n|%0A/);
+  assert.doesNotMatch(summary, /<script>|[\u2028\u2029\u202e]/);
+  assert.match(summary, /&lt;script&gt;/);
+  assert.doesNotMatch(annotations[0], /[\n\u2028\u2029\u202e]|%0A/);
   assert.equal(bad.command, undefined);
 });
 
@@ -87,7 +84,11 @@ test('preflight resolves the requested base, refreshes the package and refuses a
   const check = (name, { base }) => calls.push(['check', name, base]);
   preflight(['agent', 'origin/testnet-canary'], { run, check });
   assert.deepEqual(calls[0], ['git', 'rev-parse', '--verify', '--end-of-options', 'origin/testnet-canary^{commit}']);
-  assert.deepEqual(calls[1].slice(1), ['--dir', 'packages/agent', 'exec', 'vitest', 'run', '--coverage']);
+  assert.deepEqual(calls[1].slice(1), [
+    '--dir', 'packages/agent', 'exec', 'vitest', 'run', '--coverage',
+    '--coverage.thresholds.lines=0', '--coverage.thresholds.functions=0',
+    '--coverage.thresholds.branches=0', '--coverage.thresholds.statements=0',
+  ]);
   assert.deepEqual(calls[2], ['check', 'agent', sha]);
   assert.throws(() => preflight(['../foo'], { run, check }), /usage/);
   assert.throws(() => preflight(['storage'], { run: () => { throw new Error('vitest failed'); }, check }), /vitest failed/);

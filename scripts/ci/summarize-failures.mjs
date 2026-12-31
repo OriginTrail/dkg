@@ -4,6 +4,7 @@
 import { appendFileSync, existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { summaryText } from './github-diagnostics.mjs';
 import { PACKAGE_SHARD_COUNTS } from '../lib/ci-lanes.mjs';
 
 const validRun = value => typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value);
@@ -38,10 +39,7 @@ export function readFailures(directory) {
   return { reports, invalid };
 }
 
-function safe(text) {
-  return text.replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 360)
-    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-}
+const safe = text => summaryText(text.slice(0, 360));
 
 export function failureSummary({ reports, invalid }, { runId, commit, attempt, history }) {
   if (!validRun(runId) || !validSha(commit) || !number(attempt)) throw new Error('Expected run ID, full commit and attempt');
