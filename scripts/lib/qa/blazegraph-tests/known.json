@@ -5,7 +5,7 @@
   "values": "Blazegraph writes a value in another way: times in milliseconds and with a Z, letters as escapes, numbers and dates in their usual form.",
   "scope": "Asks without a context graph. Only the built-in store answers that; with a server the node refuses it.",
   "requests": "Counts or compares the requests that the node sends to its store. They differ on purpose.",
-  "race": "Depends on which of two things ends first, and a server takes longer. Or the test runs a server of its own in the same process, and both wait for the same places at the store.",
+  "race": "Depends on which of two things ends first, and a server takes longer. Or two parts of the test wait for the same places at the store, for example the node and a server of the test's own.",
   "clock": "Moves or measures time, and expects a store that answers at once.",
   "built-in": "Uses a part that only the built-in store has: its file, its worker, its write counter, its class or its names for blank nodes.",
   "open": "Nobody has looked at it yet."
@@ -591,7 +591,7 @@
    }
   },
   "packages/cli/test/write-preflight-coalescing-seam.test.ts": {
-   "built-in": {
+   "race": {
     "concurrent write preflights with the real probe > completes a fresh admission for a synced graph while an ordinary probe for the same caller is queued": "Error: still waiting on the probe that was held",
     "concurrent write preflights with the real probe > still runs the content read of a graph that is not synced on the shared scheduler": "AssertionError: expected null to be '#…' // Object.is equali"
    }
