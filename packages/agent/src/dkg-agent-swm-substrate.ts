@@ -153,7 +153,7 @@ import {
 import {
   chooseFanOutTier,
   executeSubstrateFanOut,
-  classifySendResult,
+  sendFanOutPeer,
   FANOUT_RESPONSE_REJECTED,
   FANOUT_RESPONSE_RETRYABLE,
   type FanOutBookkeeper,
@@ -1748,18 +1748,14 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     //     publisher) would tighten this further; out of scope for this PR — see PR #582 comments / follow-up issue.
     let rearmCount = 0;
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
-      let classified: FanOutPeerRecord;
-      try {
-        const sendResult = await this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
+      const classified = await sendFanOutPeer(
+        peerId,
+        () => this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
           messageId: `swm-topup-${shareOperationId}-${peerId}`,
           timeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
-        });
-        classified = classifySendResult(peerId, sendResult);
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`);
-        classified = { peerId, outcome: 'failed', attempts: 0, messageId: '', error: reason };
-      }
+        }),
+        reason => this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`),
+      );
       if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
         this.recordSwmFanoutPeerRecord(cgId, classified, { stage: 'watchdog', carriedByCatalog: quorumRecord.carriedByCatalog });
       }
