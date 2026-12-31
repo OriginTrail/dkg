@@ -3,6 +3,7 @@ import { isSafeIri } from '@origintrail-official/dkg-core';
 import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { QueryResult } from '@origintrail-official/dkg-storage';
 import { transitionGraphScope } from './sparql-query-transition.js';
+import { isSubqueryGroup } from './sparql-graph-block.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
 import { applySourceEdits, type SourceEdit } from './sparql-source-edits.js';
 
@@ -33,10 +34,11 @@ function symbolsOf({ prepared: { tokens }, structure: { braces, parentheses } }:
 function bindsInEveryRow(scope: PreparedSparqlQuery, opening: number, end: number): boolean {
   const { tokens } = scope.prepared;
   const { is, closing } = symbolsOf(scope);
+  if (isSubqueryGroup(scope, opening)) return false;
   for (let index = opening + 1; index < end; index++) {
     if (tokens[index].kind === 'variable') {
       if (!isSparqlKeyword(tokens, index - 1, 'VALUES')) return true;
-    } else if (is(index, '(') || (is(index, '{') && !isSparqlKeyword(tokens, index - 2, 'GRAPH'))) {
+    } else if (is(index, '(') || (is(index, '{') && (!isSparqlKeyword(tokens, index - 2, 'GRAPH') || isSubqueryGroup(scope, index)))) {
       index = closing(index);
     }
   }
@@ -82,15 +84,19 @@ export function countRowsWithoutBindings(scope: PreparedSparqlQuery): PreparedSp
  */
 export function readEmptyGraphBlocks(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
-  const { is } = symbolsOf(scope);
+  const { is, closing } = symbolsOf(scope);
+  const inExists = (index: number) => tokens.some((_token, open) => open < index && is(open, '{') && isSparqlKeyword(tokens, open - 1, 'EXISTS') && closing(open) > index);
   const allocate = createVariableAllocator(scope);
   return edited(scope, scope.graphTargets.flatMap(({ kind, keywordTokenIndex, targetTokenIndex, braceDepth }) => {
     if (kind === 'invalid' || (kind === 'iri' && scope.operation === 'ASK' && braceDepth === 1)) return [];
     if (!is(targetTokenIndex + 1, '{') || !is(targetTokenIndex + 2, '}')) return [];
     const triple = ['Subject', 'Predicate', 'Object'].map(term => allocate(`__dkgHeld${term}`)).join(' ');
     const name = scope.source.slice(tokens[targetTokenIndex].start, tokens[targetTokenIndex].end);
+    const exists = kind === 'iri' && inExists(keywordTokenIndex);
+    if (exists && scope.operation !== 'ASK') return [];
+    const block = `GRAPH ${name} { ${triple} }`;
     return [{ start: tokens[keywordTokenIndex].start, end: tokens[targetTokenIndex + 2].end,
-      text: `${kind === 'variable' ? laterList(scope, targetTokenIndex, braceDepth) : ''}FILTER EXISTS { GRAPH ${name} { ${triple} } }` }];
+      text: exists ? block : `${kind === 'variable' ? laterList(scope, targetTokenIndex, braceDepth) : ''}FILTER EXISTS { ${block} }` }];
   }));
 }
 

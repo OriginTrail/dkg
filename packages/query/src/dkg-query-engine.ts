@@ -226,16 +226,16 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       case 'view': return this.queryView(writeOutConstructTemplate(callerScope), plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
         const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
-        if (policy.kind === 'withheld') assertWithheldGraphQuery(callerScope);
+        if (policy.kind === 'withheld') assertWithheldGraphQuery(initialGraphScope);
         if (policy.kind === 'rewrite') {
-          const scope = hideReadGraphPartitions(callerScope, policy);
+          const scope = hideReadGraphPartitions(initialGraphScope, policy);
           return this.execWithExclusions(scope, reads, options?.excludeGraphPrefixes);
         }
         const scopeRequired = () => new ScopedQueryViolationError(
           'this store cannot answer that query without a context graph now; give the query a context graph');
-        if (policy.kind === 'visible' && callerScope.hasDatasetClause) throw scopeRequired();
+        if (policy.kind === 'visible' && initialGraphScope.hasDatasetClause) throw scopeRequired();
         const lane = policy.kind === 'ordinary' ? reads : reads.withWithheldGraphRoots(policy.roots);
-        return this.execWithExclusions(callerScope, lane, options?.excludeGraphPrefixes).catch((error: unknown) => {
+        return this.execWithExclusions(initialGraphScope, lane, options?.excludeGraphPrefixes).catch((error: unknown) => {
           if (policy.kind === 'visible' && isQueryDatasetUnrestrictedError(error)) throw scopeRequired();
           throw error;
         });
@@ -313,6 +313,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
       const dataResult = await this.execCallerQuery(dataScope, reads);
+      if (sharedScope.source === dataScope.source) return mergeSharedMemoryAndDataResults(dataResult, dataResult);
       const smResult = await this.execCallerQuery(sharedScope, reads);
       return mergeSharedMemoryAndDataResults(dataResult, this.sparqlEngine === 'blazegraph' ? renameMadeBlankNodes(smResult) : smResult);
     }
