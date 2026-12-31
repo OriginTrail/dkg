@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import * as storageIndex from '../src/index.js';
 import {
   createTripleStore,
@@ -517,6 +517,30 @@ describe('loadSharedMemorySliceWithKaBoundFallback — the safe bounded read', (
 });
 
 describe('bounded SWM result materialization', () => {
+  it('keeps distinct RDF terms with equal values across every page boundary', async () => {
+    const store = await createTripleStore({ backend: 'oxigraph' });
+    const swm = contextGraphSharedMemoryUri('term-pages');
+    const root = 'urn:budget:mixed';
+    const objects = ['"1"^^<http://www.w3.org/2001/XMLSchema#integer>', '"1.0"^^<http://www.w3.org/2001/XMLSchema#decimal>',
+      '"1"', '"1"@fr', '"1"@de', 'urn:test:x', '"urn:test:x"'];
+    try {
+      await store.insert(objects.map(object => ({ subject: root, predicate: 'urn:p', object, graph: swm })));
+      const expected = (await loadSelectedSharedMemoryQuads(store, swm, { rootEntities: [root] })).map(q => q.object).sort();
+      expect(new Set(expected).size).toBe(objects.length);
+      const read = vi.spyOn(store, 'query');
+      for (let pageRows = 1; pageRows <= objects.length; pageRows++) {
+        const rows = await loadSelectedSharedMemoryQuads(store, swm, { rootEntities: [root] },
+          { resultBudget: { pageRows, maxRows: 20, maxBytesEstimate: 1024 * 1024 } });
+        expect(rows.map(q => q.object).sort()).toEqual(expected);
+      }
+      const pages = read.mock.calls.filter(([query]) => query.includes('OFFSET'));
+      expect(pages.length).toBeGreaterThan(objects.length);
+      for (const [query] of pages) expect(query).toContain('ORDER BY ?s ?p STR(?o) DATATYPE(?o) LANG(?o) ?o');
+    } finally {
+      await store.close();
+    }
+  });
+
   it('rejects before retaining a result beyond the configured row budget', async () => {
     const store = await createTripleStore({ backend: 'oxigraph' });
     const swm = contextGraphSharedMemoryUri('result-budget');
