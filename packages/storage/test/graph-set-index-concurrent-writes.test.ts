@@ -215,8 +215,8 @@ describe('a full listing that writes overtake', () => {
       await vi.waitFor(() => expect(written).toBeGreaterThan(10), { timeout: 10_000 });
     } finally {
       hold.release();
-      await reading;
-      writing = false;
+      // The writer goes on until the listing is there.
+      await reading.finally(() => { writing = false; });
       await writer;
     }
     expect(inner.listings).toBe(2);
