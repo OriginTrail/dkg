@@ -3162,7 +3162,7 @@ describe('discoverContextGraphsFromChain', () => {
     await agent.start();
 
     const discovery = agent.discoverContextGraphsFromChain({ mode: 'incremental' });
-    while (saves === 0) await Promise.resolve();
+    await vi.waitFor(() => { expect(saves).toBe(1); }, { timeout: 10_000 });
     expect(acked).toBe(0);
     releaseFirstSave?.();
     await expect(discovery).resolves.toBe(1);
@@ -3261,7 +3261,7 @@ describe('discoverContextGraphsFromChain', () => {
         async () => queueGate,
       ) as Promise<void>;
       const discovery = agent.discoverContextGraphsFromChain({ mode: 'incremental' });
-      while (!agent.getSubscribedContextGraphs().has(revealed.name)) await Promise.resolve();
+      await vi.waitFor(() => { expect(agent!.getSubscribedContextGraphs().has(revealed.name)).toBe(true); }, { timeout: 10_000 });
 
       if (mutation === 'subscription') {
         const current = agent.getSubscribedContextGraphs().get(revealed.name)!;
