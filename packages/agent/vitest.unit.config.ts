@@ -797,7 +797,9 @@ export default defineConfig({
     testTimeout: process.platform === "win32" ? 240_000 : 120_000,
     // The usual 10 s are short for a hook that starts a node, on a busy CI machine.
     hookTimeout: 60_000,
-    maxWorkers: 1,
+    // Experiment: these files share no Hardhat node or other global setup,
+    // and each shard ran them one at a time on a 4-core runner.
+    maxWorkers: 2,
     pool: "forks",
     execArgv: SQLITE_EXEC_ARGV,
   },
