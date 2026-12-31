@@ -11,10 +11,13 @@ const executed = state => state === 'pass' || state === 'fail';
 
 // A test with the right name but a different command cannot demonstrate either repair.
 function coversFix(suite) {
-  if (suite.id === FIXES[0]) return suite.env?.DKG_REQUIRE_ALL_STORES === '1' && !suite.script && !suite.pnpm;
-  if (suite.id === FIXES[1]) return suite.script === 'scripts/devnet-test-rfc38-late-joiner.sh'
+  if (!FIXES.includes(suite.id)) return true;
+  if (!suite.extra || suite.network === 'none' || (suite.args !== undefined && !Array.isArray(suite.args))) return false;
+  // Even a store-only Vitest -t filter can pass without checking share arrival or expiration.
+  if (suite.id === FIXES[0]) return suite.env?.DKG_REQUIRE_ALL_STORES === '1' && !suite.script && suite.pnpm === undefined
+    && !suite.args?.length;
+  return suite.script === 'scripts/devnet-test-rfc38-late-joiner.sh'
     && suite.args?.length === 1 && suite.args[0] === 'member-from-member';
-  return true;
 }
 
 function status(row, job, commit, attempt) {
@@ -64,8 +67,8 @@ function consecutive(nights) {
   const seen = new Set();
   for (const [i, night] of nights.entries()) {
     const { link } = night;
-    if (!link || !positive(link.parent) || link.attempt !== 1 || link.conclusion !== 'success' || link.event !== 'schedule'
-      || seen.has(link.parent) || seen.has(night.id) || !night.clean || night.attempt !== 1
+    if (night.error || !night.clean || link?.event !== 'schedule' || !positive(link.parent) || !positive(night.id)
+      || link.parent === night.id || seen.has(link.parent) || seen.has(night.id)
       || dayOf(Date.parse(nights[0].link.date) - i * 86_400_000) !== link.date) return i;
     seen.add(link.parent);
     seen.add(night.id);
@@ -80,10 +83,28 @@ function trend(states) {
   return now;
 }
 
+// A candidate compares two explicitly chosen runs. Scheduled reports compare adjacent UTC dates only.
+function calendarWeek(nights) {
+  const [current, ...history] = nights;
+  if (!current.link) return nights;
+  const start = Date.parse(current.link.date);
+  const byDate = Map.groupBy(history, n => n.link?.date);
+  const week = [byDate.has(current.link.date) ? { ...current, error: 'Duplicate dispatchers' } : current];
+  const missing = history.find(n => !n.link)?.error ?? 'Missing scheduled night';
+  for (let i = 1; i < DAYS; i++) {
+    const date = dayOf(start - i * 86_400_000);
+    const matches = byDate.get(date) ?? [];
+    const error = matches.length ? 'Duplicate dispatchers' : missing;
+    week.push(matches.length === 1 ? matches[0] : { date, error, rows: [] });
+  }
+  return week;
+}
+
 // Newest first. Gaps are explicit, never filtered out to get seven green results.
-export function review(nights) {
+export function review(observations) {
+  const nights = calendarWeek(observations);
   const [current] = nights;
-  const count = consecutive(nights.slice(0, DAYS));
+  const count = consecutive(nights);
   const rows = current.rows.map(row => {
     const prior = nights.map(n => n.rows.find(other => row.id === other.id));
     const states = prior.map(r => r?.state ?? 'missing');
@@ -105,7 +126,7 @@ export function review(nights) {
   }
   const fixes = FIXES.map(id => {
     const row = rows.find(r => r.id === id);
-    const passed = current.clean && row?.state === 'pass' && !row.known;
+    const passed = !current.error && current.clean && row?.state === 'pass' && !row.known;
     return { id, verdict: passed ? 'PASS' : 'INVESTIGATE' };
   });
   const pass = fixes.every(f => f.verdict === 'PASS') && rows.every(row => row.state === 'pass');

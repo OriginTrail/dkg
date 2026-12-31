@@ -82,8 +82,9 @@ export function scheduledReview({ parentId, attempt, child, result }, source = g
   const nights = [current];
   let history;
   try {
-    history = source.previous().filter(run => run.created_at < parent.created_at)
-      .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, DAYS - 1);
+    // Keep one extra record to detect a second dispatcher on the oldest qualifying date.
+    history = source.previous().filter(run => run.id !== parentId && run.created_at <= parent.created_at)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, DAYS);
   } catch {
     nights.push({ error: 'Cannot load scheduled history', rows: [] });
     return review(nights);

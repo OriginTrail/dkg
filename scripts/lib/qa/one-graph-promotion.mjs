@@ -550,9 +550,9 @@ export function transferStandstill({ admissions, turnsBefore, counts, until }) {
  */
 export function transferOutcome({ still, allowedMs, watchedMs }) {
   const secs = ms => Math.round(ms / 1000);
-  if (!still) return { outcome: 'fail', text: 'not exercised: the log does not say how many of its assets are missing' };
+  if (!still) return { outcome: 'fail', text: 'NOT RUN — not exercised: the log does not say how many of its assets are missing' };
   if (still.ms > allowedMs) return { outcome: 'fail', text: `stood still for ${secs(still.ms)} s with ${still.missing ?? 'some'} of its ${still.of} assets missing` };
-  if (still.left > 0) return { outcome: 'fail', text: `not exercised: ${still.left} of its ${still.of} assets are still missing after ${secs(watchedMs)} s, without a pause of more than ${secs(allowedMs)} s` };
+  if (still.left > 0) return { outcome: 'fail', text: `NOT RUN — not exercised: ${still.left} of its ${still.of} assets are still missing after ${secs(watchedMs)} s, without a pause of more than ${secs(allowedMs)} s` };
   return { outcome: 'pass', text: `brought all ${still.of} assets and never stood still for more than ${secs(allowedMs)} s (longest: ${secs(still.ms)} s)` };
 }
 
@@ -715,10 +715,10 @@ export function busyReceiptOutcome(result, { received, life, held, left = null, 
   }
   if (when === 'after') {
     const why = life && left?.missing > 0 ? `stood still by then, with ${left.missing} of its ${left.of} assets missing` : 'had ended by then';
-    return { outcome: 'fail', text: `${result.text}; not exercised: the transfer of the large graph ${why}` };
+    return { outcome: 'fail', notRun: true, text: `${result.text}; not exercised: the transfer of the large graph ${why}` };
   }
   const missing = delivery ? 'the transfer never held the general slot between the promotion and the delivery' : 'no reading shows the transfer holding the general slot throughout the moments the report can have arrived';
-  return { outcome: 'fail', text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };
+  return { outcome: 'fail', notRun: true, text: `${result.text}; not exercised: ${missing} (${held?.why ?? 'no reading'})` };
 }
 
 /**
@@ -800,7 +800,7 @@ export function postPromotionCheck({ author, report, promoted, promotion }) {
   return {
     check: 'post-promotion-share',
     outcome: 'fail',
-    text: `${author.label}: not exercised: ${why}, so no share of it follows a promotion${promotion?.text ? ` (${promotion.text})` : ''}`,
+    text: `NOT RUN — ${author.label}: not exercised: ${why}, so no share of it follows a promotion${promotion?.text ? ` (${promotion.text})` : ''}`,
     evidence: promotion?.evidence ?? { authorIsCurator: false, heldByCurator: false },
   };
 }

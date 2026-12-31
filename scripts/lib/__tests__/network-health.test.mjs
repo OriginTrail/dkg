@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -98,6 +98,11 @@ test('full direct candidate passes both claimed fixes, no manual run earns a nig
   assert.deepEqual(report.fixes.map(f => f.verdict), ['PASS', 'PASS']);
   assert.equal(row(report.current).streak, 0);
   assert.deepEqual(report.proposal, []);
+  children[0].run_attempt = 2;
+  tables[0].rows.forEach(r => { r.attempt = 2; });
+  const rerun = candidate(commit, 200, undefined, source);
+  assert.equal(rerun.verdict, 'INVESTIGATE');
+  assert.deepEqual(rerun.fixes.map(f => f.verdict), ['INVESTIGATE', 'INVESTIGATE']);
   assert.throws(() => candidate('b'.repeat(40), 200, undefined, source), /SHA/);
   assert.throws(() => candidate(commit.slice(0, 10), 200, undefined, source), /full candidate/);
   tables[0].commit = 'b'.repeat(40);
@@ -130,6 +135,18 @@ test('incomplete, stale, contradictory and duplicate rows never pass or advance 
   }
 });
 
+test('a missing promotion overlap differs from an ordinary assertion failure on the same exit code', () => {
+  const f = fixtures();
+  const id = 'one-graph-promotion';
+  const failed = fail(row(f.tables[0], id));
+  assert.equal(row(f.report().current, id).state, 'fail');
+  failed.notRun = 1;
+  const report = f.report();
+  assert.equal(row(report.current, id).state, 'unexercised');
+  assert.equal(report.verdict, 'INVESTIGATE');
+  assert.deepEqual(report.proposal, []);
+});
+
 test('seven scheduled first passes produce a reviewable job proposal, six do not', () => {
   assert.deepEqual(fixtures(6).report().proposal, []);
   const report = fixtures().report();
@@ -141,9 +158,47 @@ test('seven scheduled first passes produce a reviewable job proposal, six do not
   assert.equal(manifest.networkExtras.filter(s => s.required).length, 1);
 });
 
+test('a store-only Vitest pass cannot certify share expiration or earn promotion', () => {
+  const f = fixtures();
+  const altered = structuredClone(manifest);
+  const suite = altered.networkExtras.find(s => s.id === FIXES[0]);
+  f.source.manifest = () => altered;
+  suite.args = [];
+  assert.equal(candidate(commit, 200, undefined, f.source).verdict, 'PASS');
+  for (const args of [['-t', 'every kind of store takes part'], '--passWithNoTests', {}]) {
+    suite.args = args;
+    const report = candidate(commit, 200, undefined, f.source);
+    assert.equal(report.verdict, 'INVESTIGATE');
+    assert.equal(report.fixes[0].verdict, 'INVESTIGATE');
+    assert.equal(row(report.current).state, 'invalid');
+    assert.deepEqual(f.report().proposal, []);
+  }
+});
+
+test('scheduled changes compare adjacent UTC dates only, explicit candidate comparisons can span gaps', () => {
+  for (const offset of [2, 11]) {
+    const f = fixtures(3);
+    for (const i of [1, 2]) {
+      f.parents[i].created_at = runAt(offset + i - 1, true).created_at;
+      f.children[i].created_at = runAt(offset + i - 1, false).created_at;
+    }
+    fail(row(f.tables[1]));
+    const report = f.report();
+    assert.equal(row(report.current).trend, 'pass');
+    assert.equal(row(report.current).unstable, false);
+    assert.equal(row(report.current).streak, 1);
+    assert.equal(report.previous[0].date, '2026-12-30');
+    assert.equal(report.previous[0].error, 'Missing scheduled night');
+    assert.equal(report.previous.some(n => n.id === 201), offset < 7);
+    assert.equal(row(candidate(commit, 200, 201, f.source).current).trend, 'recovered');
+  }
+});
+
 test('missing UTC dates, manual dispatches, duplicate receipts and reruns cannot fill a seven-night window', () => {
   for (const change of [
     f => { f.parents[2].created_at = f.parents[3].created_at; },
+    f => { f.parents[7].created_at = f.parents[6].created_at; },
+    f => { f.parents[7].created_at = f.parents[0].created_at; },
     f => { f.parents.splice(3, 1); },
     f => { f.parents[2].event = 'workflow_dispatch'; },
     f => { f.parents[2].run_attempt = f.receipts[2].attempt = 2; },
@@ -229,29 +284,40 @@ test('candidate data comes from the intended workflow and the claimed setup stil
 test('the CLI downloads only the exact table, fails closed and records the scheduled link', t => {
   const dir = mkdtempSync(join(tmpdir(), 'network-review-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const save = (file, value) => writeFileSync(join(dir, file), JSON.stringify(value));
-  const f = fixtures(1);
-  save('parent', f.parents[0]);
-  save('child', f.children[0]);
-  save('manifest', { content: Buffer.from(JSON.stringify(manifest)).toString('base64') });
-  const item = { id: 789, name: 'network-tests-table', expired: false, size_in_bytes: 2000, workflow_run: { id: 200, head_sha: commit } };
-  save('listing', { total_count: 1, artifacts: [item] });
-  const archive = () => {
-    save('network-tests.json', f.tables[0]);
-    execFileSync('zip', ['-q', 'table.zip', 'network-tests.json'], { cwd: dir });
-  };
-  archive();
+  const api = join(dir, 'api');
+  mkdirSync(api);
+  const save = (file, value) => writeFileSync(join(api, file), JSON.stringify(value));
+  const f = fixtures();
+  const routes = new Map();
+  function serve(path, file, value) {
+    routes.set(path, file);
+    save(file, value);
+  }
+  function archive(run, name, file, data) {
+    const item = { id: 500 + run.id, name, expired: false, size_in_bytes: 2000, workflow_run: { id: run.id, head_sha: commit } };
+    serve(`actions/runs/${run.id}/artifacts?name=${name}`, 'listing-' + run.id, { total_count: 1, artifacts: [item] });
+    const zip = item.id + '.zip';
+    routes.set(`actions/artifacts/${item.id}/zip`, zip);
+    save(file, data);
+    execFileSync('zip', ['-q', zip, file], { cwd: api });
+    return item;
+  }
+  serve('actions/runs/100', 'parent', f.parents[0]);
+  serve('contents/devnet/suites.json?ref=' + commit, 'manifest', { content: Buffer.from(JSON.stringify(manifest)).toString('base64') });
+  serve('actions/workflows/nightly-ci.yml/runs?branch=main&event=schedule&per_page=10', 'history', { workflow_runs: f.parents });
+  const receipt = i => archive(f.parents[i], 'network-review', 'nightly-child.json', f.receipts[i]);
+  const table = i => archive(f.children[i], 'network-tests-table', 'network-tests.json', f.tables[i]);
+  for (const [i, child] of f.children.entries()) {
+    serve('actions/runs/' + child.id, 'child-' + child.id, child);
+    table(i);
+    if (i > 0) receipt(i);
+  }
   writeFileSync(join(dir, 'gh'), `#!/bin/sh
 set -eu
-cd "$RUNNER_TEMP"
+cd "$RUNNER_TEMP/api"
 test "$1" = api && test "$#" = 2 || exit 8
 case "$2" in
-  repos/OriginTrail/dkg/actions/runs/100) cat parent ;;
-  repos/OriginTrail/dkg/actions/runs/200) cat child ;;
-  repos/OriginTrail/dkg/actions/runs/200/artifacts'?name=network-tests-table') cat listing ;;
-  repos/OriginTrail/dkg/actions/artifacts/789/zip) cat table.zip ;;
-  repos/OriginTrail/dkg/contents/devnet/suites.json'?ref=${commit}') cat manifest ;;
-  repos/OriginTrail/dkg/actions/workflows/nightly-ci.yml/runs'?branch=main&event=schedule&per_page=10') echo '{"workflow_runs":[]}' ;;
+${[...routes].map(([path, file]) => `  'repos/OriginTrail/dkg/${path}') cat ${file} ;;`).join('\n')}
   *) exit 9 ;;
 esac
 `, { mode: 0o755 });
@@ -263,18 +329,28 @@ esac
   const good = direct();
   assert.equal(good.status, 0, good.stderr);
   assert.match(good.stdout, /Network review — PASS/);
+  const saved = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
+  assert.equal(run('nightly').status, 0);
+  const expected = f.report().proposal;
+  assert.ok(expected.length > 0);
+  assert.deepEqual(saved('network-proposal.json'), { commit, jobs: expected });
+  assert.deepEqual(saved('network-review.json').previous.map(n => n.id), [201, 202, 203, 204, 205, 206]);
+  f.receipts[3].attempt = 2;
+  receipt(3);
+  assert.equal(run('nightly').status, 0);
+  assert.deepEqual(saved('network-proposal.json'), { commit, jobs: [] });
+  assert.equal(saved('network-review.json').previous[2].error, 'Missing or invalid nightly evidence');
   fail(row(f.tables[0]));
-  archive();
+  const item = table(0);
   assert.equal(direct().status, 1);
   const night = run('nightly');
   assert.equal(night.status, 0, night.stderr);
   assert.match(readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /INVESTIGATE/);
-  const saved = name => JSON.parse(readFileSync(join(dir, name), 'utf8'));
   assert.deepEqual(saved('nightly-child.json'), { parent: 100, child: 200, attempt: 1 });
   assert.deepEqual(saved('network-proposal.json'), { commit, jobs: [] });
   assert.equal(saved('network-review.json').current.id, 200);
   for (const bad of [{ expired: true }, { size_in_bytes: 5_000_000 }, { workflow_run: { id: 201, head_sha: commit } }]) {
-    save('listing', { total_count: 1, artifacts: [{ ...item, ...bad }] });
+    save('listing-200', { total_count: 1, artifacts: [{ ...item, ...bad }] });
     assert.equal(direct().status, 2);
   }
 });

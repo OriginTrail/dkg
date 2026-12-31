@@ -414,10 +414,6 @@ while [ "$i" -lt "${#SUITE_IDS[@]}" ]; do
     SUITE_RESULTS[$i]="CANCELLED"
     SUITE_NOTES[$i]="stopped at its time limit of $(( (limit + 59) / 60 )) min"
   elif [ "$ec" -eq 0 ]; then SUITE_RESULTS[$i]="PASS"; else SUITE_RESULTS[$i]="FAIL:$ec"; fi
-  # Keep the failing exit code. Distinguish the missing overlap fixture from a failed assertion in the network table.
-  if [ "$id" = one-graph-promotion ] && [ "$timed_out" -eq 0 ] && [ "$ec" -ne 0 ] && grep -qi 'not exercised:' "$logfile"; then
-    SUITE_NOTES[$i]="one or more cases not exercised"
-  fi
   check_nodes "$i"
   collect_warnings "$id"
   if [ "$timed_out" -eq 1 ]; then

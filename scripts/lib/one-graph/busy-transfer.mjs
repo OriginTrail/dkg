@@ -196,7 +196,7 @@ export async function busyEdge(ctx, main, large, promotions) {
     }
     if (!seen.ok) {
       await slots.stop();
-      report.fail(caseId, `not exercised: ${edgeB.label}'s transfer of the large graph was never seen in its general sync slot (last reading: ${seen.state}); raise ONE_GRAPH_LARGE_ASSETS / ONE_GRAPH_LARGE_TRIPLES`);
+      report.fail(caseId, `NOT RUN — not exercised: ${edgeB.label}'s transfer of the large graph was never seen in its general sync slot (last reading: ${seen.state}); raise ONE_GRAPH_LARGE_ASSETS / ONE_GRAPH_LARGE_TRIPLES`);
       return { shared: [], promoted: (await promoting).promoted };
     }
     const policy = admissionPolicyProblem(seen.admission);
@@ -294,7 +294,8 @@ export async function busyEdge(ctx, main, large, promotions) {
       const result = pairOutcome(pair, { boundMs: ctx.boundMs });
       const verdict = receipts.has(pair) ? busyReceiptOutcome(result, { ...receipts.get(pair), deliveredDuring }) : result;
       if (receipts.has(pair) && pair.kind === 'swm' && pair !== lastAttempt) report.note(`case ${caseId}: an earlier share: ${verdict.text}`);
-      else (verdict.outcome === 'pass' ? report.pass : report.fail)(caseId, verdict.text);
+      else if (verdict.outcome === 'pass') report.pass(caseId, verdict.text);
+      else report.fail(caseId, verdict.notRun ? `NOT RUN — ${verdict.text}` : verdict.text);
     }
     const whole = transferOutcome({
       still: transferStandstill(transferBy(watchedUntil)), allowedMs: ctx.standstillMs ?? STANDSTILL_MS, watchedMs: watchedUntil - subscribedAt,

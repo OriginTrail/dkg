@@ -618,7 +618,7 @@ async function run() {
       fail(3, `${edgeA.label}, not the curator, published ${describe(a2)} to Verified Memory: ${own.why}`);
       // It is in Verified Memory now: the later cases expect it there and out of shared memory.
       promoted.add(a2);
-    } else fail(3, `not exercised: ${edgeA.label}'s own publish of ${describe(a2)} failed for another reason than the publish policy: ${own.why}`);
+    } else fail(3, `NOT RUN — not exercised: ${edgeA.label}'s own publish of ${describe(a2)} failed for another reason than the publish policy: ${own.why}`);
     if (own.verdict === 'published') {
       unpublished.cancel();
       await settle([io.watch(io.pairs(3, a2, edges.running, 'vm', { from: at, fromWhat }))]);
@@ -682,7 +682,7 @@ async function run() {
     const took = await graphs.fillLargeGraph(io, curator, large, { assets: LARGE_ASSETS, triples: LARGE_TRIPLES });
     say(`large graph published: ${LARGE_ASSETS} assets of ${LARGE_TRIPLES} triples in ${took} s (${elapsed()})`);
   } catch (error) {
-    fail(6, `the large graph could not be set up: ${error?.message ?? error}; case 6 did not run`);
+    fail(6, `NOT RUN — the large graph could not be set up: ${error?.message ?? error}; case 6 did not run`);
     large = null;
   }
   if (large && await precondition(6, 'before the large transfer')) {
