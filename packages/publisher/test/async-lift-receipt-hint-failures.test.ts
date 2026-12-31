@@ -29,9 +29,9 @@ describe('receipt-hint lane: failure and retry', () => {
     const job2 = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'albums-next' }));
     // Installed AFTER the claim (claiming rewrites the lock subject too): the next deletion of
     // this wallet's lock is the early lane's release, and only that one fails.
-    const originalDelete = h.store.deleteByPattern.bind(h.store);
+    const originalDelete = h.store.deleteByPatternWithoutCount.bind(h.store);
     let failNextLockDelete = true;
-    (h.store as unknown as { deleteByPattern: typeof originalDelete }).deleteByPattern =
+    (h.store as unknown as { deleteByPatternWithoutCount: typeof originalDelete }).deleteByPatternWithoutCount =
       async (pattern: { subject?: string; graph?: string }) => {
         if (failNextLockDelete && pattern?.subject === walletLockSubject('wallet-1')) {
           failNextLockDelete = false;
@@ -65,9 +65,9 @@ describe('receipt-hint lane: failure and retry', () => {
     // escalates the error out of the pass to the runner's reporting and backoff. The hint
     // survives, so once the fault clears the release still completes.
     const { publisher, jobId, releaseTail } = await h.parkedHintScenario();
-    const originalDelete = h.store.deleteByPattern.bind(h.store);
+    const originalDelete = h.store.deleteByPatternWithoutCount.bind(h.store);
     let failLockDeletes = true;
-    (h.store as unknown as { deleteByPattern: typeof originalDelete }).deleteByPattern =
+    (h.store as unknown as { deleteByPatternWithoutCount: typeof originalDelete }).deleteByPatternWithoutCount =
       async (pattern: { subject?: string; graph?: string }) => {
         if (failLockDeletes && pattern?.subject === walletLockSubject('wallet-1')) {
           throw new Error('store rejects the lock deletion');

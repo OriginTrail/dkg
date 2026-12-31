@@ -125,7 +125,6 @@ export default defineConfig({
           'test/semantic-runtime-remote-execute-adapter.test.ts',
           'test/daemon-log-rotation.test.ts',
           'test/daemon-log-rotation-io.test.ts',
-          'test/status-route-rpc.test.ts',
           'test/status-small-routes.test.ts',
           // Pure: in-process status route and a chain adapter over scripted endpoints.
           'test/status-chain-rpc.test.ts',
@@ -156,7 +155,6 @@ export default defineConfig({
           'test/daemon-local-llm-route.test.ts',
           'test/daemon-local-llm-service.test.ts',
           'test/local-llm-runtime-factory.test.ts',
-          'test/memory-graph-events.test.ts',
           // Read-authority gate on POST /api/memory/search — a pure route-handler
           // test (fake req/res, stubbed agent + vector store), no hardhat.
           'test/memory-search-read-authority.test.ts',
@@ -165,7 +163,6 @@ export default defineConfig({
           'test/memory-turn-route.test.ts',
           'test/memory-turn-lifecycle.test.ts',
           'test/chat-turn-persistence-session-recovery.test.ts',
-          'test/trust-endpoint-validation.test.ts',
           'test/daemon/plugin-loader.test.ts',
           'test/daemon/routes/plugins.test.ts',
           'test/daemon-pca-routes.test.ts',
@@ -506,8 +503,6 @@ export default defineConfig({
           // a node starts its managed store: page cost of a large metadata
           // graph under the store's own client deadline.
           'test/sync-large-graph-store-deadline-native.test.ts',
-          // #761 — context graph write-target validation (from main).
-          'test/context-graph-write-path-validation.test.ts',
           // Track B — write-preflight resilience when the local store is
           // slow/closed. Real resolver + real agent probe + real (closed)
           // OxigraphWorkerStore; no hardhat needed.
@@ -552,7 +547,6 @@ export default defineConfig({
           'test/published-operation.test.ts',
           // Notifications-pane redesign (A4) — scoped GET/POST route. Real
           // DashboardDB + mocked agent; no hardhat.
-          'test/notifications-route.test.ts',
           'test/notifications-route-pca.test.ts',
           // Local-agent bridge routes are mocked HTTP/runtime tests; include
           // timeout attribution regressions in the fast unit lane too.

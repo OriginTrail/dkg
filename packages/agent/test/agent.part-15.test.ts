@@ -9,6 +9,10 @@ const DKGAgent = {
   async create(config: Parameters<typeof RealDKGAgent.create>[0]) {
     const agent = await RealDKGAgent.create({
       rfc64CatalogActivation: { enabled: false },
+      // The checks look right after the start. So it settles every row first, also when the store answers over HTTP.
+      contextGraphSubscriptionRehydrationAuthorityBudgetMs: 0,
+      // Every test brings a chain adapter of its own, so of these only the time limit counts.
+      chainConfig: { rpcUrl: 'http://127.0.0.1:0', hubAddress: ethers.ZeroAddress, authorityReadTimeoutMs: 30_000 },
       ...config,
     });
     // This file's synthetic persisted rows exercise persistence, caps and

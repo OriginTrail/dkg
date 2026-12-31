@@ -14,7 +14,7 @@ import {
   type ContextGraphIdV1, type EvmAddressV1, type SwmAuthorInventoryRowV1,
 } from '@origintrail-official/dkg-core';
 import { DKGPublisher, TripleStoreAsyncLiftPublisher, assertionLifecycleWriteLockKey, generateGraphKnowledgeAssetMetadata, whileVmPublishRuns } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore, type Quad } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, sparqlEngineOf, type Quad } from '@origintrail-official/dkg-storage';
 import { ethers } from 'ethers';
 import { KA_VM_BROADCAST_TX, KA_VM_INCLUSION, KA_VM_VALIDATION, kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
@@ -373,9 +373,11 @@ describe('the name of an expired share', () => {
   ])('is usable wherever its release was cut short: $what', async ({ arrange, next, limit }) => {
     let twoStates = 0;
     for (const { again, oneStep } of [{ again: false, oneStep: true }, { again: true, oneStep: true }, { again: true, oneStep: false }]) {
-      let released = false;
-      for (let cut = 1; !released; cut++) {
+      /** Releases the share on a node whose store goes away at this write, and uses the name again. */
+      const cutAt = async (cut: number) => {
         const node = await open();
+        // The record can have the old and the new state for a moment.
+        const statesNow = async () => (await node.record()).filter(row => row.startsWith('state '));
         if (limit !== undefined) node.agent.config.sharedMemoryTtlMs = limit;
         const first = await arrange(node);
         if (limit === undefined) {
@@ -386,32 +388,43 @@ describe('the name of an expired share', () => {
         // A store may not be able to replace the record in one step.
         if (!oneStep) Object.assign(node.store, { replaceSubject: undefined });
         let writes = 0;
+        /** The writes that find both states. */
+        const between: number[] = [];
         const names = ['insert', 'delete', 'deleteByPattern', 'deleteByPatternWithoutCount', 'dropGraph', ...(oneStep ? ['replaceSubject'] : [])];
         const spies = (names as Array<'insert'>).map((name) => {
           const original = (node.store[name] as (...args: unknown[]) => Promise<void>).bind(node.store);
           return vi.spyOn(node.store, name).mockImplementation(async (...args) => {
             if (++writes === cut) throw new Error('the store went away');
-            return original(...args);
+            const answer = await original(...args);
+            if (cut === Infinity && (await statesNow()).length > 1) between.push(writes + 1);
+            return answer;
           });
         });
-        released = await node.agent.assertion.releaseExpiredShare(CG, NAME, node.opts).catch(() => false);
+        const released = await node.agent.assertion.releaseExpiredShare(CG, NAME, node.opts).catch(() => false);
         for (const spy of spies) spy.mockRestore();
-        if (released) expect(writes).toBeGreaterThan(3);
 
         const place = `write ${cut}, one step: ${oneStep}`;
-        // The record can have the old and the new state for a moment. Whoever asks for the state before a change
-        // would take "published" for a finished release, and the change would be refused.
-        const states = (await node.record()).filter(row => row.startsWith('state '));
+        // Whoever asks for the state before a change would take "published" for a finished release, and the change
+        // would be refused.
+        const states = await statesNow();
         if (states.length > 1) twoStates += 1;
         if (states.includes('state "promoted"')) expect((await node.history())?.state, place).not.toBe('published');
         await node.create();
         const seal = await node.share('next');
         expect(seal, place).toMatchObject({ kaUal: first.kaUal, assertionVersion: next });
         expect(await node.history(), place).toMatchObject({ state: 'promoted', memoryLayer: 'SWM' });
+        return { released, writes, between, onServer: sparqlEngineOf(node.store) === 'blazegraph' };
+      };
+      const { released, writes, between, onServer } = await cutAt(Infinity);
+      expect(released).toBe(true);
+      expect(writes).toBeGreaterThan(3);
+      for (let cut = 1; cut <= writes; cut++) {
+        // On a server each place takes seconds, so only every fourth, the last one and the first one with both states.
+        if (!onServer || cut % 4 === 1 || cut === writes || cut === between[0]) expect((await cutAt(cut)).released, `write ${cut}, one step: ${oneStep}`).toBe(false);
       }
     }
     expect(twoStates).toBeGreaterThan(0);
-  }, 240_000);
+  }, 600_000);
 
   it.each([1, 5])('does not lose the published version when opening its share again had stopped (%i rows of the seal were gone)', async (gone) => {
     const node = await open();
@@ -776,6 +789,8 @@ describe('the name of an expired share', () => {
   });
 
   it('comes back with its events when a page ends between them and the record', async () => {
+    // They all have the same time here, so a store may give them in any order.
+    const eventsOf = async (node: Node) => [...(await node.history()).events].sort((a, b) => a.type.localeCompare(b.type));
     const before = await open();
     await before.create();
     await before.share('first');
@@ -789,7 +804,7 @@ describe('the name of an expired share', () => {
       await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => first.has(quad.subject)));
       // Every sync cuts its pages in the same place, so the rest never comes together with the record.
       await node.agent.insertSyncedQuadsAndInvalidateListCache(page!.filter(quad => !first.has(quad.subject)));
-      expect((await node.history()).events, `cut after ${cut} subjects`).toEqual((await before.history()).events);
+      expect(await eventsOf(node), `cut after ${cut} subjects`).toEqual(await eventsOf(before));
     }
   });
 

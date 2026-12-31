@@ -111,14 +111,14 @@ describe('assertion write provenance', () => {
     await publisher.assertionWrite(CG, NAME, AUTHOR, payload, mixed ? 'science' : undefined);
     const restored = await publisher.assertionQuery(CG, NAME, AUTHOR, mixed ? 'science' : undefined);
     expect(restored.map((quad) => quad.graph).sort()).toEqual(payload.map((quad) => quad.graph).sort());
-    const actual = await store.query(`SELECT DISTINCT ?graph WHERE { GRAPH ?graph {
+    const actual = await store.query(`SELECT ?graph WHERE { GRAPH ?graph {
       VALUES ?subject { <urn:write:named> <urn:write:root> <urn:write:other> }
       ?subject <http://schema.org/name> ?object
     } }`);
     if (actual.type !== 'bindings') throw new Error('expected physical graph bindings');
     const events = await writeEvents(store);
     expect(new Set(events.map((event) => event.event)).size).toBe(1);
-    expect(events.map((event) => event.graph).sort()).toEqual(actual.bindings.map((row) => row.graph).sort());
+    expect(events.map((event) => event.graph).sort()).toEqual([...new Set(actual.bindings.map((row) => row.graph))].sort());
     expect(events.every((event) => Number(String(event.count).match(/\d+/)?.[0]) === payload.length)).toBe(true);
   });
 

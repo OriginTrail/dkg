@@ -649,7 +649,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     );
     try {
       // The owner answers at once; only the lock keeps the registration waiting.
-      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 20 }))
+      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 500 }))
         .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
       expect(member.fetchSyncPages).toHaveBeenCalledOnce();
       await expect(hasSubGraphRegistration(member.store, contextGraphId, SUB_GRAPH)).resolves.toBe(false);
@@ -680,7 +680,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
       return query(...args);
     });
     try {
-      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 20 }))
+      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 500 }))
         .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
       expect(registered).toBe(true);
     } finally {
@@ -706,7 +706,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     await vi.waitFor(() => expect(member.fetchSyncPages).toHaveBeenCalledOnce());
 
     try {
-      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, 'drafts', { timeoutMs: 20 }))
+      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, 'drafts', { timeoutMs: 500 }))
         .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
     } finally {
       answer();
@@ -752,7 +752,7 @@ describe('a member\'s first write into a sub-graph of a registered public graph 
     });
 
     try {
-      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 20 }))
+      await expect(resolveUnregisteredSubGraphFromPeers(member.agent, contextGraphId, SUB_GRAPH, { timeoutMs: 500 }))
         .resolves.toEqual({ registered: false, detail: 'no peer of the context graph could be asked: out of time', retryable: true });
       // The wait for sync capacity has the same budget, and it has ended.
       const admission = member.surface.runContextGraphSyncWithBackpressure.mock.calls[0]?.[5] as

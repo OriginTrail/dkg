@@ -156,6 +156,7 @@ describe('first publishes into one graph that arrive together', () => {
   it('registers once for two publishes, and for one that comes while the register route runs', async () => {
     const chain = new MockChainAdapter();
     const owner = chain.signerAddress;
+    const register = chain.createOnChainContextGraph.bind(chain);
     const registrations = vi.spyOn(chain, 'createOnChainContextGraph');
     for (const byRoute of [false, true]) {
       registrations.mockClear();
@@ -165,7 +166,13 @@ describe('first publishes into one graph that arrive together', () => {
       node.gossip = { subscribe: vi.fn(), onMessage: vi.fn(), publish: vi.fn(async () => undefined) };
       await node.createContextGraph({ id, name: id, callerAgentAddress: owner, accessPolicy: 0 });
       const publish = () => node.ensureRegisteredForPublish(id, { callerAgentAddress: owner });
-      await Promise.all([byRoute ? node.registerContextGraph(id, { callerAgentAddress: owner }) : publish(), publish()]);
+      if (byRoute) {
+        // The route refuses while a publish registers the graph, so the publish comes once the route's registration is on its way.
+        let late: Promise<void> | undefined;
+        registrations.mockImplementation((...args) => { late ??= publish(); return register(...args); });
+        await node.registerContextGraph(id, { callerAgentAddress: owner });
+        await late;
+      } else await Promise.all([publish(), publish()]);
       expect(registrations).toHaveBeenCalledTimes(1);
       await expect(node.getContextGraphOnChainId(id)).resolves.toBeTruthy();
     }

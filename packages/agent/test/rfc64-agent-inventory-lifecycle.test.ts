@@ -39,6 +39,7 @@ import {
   RFC64_PERSISTENCE_ROOT_RELATIVE_PATH_V1,
 } from '../src/rfc64/persistence-layout-v1.js';
 import { SelectedSwmBootstrapAdmission } from '../src/sync/selected-swm-bootstrap-admission.js';
+import { openStoreCalls } from './_helpers/open-store-calls.js';
 
 const temporaryDirectories: string[] = [];
 const childProcesses = new Set<ChildProcessWithoutNullStreams>();
@@ -421,6 +422,7 @@ describe('DKGAgent RFC-64 inventory lifecycle', () => {
     function agentWithSlowStore(timeouts: number) {
       const warn = vi.fn();
       const store = new OxigraphStore();
+      const open = openStoreCalls(store);
       const query = store.query.bind(store);
       let reads = 0;
       vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
@@ -445,15 +447,15 @@ describe('DKGAgent RFC-64 inventory lifecycle', () => {
         node: { start: nodeStart },
         log: { info: vi.fn(), warn },
       });
-      return { agent, nodeStart, warnings: () => warn.mock.calls.map(([, message]) => message), reads: () => reads };
+      return { agent, nodeStart, warnings: () => warn.mock.calls.map(([, message]) => message), reads: () => reads, open };
     }
 
-    /** Lets the start run to its end, with real file access and without waiting for the clock. */
-    async function settle(start: Promise<unknown>): Promise<unknown> {
+    /** Lets the start run to its end, with real file access and real answers of the store, without waiting for the clock. */
+    async function settle(start: Promise<unknown>, open: () => number): Promise<unknown> {
       let outcome: { value: unknown } | undefined;
       void start.then((value) => { outcome = { value }; }, (error) => { outcome = { value: error }; });
       while (outcome === undefined) {
-        if (vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
+        if (open() === 0 && vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
         await new Promise((resolve) => { setImmediate(resolve); });
       }
       return outcome.value;
@@ -462,10 +464,10 @@ describe('DKGAgent RFC-64 inventory lifecycle', () => {
     afterEach(() => { vi.useRealTimers(); });
 
     it('goes on to the network once the store answers', async () => {
-      const { agent, nodeStart, warnings, reads } = agentWithSlowStore(2);
+      const { agent, nodeStart, warnings, reads, open } = agentWithSlowStore(2);
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
 
-      expect(await settle(agent.start())).toMatchObject({ message: 'the network would start now' });
+      expect(await settle(agent.start(), open)).toMatchObject({ message: 'the network would start now' });
       expect(nodeStart).toHaveBeenCalledOnce();
       expect(reads()).toBe(3);
       expect(warnings()).toEqual([

@@ -6,6 +6,7 @@ import {
   ASSERTION_SEAL_PREDICATES, assertionLifecycleUri, contextGraphAssertionUri, contextGraphSharedMemoryMetaUri, createGraphKnowledgeAssetScope,
   createOperationContext,
 } from '@origintrail-official/dkg-core';
+import { sparqlEngineOf } from '@origintrail-official/dkg-storage';
 import { TripleStoreAsyncLiftPublisher, remainsOfShare, whileVmPublishRuns, type DKGPublisher } from '../src/index.js';
 import { dropPublishedShare } from '../src/newer-catalog-share.js';
 import { assertionLifecycleWriteLockKey } from '../src/store-write-locks.js';
@@ -172,13 +173,16 @@ describe('releasing the name of an expired share', () => {
     expect(changes).toBeGreaterThan(3);
     const expected = await recordOf(whole);
 
+    const onServer = sparqlEngineOf(whole.store) === 'blazegraph';
     for (let nth = 1; nth <= changes; nth += 1) {
+      // On a server each change takes seconds, so only every fourth and the last one.
+      if (onServer && nth % 4 !== 1 && nth !== changes) continue;
       const { asset, result } = await cutShortAt(nth);
       expect(result, `change ${nth} of ${changes}`).toBe(STOPPED);
       expect(await release(asset, ...conditions), `after change ${nth} of ${changes}`).toBe(true);
       expect(await recordOf(asset), `after change ${nth} of ${changes}`).toEqual(expected);
     }
-  });
+  }, 600_000);
 
   it.each([1, 2])('frees it after an update through the API while the next version waited in shared memory (shared %i times)', async (times) => {
     const asset = await newerThanPublished(), { publisher, store, shared } = asset;

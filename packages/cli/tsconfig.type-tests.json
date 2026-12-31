@@ -39,6 +39,8 @@
     "test/blazegraph-container-settings.test.ts",
     "test/_helpers/fake-blazegraph-docker.ts",
     "test-live/blazegraph-docker-heap-move.test.ts",
-    "test/fixtures/cpu-profile-real.fixture.ts"
+    "test/fixtures/cpu-profile-real.fixture.ts",
+    "test/log-lifecycle.test.ts",
+    "test/maintenance-update-gate.test.ts"
   ]
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isSparqlUpdateOperation } from '@origintrail-official/dkg-core';
 import { GraphSetIndexStore, OxigraphStore, PreparedSubjectProjection, type GraphSetIndexStoreOptions, type Quad, type QueryOptions, type QueryResult } from '../src/index.js';
 import { ATOMIC_GRAPH_REPLACE_STAGING_PREFIX } from '../src/atomic-graph-replace.js';
@@ -30,6 +30,8 @@ abstract class SentWritesStore extends OxigraphStore {
   override insert(...args: Args<'insert'>) { return this.sent(() => super.insert(...args)); }
   override delete(...args: Args<'delete'>) { return this.sent(() => super.delete(...args)); }
   override deleteByPattern(...args: Args<'deleteByPattern'>) { return this.sent(() => super.deleteByPattern(...args)); }
+  /** Sent once on every store: the embedded one does it through `deleteByPattern`. */
+  override async deleteByPatternWithoutCount(...args: Args<'deleteByPatternWithoutCount'>) { await this.sent(() => super.deleteByPattern(...args)); }
   override deleteBySubjectPrefix(...args: Args<'deleteBySubjectPrefix'>) { return this.sent(() => super.deleteBySubjectPrefix(...args)); }
   override dropGraph(...args: Args<'dropGraph'>) { return this.sent(() => super.dropGraph(...args)); }
   override update(...args: Args<'update'>) { return this.sent(() => super.update(...args)); }
@@ -55,6 +57,7 @@ const NO_LISTING = 'listing failed';
 /** Each kind of request reads the store only after its `before` hook, and answers only after its `after` hook. */
 class OvertakenListingStore extends SentWritesStore {
   listings = 0;
+  answeredListings = 0;
   presenceReads = 0;
   presenceReadsAtOnce = 0;
   lastPresenceOptions: QueryOptions | undefined;
@@ -94,6 +97,7 @@ class OvertakenListingStore extends SentWritesStore {
     if (this.failListing) throw new Error(NO_LISTING);
     const graphs = await super.listGraphs(options);
     await this.afterListing();
+    this.answeredListings++;
     return graphs;
   }
 
@@ -208,13 +212,15 @@ describe('a full listing that writes overtake', () => {
       while (writing) { await store.insert([q(`urn:asset:${written++}`)]); await turns(1); }
     })();
     const reading = store.listGraphs();
-    await hold.reached;
-    await turns(20);
-    hold.release();
-    await reading;
-    writing = false;
-    await writer;
-    expect(written).toBeGreaterThan(10);
+    try {
+      await hold.reached;
+      await vi.waitFor(() => expect(written).toBeGreaterThan(10), { timeout: 10_000 });
+    } finally {
+      hold.release();
+      // The writer goes on until the listing is there.
+      await reading.finally(() => { writing = false; });
+      await writer;
+    }
     expect(inner.listings).toBe(2);
     expect((await store.listGraphs()).sort()).toEqual(await inner.held());
   });
@@ -681,6 +687,8 @@ describe('a write that commits after its failure was reported', () => {
     await write(inner);
     hold.release();
     await turns(2);
+    // The listing ends in the background.
+    await vi.waitFor(() => expect(inner.answeredListings).toBe(2), { timeout: 10_000 });
     expect(await inner.held()).not.toEqual(before);
     expect((await store.listGraphs()).sort()).toEqual(await inner.held());
     expect(inner.presenceReads).toBe(2);

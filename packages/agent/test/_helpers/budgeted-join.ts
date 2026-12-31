@@ -17,6 +17,7 @@ import { exactAssetUalsForSelection, type ExactAssetSelection } from '../../src/
 import { RpcRequestGovernor } from '../../../chain/src/rpc-request-governor.js';
 import { withGroupedContractReads, withRpcRequestContext } from '../../../chain/src/rpc-request-transport.js';
 import { makeAdapter } from '../../../chain/test/fixtures/request-counting-adapter.js';
+import { openStoreCalls } from './open-store-calls.js';
 import { createVmRecoveryHostHarness } from './vm-recovery-host.js';
 
 const CORE = '12D3KooWBudgetedJoinCore';
@@ -29,6 +30,8 @@ const CORE = '12D3KooWBudgetedJoinCore';
 const asAsked = <T>(read: () => T): T => withRpcRequestContext(activeRpcRequestContext(), read);
 
 export interface SimulatedClock extends RpcRequestGovernorClock {
+  /** Time doesn't pass either while these calls are open. */
+  waitFor(calls: () => number): void;
   /** End the clock; its waits then never fire. */
   stop(): void;
 }
@@ -43,10 +46,12 @@ export function budgetClock(startupDelay: number): SimulatedClock {
   let now = 0;
   let last = 0;
   let looking: ReturnType<typeof setTimeout> | undefined;
+  let open = () => 0;
   const look = () => {
     clearTimeout(looking);
     if (waits.size > 0) {
       looking = setTimeout(() => {
+        if (open() > 0) { look(); return; }
         const [id, wait] = [...waits].sort((a, b) => a[1].at - b[1].at)[0]!;
         waits.delete(id);
         now = Math.max(now, wait.at);
@@ -64,6 +69,7 @@ export function budgetClock(startupDelay: number): SimulatedClock {
       return last as unknown as ReturnType<typeof setTimeout>;
     },
     clearTimeout(id) { waits.delete(id as unknown as number); },
+    waitFor(calls) { open = calls; },
     stop() { clearTimeout(looking); waits.clear(); },
   };
 }
@@ -96,6 +102,7 @@ export async function budgetedNode(options: {
   });
   const node = h.agent as unknown as Seams;
   const { clock } = options;
+  clock.waitFor(openStoreCalls(h.agent.store));
   let peerIsEmpty = options.peerIsEmpty === true;
   const governor = new RpcRequestGovernor(undefined, { clock });
   const evm = makeAdapter();

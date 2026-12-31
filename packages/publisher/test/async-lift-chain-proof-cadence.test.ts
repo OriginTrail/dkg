@@ -13,6 +13,7 @@ import {
   DEFAULT_CONTROL_GRAPH_URI,
   serializeJobRecord,
 } from '../src/async-lift-control-plane.js';
+import { ReconciliationSnapshotCoordinator } from '../src/reconciliation-snapshot-coordinator.js';
 import { createAsyncLift2270Harness } from './_helpers/async-lift-2270-harness.js';
 import { kaVmPublishRequest } from '../../../scripts/testing/ka-vm-publish.js';
 
@@ -451,6 +452,24 @@ describe('GH#2270 chain-proof cadence', () => {
   });
 
   describe('pass ordering and residue through the real reconciliation path (r6)', () => {
+    /**
+     * Starts a pass, and goes on once it stands in the queue for the inventory. It reads the store on its way there, so on
+     * a server a pass that starts later could overtake it.
+     */
+    async function startPass(publisher: ReturnType<typeof h.createPublisher>): Promise<{ through: Promise<number> }> {
+      const queue = (publisher as unknown as { reconciliationSnapshotCoordinator: ReconciliationSnapshotCoordinator<unknown, unknown> })
+        .reconciliationSnapshotCoordinator;
+      const queued = new Promise<void>((resolve) => {
+        vi.spyOn(queue, 'acquire').mockImplementationOnce(() => {
+          resolve();
+          return ReconciliationSnapshotCoordinator.prototype.acquire.call(queue);
+        });
+      });
+      const through = publisher.recover();
+      await Promise.race([queued, through]);
+      return { through };
+    }
+
     it("a pass stalled BEFORE dispatch cannot outrank a later pass's newer snapshot", async () => {
       // r6 (🔴 3883453447 follow-up) — the publisher-level inversion regression: pass A
       // snapshots the predecessor incarnation, stalls in an earlier reconciliation lane, the
@@ -586,10 +605,9 @@ describe('GH#2270 chain-proof cadence', () => {
 
       vi.useFakeTimers();
       try {
-        const passA = publisher.recover(); // owner: hangs in the inventory query
-        void passA;
-        const passB = publisher.recover(); // head waiter
-        const passC = publisher.recover(); // queued behind B, NOT behind A
+        await startPass(publisher); // A, the owner: hangs in the inventory query
+        const { through: passB } = await startPass(publisher); // head waiter
+        const { through: passC } = await startPass(publisher); // queued behind B, NOT behind A
         await vi.advanceTimersByTimeAsync(49);
         expect(events).toEqual([]); // both fenced behind A's live lease
         await vi.advanceTimersByTimeAsync(1); // t=50: A's lease expires — B ALONE is promoted
@@ -757,10 +775,9 @@ describe('GH#2270 chain-proof cadence', () => {
 
       vi.useFakeTimers();
       try {
-        const hung = publisher.recover(); // acquisition 1: wedged inside the inventory read forever
-        void hung;
+        await startPass(publisher); // acquisition 1: wedged inside the inventory read forever
         let secondSettled = false;
-        const second = publisher.recover().then((n) => {
+        const second = (await startPass(publisher)).through.then((n) => {
           secondSettled = true;
           return n;
         });

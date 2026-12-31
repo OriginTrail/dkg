@@ -82,10 +82,11 @@ async function node(options: {
   };
 
   const asked: Array<{ at: number; core: number; busy: boolean; assets: number }> = [];
-  // The next pause of the requester passes on the simulated clock; every other timer is a real one.
+  // The next pause of the requester passes on the simulated clock; every other timer is a real one, such as the time limit
+  // of a question to the store, which can be as long as a pause.
   let pauseDue = false;
   vi.spyOn(globalThis, 'setTimeout').mockImplementation(((run: () => void, ms?: number, ...rest: unknown[]) => {
-    if (!pauseDue || !PAUSES.includes(ms!)) return realSetTimeout(run, ms, ...rest as []);
+    if (!pauseDue || !PAUSES.includes(ms!) || !new Error().stack!.includes('exact-batch-stream-')) return realSetTimeout(run, ms, ...rest as []);
     pauseDue = false;
     vi.setSystemTime(Date.now() + ms!);
     return realSetTimeout(run, 0);

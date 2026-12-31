@@ -20,6 +20,7 @@ import type { FinalizationHandler } from '../src/finalization-handler.js';
 import { graphsHolding, publicGraph, shareText, startFollowing, type RuleNode } from './_helpers/graph-rule-nodes.js';
 import { connect, eventually, sharedChain, startNode, stopNodesAfterEach } from './_helpers/listed-member-nodes.js';
 import { persistenceOf, receiveList } from './support/listed-copy-nodes.js';
+import { Rfc64PublicCatalogNativeReceiverV1 } from '../src/rfc64/public-catalog-native-receiver-v1.js';
 
 const TEXT = 'the news';
 
@@ -77,6 +78,9 @@ describe('a newly published asset whose listed copy still lies in shared memory'
     await shareText(author.agent, graph, 'news', TEXT);
     // Before the nodes meet: the reader's own exchange of lists checks each one with a JSON-RPC endpoint, which there is none of.
     await passListOn(author, reader, () => deliver.mock.calls.at(-1)?.[0].announcement);
+    // Nor any further one: the author's next list no longer names the asset, and the reader's node would take the copy
+    // away, fail to check the list, and put the copy back, again and again while the pass looks for it.
+    vi.spyOn(Rfc64PublicCatalogNativeReceiverV1.prototype, 'synchronizeBoundedPublicRootCatalog').mockRejectedValue(new Error('no further list'));
     await connect(reader.agent, author.agent);
     await startFollowing(reader, author, graph, onChainId);
     const published = await author.agent.publishFromFinalizedAssertion(graph, 'news');

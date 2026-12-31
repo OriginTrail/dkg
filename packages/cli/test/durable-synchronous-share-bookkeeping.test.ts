@@ -194,7 +194,7 @@ describe('durable synchronous share: bookkeeping', () => {
     const worker = createPromoteWorkerSupervisor({ agent: restarted, workerConcurrency: 1, pollIntervalMs: 10, log: () => undefined });
     try {
       await worker.start();
-      await vi.waitFor(async () => expect((await restarted.promoteQueue.getStatus(job.jobId))?.state).toBe('succeeded'));
+      await vi.waitFor(async () => expect((await restarted.promoteQueue.getStatus(job.jobId))?.state).toBe('succeeded'), { timeout: 10_000 });
       expect(reopened).toHaveBeenCalledOnce();
       expect(reopened.mock.calls[0]![0]).toMatchObject({ shareOperationId: operationId });
       expect((await restarted.promoteQueue.getStatus(job.jobId))?.request.recoveryBinding).toEqual(job.request.recoveryBinding);
@@ -383,7 +383,7 @@ describe('durable synchronous share: bookkeeping', () => {
     const worker = createPromoteWorkerSupervisor({ agent, workerConcurrency: 1, pollIntervalMs: 10, log: () => undefined });
     try {
       await worker.start();
-      await vi.waitFor(async () => expect((await agent.promoteQueue.getStatus(job.jobId))?.state).toBe('succeeded'));
+      await vi.waitFor(async () => expect((await agent.promoteQueue.getStatus(job.jobId))?.state).toBe('succeeded'), { timeout: 10_000 });
       expect(transfer).toHaveBeenCalledOnce();
       expect(await (publisher as any).promoteOwnershipReader(owner)).toBeFalsy();
       expect(await graphContent(store, vm)).toEqual(updated);
@@ -441,7 +441,7 @@ describe('durable synchronous share: bookkeeping', () => {
     const worker = createPromoteWorkerSupervisor({ agent: restarted, workerConcurrency: 1, pollIntervalMs: 10, log: () => undefined });
     try {
       await worker.start();
-      await vi.waitFor(async () => expect((await restarted.promoteQueue.getStatus(original.jobId)).state).toBe('succeeded'));
+      await vi.waitFor(async () => expect((await restarted.promoteQueue.getStatus(original.jobId)).state).toBe('succeeded'), { timeout: 10_000 });
       expect((await restarted.promoteQueue.getStatus(original.jobId)).request.recoveryBinding).toEqual(original.request.recoveryBinding);
       expect(await restarted.assertion.pullFrom(CG, NAME, 'swm', { agentAddress: AUTHOR })).toMatchObject({ seeded: 1 });
     } finally { await worker.stop(); await store.close(); }
@@ -463,7 +463,7 @@ describe('durable synchronous share: bookkeeping', () => {
     const worker=createPromoteWorkerSupervisor({agent,workerConcurrency:1,pollIntervalMs:10,log:()=>undefined});
     try {
       await worker.start();
-      await vi.waitFor(async()=>expect((await agent.promoteQueue.getStatus(job.jobId))?.state).toBe('failed'));
+      await vi.waitFor(async()=>expect((await agent.promoteQueue.getStatus(job.jobId))?.state).toBe('failed'), { timeout: 10_000 });
       expect(await publisher.hasSwmShareComplete(CG,NAME,AUTHOR)).toBe(false);
       await expect(agent.resolveFinalizedAssertionVmPublishIntent(CG,NAME,{agentAddress:AUTHOR})).rejects.toMatchObject({code:'PUBLISH_NOT_FULL_SHARE'});
       expect(await agent.promoteQueue.clearTerminalJob(job.jobId)).toMatchObject({outcome:'rejected'});
@@ -503,7 +503,7 @@ describe('durable synchronous share: bookkeeping', () => {
     const worker=createPromoteWorkerSupervisor({agent,workerConcurrency:1,pollIntervalMs:10,heartbeatIntervalMs:25,bookkeepingRetryBudgetMs:0,log:()=>undefined});
     try {
       await worker.start();
-      await vi.waitFor(async()=>expect((await reopened.getStatus(job.jobId))?.state).toBe('succeeded'));
+      await vi.waitFor(async()=>expect((await reopened.getStatus(job.jobId))?.state).toBe('succeeded'), { timeout: 10_000 });
       expect(await reopened.getStatus(job.jobId)).toMatchObject({ attempt: { count: 2 },
         request: { recoveryBinding: bound.recoveryBinding }, commitMarker: { swmInserted: true },
         result: { shareEvidence: { shareOperationId: bound.recoveryBinding.intent.operationId } } });

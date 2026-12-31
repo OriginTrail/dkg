@@ -6,12 +6,16 @@ import { DurableGraphSettlementGuard } from '../src/sync/requester/durable-prefi
 import { proveOwnHeldAssets } from '../src/sync/requester/own-held-assets.js';
 import type { DurableRecoveryRunOptions } from '../src/sync/durable-recovery-runner.js';
 import { asset, CG, createRequesterHarness, PEER, rowsOf, servingPeer, type AssetFixture } from './_helpers/durable-recovery-store.js';
+import { openStoreCalls } from './_helpers/open-store-calls.js';
 
 // A graph this node holds, on a store that answers so slowly that one check cannot read all of it.
 const MINUTE = 60_000;
 const graph = (count: number) => Array.from({ length: count }, (_, index) => asset(index + 1));
 const immediate = setImmediate;
 const nextTurn = () => new Promise<void>(resolve => { immediate(resolve); });
+
+/** What the real store has not answered yet: the simulated time waits for it. */
+let open: () => number = () => 0;
 
 beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] }); });
 afterEach(() => { vi.useRealTimers(); });
@@ -23,12 +27,13 @@ async function finished<T>(work: Promise<T>): Promise<T> {
   for (;;) {
     await nextTurn(); await nextTurn();
     if (done) return work;
-    if (vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
+    if (open() === 0 && vi.getTimerCount() > 0) await vi.advanceTimersToNextTimerAsync();
   }
 }
 
 async function heldOnSlowStore(assets: AssetFixture[], contentReadMs: (sparql: string) => number) {
   const raw = new OxigraphStore();
+  open = openStoreCalls(raw);
   let slow = false, contentReads = 0;
   const store = new Proxy(raw, { get(target, key) {
     const value: unknown = Reflect.get(target, key, target);

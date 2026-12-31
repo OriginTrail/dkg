@@ -66,12 +66,11 @@ function runDevnetBlazegraphSmoke(metadata: string, namespaceStatus = '201'): {
 } {
   const root = mkdtempSync(join(tmpdir(), 'dkg-devnet-blazegraph-'));
   const capture = join(root, 'docker-run.args');
-  const parserDir = join(root, 'packages', 'cli');
-  mkdirSync(parserDir, { recursive: true });
-  copyFileSync(
-    resolve(REPO_ROOT, 'packages/cli/blazegraph-image-metadata.cjs'),
-    join(parserDir, 'blazegraph-image-metadata.cjs'),
-  );
+  // The script asks the first one, which reads the second one beside its own package.
+  for (const file of ['packages/cli/blazegraph-image-metadata.cjs', 'packages/storage/blazegraph-namespace-contract.cjs']) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    copyFileSync(resolve(REPO_ROOT, file), join(root, file));
+  }
   writeFileSync(join(root, 'blazegraph-image.json'), metadata);
   try {
     const result = spawnSync('bash', [
