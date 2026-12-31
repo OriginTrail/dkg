@@ -6947,6 +6947,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const durableByPeer = new Map(
         recovery.peerResults.map(({ peerId, result }) => [peerId, result]),
       );
+      for (const { result } of recovery.peerResults) record('durable', result);
       const durableAttemptedPeers = recovery.peerResults.map(({ peerId }) => peerId);
       for (const peerId of durableAttemptedPeers) attemptedPeers.add(peerId);
       catchupPeers = includeSharedMemory ? syncCapable : durableAttemptedPeers;

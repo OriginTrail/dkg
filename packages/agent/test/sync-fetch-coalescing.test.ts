@@ -1822,15 +1822,7 @@ describe('DKGAgent sync fetch coalescing', () => {
     }
   });
 
-  it('keeps a peer clean when the deferred attempt failed a phase and the retry did not', async () => {
-    // `markDeferred` adds the deferral onto the summary the round had already
-    // accumulated, so ONE attempt can report `{failedPhases: 1,
-    // deferredBackpressure: 1}`. The retry fold sums `failedPhases`, and
-    // `classifyDurableProgress` treats any non-zero value as a blocking
-    // failure — so classifying the FOLD would report a peer whose retry came
-    // back clean as failed, dropping it from `peersSucceeded` and recording a
-    // failed SWM round. Classification must read the latest attempt; only the
-    // diagnostics projection keeps the cumulative counters.
+  it.each([false, true])('keeps clean retries and counts both planes (coordinated=%s)', async (coordinated) => {
     const agent = await createAgentWithSend(async () => new Uint8Array(0));
     const remotePeer = { toString: () => PEER_A };
     let sharedCalls = 0;
@@ -1839,16 +1831,25 @@ describe('DKGAgent sync fetch coalescing', () => {
       await agent.start();
       (agent as any).waitForSyncProtocol = async () => true;
       (agent as any).refreshMetaSyncedFlags = async () => undefined;
-      (agent as any).syncFromPeerDetailed = async () => cleanDurableSyncResult();
+      const durable = { ...cleanDurableSyncResult(), insertedTriples: 10, insertedDataTriples: 10 };
+      (agent as any).syncFromPeerDetailed = async () => durable;
+      if (coordinated) {
+        (agent as any).config.syncContextGraphs = ['coalesced-cg'];
+        (agent as any).syncDurableRecoveryContextGraph = async () => ({
+          outcome: 'progress', result: durable, peerResults: [{ peerId: PEER_A, result: durable }],
+          slices: 1, peerId: PEER_A, safeOffset: 0,
+        });
+      }
       (agent as any).syncSharedMemoryFromPeerDetailed = async () => {
         sharedCalls += 1;
         return sharedCalls === 1
           ? {
               ...cleanSharedMemorySyncResult(),
+              bytesReceived: 10,
               failedPhases: 1,
               deferredBackpressure: 1,
             }
-          : cleanSharedMemorySyncResult();
+          : { ...cleanSharedMemorySyncResult(), bytesReceived: 10 };
       };
 
       const result = await (agent as any).runCatchupOverPeers(
@@ -1861,10 +1862,10 @@ describe('DKGAgent sync fetch coalescing', () => {
       expect(sharedCalls).toBe(2);
       expect(result.peersSucceeded).toBe(1);
       expect(result.deferredBackpressure).toBe(0);
-      // The cumulative counters are still reported — they are the observability
-      // this fold exists for; they just do not decide the peer's verdict.
-      expect(result.diagnostics.attemptTotals?.sharedMemory.failedPhases).toBe(1);
-      expect(result.diagnostics.attemptTotals?.sharedMemory.deferredBackpressure).toBe(1);
+      expect(result.diagnostics.attemptTotals).toMatchObject({
+        durable: { attempts: 1, insertedDataTriples: 10 },
+        sharedMemory: { attempts: 2, bytesReceived: 20, completedPhases: 2, failedPhases: 1, deferredBackpressure: 1 },
+      });
     } finally {
       await agent.stop().catch(() => {});
     }

@@ -1,15 +1,4 @@
-// catchup-runner-worker-retry-fold.test.ts
-//
-// The Worker catch-up runner folds every admission attempt of one plane into a
-// single result. That fold serves two different consumers at once:
-//
-//   * DIAGNOSTICS, which want the counters of every attempt summed, and
-//   * CLASSIFICATION, which decides `peersSucceeded` / `recordPeerRound` and
-//     must see only the LATEST attempt — a retry that came back clean means the
-//     peer is clean, which is what the pre-retry replace-latest behaviour
-//     reported.
-//
-// Splitting them is the whole point of the fold, so each half is pinned here.
+// Count work from all attempts. Decide peer success from the final answer.
 import {
   durableCatchupResult as durableResult,
   runWorkerCatchup,
@@ -43,14 +32,6 @@ const singlePeer = {
 
 describe('worker catch-up retry folding', () => {
   it('counts every deferral when a plane is admitted on the third attempt', async () => {
-    // The durable fold rewrites `deferredBackpressure` to the latest attempt's
-    // own value, because the policy reads that field as the retry control
-    // signal. The summing reducer therefore has to be re-seeded from the
-    // cumulative total on the next fold, or every attempt past the second drops
-    // the ones before it. The loop is bounded by a wall-clock budget rather
-    // than two tries, so three attempts is an ordinary outcome under sustained
-    // backpressure — and `diagnostics.durable.deferredBackpressure` is exactly
-    // the pressure signal this lane exists to expose.
     let durableCalls = 0;
 
     const result = await runWorkerCatchup(
@@ -93,13 +74,6 @@ describe('worker catch-up retry folding', () => {
   });
 
   it('keeps a peer clean when the deferred attempt failed a phase and the retry did not', async () => {
-    // `markDeferred` adds the deferral onto the summary the round had already
-    // accumulated, so ONE attempt can return `{completedPhases: 1,
-    // failedPhases: 1, deferredBackpressure: 1}` across the RPC. The fold sums
-    // `failedPhases`, and every classifier treats a non-zero value as a
-    // blocking failure — so classifying the FOLD reports a peer whose retry was
-    // clean as failed, flipping `recordPeerRound` and dropping the peer from
-    // `peersSucceeded`.
     let sharedCalls = 0;
 
     const result = await runWorkerCatchup(
@@ -128,10 +102,10 @@ describe('worker catch-up retry folding', () => {
     expect(sharedCalls).toBe(2);
     expect(result.peersSucceeded).toBe(1);
     expect(result.deferredBackpressure).toBe(0);
-    // The cumulative counters are still reported — they are the observability
-    // the fold exists for; they just do not decide the peer's verdict.
-    expect(result.diagnostics?.attemptTotals?.sharedMemory.failedPhases).toBe(1);
-    expect(result.diagnostics?.attemptTotals?.sharedMemory.deferredBackpressure).toBe(1);
+    expect(result.diagnostics?.attemptTotals).toMatchObject({
+      durable: { attempts: 1, bytesReceived: 10, completedPhases: 1 },
+      sharedMemory: { attempts: 2, bytesReceived: 20, completedPhases: 2, failedPhases: 1, deferredBackpressure: 1 },
+    });
   });
 
   it('classifies a retried public CG with the same classifier as an un-retried one', async () => {
