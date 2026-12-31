@@ -74,7 +74,7 @@ export async function runFiles({ files, known, server, root, work, minutes, log 
 
   const { results: control } = await vitest('query', 'vitest.config.ts', [], { workers: 1, control: true, limit: 5 });
   const cases = control.flatMap(({ assertionResults }) => assertionResults);
-  const behaved = cases.length === 3 && cases.every(({ title, status, failureMessages }) => (title.startsWith('HAS TO FAIL')
+  const behaved = cases.length === 4 && cases.every(({ title, status, failureMessages }) => (title.startsWith('HAS TO FAIL')
     ? status === 'failed' && /expected \[\] to deeply equal/.test(failureMessages.join(' ')) : status === 'passed'));
   note(behaved ? 'The control test behaves as it should.' : `The control test does not: ${cases.map(({ title, status }) => `${title}: ${status}`).join('; ') || 'no result'}`);
   if (!behaved) return { control: false, files: {} };

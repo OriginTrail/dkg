@@ -1,7 +1,7 @@
 /**
  * A Vitest plugin that gives a test a Blazegraph namespace wherever it, or a source under test, opens the built-in
  * Oxigraph store. It replaces two modules of the storage package, in `src` and in `dist`: `adapters/oxigraph` and
- * `adapters/oxigraph-worker`. Nothing in the checkout changes.
+ * `adapters/oxigraph-worker`. The other adapters ask with `fetchForStore`. Nothing in the checkout changes.
  */
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ const HERE = dirname(NAMESPACES);
 const HAS_BOTH = resolve(HERE, '../../../../packages/query/package.json');
 const MARK = '\0blazegraph-tests:';
 const ADAPTER = /^(.*\/packages\/storage\/(?:src|dist)\/adapters)\/(oxigraph|oxigraph-worker)\.(?:js|ts)$/;
+const ASKS = /\/packages\/storage\/(?:src|dist)\/adapters\/[^/]+\.(?:js|ts)$/;
 
 export function blazegraphInPlaceOfOxigraph() {
   return {
@@ -26,6 +27,10 @@ export function blazegraphInPlaceOfOxigraph() {
       const file = id.startsWith('.') && from ? resolve(dirname(from), id) : id;
       const found = ADAPTER.exec(file.split('?')[0]);
       return found ? `${MARK}${found[1]}/${found[2]}` : null;
+    },
+    transform(code, id) {
+      if (id.startsWith(MARK) || !ASKS.test(id.split('?')[0]) || !/\bfetch\(/.test(code)) return null;
+      return { code: `import { fetchForStore as fetch } from ${JSON.stringify(NAMESPACES)}; ${code}`, map: null };
     },
     load(id) {
       if (!id.startsWith(MARK)) return null;

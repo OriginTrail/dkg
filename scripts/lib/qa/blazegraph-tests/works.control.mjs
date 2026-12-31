@@ -1,9 +1,9 @@
 /**
- * Shows on every machine that the tests really ask Blazegraph: two cases have to pass and the last one has to fail, by
+ * Shows on every machine that the tests really ask Blazegraph: three cases have to pass and the last one has to fail, by
  * an answer that only Blazegraph gives. `run.mjs` starts no test file otherwise.
  */
 import { createTripleStore, OxigraphStore, sparqlEngineOf } from '@origintrail-official/dkg-storage';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 
 const graphs = ['urn:control:a', 'urn:control:b'];
 const quad = (graph) => ({ subject: 'urn:control:s', predicate: 'urn:control:p', object: '"1"', graph });
@@ -25,6 +25,18 @@ it('finds one graph by its name', async () => {
   const store = new OxigraphStore();
   await store.insert(graphs.map(quad));
   expect(await named(store, graphs.slice(0, 1))).toEqual(graphs.slice(0, 1));
+});
+
+it('goes on asking the store when a test answers all requests itself', async () => {
+  const answer = vi.fn(async () => new Response('from the test'));
+  vi.stubGlobal('fetch', answer);
+  try {
+    const store = new OxigraphStore();
+    await store.insert([quad(graphs[0])]);
+    expect(await named(store, graphs.slice(0, 1))).toEqual(graphs.slice(0, 1));
+    expect(answer).not.toHaveBeenCalled();
+    expect(await (await fetch('http://node.invalid/api')).text()).toBe('from the test');
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it('HAS TO FAIL: finds two graphs by their names', async () => {

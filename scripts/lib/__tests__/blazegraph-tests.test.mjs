@@ -5,9 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
+import { fetchForStore } from '../qa/blazegraph-tests/namespaces.mjs';
 import { chosen, planMachines, testFiles } from '../qa/blazegraph-tests/plan.mjs';
 import { judge, needsAnotherTry, nextList, nightPage, readTry, reasonOf, WHOLE_FILE } from '../qa/blazegraph-tests/results.mjs';
 import { minutesFor, turnsOf } from '../qa/blazegraph-tests/run.mjs';
+import { blazegraphInPlaceOfOxigraph } from '../qa/blazegraph-tests/store-plugin.mjs';
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
@@ -87,6 +89,35 @@ test('files with the same config share a process, and a long one runs alone at t
   assert.deepEqual([[file('a/test/a', '', 5)], [file('a/test/a', '', 600)], [file('a/test/a', '', 1740)]].map(minutesFor), [10, 30, 45]);
 });
 
+test('the store asks its server itself, whatever a test puts in the place of fetch', async (t) => {
+  const plugin = blazegraphInPlaceOfOxigraph();
+  const source = '// SPDX\nconst answer = await fetch(url);\n';
+  assert.match(plugin.transform(source, '/x/packages/storage/src/adapters/blazegraph.ts').code, /^import \{ fetchForStore as fetch \} from "[^"]+namespaces\.mjs"; \/\/ SPDX\nconst answer/);
+  assert.equal(plugin.transform('export const prefetch = 1;', '/x/packages/storage/src/adapters/blazegraph.ts'), null);
+  assert.equal(plugin.transform(source, '/x/packages/storage/src/blazegraph-namespace-manager.ts'), null);
+
+  const asked = [];
+  const key = Symbol.for('blazegraph-tests-node');
+  const before = globalThis[key];
+  globalThis[key] = { AbortController, AbortSignal, fetch: async (url, init) => { asked.push(init?.signal); return 'the server'; } };
+  t.after(() => { globalThis[key] = before; });
+  t.mock.method(globalThis, 'fetch', async () => 'the test');
+  const ours = 'http://127.0.0.1:9999/bigdata/namespace/blazegraph-tests-01234567-89ab-cdef-0123-456789abcdef/sparql';
+  assert.equal(await fetchForStore(ours), 'the server');
+  assert.equal(await fetchForStore(`${ours}?cancelQuery&queryId=1`), 'the server');
+  assert.equal(await fetchForStore('http://127.0.0.1:9999/bigdata/namespace/kb/sparql'), 'the test');
+  assert.equal(await fetchForStore('/api/query'), 'the test');
+
+  // A browser environment has a signal of its own, which Node's fetch refuses.
+  const foreign = Object.assign(new EventTarget(), { aborted: false, reason: undefined });
+  await fetchForStore(ours, { signal: foreign });
+  const signal = asked.at(-1);
+  assert.ok(signal instanceof AbortSignal && !signal.aborted);
+  foreign.reason = 'too late';
+  foreign.dispatchEvent(new Event('abort'));
+  assert.deepEqual([signal.aborted, signal.reason], [true, 'too late']);
+});
+
 test('a reason is one line, without what the server wrote', () => {
   assert.equal(reasonOf('Error: Blazegraph insert failed (500): ERROR: a long answer\n    at insert (x.ts:1:1)'), 'Error: Blazegraph insert failed (500)');
   assert.equal(reasonOf('\n  AssertionError: expected 1 to be 2 // Object.is equality\n    at x'), 'AssertionError: expected 1 to be 2 // Object.is equality');
@@ -150,6 +181,7 @@ test('the nightly starts all files, only warns, and every job outlasts its steps
   const { jobs: ci } = parse(read('.github/workflows/ci.yml'));
   assert.deepEqual(ci['nightly-blazegraph'].with, { advisory: true });
   assert.equal(ci['nightly-blazegraph'].if, ci['nightly-devnet'].if);
+  for (const { needs } of Object.values(ci)) assert.ok(![needs].flat().includes('nightly-blazegraph'), 'no job waits for it');
   assert.deepEqual([jobs.tests, jobs.summary].map((job) => job['continue-on-error']), ['${{ inputs.advisory || false }}', '${{ inputs.advisory || false }}']);
   const limits = jobs.tests.steps.map((step) => step['timeout-minutes']);
   assert.ok(limits.every(Number.isInteger), 'every step has a limit');

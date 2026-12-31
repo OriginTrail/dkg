@@ -885,6 +885,17 @@
     "concurrent write preflights with the real probe > still runs the content read of a graph that is not synced on the shared scheduler"
    ]
   },
+  "packages/node-ui/test/chat-history-readers.real-store.differential.test.ts": {
+   "answers": [
+    "chat-history readers against the frozen pre-refactor readers, over a real store > getRecentChats and getSession return the same messages and ask the same queries, for every subject layout"
+   ]
+  },
+  "packages/node-ui/test/chat-memory-subject-ownership.test.ts": {
+   "answers": [
+    "chat turn subject ownership and precedence > explicitly prefers a scoped subject for transitions, history, and graph delta",
+    "chat turn subject ownership and precedence > never projects an unattributable shared legacy completion into either session"
+   ]
+  },
   "packages/publisher/test/assertion-write-provenance.test.ts": {
    "answers": [
     "assertion write provenance > records actual physical destinations for named-only/mixed writes: false",

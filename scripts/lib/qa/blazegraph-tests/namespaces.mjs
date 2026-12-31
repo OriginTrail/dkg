@@ -12,6 +12,7 @@ const { now } = Date;
 /** The server with its path, such as http://127.0.0.1:9999/bigdata. */
 const SERVER = process.env.BLAZEGRAPH_TESTS_SERVER;
 export const NAME = /^blazegraph-tests-[0-9a-f-]{36}$/;
+const OURS = /\/namespace\/blazegraph-tests-[0-9a-f-]{36}\/sparql(?:\?|$)/;
 
 /** One for all copies of this module in a test process: `src` and `dist` may both be loaded. */
 export const state = globalThis[Symbol.for('blazegraph-tests')] ??= { made: [], paths: new Map(), tookMs: 0, open: 0 };
@@ -32,6 +33,22 @@ export function namespaceFor(path, options, xml) {
   const url = `${SERVER}/namespace/${name}/sparql`;
   if (file) state.paths.set(file, url);
   return url;
+}
+
+/**
+ * The `fetch` of the storage package's adapters (`store-plugin.mjs`). A request to one of our namespaces takes Node's own,
+ * and every other one what stands in its place now, such as the answers that a test gives.
+ */
+export function fetchForStore(url, init) {
+  const node = globalThis[Symbol.for('blazegraph-tests-node')];
+  if (!node || !OURS.test(String(url))) return globalThis.fetch(url, init);
+  const { signal } = init ?? {};
+  if (!signal || signal instanceof node.AbortSignal) return node.fetch(url, init);
+  // Node's fetch takes no signal of a browser environment.
+  const own = new node.AbortController();
+  const stop = () => own.abort(signal.reason);
+  if (signal.aborted) stop(); else signal.addEventListener('abort', stop, { once: true });
+  return node.fetch(url, { ...init, signal: own.signal });
 }
 
 /** Counts the calls that wait for the server, so that a clock moved by a test can wait for them (`setup.mjs`). */
