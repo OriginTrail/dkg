@@ -438,6 +438,22 @@ describe('ConvictionDetailView §8A owner-gating', () => {
         await act(async () => { check.click(); });
         expect(submit.disabled).toBe(false);
         expect(container.textContent).toContain('0xpendingprimary');
+        await act(async () => { check.click(); });
+        expect(submit.disabled).toBe(true);
+        mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '42' }));
+        const recheck = Array.from(submit.closest('section')!.querySelectorAll('button'))
+          .find(button => button.textContent === 'Recheck')!;
+        await act(async () => { recheck.click(); });
+        await waitForText(container, 'It signs top-ups, wallet approvals');
+        const input = container.querySelector<HTMLInputElement>('input[aria-label="New primary node ID"]')!;
+        expect(input.disabled).toBe(false);
+        expect(input.value).toBe('');
+        expect(container.textContent).not.toContain('0xpendingprimary');
+        await act(async () => { setInputValue(input, '42'); });
+        expect(btn(container, '[data-testid="pca-primary-btn"]').disabled).toBe(true);
+        await act(async () => { setInputValue(input, '43'); });
+        expect(btn(container, '[data-testid="pca-primary-btn"]').disabled).toBe(false);
+        expect(mocks.walletPrimary).toHaveBeenCalledTimes(1);
       }
       expect(container.textContent).not.toContain('Primary node changed to');
     } finally {

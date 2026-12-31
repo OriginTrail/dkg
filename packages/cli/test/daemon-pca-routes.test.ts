@@ -1767,6 +1767,14 @@ describe('daemon /api/pca/:id — owned flag is primary-signer-scoped (#1370 HIG
 });
 
 describe('changing a PCA primary node', () => {
+  it.each([{}, { node: null }, { node: 0 }, { node: -1 }, { node: 1.5 }, { node: Number.MAX_SAFE_INTEGER + 1 },
+    { node: 'invalid' }, { node: (1n << 72n).toString() }])('rejects invalid input %j before submitting', async body => {
+    const setPublishingConvictionPrimaryNode = vi.fn();
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', { setPublishingConvictionPrimaryNode }, body);
+    await done;
+    expect(res.statusCode).toBe(400);
+    expect(setPublishingConvictionPrimaryNode).not.toHaveBeenCalled();
+  });
   it('retains all 72 bits and returns the receipt', async () => {
     const node = ((1n << 72n) - 1n).toString();
     const { res, done } = runCtx('POST', '/api/pca/7/primary-node', {
