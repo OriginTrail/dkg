@@ -11,6 +11,7 @@ import {
   deferred,
   fixture,
   historicalFixture,
+  unnamedCreations,
   NAME_HASH,
   OTHER_HASH,
 } from './context-graph-name-hash-reverse-resolution.fixtures.js';
@@ -394,14 +395,21 @@ describe('a registry above the fast cap without Multicall3', () => {
     cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
   });
 
-  it('uses slots only after both endpoints refuse history', async () => {
-    const { adapter, resolveContractDeployBlock, provider, slotReads, queryEventLogsPage } = longRegistry(100n, 2);
+  it.each(['serves', 'refuses'] as const)('checks the backup before any slot when it %s history', async backup => {
+    const { adapter, resolveContractDeployBlock, provider, slotReads, queryEventLogsPage, parseLog } = longRegistry(100n, 2);
+    parseLog.mockImplementation(({ data }) => ({
+      name: 'ContextGraphCreated', args: { contextGraphId: BigInt(data), nameHash: name(BigInt(data)) },
+    }));
     queryEventLogsPage.mockRestore();
     const calls: number[] = [];
     const endpoints = [0, 1].map(index => ({
       ...provider,
-      queryFilter: async () => {
+      queryFilter: async (_filter: unknown, from: number) => {
+        if (calls.length < 2) expect(slotReads).toEqual([]);
         calls.push(index);
+        if (index === 1 && backup === 'serves') {
+          return from === 100 ? [...unnamedCreations(100n, [100n]), { topics: [], data: '100' }] : [];
+        }
         throw new Error('historical logs are not available on this node');
       },
     }));
@@ -410,8 +418,9 @@ describe('a registry above the fast cap without Multicall3', () => {
     const scanProviders = endpoints.map(provider => ({ provider, backendHead: 103 }));
     resolveContractDeployBlock.mockResolvedValue({ fromBlock: 100, head: 103, scanProviders });
     await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
-    expect(calls).toEqual([0, 1]);
-    expect(new Set(slotReads).size).toBe(100);
+    expect(calls.slice(0, 2)).toEqual([0, 1]);
+    if (backup === 'serves') expect(new Set(slotReads)).toEqual(new Set([100n]));
+    else expect(new Set(slotReads).size).toBe(100);
   });
 
   it('stops on lost slot quorum after the anchored log page refuses history', async () => {
