@@ -515,22 +515,30 @@ export async function reconcileContextGraph(
     };
 
     const scanStartedAt = performance.now();
+    let dispatchFailed = false;
     try {
       await mapWithConcurrencyDrained(ordinals, ordinalConcurrency, async ordinal => {
-        if (staleTarget) return;
-        if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
-          staleTarget = true;
-          return;
+        try {
+          if (staleTarget || dispatchFailed) return;
+          if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
+            staleTarget = true;
+            return;
+          }
+          if (staleTarget || dispatchFailed) return;
+          highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
+          const outcome = await deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head });
+          processed += 1;
+          if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
+            staleTarget = true;
+            return;
+          }
+          outcomes.set(ordinal, outcome);
+        } catch (error) {
+          // A synchronous throw must stop siblings even before the
+          // drained pool observes the callback's rejected promise.
+          dispatchFailed = true;
+          throw error;
         }
-        if (staleTarget) return;
-        highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
-        const outcome = await deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head });
-        processed += 1;
-        if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
-          staleTarget = true;
-          return;
-        }
-        outcomes.set(ordinal, outcome);
       });
     } catch (error) {
       // In-flight work is drained before any completion moves the scan.

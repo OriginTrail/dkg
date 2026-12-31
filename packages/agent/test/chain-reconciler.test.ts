@@ -1048,6 +1048,22 @@ describe('reconcileContextGraph — sweep', () => {
     expect(persisted).toEqual([]);
   });
 
+  it('stops dispatch synchronously before the next worker can claim an ordinal', async () => {
+    const attempted: number[] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => 6,
+      maxOrdinalsPerPass: 6,
+      maxOrdinalConcurrency: 2,
+      reconcileOrdinal: (_cg, _onchain, ordinal) => {
+        attempted.push(ordinal);
+        throw new Error('synchronous failure');
+      },
+    });
+    await expect(reconcileContextGraph(deps, createCursorState(0), 'cg', 1n))
+      .rejects.toThrow('synchronous failure');
+    expect(attempted).toEqual([0]);
+  });
+
   it('contains a worker failure: siblings drain, no new ordinals start, then the pass rejects', async () => {
     const attempted: number[] = [];
     const completed: number[] = [];
