@@ -81,6 +81,15 @@ const OWNER_ACTIONS: ReadonlyArray<readonly [route: string, target: string, act:
 ];
 
 describe('what the owner of a graph decides', () => {
+  it('returns an actionable conflict for a wallet-only graph', async () => {
+    const { agent } = ownersAgent();
+    const code = 'CONTEXT_GRAPH_WALLET_MEMBERSHIP';
+    agent.inviteToContextGraph = async () => { throw Object.assign(new Error('Use add-agent'), { code }); };
+    const result = await call(as(OWNER), 'POST', '/api/context-graph/invite', { agent }, { contextGraphId: GRAPH, peerId: '12D3KooWpeer' });
+    expect(result.status).toBe(409);
+    expect(JSON.parse(result.text)).toMatchObject({ code, error: 'Use add-agent' });
+  });
+
   it.each(OWNER_ACTIONS)('%s is refused to another agent and done for the owner', async (_route, target, act, body) => {
     const method = _route.slice(0, _route.indexOf(' '));
     const { agent, asked } = ownersAgent();

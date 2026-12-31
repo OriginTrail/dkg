@@ -1028,6 +1028,9 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
       if (msg.includes('Only the context graph creator')) {
         return jsonResponse(res, 403, { error: msg });
       }
+      if (err?.code === 'CONTEXT_GRAPH_WALLET_MEMBERSHIP') {
+        return jsonResponse(res, 409, { error: msg, code: err.code });
+      }
       if (msg.includes('Invalid peer ID format')) {
         return jsonResponse(res, 400, { error: msg });
       }
