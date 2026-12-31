@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream, readBlazegraphLongSelect } from '../src/adapters/blazegraph-select-stream.js';
+import { expiredInStoreQueue } from '../src/read-graph/batch-sends.js';
 import { getExternalStorePrioritySchedulerSnapshot, StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { StoreReadHttpResponseError } from '../src/store-read-transport-failure.js';
 import { storeRequestFailureOf } from '../src/store-request-failure.js';
@@ -159,6 +160,23 @@ describe('Blazegraph streamed SELECT', () => {
     expect(result).toMatchObject({ type: 'bindings', bindings: [{ s: 'urn:s0' }] });
     await Promise.all(streams.map((stream) => stream.cancel()));
     expect(cancels()).toHaveLength(streams.length);
+  });
+
+  it('sends nothing for a read that expired in the store queue, which a read-graph build then sends again', async () => {
+    let answerFirst!: () => void;
+    setFetch((request) => (request.init?.body === SELECT
+      ? new Promise<Response>((resolve) => { answerFirst = () => resolve(json(answer(1), 200, 'application/json')); })
+      : json(answer(3))));
+    const store = new BlazegraphStore(`${URL_BASE}/queue`, { isolatedScheduler: new StorePriorityScheduler({ maxConcurrent: 1, queueWaitTimeoutMs: 20 }) });
+    const first = store.query(SELECT, { source: 'test.first' });
+    const open = () => store.streamSelect(`${SELECT} # streamed`, { priority: 'background', source: 'test.stream' });
+    const error: unknown = await open().then(() => undefined, (reason: unknown) => reason);
+    expect(expiredInStoreQueue(error)).toBe(true);
+    expect(seen.map((request) => request.init?.body)).toEqual([SELECT]);
+    answerFirst();
+    await first;
+    expect(await (await open()).read(10, async () => undefined)).toBe(3);
+    expect(seen).toHaveLength(2);
   });
 
   it('has nothing cancelled for a read that was never sent', async () => {
