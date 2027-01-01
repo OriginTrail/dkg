@@ -4,7 +4,7 @@ import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { createBlankNodeRenamer, createVariableAllocator } from './sparql-rewrite-names.js';
 import { readBindAssignment, readFilterExpressionEnd, readSparqlAssignment } from './sparql-expression-readers.js';
-import { graphBlockNeedsList } from './sparql-graph-block.js';
+import { graphBlockNeedsList, holdsSubquery } from './sparql-graph-block.js';
 
 /** The most constant graph branches a read gets in place of a graph variable. */
 export const MAX_CALLER_GRAPH_BRANCHES = 128;
@@ -87,11 +87,6 @@ function callerGraphAssignmentsInside(scope: PreparedSparqlQuery): Assignment[] 
 /** Whether one branch per graph of `graphs` for every caller GRAPH ?var block stays within the rewrite's bound. */
 export function callerGraphBranchesFit(scope: PreparedSparqlQuery, graphs: readonly string[]): boolean {
   return new Set(graphs).size * scope.graphTargets.filter(target => target.kind === 'variable').length <= MAX_CALLER_GRAPH_BRANCHES;
-}
-
-function holdsSubquery(scope: PreparedSparqlQuery, opening: number, closing: number): boolean {
-  for (let index = opening + 1; index < closing; index++) if (isSparqlKeyword(scope.prepared.tokens, index, 'SELECT')) return true;
-  return false;
 }
 
 /** The block's own assignments to ?name, and every other variable it binds for the pattern around it. */

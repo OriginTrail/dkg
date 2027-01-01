@@ -75,3 +75,21 @@ export function graphBlockNeedsList(scope: PreparedSparqlQuery, opening: number,
   }
   return holds && !hasOwnTriplePattern(scope, opening, closing);
 }
+
+export function holdsSubquery(scope: PreparedSparqlQuery, opening: number, closing: number): boolean {
+  for (let index = opening + 1; index < closing; index++) if (isSparqlKeyword(scope.prepared.tokens, index, 'SELECT')) return true;
+  return false;
+}
+
+/** Index following a VALUES table, or -1 for an incomplete header or body. */
+export function afterValuesTable(tokens: readonly SparqlLexicalToken[], header: number,
+  parentheses: readonly number[], braces: readonly number[]): number {
+  let open = header + 1;
+  if (isSymbol(tokens[header], '(')) {
+    const close = parentheses[header] ?? -1;
+    if (close <= header) return -1;
+    open = close + 1;
+  } else if (tokens[header]?.kind !== 'variable') return -1;
+  const end = braces[open] ?? -1;
+  return isSymbol(tokens[open], '{') && end > open ? end + 1 : -1;
+}

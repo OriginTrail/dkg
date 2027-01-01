@@ -329,10 +329,16 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
     const allowed = [prefix + '1', prefix + '2', prefix + 'empty'];
     try {
       await store.insert([1, 2, 3].map(n => ({ subject: prefix + n, predicate: 'urn:p', object: '"v"', graph: prefix + n })));
+      const across = scope(`SELECT ?s ?y WHERE { VALUES ?s { <${prefix}1> <${prefix}2> } OPTIONAL { ?s <urn:p> ?v . ?s <urn:other> ?y } }`);
+      await store.insert([1, 2].map(n => ({ subject: prefix + n, predicate: 'urn:other', object: '"ok"', graph: prefix + '1' })));
+      const rows = await store.query(ready(rewriteGraphSet(across, allowed, 'values-union', 'blazegraph')));
+      if (rows.type !== 'bindings') throw new Error('expected rows');
+      expect(rows.bindings.sort((a, b) => a.s!.localeCompare(b.s!))).toEqual([{ s: prefix + '1', y: '"ok"' }, { s: prefix + '2' }]);
       for (const pattern of ['VALUES ?s { <urn:a> <urn:b> }', 'OPTIONAL { ?s <urn:p> ?o }']) {
         const source = scope(`SELECT ?s WHERE { ${pattern} }`);
         const text = ready(rewriteGraphSet(source, allowed, 'values-union', 'blazegraph'));
-        expect(text).not.toContain('GRAPH ?__dkg');
+        if (pattern.startsWith('VALUES')) expect(text).not.toContain('GRAPH ?__dkg');
+        else expect(text).toMatch(/OPTIONAL.*GRAPH \?__dkgOptionalGraph/);
         const result = await store.query(text);
         if (result.type !== 'bindings') throw new Error('expected rows');
         expect(result.bindings.map(row => row.s).sort()).toEqual(pattern.startsWith('VALUES')

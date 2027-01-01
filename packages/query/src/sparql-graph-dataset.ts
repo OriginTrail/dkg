@@ -5,6 +5,9 @@ import {
   type SparqlLexicalToken,
 } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
+import { afterValuesTable, holdsSubquery } from './sparql-graph-block.js';
+import { createVariableAllocator } from './sparql-rewrite-names.js';
+import { createGraphAccess } from './sparql-graph-access.js';
 import type { GraphAccessMode } from './sparql-graph-access.js';
 import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import {
@@ -147,25 +150,50 @@ export function readsNeedGraphList(scope: PreparedSparqlQuery): boolean {
 
 // A graph iterator multiplies solutions that did not require a graph in the
 // first place. Use the scoped FROM dataset for these outer groups instead.
-function singleEvaluation(scope: PreparedSparqlQuery): boolean {
+function singleEvaluation(scope: PreparedSparqlQuery, optional?: (open: number, close: number) => void): boolean {
   const { where, prepared: { tokens } } = scope;
   if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return false;
   let i = where.openingTokenIndex + 1;
   while (i < where.closingTokenIndex) {
     if (isSymbol(tokens[i], '.')) { i++; continue; }
     if (isSparqlKeyword(tokens, i, 'VALUES')) {
-      i++;
-      if (tokens[i]?.kind === 'variable') i++;
-      else if (isSymbol(tokens[i], '(')) i = (scope.structure.parentheses.matchingTokenIndexes[i] ?? -2) + 1;
-      else return false;
-    } else if (isSparqlKeyword(tokens, i, 'OPTIONAL')) i++;
-    else return false;
+      i = afterValuesTable(tokens, i + 1, scope.structure.parentheses.matchingTokenIndexes, scope.structure.braces.matchingTokenIndexes);
+      if (i < 0) return false;
+      continue;
+    }
+    if (!isSparqlKeyword(tokens, i, 'OPTIONAL')) return false;
+    i++;
     if (!isSymbol(tokens[i], '{')) return false;
     const end = scope.structure.braces.matchingTokenIndexes[i] ?? -1;
     if (end <= i) return false;
+    optional?.(i, end);
     i = end + 1;
   }
   return true;
+}
+
+// Evaluate each OPTIONAL's right side per admitted graph. Wrapping the
+// entire query duplicates an unmatched left row. Using the merged default
+// graph inside it would join triples belonging to different assets.
+function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[]): PreparedSparqlQuery {
+  const { tokens } = scope.prepared;
+  const allocate = createVariableAllocator(scope);
+  const access = createGraphAccess('values', [...new Set(graphs)], allocate, 'blazegraph');
+  let result = '', cursor = 0;
+  singleEvaluation(scope, (open, close) => {
+    const variables = new Set<string>();
+    for (let i = open + 1; i < close; i++) {
+      const token = tokens[i]!;
+      if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
+    }
+    const start = tokens[open]!.end;
+    const end = tokens[close]!.start;
+    if (!variables.size) return;
+    const read = access.candidate(scope.source.slice(start, end), allocate('__dkgOptionalGraph'));
+    result += scope.source.slice(cursor, start) + ` SELECT ${[...variables].join(' ')} WHERE { ${read} } `;
+    cursor = end;
+  });
+  return cursor ? transitionGraphScope(scope, result + scope.source.slice(cursor)) : scope;
 }
 
 function checkGraphSubqueries(scope: PreparedSparqlQuery): void {
@@ -173,10 +201,8 @@ function checkGraphSubqueries(scope: PreparedSparqlQuery): void {
     if (target.kind !== 'variable') continue;
     const start = target.targetTokenIndex + 1;
     const end = scope.structure.braces.matchingTokenIndexes[start] ?? -1;
-    for (let i = start + 1; i < end; i++) {
-      if (isSparqlKeyword(scope.prepared.tokens, i, 'SELECT')) {
-        throw new ScopedQueryViolationError('Blazegraph cannot scope a subquery inside GRAPH ?g. Move SELECT outside GRAPH and use GROUP BY ?g for per-graph aggregates.');
-      }
+    if (holdsSubquery(scope, start, end)) {
+      throw new ScopedQueryViolationError('Blazegraph cannot scope a subquery inside GRAPH ?g. Move SELECT outside GRAPH and use GROUP BY ?g for per-graph aggregates.');
     }
   }
 }
@@ -266,7 +292,9 @@ export function applyGraphDataset<Reason extends string>(
     throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
   }
   const plan = planGraphDataset(scope, engine);
-  const result = plan.preservePattern ? sparqlRewriteReady(scope) : rewrite(plan.graphAccess);
+  const preserved = plan.preservePattern && engine === 'blazegraph' && singleEvaluation(scope)
+    ? localOptionals(scope, graphs) : scope;
+  const result = plan.preservePattern ? sparqlRewriteReady(preserved) : rewrite(plan.graphAccess);
   if (result.kind !== 'ready') return result;
   let rewritten = result.value;
   // On Oxigraph a constant graph assignment over more graphs than the branches allow keeps

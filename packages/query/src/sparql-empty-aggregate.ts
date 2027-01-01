@@ -1,3 +1,4 @@
+import { afterValuesTable } from './sparql-graph-block.js';
 import { formatCanonicalRdfLiteralTerm } from '@origintrail-official/dkg-rdf-utils';
 import {
   prepareSparql,
@@ -118,7 +119,7 @@ function unreadElementEnd(reading: GroupReading, index: number, keyword: string)
       return afterBraces(next);
     case 'VALUES':
       // VALUES ?x { ... } or VALUES ( ?x ?y ) { ... }
-      return afterBraces(isSymbol(tokens[next], '(') ? afterParentheses(next) : next + 1);
+      return afterValuesTable(tokens, next, closingParenthesisOf, closingBraceOf);
     case 'BIND':
       return afterParentheses(next);
     case 'FILTER': {
