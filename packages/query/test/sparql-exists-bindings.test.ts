@@ -539,3 +539,96 @@ describe('the stores whose queries get the declarations', () => {
     expect(sent[0]).toContain('{ VALUES (?g) { (UNDEF) }  FILTER(?g = <urn:g>) }');
   });
 });
+
+describe('Blazegraph projection and order', () => {
+  const body = 'WHERE { ?s <urn:p> ?o }';
+  it.each(['EXISTS { ?s <urn:p> "1" }', 'NOT EXISTS { ?s <urn:p> "1" }', 'IF(EXISTS { ?s <urn:p> "1" }, "yes", "no")'])(
+    'evaluates %s for each row with the original variable names', async expression => {
+      const scope = prepared(`SELECT ?s (${expression} AS ?e) ${body} ORDER BY DESC(EXISTS { ?s <urn:p> "1" })`);
+      const rewritten = preserveExistsBindings(scope);
+      expect(rewritten.source).toContain('BIND(');
+      expect(rewritten.source).toContain('DESC( ?__dkg_exists_1 )');
+      const store = new OxigraphStore();
+      try {
+        await store.update('INSERT DATA { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" }');
+        expect(await store.query(rewritten.source)).toEqual(await store.query(scope.source));
+      } finally { await store.close(); }
+    });
+  it('preserves a direct subquery with LIMIT and adjacent alias keyword', async () => {
+    const scope = prepared('SELECT ?s (EXISTS { ?s <urn:p> ?v }AS ?e) WHERE { SELECT ?s WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 1 }');
+    const store = new OxigraphStore();
+    try {
+      await store.update('INSERT DATA { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" }');
+      const rewritten = preserveExistsBindings(scope).source;
+      expect(rewritten).toMatch(/LIMIT 1\s*}\s*BIND\(EXISTS/);
+      expect(rewritten).toContain('?__dkg_exists_0 AS ?e');
+      expect(await store.query(rewritten)).toEqual(await store.query(scope.source));
+    } finally { await store.close(); }
+  });
+  it('binds projected EXISTS inside the SELECT that owns it', async () => {
+    const original = prepared('SELECT ?s ?e WHERE { SELECT ?s (EXISTS { ?s <urn:p> "1" } AS ?e) WHERE { ?s <urn:p> ?o } LIMIT 1 }');
+    const rewritten = preserveExistsBindings(original).source;
+    expect(rewritten).toMatch(/BIND\(EXISTS.*AS \?__dkg_exists_0\)\s*} LIMIT 1/);
+    const store = new OxigraphStore();
+    try {
+      await store.update('INSERT DATA { <urn:a> <urn:p> "1" }');
+      expect(await store.query(rewritten)).toEqual(await store.query(original.source));
+    } finally { await store.close(); }
+  });
+  it('keeps subquery-local names private and checks the projected names', () => {
+    const query = (projection: string) => prepared(`SELECT (?s AS ?alias) (EXISTS { { SELECT ${projection} WHERE { ?x <urn:q> ?alias } } } AS ?e) ${body}`);
+    expect(preserveExistsBindings(query('?x')).source).toContain('BIND(EXISTS');
+    expect(() => preserveExistsBindings(query('?alias'))).toThrow(/Blazegraph cannot evaluate EXISTS/);
+    expect(() => preserveExistsBindings(query('*'))).toThrow(/Blazegraph cannot evaluate EXISTS/);
+  });
+  it('checks each projection at its assignment and ordering after the entire projection', () => {
+    const expr = 'EXISTS { ?later <urn:p> ?o }';
+    const alias = '(1 * 2 AS ?later)';
+    expect(preserveExistsBindings(prepared(`SELECT (${expr} AS ?e) ${alias} ${body}`)).source).toContain('BIND(EXISTS');
+    for (const source of [`SELECT ${alias} (${expr} AS ?e) ${body}`, `SELECT ${alias} ${body} ORDER BY DESC(${expr})`]) {
+      expect(() => preserveExistsBindings(prepared(source))).toThrow(/Blazegraph cannot evaluate EXISTS/);
+    }
+  });
+  it('reserves a fresh variable and leaves literals and ordinary filters alone', () => {
+    const scope = prepared(`SELECT ?__dkg_exists_0 (EXISTS { ?s ?p ?o } AS ?e) ${body}`);
+    expect(preserveExistsBindings(scope).source).toContain(' AS ?__dkg_exists_00)');
+    const plain = prepared(`SELECT ("EXISTS" AS ?e) ${body}`);
+    expect(preserveExistsBindings(plain)).toBe(plain);
+  });
+  it.each([
+    `SELECT (?s AS ?alias) (EXISTS { ?alias ?p ?o } AS ?e) ${body}`,
+    `SELECT (COUNT(*) AS ?n) (EXISTS { ?s ?p ?o } AS ?e) ${body}`,
+    `SELECT ?s (EXISTS { ?s ?p ?o } AS ?e) ${body} GROUP BY ?s`,
+    `SELECT * ${body} ORDER BY DESC(EXISTS { ?s ?p ?o })`,
+    `SELECT (EXISTS { ?s ?p ?o } AS ?e) ${body} VALUES ?p { <urn:x> }`,
+  ])('refuses a move that changes the visible input or output of %s', query => {
+    expect(() => preserveExistsBindings(prepared(query))).toThrow(/Blazegraph cannot evaluate EXISTS/);
+  });
+});
+
+if (process.env.BLAZEGRAPH_TEST_URL) it('binds projected EXISTS and orders by existence on a live store', async () => {
+  const endpoint = process.env.BLAZEGRAPH_TEST_URL!;
+  const target = 'urn:exists:' + crypto.randomUUID();
+  const send = async (params: Record<string, string>) => {
+    const reply = await fetch(endpoint, {
+      method: 'POST', body: new URLSearchParams(params),
+      headers: params.query ? { accept: 'application/sparql-results+json' } : {},
+    });
+    if (!reply.ok) throw new Error(await reply.text());
+    return reply;
+  };
+  try {
+    await send({ update: `INSERT DATA { GRAPH <${target}> { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" } }` });
+    const test = `EXISTS { GRAPH <${target}> { ?s <urn:p> "1" } }`;
+    const expected = [['urn:b', 'false', 'true', 'no'], ['urn:a', 'true', 'false', 'yes']];
+    for (const direction of ['ASC', 'DESC']) {
+      const query = preserveExistsBindings(prepared(`SELECT ?s (${test} AS ?e) (NOT ${test} AS ?n) (IF(${test}, "yes", "no") AS ?label)
+        WHERE { GRAPH <${target}> { ?s <urn:p> ?o } } ORDER BY ${direction}(EXISTS { GRAPH <${target}> { ?s <urn:p> "0" } })`)).source;
+      const result = await (await send({ query })).json();
+      expect(result.results.bindings.map((row: Record<string, { value: string }>) =>
+        ['s', 'e', 'n', 'label'].map(name => row[name]?.value))).toEqual(direction === 'DESC' ? expected : [...expected].reverse());
+    }
+  } finally {
+    await send({ update: `DROP SILENT GRAPH <${target}>` });
+  }
+});

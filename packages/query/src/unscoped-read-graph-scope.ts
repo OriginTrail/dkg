@@ -6,7 +6,8 @@ import { hasDefaultGraphRead } from './sparql-default-graph-pattern.js';
 import { isRepeatedPathOperator } from './sparql-graph-dataset.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
-import { defaultGraphEdits, UnrewrittenPatternError, type SourceEdit } from './unscoped-default-graph-rewrite.js';
+import { defaultGraphEdits, UnrewrittenPatternError } from './unscoped-default-graph-rewrite.js';
+import { applyEdits, type SourceEdit } from './query-source-edits.js';
 
 const CONTEXT_GRAPH_PREFIX = 'did:dkg:context-graph:';
 const QUERY_HINT_NAMESPACE = 'http://www.bigdata.com/queryHints#';
@@ -88,15 +89,6 @@ export function hideReadGraphPartitions(
     throw error;
   }
   return transitionGraphScope(query, applyEdits(query.source, edits));
-}
-
-function applyEdits(text: string, edits: SourceEdit[]): string {
-  let source = text;
-  // From the end; at one offset, a replacement before an insertion, so the insertion stays in front of it.
-  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
-    source = `${source.slice(0, edit.start)}${edit.text}${source.slice(edit.end)}`;
-  }
-  return source;
 }
 
 const NOT_A_TRIPLE_START = new Set(['FILTER', 'BIND', 'VALUES', 'OPTIONAL', 'MINUS', 'GRAPH', 'SERVICE', 'SELECT']);

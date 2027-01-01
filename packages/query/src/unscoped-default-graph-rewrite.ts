@@ -7,12 +7,7 @@ import {
   parseTriplesBlock, UnreadTriplesBlockError, type SparqlPath, type SparqlTriplePattern,
 } from './sparql-triples-block.js';
 
-/** A replacement of one source span. */
-export interface SourceEdit {
-  readonly start: number;
-  readonly end: number;
-  readonly text: string;
-}
+import type { SourceEdit } from './query-source-edits.js';
 
 /** A query whose patterns outside GRAPH this rewrite cannot keep apart from the hidden graphs. */
 export class UnrewrittenPatternError extends Error {
@@ -59,18 +54,23 @@ export function defaultGraphEdits(scope: PreparedSparqlQuery, excluded: (variabl
   return new DefaultGraphRewriter(scope, excluded).run();
 }
 
+function patternContext() {
+  return {
+    survey: { triples: 0, simple: true, besideDropped: false } as CountSurvey,
+    contained: 0, // MINUS and EXISTS groups are outside this SELECT's count survey.
+    mode: 'solutions' as 'solutions' | 'projected-exists' | 'nested-solutions',
+  };
+}
+
 class DefaultGraphRewriter {
   private readonly tokens: readonly SparqlLexicalToken[];
   private readonly edits: SourceEdit[] = [];
   private readonly fresh: VariableAllocator;
   private readonly labels = new Map<string, string>();
   private introducedVariables = false;
-  private survey: CountSurvey = { triples: 0, simple: true, besideDropped: false };
+  private context = patternContext();
   /** The decoded name of each variable spelling in the query, such as `?\u0073` for `s`. */
   private readonly variableNames: Map<string, string>;
-  /** Depth of MINUS and EXISTS groups, whose contents the survey leaves out. */
-  private contained = 0;
-
   constructor(private readonly scope: PreparedSparqlQuery, private readonly excluded: (variable: string) => string) {
     this.tokens = scope.prepared.tokens;
     this.fresh = createVariableAllocator(scope);
@@ -122,20 +122,20 @@ class DefaultGraphRewriter {
       if (index === skipFrom) { index = skipTo; continue; }
       if (this.keyword(index, 'EXISTS') && this.symbolAt(index + 1, '{')) {
         const closing = this.braceMatch(index + 1);
-        this.walkContained(index + 1, closing);
+        this.walkContained(index + 1, closing, skipFrom >= 0);
         index = closing;
       }
     }
   }
 
-  private walkContained(opening: number, closing: number): void {
-    this.contained += 1;
-    this.walkGroup(opening, closing);
-    this.contained -= 1;
+  private walkContained(opening: number, closing: number, projected = false): void {
+    const outer = this.context;
+    this.context = { ...outer, contained: outer.contained + 1, mode: projected ? 'projected-exists' : outer.mode };
+    try { this.walkGroup(opening, closing); } finally { this.context = outer; }
   }
 
   private noteBesideDropped(): void {
-    if (this.contained === 0) this.survey.besideDropped = true;
+    if (this.context.contained === 0) this.context.survey.besideDropped = true;
   }
 
   /** The WHERE group of a query or sub-select: its fast counting form, or its patterns one by one. */
@@ -149,11 +149,11 @@ class DefaultGraphRewriter {
         text: `GRAPH ${holder} { ${text} } ${this.excluded(holder)}` });
       return;
     }
-    const [outer, contained] = [this.survey, this.contained];
-    const survey: CountSurvey = { triples: 0, simple: true, besideDropped: false };
-    [this.survey, this.contained] = [survey, 0];
-    this.walkGroup(opening, closing);
-    [this.survey, this.contained] = [outer, contained];
+    const outer = this.context;
+    this.context = patternContext();
+    if (outer.mode !== 'solutions') this.context.mode = 'nested-solutions';
+    const { survey } = this.context;
+    try { this.walkGroup(opening, closing); } finally { this.context = outer; }
     // Which count the store gives for one pattern beside such elements is not pinned here.
     if (count && survey.triples === 1 && survey.simple && survey.besideDropped) {
       throw new UnrewrittenPatternError('A COUNT over one pattern outside GRAPH beside MINUS, VALUES, BIND, UNION, an empty group or a sub-select');
@@ -252,9 +252,9 @@ class DefaultGraphRewriter {
       if (error instanceof UnreadTriplesBlockError) throw new UnrewrittenPatternError(`A pattern outside GRAPH with ${error.what}`);
       throw error;
     }
-    if (this.contained === 0) {
-      this.survey.triples += triples.length;
-      if (!triples.every(isStatementPattern)) this.survey.simple = false;
+    if (this.context.contained === 0) {
+      this.context.survey.triples += triples.length;
+      if (!triples.every(isStatementPattern)) this.context.survey.simple = false;
     }
     const items: Item[] = [];
     for (const triple of triples) {
@@ -315,6 +315,20 @@ class DefaultGraphRewriter {
     return items.map((item) => {
       if (item.kind === 'union') return item.branches.map(branch => `{ ${this.render(branch)} }`).join(' UNION ');
       const holder = this.fresh('_holder');
+      // A nested FILTER EXISTS inside a projected BIND loses correlation
+      // on Blazegraph. Match admitted graphs directly, removing copies
+      // before a nested subselect can count, sort or page those mappings.
+      if (this.context.mode !== 'solutions') {
+        const read = `GRAPH ${holder} { ${item.subject} ${item.verb} ${item.object} } ${this.excluded(holder)}${item.filter ? ` ${item.filter}` : ''}`;
+        if (this.context.mode === 'projected-exists') return read;
+        const terms = new Map<string, string>();
+        for (const term of [item.subject, item.verb, item.object]) {
+          const name = this.variableName(term);
+          if (name !== undefined) terms.set(name, term);
+        }
+        if (!terms.size) return `{ SELECT ${this.fresh('_match')} WHERE { ${read} } LIMIT 1 }`;
+        return `{ SELECT DISTINCT ${[...terms.values()].join(' ')} WHERE { ${read} } }`;
+      }
       return `${item.subject} ${item.verb} ${item.object} .${item.filter ? ` ${item.filter}` : ''}`
         + ` FILTER EXISTS { GRAPH ${holder} { ${item.subject} ${item.verb} ${item.object} } ${this.excluded(holder)} }`;
     }).join(' ');

@@ -3,6 +3,12 @@ import type { PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sp
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
+export function isAggregateCall(tokens: PreparedSparqlQuery['prepared']['tokens'], i: number): boolean {
+  const token = tokens[i], next = tokens[i + 1];
+  return token?.kind === 'word' && AGGREGATES.has(token.upper)
+    && next?.kind === 'symbol' && next.logicalValue === '(';
+}
+
 /**
  * True when a query, or a SELECT nested in it, makes one row out of several:
  * GROUP BY, HAVING, or an aggregate function. Its answer over several parts
@@ -21,6 +27,6 @@ export function hasAggregation(scope: PreparedSparqlQuery): boolean {
     const next = tokens[index + 1];
     return token.upper === 'HAVING'
       || (token.upper === 'GROUP' && next?.kind === 'word' && next.upper === 'BY')
-      || (AGGREGATES.has(token.upper) && next?.kind === 'symbol' && next.logicalValue === '(');
+      || isAggregateCall(tokens, index);
   });
 }

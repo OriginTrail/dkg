@@ -214,6 +214,8 @@ const SHAPES: ReadonlyArray<readonly [string, Kind, string]> = [
   ['D36 COUNT(*) with a constant subject', 'default', 'SELECT (COUNT(*) AS ?n) WHERE { <urn:s> ?p ?o }'],
   ['D37 COUNT(*) in nested braces', 'default', 'SELECT (COUNT(*) AS ?n) WHERE { { ?s <urn:b> ?o } }'],
   ['D38 COUNT(DISTINCT *)', 'default', 'SELECT (COUNT(DISTINCT *) AS ?n) WHERE { ?s ?p ?o }'],
+  // urn:loop occurs in G1 and G2. COUNT must see the merged triple once.
+  ['D39a projected EXISTS with a duplicate-sensitive nested count', 'default', 'SELECT ?s (EXISTS { { SELECT (COUNT(?x) AS ?n) WHERE { ?x <urn:self> ?x FILTER(isIRI(?x)) } } FILTER(?n = 1) } AS ?e) WHERE { ?s <urn:p> <urn:x> }'],
   ['D39 EXISTS in the projection', 'default', 'SELECT ?s (EXISTS { ?s <urn:q> ?y } AS ?e) WHERE { ?s <urn:p> <urn:x> }'],
   ['D40 sub-select with a default pattern', 'default', 'SELECT ?s ?y WHERE { { SELECT ?s WHERE { ?s <urn:p> ?x } } OPTIONAL { ?s <urn:q> ?y } }'],
   ['D41 BIND and VALUES beside patterns', 'default', 'SELECT ?s ?w WHERE { VALUES ?k { <urn:p> } ?s ?k ?x BIND(STR(?x) AS ?w) }'],
