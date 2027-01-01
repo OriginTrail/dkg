@@ -142,7 +142,7 @@ async function answer(ctx: RequestContext, action: ReadGraphsAction, signal: Abo
     priority: 'background', signal, source: 'api.readGraphs.rows',
   });
   const status = action === 'status' ? ctx.agent.readGraphStatusV1() : undefined;
-  const rows = selected(inventory(status?.readGraphs), parsed.request);
+  const rows = selected(inventory.rows(status?.readGraphs), parsed.request);
   if (action === 'status') {
     return jsonResponse(res, 200, {
       readGraphs: rows.map(view),

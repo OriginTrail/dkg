@@ -188,8 +188,8 @@ describe('read-graph backend runtime', () => {
     const inventory = await readGraphMaintenanceInventory(store, {});
     const live = { readGraph: R1, state: 'ready' as const, generation: 4, ruleVersion, builderVersion };
     readGraphLayerOf(store)!.runtime.mirror.set(live);
-    expect(inventory()).toMatchObject([live, { readGraph: R2, state: 'dirty', generation: 3 }]);
-    expect(inventory([])[0]).toMatchObject({ readGraph: R1, generation: 3 });
+    expect(inventory.rows()).toMatchObject([live, { readGraph: R2, state: 'dirty', generation: 3 }]);
+    expect(inventory.rows([])[0]).toMatchObject({ readGraph: R1, generation: 3 });
   });
 
   it('rejects a non-binding inventory response instead of reporting no graphs', async () => {

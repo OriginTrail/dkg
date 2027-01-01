@@ -7,13 +7,19 @@ import { parseReadGraphStateRows, readGraphStateRowsQuery, type ReadGraphStateRo
 
 export type ReadGraphInventoryRow = Pick<ReadGraphStateRow, 'readGraph' | 'state' | 'generation'>;
 
+export interface ReadGraphInventorySnapshot {
+  /** Merge into the original stored snapshot. Omit live to sample the current
+   * mirror on each call, or pass [] to inspect the stored rows alone. */
+  rows(live?: readonly ReadGraphInventoryRow[]): ReadGraphInventoryRow[];
+}
+
 /** A partially dropped graph can be missing from the mirror while its
  * dirty record is still on disk. Sample the mirror after the store read
  * so a live state wins over an older stored copy. */
 export async function readGraphMaintenanceInventory(
   store: TripleStore,
   options: QueryOptions,
-): Promise<(live?: readonly ReadGraphInventoryRow[]) => ReadGraphInventoryRow[]> {
+): Promise<ReadGraphInventorySnapshot> {
   const layer = readGraphLayerOf(store);
   const stored = new Map<string, ReadGraphInventoryRow>();
   if (layer) {
@@ -21,9 +27,9 @@ export async function readGraphMaintenanceInventory(
     if (answer.type !== 'bindings') throw new Error('Expected read-graph inventory bindings');
     for (const row of parseReadGraphStateRows(answer.bindings).rows) stored.set(row.readGraph, row);
   }
-  return (live = layer?.runtime.mirror.rows() ?? []) => {
+  return { rows(live = layer?.runtime.mirror.rows() ?? []) {
     const rows = new Map(stored);
     for (const row of live) rows.set(row.readGraph, row);
     return [...rows.values()].sort((a, b) => compareCodePoint(a.readGraph, b.readGraph));
-  };
+  } };
 }
