@@ -111,10 +111,14 @@ export async function persistOpenClawTurn(
     const outcome = await persistDurableChatTurn({
       memoryManager,
       payload: { ...payload, attachmentRefs: verifiedAttachmentRefs },
-      enrichStoredTransition: async ({ sessionId, turnId, assistantReply }) => {
-        await memoryManager.enrichCompletedReply?.(sessionId, turnId, assistantReply);
-      },
     });
+    // Only the winning completion needs enrichment. A new exchange already
+    // runs it on write, and duplicate resends must not incur another LLM call.
+    if (outcome.kind === 'transitioned' && payload.persistenceState === 'stored') {
+      void Promise.resolve().then(() => memoryManager.enrichCompletedReply?.(
+        outcome.sessionId, outcome.turnId, payload.assistantReply,
+      )).catch(() => { /* best effort after a durable write */ });
+    }
     return { statusCode: 200, body: durableChatTurnResponseBody(outcome) };
   } catch (err) {
     return { statusCode: 500, body: { error: (err as Error).message } };

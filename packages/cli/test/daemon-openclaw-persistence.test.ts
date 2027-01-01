@@ -506,6 +506,18 @@ describe('persistOpenClawTurn', () => {
     expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, payload.assistantReply);
   });
 
+  it('never enriches a failed transition and uses the successful retry text', async () => {
+    const enrichCompletedReply = vi.fn().mockResolvedValue(undefined);
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+    manager.recordChatTurnPersistenceTransition.mockRejectedValueOnce(new Error('write failed'));
+    expect((await persistOpenClawTurn(manager, payload, undefined)).statusCode).toBe(500);
+    expect(enrichCompletedReply).not.toHaveBeenCalled();
+    const retry = { ...payload, assistantReply: 'retry text' };
+    expect((await persistOpenClawTurn(manager, retry, undefined)).body).toMatchObject({ transitioned: true });
+    expect(enrichCompletedReply.mock.calls).toEqual([[payload.sessionId, payload.turnId, retry.assistantReply]]);
+  });
+
   it('does not hold the completion or its duplicate behind pending enrichment', async () => {
     let release!: () => void;
     const work = new Promise<void>(resolve => { release = resolve; });
