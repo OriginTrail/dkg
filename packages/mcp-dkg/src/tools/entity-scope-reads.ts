@@ -53,3 +53,33 @@ export async function queryWithNote(client: DkgClient, args: QueryArgs) {
     client.query({ ...scope, notReadyIsFinal }));
   return { ...results[0]!, note, onlyRead };
 }
+
+type EntityScope = Pick<QueryArgs, 'view' | 'graphSuffix' | 'includeSharedMemory'>;
+
+/** Limit incoming edges independently per tier only if the combined page filled up. */
+export async function readEntityEdges(
+  client: DkgClient, scopes: EntityScope[], contextGraphId: string, uri: string, prefixes: string,
+  subGraphName?: string, agentAddress?: string,
+) {
+  const query = (sparql: string, scope: EntityScope, notReadyIsFinal: boolean) => client.query({
+    sparql: `${prefixes}\n${sparql}`, contextGraphId, subGraphName, ...scope, notReadyIsFinal,
+    ...(scope.view === 'working-memory' ? { agentAddress } : {}),
+  });
+  const incoming = (scope: EntityScope, final: boolean) =>
+    query(`SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`, scope, final);
+  const initial = await readEntityScopes(scopes, (scope, final) => Promise.all([
+    query(`SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`, scope, final),
+    incoming(scope, final),
+  ]));
+  const split = scopes.length === 1 && scopes[0]?.includeSharedMemory === true
+    && !initial.onlyRead && (initial.results[0]?.[1].bindings?.length ?? 0) >= 50
+    ? await readEntityScopes([{ includeSharedMemory: false }, { graphSuffix: '_shared_memory' as const, includeSharedMemory: false }], incoming)
+    : undefined;
+  const unique = <T>(rows: T[]) => [...new Map(rows.map(row => [JSON.stringify(row), row])).values()];
+  const { note, onlyRead } = split ?? initial;
+  return {
+    note, onlyRead,
+    out: unique(initial.results.flatMap(([out]) => out.bindings ?? [])),
+    inc: unique((split?.results ?? initial.results.map(([, inc]) => inc)).flatMap(inc => inc.bindings ?? [])),
+  };
+}

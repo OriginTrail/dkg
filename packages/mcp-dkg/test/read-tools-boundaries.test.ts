@@ -147,11 +147,17 @@ describe('entity views', () => {
   it('keeps incoming shared edges when a complete published page fills the combined limit', async () => {
     const h = harness();
     const page = Array.from({ length: 50 }, (_, i) => ({ s: `urn:source:${i}`, p: 'urn:knows' }));
-    h.replies(bindings([]), bindings(page), bindings([]), bindings(page),
-      bindings([]), bindings([{ s: 'urn:shared-edge', p: 'urn:knows' }]));
+    h.replies(bindings([]), bindings(page), bindings(page),
+      bindings([{ s: 'urn:shared-edge', p: 'urn:knows' }]));
     const result = text(await h.server.call('dkg_get_entity', { uri: 'urn:entity' }));
     expect(result).toContain('urn:source:49');
     expect(result).toContain('urn:shared-edge');
+    const bodies = h.bodies();
+    expect(bodies.filter(b => b.sparql.includes('SELECT DISTINCT ?p ?o'))).toHaveLength(1);
+    expect(bodies.filter(b => b.sparql.includes('SELECT DISTINCT ?s ?p'))
+      .map(b => [b.includeSharedMemory, b.graphSuffix])).toEqual([
+        [true, undefined], [false, undefined], [false, '_shared_memory'],
+      ]);
   });
 
   it('deduplicates edges across private and shared memory and preserves typed/language values', async () => {
@@ -421,6 +427,16 @@ describe('published and shared data in one query while shared memory is not read
   const notReady = { error: 'Context Graph read authority is unavailable', retryable: true,
     code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' };
   const note = 'Shared memory is not ready yet, so only published data is shown. Try again in a moment.';
+  it('reports only published edges if a full page needs a shared retry that is not ready', async () => {
+    const h = harness();
+    const edge = { s: 'urn:published-edge', p: 'urn:knows' };
+    h.replies(bindings([]), bindings(Array(50).fill(edge)), bindings([edge]));
+    h.fetcher.mockResolvedValueOnce(Response.json(notReady, { status: 503 }));
+    const reply = await h.server.call('dkg_get_entity', { uri: 'urn:entity' });
+    expect(reply.isError).toBeFalsy();
+    expect(text(reply)).toContain(edge.s);
+    expect(text(reply).endsWith(note)).toBe(true);
+  });
   const row = { p: 'http://schema.org/name', o: '"Ana"', s: 'urn:item', a: 'urn:agent', t: 'urn:Task', n: '2' };
   function refusing(refusal: Record<string, unknown>, rows: Record<string, unknown>[] = [row]) {
     const h = harness();

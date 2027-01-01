@@ -34,7 +34,7 @@ import {
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
 import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
 import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
-import { noActivityAnswer, noTriplesAnswer, queryWithNote, readEntityScopes } from './tools/entity-scope-reads.js';
+import { noActivityAnswer, noTriplesAnswer, queryWithNote, readEntityEdges, readEntityScopes } from './tools/entity-scope-reads.js';
 import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {
@@ -342,35 +342,9 @@ export function registerReadTools(
         // injects one that scopes to the requested CG. Adding our own skips that
         // scoping and lets results bleed across other context graphs on the same
         // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
-        const read = (targets: (typeof scopes)[number][]) => readEntityScopes(targets, (scope, notReadyIsFinal) => Promise.all([
-            client.query({
-              sparql: `${PREFIXES}
-SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
-              contextGraphId: pid,
-              subGraphName,
-              ...scope, notReadyIsFinal,
-              ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
-            }),
-            client.query({
-              sparql: `${PREFIXES}
-SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
-              contextGraphId: pid,
-              subGraphName,
-              ...scope, notReadyIsFinal,
-              ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
-            }),
-          ]));
-        const initial = await read(scopes);
-        // A full combined page can displace every edge from one tier.
-        // Bound each side independently only when truncation is possible.
-        const { results: resultPairs, note, onlyRead } = !view && !subGraphName && includeSharedMemory !== false
-          && !initial.onlyRead && (initial.results[0]?.[1].bindings?.length ?? 0) >= 50
-          ? await read([{ includeSharedMemory: false }, { graphSuffix: '_shared_memory' as const }])
-          : initial;
-        const dedupeBindings = <T>(bindings: T[]): T[] =>
-          [...new Map(bindings.map((binding) => [JSON.stringify(binding), binding])).values()];
-        const out = dedupeBindings(resultPairs.flatMap(([outgoing]) => outgoing.bindings ?? []));
-        const inc = dedupeBindings(resultPairs.flatMap(([, incoming]) => incoming.bindings ?? []));
+        const { out, inc, note, onlyRead } = await readEntityEdges(
+          client, scopes, pid, uri, PREFIXES, subGraphName, agentAddress,
+        );
         if (!out.length && !inc.length) {
           const scopeLabel =
             view === 'verifiable-memory' ? 'verifiable-memory' :

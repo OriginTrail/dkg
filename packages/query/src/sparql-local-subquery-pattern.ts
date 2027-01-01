@@ -264,24 +264,36 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     return child.kind === 'join' && child.plan.volatile;
   }
 
-  function planSelect(select: ResolvedSelect, willReplay: boolean): SelectPlan {
+  function strategyFor(select: ResolvedSelect, replay: boolean, local: ReturnType<typeof localCalls>) {
     const { entry, where } = select;
+    const sliced = entry.sliceTokenIndex !== undefined;
+    const deferred = where && sliced && local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
+    if (replay && local.volatile && !deferred) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+    if (!where) return { kind: 'literal' } as const;
+    if (!sliced) return { kind: 'direct', where } as const;
+    if (!replay && !select.children.length && select.outputs.length && !deferred) {
+      const sort = originSort(scope, select);
+      if (sort.kind !== 'compound') return { kind: 'once', sort, where } as const;
+      if (local.volatile) throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
+    }
+    if (local.volatile && !deferred) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+    return { kind: 'page', where, deferred } as const;
+  }
+
+  function planSelect(select: ResolvedSelect, willReplay: boolean): SelectPlan {
+    const { entry } = select;
     const from = tokens[entry.selectTokenIndex]!.start, to = tokens[entry.endTokenIndex]!.start;
     const local = localCalls(scope, select);
-    if (willReplay && local.volatile && !where) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    if (!where) return { kind: 'literal', source: source.slice(from, to), volatile: local.volatile };
+    const strategy = strategyFor(select, willReplay, local);
+    if (strategy.kind === 'literal') return { kind: 'literal', source: source.slice(from, to), volatile: local.volatile };
+    const { where } = strategy;
     const first = tokens[entry.projectionTokenIndex]!;
     const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
     const trailing = entry.valuesTokenIndex === undefined ? to : tokens[entry.valuesTokenIndex]!.start;
-    const sliced = entry.sliceTokenIndex !== undefined;
     const slice = entry.sliceTokenIndex === undefined ? trailing : tokens[entry.sliceTokenIndex]!.start;
     const names = select.outputs.map(output => output.source);
     const projection = entry.wildcard ? names.join(' ') + ' ' : '';
     const order = { start: closing.end, end: slice };
-    const deferred = sliced && local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
-    if (willReplay && local.volatile && !deferred) {
-      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    }
     const bodySpan = { start: opening.end, end: closing.start };
     const layout: SelectLayout = {
       head: { start: from, end: first.start },
@@ -291,26 +303,19 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
       slice: { start: slice, end: trailing },
       trailing: { start: trailing, end: to },
     };
-    if (sliced && !willReplay && !select.children.length && names.length && !deferred) {
-      const sort = originSort(scope, select);
-      if (sort.kind !== 'compound') {
-        return { ...layout, kind: 'once', body: bodySpan, volatile: local.volatile,
-          sort, names, projection, labeledBlank: local.labeledBlank,
-          tieBreak: local.volatile || entry.orderTokenIndex === undefined ? '' : replayOrder(entry, names),
-          checks: existenceChecks(scope, entry.projectionTokenIndex, where.openingTokenIndex) };
-      }
-      if (local.volatile) throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
+    if (strategy.kind === 'once') {
+      return { ...layout, kind: 'once', body: bodySpan, volatile: local.volatile,
+        sort: strategy.sort, names, projection, labeledBlank: local.labeledBlank,
+        tieBreak: local.volatile || entry.orderTokenIndex === undefined ? '' : replayOrder(entry, names),
+        checks: existenceChecks(scope, entry.projectionTokenIndex, where.openingTokenIndex) };
     }
-    if (sliced && local.volatile && !deferred) {
-      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    }
-    const children = planGroup(select.children, where.openingTokenIndex, where.closingTokenIndex, willReplay || sliced);
+    const children = planGroup(select.children, where.openingTokenIndex, where.closingTokenIndex, willReplay || strategy.kind === 'page');
     const body = { ...bodySpan, children };
     const descendant = children.some(isVolatile);
     const volatile = local.volatile || descendant;
-    if (!sliced) return { ...layout, body, kind: 'direct', projection, volatile };
+    if (strategy.kind === 'direct') return { ...layout, body, kind: 'direct', projection, volatile };
     if (descendant) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-    const page = pageProjection(select, deferred);
+    const page = pageProjection(select, strategy.deferred);
     const tieBreak = (willReplay || entry.orderTokenIndex !== undefined) && page.keys.length ? replayOrder(entry, page.keys) : '';
     return { ...layout, body, kind: 'page', volatile, page, tieBreak };
   }
