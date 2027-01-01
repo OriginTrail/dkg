@@ -237,6 +237,15 @@ export function noFundedPublisherWalletBody(message: string): { code: string; er
   return { code: NO_FUNDED_PUBLISHER_WALLET_CODE, error: message };
 }
 
+/** The cap is checked before broadcast. Do not classify reverts or text matches as safe retries. */
+export function respondIfFeeCapBelowBaseFee(res: ServerResponse, err: unknown): boolean {
+  if ((err as { code?: unknown } | null)?.code !== 'FEE_CAP_BELOW_BASE_FEE') return false;
+  res.setHeader('Retry-After', '12');
+  jsonResponse(res, 503, { code: 'FEE_CAP_BELOW_BASE_FEE', retryable: true,
+    error: 'chain.maxFeePerGasWei is below the current base fee. Retry when the base fee falls.' });
+  return true;
+}
+
 /** A strict PCA funding read was inconclusive, not a proved wallet shortfall.
  * Use a fixed message: the underlying RPC error may contain private endpoint
  * details and its transport code is intentionally not the public error code. */
@@ -261,6 +270,7 @@ export function respondIfPcaFundingUnknown(res: ServerResponse, err: unknown): b
  */
 export function respondWithDaemonError(res: ServerResponse, err: any): void {
   if (res.headersSent || res.writableEnded) return;
+  if (respondIfFeeCapBelowBaseFee(res, err)) return;
   if (isPayloadTooLargeError(err)) {
     jsonResponse(res, 413, payloadTooLargeResponseBody(err));
   } else if (err instanceof SyntaxError) {

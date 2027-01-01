@@ -93,6 +93,17 @@ describe('respondWithDaemonError', () => {
     expect(JSON.parse(res.body).code).toBeUndefined();
   });
 
+  it('only treats a typed preflight fee rejection as retryable', () => {
+    const res = mockRes();
+    respondWithDaemonError(res, { code: 'FEE_CAP_BELOW_BASE_FEE' });
+    expect(res.statusCode).toBe(503);
+    expect(res.headers['Retry-After']).toBe('12');
+    expect(JSON.parse(res.body)).toMatchObject({ code: 'FEE_CAP_BELOW_BASE_FEE', retryable: true });
+    const revert = mockRes();
+    respondWithDaemonError(revert, new Error('FEE_CAP_BELOW_BASE_FEE'));
+    expect(revert.statusCode).toBe(500);
+  });
+
   it('maps a rethrown PCA funding unknown to a sanitized retryable 503', () => {
     const res = mockRes();
     respondWithDaemonError(res, Object.assign(new Error('private RPC endpoint failed'), {

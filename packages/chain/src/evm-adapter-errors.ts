@@ -482,6 +482,7 @@ export function formatNoFundedPublisherWalletMessage(balances: PublisherWalletBa
       ? `This one needs up to ${ethers.formatEther(gasNeed.costWei)} gas for the TRAC approval alone, and the publish itself comes on top. `
       : `This one needs up to ${ethers.formatEther(gasNeed.costWei)} gas. `) +
     'Operational wallet balances:\n' + lines + '\n' +
+    'Check chain.minPublisherNativeWei and chain.minPublisherTracWei. ' +
     'Fund one of these wallets (run `dkg wallets` to list addresses) and retry the publish.'
   );
 }

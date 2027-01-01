@@ -128,6 +128,18 @@ describe('POST /api/knowledge-assets/:name/vm/publish — NO_FUNDED_PUBLISHER_WA
     });
   });
 
+  it('exposes a pre-broadcast fee cap refusal without internal details', async () => {
+    await startWithPublishImpl(async () => {
+      throw Object.assign(new Error('private endpoint'), { code: 'FEE_CAP_BELOW_BASE_FEE' });
+    });
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.body).toEqual({
+      code: 'FEE_CAP_BELOW_BASE_FEE', retryable: true, error: expect.stringContaining('chain.maxFeePerGasWei'),
+    });
+    expect(JSON.stringify(res.body)).not.toContain('private endpoint');
+  });
+
   it('keeps a genuine on-chain revert as 500', async () => {
     await startWithPublishImpl(async () => {
       throw Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION' });
