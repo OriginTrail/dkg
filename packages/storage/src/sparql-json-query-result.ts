@@ -36,6 +36,7 @@ const SPARQL_JSON_BLANK_NODE_LABEL =
   /^[\p{L}\p{Nl}_0-9][\p{L}\p{Nl}\p{M}\p{Nd}_.\-\u00B7\u203F-\u2040]*$/u;
 const SPARQL_JSON_LANGUAGE_TAG = /^[A-Za-z]+(?:-[A-Za-z0-9]+)*$/u;
 interface ResponseDataReader {
+  normalizeBlankNode?: (label: string) => string;
   read: typeof ownDataValue;
   exact: typeof snapshotExactOrdinaryDataRecord;
   array: typeof denseArray;
@@ -121,10 +122,21 @@ export function parseSparqlJsonResponseText(text: string): unknown {
   }
 }
 
+// Blazegraph renders BNODE(STRUUID()) with a leading hyphen, which
+// cannot start an RDF blank-node label. Escape this exact generated form
+// and its already-prefixed equivalents so distinct IDs never coalesce.
+const generatedBlankNode = /^z*-bnode-func-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+const blazegraphReader: ResponseDataReader = {
+  ...parsedJsonReader,
+  normalizeBlankNode: label => generatedBlankNode.test(label) ? 'z' + label : label,
+};
+
 /** Decode one complete successful ASK or SELECT response into the public store result. */
 export function decodeSparqlJsonQueryResult(
   text: string,
   expectedKind: 'ask' | 'select',
+  source?: 'blazegraph',
 ): QueryResult {
   const response = parseSparqlJsonResponseText(text);
   if (expectedKind === 'ask') {
@@ -154,7 +166,7 @@ export function decodeSparqlJsonQueryResult(
     }
     return Object.freeze({ type: 'boolean', value: record.boolean }) satisfies AskResult;
   }
-  const parsed = parseSelectResponse(response, parsedJsonReader);
+  const parsed = parseSelectResponse(response, source === 'blazegraph' ? blazegraphReader : parsedJsonReader);
   return Object.freeze({
     type: 'bindings',
     bindings: parsed.bindings,
@@ -270,13 +282,14 @@ function formatValidatedSparqlJsonTerm(input: unknown, rowIndex: number, variabl
   }
   if (type === 'bnode') {
     reader.exact(term, ['type', 'value'], label, malformed);
+    const normalized = reader.normalizeBlankNode?.(value) ?? value;
     if (
-      !SPARQL_JSON_BLANK_NODE_LABEL.test(value)
-      || value.endsWith('.')
+      !SPARQL_JSON_BLANK_NODE_LABEL.test(normalized)
+      || normalized.endsWith('.')
     ) {
       malformed(`${label} blank-node value must be an RDF blank-node label`);
     }
-    return `_:${value}`;
+    return `_:${normalized}`;
   }
   if (type !== 'literal' && type !== 'typed-literal') {
     malformed(`${label} has an unsupported term type`);

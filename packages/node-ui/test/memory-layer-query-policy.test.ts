@@ -24,11 +24,20 @@ describe('interactive memory query policy', () => {
   it.each(['wm', 'swm', 'vm'] as const)('preserves interactive budgets and graph scope in the %s tab', async layer => {
     await act(async () => root.render(React.createElement(MemoryLayerView, { layer, contextGraphId: 'cg' })));
     expect(api.executeQuery).toHaveBeenLastCalledWith(expect.any(String), expect.any(Object), {});
+    const checkScope = () => {
+      if (layer !== 'swm') return;
+      const options = api.executeQuery.mock.calls.at(-1)?.at(1);
+      expect(options).toMatchObject({ graphSuffix: '_shared_memory' });
+      expect(options).not.toHaveProperty('includeSharedMemory', true);
+      expect(options).not.toHaveProperty('includeWorkspace', true);
+    };
+    checkScope();
     const query = 'SELECT ?s ?p ?o WHERE { ?s ?p ?o } LIMIT 7000';
     await act(async () => root.render(React.createElement(MemoryLayerView, { layer, contextGraphId: 'cg', externalQuery: query })));
     expect(api.executeQuery).toHaveBeenLastCalledWith(query, expect.objectContaining({
       contextGraphId: 'cg', includeContextGraphPartitions: false,
     }), { timeoutMs: null, maxResponseBytes: null });
+    checkScope();
     await act(async () => root.render(React.createElement(MemoryLayerView, { layer, contextGraphId: 'cg', externalQuery: '' })));
     expect(api.executeQuery).toHaveBeenLastCalledWith(expect.any(String), expect.any(Object), {});
   });

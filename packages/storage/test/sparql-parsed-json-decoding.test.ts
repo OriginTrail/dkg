@@ -146,3 +146,17 @@ describe('privately parsed JSON SELECT decoding', () => {
     }
   });
 });
+
+it('escapes generated Blazegraph blank nodes without aliasing valid labels or relaxing other decoders', () => {
+  const generated = '-bnode-func-e5391d52-b90d-49f1-936d-b09713e1d3f6';
+  const select = (...ids: string[]) => JSON.stringify({
+    head: { vars: ['id'] }, results: { bindings: ids.map(value => ({ id: { type: 'bnode', value } })) },
+  });
+  const response = select(generated, 'z' + generated, generated, 'ordinary');
+  expect(decodeSparqlJsonQueryResult(response, 'select', 'blazegraph')).toMatchObject({
+    bindings: [{ id: '_:z' + generated }, { id: '_:zz' + generated }, { id: '_:z' + generated }, { id: '_:ordinary' }],
+  });
+  expect(() => decodeSparqlJsonQueryResult(response, 'select')).toThrow(/blank-node/);
+  expect(() => decodeSparqlJsonQueryResult(select('-bnode-func-e5391d52'), 'select', 'blazegraph')).toThrow(/blank-node/);
+  expect(() => decodeSparqlJsonQueryResult(select(generated + '.'), 'select', 'blazegraph')).toThrow(/blank-node/);
+});

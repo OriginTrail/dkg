@@ -699,7 +699,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       const text = options?.maxResponseBytes === undefined
         ? await deadline.waitFor(res.text())
         : await deadline.waitFor(readResponseTextBounded(res, options.maxResponseBytes));
-      return decodeSparqlJsonQueryResult(text, isAsk ? 'ask' : 'select');
+      return decodeSparqlJsonQueryResult(text, isAsk ? 'ask' : 'select', 'blazegraph');
       },
     );
     return operation.kind === 'read' && (storeOperation === undefined || isReadOnlyStoreOperation(storeOperation)) ? classifyStoreReadTransport(result) : result;

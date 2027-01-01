@@ -144,6 +144,25 @@ describe('query rendering', () => {
 });
 
 describe('entity views', () => {
+  it('keeps incoming shared edges when a complete published page fills the combined limit', async () => {
+    const h = harness();
+    const page = Array.from({ length: 50 }, (_, i) => ({ s: `urn:source:${i}`, p: 'urn:knows' }));
+    const initial = [{ s: 'urn:initial-only', p: 'urn:knows' }, ...page.slice(0, 49)];
+    h.replies(bindings([]), bindings(initial), bindings(page),
+      bindings([{ s: 'urn:shared-edge', p: 'urn:knows' }]));
+    const result = text(await h.server.call('dkg_get_entity', { uri: 'urn:entity' }));
+    expect(result.match(/urn:(?:source:\d+|shared-edge|initial-only)/g)?.sort())
+      .toEqual([...page.map(row => row.s), 'urn:shared-edge'].sort());
+    expect(result).toContain('urn:source:49');
+    expect(result).toContain('urn:shared-edge');
+    const bodies = h.bodies();
+    expect(bodies.filter(b => b.sparql.includes('SELECT DISTINCT ?p ?o'))).toHaveLength(1);
+    expect(bodies.filter(b => b.sparql.includes('SELECT DISTINCT ?s ?p'))
+      .map(b => [b.includeSharedMemory, b.graphSuffix])).toEqual([
+        [true, undefined], [false, undefined], [false, '_shared_memory'],
+      ]);
+  });
+
   it('deduplicates edges across private and shared memory and preserves typed/language values', async () => {
     const h = harness();
     const outgoing = { p: 'http://schema.org/name', o: '"Živa"@sl' };
@@ -295,6 +314,21 @@ describe('activity summaries', () => {
 });
 
 describe('agent profile lookup', () => {
+  it('orders ambiguous matches by URI and name and follows the first URI for both reads', async () => {
+    const h = harness();
+    h.replies(
+      bindings([{ a: 'urn:alpha', name: 'A' }, { a: 'urn:alpha', name: 'Z' }, { a: 'urn:beta', name: 'A' }]),
+      bindings([{ p: 'http://schema.org/name', o: '"Alpha"' }]),
+      bindings([]),
+    );
+    await h.server.call('dkg_get_agent', { nameOrHandle: 'a' });
+    const [lookup, profile, counts] = h.bodies();
+    expect(lookup.sparql).toMatch(/ORDER BY STR\(\?a\) STR\(\?name\) LIMIT 1/);
+    for (const read of [profile, counts]) {
+      expect(read.sparql).toContain('<urn:alpha>');
+      expect(read.sparql).not.toContain('<urn:beta>');
+    }
+  });
   it('resolves an escaped name before fetching its profile and authored counts', async () => {
     const h = harness();
     h.replies(
@@ -411,6 +445,22 @@ describe('published and shared data in one query while shared memory is not read
   const notReady = { error: 'Context Graph read authority is unavailable', retryable: true,
     code: 'CONTEXT_GRAPH_READ_AUTHORITY_UNAVAILABLE' };
   const note = 'Shared memory is not ready yet, so only published data is shown. Try again in a moment.';
+  it('reports only published edges if a full page needs a shared retry that is not ready', async () => {
+    const h = harness();
+    const edge = { s: 'urn:published-edge', p: 'urn:knows' };
+    const combined = [{ s: 'urn:shared-only', p: 'urn:knows' }, ...Array.from({ length: 49 }, (_, i) => ({ s: `urn:old:${i}`, p: 'urn:knows' }))];
+    h.replies(bindings([{ p: 'urn:name', o: '"shared-property"' }]), bindings(combined), bindings([edge]));
+    h.fetcher.mockResolvedValueOnce(Response.json(notReady, { status: 503 }));
+    h.replies(bindings([{ p: 'urn:name', o: '"published-property"' }]));
+    const reply = await h.server.call('dkg_get_entity', { uri: 'urn:entity' });
+    expect(reply.isError).toBeFalsy();
+    expect(text(reply)).toContain(edge.s);
+    expect(text(reply)).toContain('published-property');
+    expect(text(reply)).not.toContain('shared-property');
+    expect(h.bodies().at(-1)).toMatchObject({ includeSharedMemory: false });
+    for (const { s } of combined) expect(text(reply)).not.toContain(s);
+    expect(text(reply).endsWith(note)).toBe(true);
+  });
   const row = { p: 'http://schema.org/name', o: '"Ana"', s: 'urn:item', a: 'urn:agent', t: 'urn:Task', n: '2' };
   function refusing(refusal: Record<string, unknown>, rows: Record<string, unknown>[] = [row]) {
     const h = harness();

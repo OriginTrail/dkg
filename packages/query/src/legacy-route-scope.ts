@@ -52,7 +52,7 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
 }
 
 /**
- * Read published data and shared memory in one query, for a query without GRAPH that aggregates. It
+ * Read published data and shared memory in one query, for a query without GRAPH that groups, sorts or slices. It
  * reads the graphs that the two separate reads cover, and takes a match that several of them hold once
  * where equal rows are known to be one match. A pattern still matches inside one graph at a time.
  */
