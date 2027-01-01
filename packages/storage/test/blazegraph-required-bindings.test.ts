@@ -30,6 +30,15 @@ it('replaces an incomplete buffered answer and emits only one warning', async ()
   expect(warn).toHaveBeenCalledTimes(1);
 });
 
+it('enforces the original byte limit on the replacement response', async () => {
+  const { send, store } = fixture(false, Array(20).fill(true));
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await expect(store.query(query, { maxResponseBytes: 256 })).rejects.toThrow(/exceeds byte limit/);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally { await store.close(); }
+});
+
 it('replaces the entire result when a later row is incomplete', async () => {
   const { send, store } = fixture([true, false], [true, true], false);
   expect(await store.query(query)).toMatchObject({ bindings: [
