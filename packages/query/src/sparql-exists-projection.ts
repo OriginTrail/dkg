@@ -4,7 +4,9 @@ import { readSparqlAssignment } from './sparql-expression-readers.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 
-const aggregates = ['COUNT', 'GROUP_CONCAT', 'MAX', 'MIN', 'AVG', 'SUM', 'SAMPLE'];
+import { isAggregateCall } from './sparql-solution-set-modifiers.js';
+import { applyEdits, type SourceEdit } from './query-source-edits.js';
+import { isSubqueryGroup } from './sparql-graph-block.js';
 
 /** Blazegraph silently drops projection EXISTS. Evaluate it at the end of
  * the same solution pattern, before projection and ordering, only when the
@@ -13,7 +15,7 @@ export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQ
   const { where, structure, prepared: { tokens }, source } = scope;
   if (!where || scope.operation !== 'SELECT') return scope;
   const word = (i: number, name: string) => isSparqlKeyword(tokens, i, name);
-  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const edits: SourceEdit[] = [];
   const binds: string[] = [];
   const names = new Set(scope.queryVariables.map(v => v.logicalName));
   const aliases = new Set<string>();
@@ -29,7 +31,7 @@ export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQ
     if (i === where.openingTokenIndex) { i = where.closingTokenIndex; continue; }
     const token = tokens[i]!;
     if (structure.braces.depthBefore[i] !== 0) continue;
-    if (word(i, 'GROUP') || word(i, 'HAVING') || word(i, 'VALUES') || aggregates.some(a => word(i, a))) unsafe = true;
+    if (word(i, 'GROUP') || word(i, 'HAVING') || word(i, 'VALUES') || isAggregateCall(tokens, i)) unsafe = true;
     if (word(i, 'ORDER')) ordering = true;
     if (i < where.openingTokenIndex && structure.parentheses.depthBefore[i] === 0) {
       if (token.kind === 'symbol' && token.logicalValue === '*') wildcard = true;
@@ -47,19 +49,18 @@ export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQ
     }
     let name: string;
     do { name = '__dkg_exists_' + next++; } while (names.has(name));
-    edits.push({ start, end, text: `?${name}` });
+    edits.push({ start, end, text: ` ?${name} ` });
     binds.push(` BIND(${source.slice(start, end)} AS ?${name}) `);
     i = closing;
   }
   if (!edits.length) return scope;
   if (unsafe || wildcard || [...references].some(name => aliases.has(name))) reject();
   const close = tokens[where.closingTokenIndex]!.start;
-  edits.push({ start: close, end: close, text: binds.join('') });
-  let cursor = 0;
-  let result = '';
-  for (const edit of edits.sort((a, b) => a.start - b.start)) {
-    result += source.slice(cursor, edit.start) + edit.text;
-    cursor = edit.end;
+  const wrap = isSubqueryGroup(scope, where.openingTokenIndex);
+  if (wrap) {
+    const open = tokens[where.openingTokenIndex]!.end;
+    edits.push({ start: open, end: open, text: ' { ' });
   }
-  return transitionGraphScope(scope, result + source.slice(cursor));
+  edits.push({ start: close, end: close, text: (wrap ? ' } ' : '') + binds.join('') });
+  return transitionGraphScope(scope, applyEdits(source, edits));
 }

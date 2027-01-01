@@ -547,13 +547,21 @@ describe('Blazegraph projection and order', () => {
       const scope = prepared(`SELECT ?s (${expression} AS ?e) ${body} ORDER BY DESC(EXISTS { ?s <urn:p> "1" })`);
       const rewritten = preserveExistsBindings(scope);
       expect(rewritten.source).toContain('BIND(');
-      expect(rewritten.source).toContain('DESC(?__dkg_exists_1)');
+      expect(rewritten.source).toContain('DESC( ?__dkg_exists_1 )');
       const store = new OxigraphStore();
       try {
         await store.update('INSERT DATA { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" }');
         expect(await store.query(rewritten.source)).toEqual(await store.query(scope.source));
       } finally { await store.close(); }
     });
+  it('preserves a direct subquery with LIMIT and adjacent alias keyword', async () => {
+    const scope = prepared('SELECT ?s (EXISTS { ?s <urn:p> ?v }AS ?e) WHERE { SELECT ?s WHERE { ?s <urn:p> ?o } ORDER BY ?s LIMIT 1 }');
+    const store = new OxigraphStore();
+    try {
+      await store.update('INSERT DATA { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" }');
+      expect(await store.query(preserveExistsBindings(scope).source)).toEqual(await store.query(scope.source));
+    } finally { await store.close(); }
+  });
   it('reserves a fresh variable and leaves literals and ordinary filters alone', () => {
     const scope = prepared(`SELECT ?__dkg_exists_0 (EXISTS { ?s ?p ?o } AS ?e) ${body}`);
     expect(preserveExistsBindings(scope).source).toContain(' AS ?__dkg_exists_1)');
@@ -561,6 +569,7 @@ describe('Blazegraph projection and order', () => {
     expect(preserveExistsBindings(plain)).toBe(plain);
   });
   it.each([
+    `SELECT (?s AS ?alias) (EXISTS { ?alias ?p ?o } AS ?e) ${body}`,
     `SELECT (COUNT(*) AS ?n) (EXISTS { ?s ?p ?o } AS ?e) ${body}`,
     `SELECT ?s (EXISTS { ?s ?p ?o } AS ?e) ${body} GROUP BY ?s`,
     `SELECT * ${body} ORDER BY DESC(EXISTS { ?s ?p ?o })`,
@@ -570,7 +579,7 @@ describe('Blazegraph projection and order', () => {
   });
 });
 
-it.runIf(process.env.BLAZEGRAPH_TEST_URL)('binds projected EXISTS and orders by existence on a live store', async () => {
+if (process.env.BLAZEGRAPH_TEST_URL) it('binds projected EXISTS and orders by existence on a live store', async () => {
   const endpoint = process.env.BLAZEGRAPH_TEST_URL!;
   const target = 'urn:exists:' + crypto.randomUUID();
   const send = async (params: Record<string, string>) => {
@@ -585,11 +594,11 @@ it.runIf(process.env.BLAZEGRAPH_TEST_URL)('binds projected EXISTS and orders by 
     await send({ update: `INSERT DATA { GRAPH <${target}> { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" } }` });
     const test = `EXISTS { GRAPH <${target}> { ?s <urn:p> "1" } }`;
     const query = preserveExistsBindings(prepared(`SELECT ?s (${test} AS ?e) (NOT ${test} AS ?n) (IF(${test}, "yes", "no") AS ?label)
-      WHERE { GRAPH <${target}> { ?s <urn:p> ?o } } ORDER BY DESC(${test})`)).source;
+      WHERE { GRAPH <${target}> { ?s <urn:p> ?o } } ORDER BY DESC(EXISTS { GRAPH <${target}> { ?s <urn:p> "0" } })`)).source;
     const result = await (await send({ query })).json();
     expect(result.results.bindings.map((row: Record<string, { value: string }>) =>
       ['s', 'e', 'n', 'label'].map(name => row[name]?.value))).toEqual([
-      ['urn:a', 'true', 'false', 'yes'], ['urn:b', 'false', 'true', 'no'],
+      ['urn:b', 'false', 'true', 'no'], ['urn:a', 'true', 'false', 'yes'],
     ]);
   } finally {
     await send({ update: `DROP SILENT GRAPH <${target}>` });

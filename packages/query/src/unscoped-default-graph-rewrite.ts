@@ -7,12 +7,7 @@ import {
   parseTriplesBlock, UnreadTriplesBlockError, type SparqlPath, type SparqlTriplePattern,
 } from './sparql-triples-block.js';
 
-/** A replacement of one source span. */
-export interface SourceEdit {
-  readonly start: number;
-  readonly end: number;
-  readonly text: string;
-}
+import type { SourceEdit } from './query-source-edits.js';
 
 /** A query whose patterns outside GRAPH this rewrite cannot keep apart from the hidden graphs. */
 export class UnrewrittenPatternError extends Error {
