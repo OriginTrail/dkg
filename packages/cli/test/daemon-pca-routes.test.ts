@@ -1785,6 +1785,11 @@ describe('changing a PCA primary node', () => {
       const created = await agent.createPublishingConvictionAccount(1_000n, 42n);
       const path = `/api/pca/${created!.accountId}`;
       const node = ((1n << 72n) - 1n).toString();
+      const limited = runCtx('POST', `${path}/primary-node`, agent, { node });
+      await limited.done;
+      expect(limited.res.statusCode).toBe(409);
+      expect(await chainAdapter.getConvictionPrimaryNode(created!.accountId)).toBe(42n);
+      chainAdapter.__advanceEpoch();
       const write = runCtx('POST', `${path}/primary-node`, agent, { node });
       await write.done;
       expect(write.res.statusCode).toBe(200);
