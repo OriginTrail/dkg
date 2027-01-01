@@ -752,7 +752,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
   let bytesReceived = 0;
   let decodedBytesReceived = 0;
   let decodedRowsReceived = 0;
-  const decodePage = async (page: { bytes: Uint8Array; body: string; severalGzip?: ExactSyncGzipProfile }) => {
+  const decodePage = async (page: { bytes: Uint8Array; body: string | null; severalGzip?: ExactSyncGzipProfile }) => {
     const inflatesSeveral = page.severalGzip !== undefined && isExactSyncGzipFrame(page.bytes);
     const decoded = await decodeNegotiatedExactSyncResponse(page.bytes, { allowCompression: usesExactGzip || inflatesSeveral, signal,
       maxInflatedBytes: usesExactGzip ? Math.max(0, admittedByteLimit! - decodedBytesReceived) : page.severalGzip?.maxInflatedBytes });
@@ -768,7 +768,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     // The response validator already decoded these wire bytes (GH#1665). Reuse
     // that text unless the negotiated decode produced new bytes, which only an
     // inflated gzip frame does.
-    return decoded.bytes === page.bytes ? page.body : decodeSyncResponse(decoded.bytes);
+    return decoded.bytes === page.bytes && page.body !== null ? page.body : decodeSyncResponse(decoded.bytes);
   };
   let acceptedHeapBytesEstimate = 0;
   let responsePages = 0;
@@ -876,7 +876,7 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
     if (page.offset !== requestOffset) throw new Error('Sync page admission offset mismatch');
     const admission = page.hold;
     let sentAt = Date.now();
-    let decodedBody: string | undefined;
+    let decodedBody: string | null | undefined;
     let severalGzip: ExactSyncGzipProfile | undefined;
     const sendPage = () => sendSyncRequest({
       assertPageAvailable: () => {
@@ -923,6 +923,13 @@ async function fetchSyncPagesWithState(params: AdmittedFetchSyncPagesParams): Pr
       },
       send: sendTellingEachAttempt,
       validateResponse: (responseBytes) => {
+        // A framed response contains binary data, never a plaintext refusal.
+        // Skip the transient UTF-8 copy. Negotiation, limits and inflation
+        // still run in decodePage, including for unsolicited frames.
+        if (isExactSyncGzipFrame(responseBytes)) {
+          decodedBody = null;
+          return;
+        }
         decodedBody = decodeSyncResponse(responseBytes);
         checkSyncRefusal(decodedBody);
         if (decodedBody === LEGACY_SYNC_BUSY_RESPONSE) {
