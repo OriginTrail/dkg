@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
+import { didStoreOperationReachDeadline, isStoreOperationTimeoutError } from '@origintrail-official/dkg-storage';
 import { type SyncNotServable, type SyncNotServableReason } from '../not-servable.js';
 import { isSyncRowSnapshotPagingRequiredError } from './snapshot-cache.js';
 
@@ -59,9 +59,7 @@ export function syncNotServableReasonOf(error: unknown): SyncNotServableReason |
     let current = error;
     for (let depth = 0; depth < 4 && typeof current === 'object' && current !== null; depth += 1) {
       if (isStoreOperationTimeoutError(current)) {
-        const ranIntoDeadline = current.outcome !== 'not_started'
-          && (typeof current.timeoutMs === 'number' || /\bdeadline\b/.test(current.message ?? ''));
-        return ranIntoDeadline ? 'store-deadline' : undefined;
+        return didStoreOperationReachDeadline(current) ? 'store-deadline' : undefined;
       }
       current = (current as { cause?: unknown }).cause;
     }

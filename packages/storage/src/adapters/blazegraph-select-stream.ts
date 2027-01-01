@@ -170,7 +170,7 @@ export async function readBlazegraphLongSelect(
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
     const { answer } = await request.admit(async () => {
-      deadline = setTimeout(() => select.abort(new StoreOperationTimeoutError({
+      deadline = setTimeout(() => select.abort(new StoreOperationTimeoutError({ deadlineExceeded: true,
         backend: 'blazegraph', operation: 'query', timeoutMs, outcome: 'indeterminate',
       })), timeoutMs);
       deadline.unref();

@@ -182,6 +182,7 @@ export {
   STORE_OPERATION_TIMEOUT_CODE,
   StoreOperationTimeoutError,
   isStoreOperationTimeoutError,
+  didStoreOperationReachDeadline,
   type StoreOperationTimeoutErrorOptions,
   type StoreOperationTimeoutErrorLike,
 } from './store-operation-timeout.js';

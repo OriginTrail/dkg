@@ -59,7 +59,7 @@ export class SparqlHttpLogicalMutationScopeV1 {
     if (this.current()) return work(options);
     const state = this.owner.readState();
     if (this.refusesAdmission(state)) {
-      return Promise.reject(new StoreOperationTimeoutError({ backend: this.owner.backend, operation, outcome: 'not_started' }));
+      return Promise.reject(new StoreOperationTimeoutError({ deadlineExceeded: false, backend: this.owner.backend, operation, outcome: 'not_started' }));
     }
     return this.owner.lifecycle.run(options?.signal, signal => {
       const admission: LogicalMutationState = {
@@ -72,7 +72,7 @@ export class SparqlHttpLogicalMutationScopeV1 {
             admission.progress !== 'acknowledged' && isSparqlHttpResponseError(cause)
             && isDefinitiveSparqlUpdateRejectionV1(cause) && cause.operation === operation
           )) throw cause;
-          throw new StoreOperationTimeoutError({ backend: this.owner.backend, operation, outcome: 'indeterminate',
+          throw new StoreOperationTimeoutError({ deadlineExceeded: false, backend: this.owner.backend, operation, outcome: 'indeterminate',
             message: `${operation} outcome is indeterminate after mutation dispatch`, cause });
         } finally { admission.active = false; }
       });

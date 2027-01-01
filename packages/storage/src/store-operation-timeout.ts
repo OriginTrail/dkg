@@ -22,6 +22,8 @@ export interface StoreOperationTimeoutErrorLike {
   operation?: string;
   storeOperation?: StoreOperation;
   storeOperationOutcomeTag?: typeof STORE_OPERATION_OUTCOME_TAG;
+  /** True when the evaluator or adapter reached its deadline, even without a client timer. */
+  deadlineExceeded?: boolean;
   timeoutMs?: number;
   outcome?: StoreOperationOutcome;
 }
@@ -32,6 +34,8 @@ export interface StoreOperationTimeoutErrorOptions {
   operation: string;
   /** Canonical public store operation for the tagged outcome protocol. */
   storeOperation?: StoreOperation;
+  /** True when the evaluator or adapter reached its deadline, even without a client timer. */
+  deadlineExceeded?: boolean;
   timeoutMs?: number;
   outcome?: StoreOperationOutcome;
   message?: string;
@@ -52,6 +56,7 @@ export class StoreOperationTimeoutError extends Error implements StoreOperationT
   readonly operation: string;
   readonly storeOperation?: StoreOperation;
   readonly storeOperationOutcomeTag = STORE_OPERATION_OUTCOME_TAG;
+  readonly deadlineExceeded: boolean;
   readonly timeoutMs?: number;
   readonly outcome: StoreOperationOutcome;
 
@@ -69,6 +74,10 @@ export class StoreOperationTimeoutError extends Error implements StoreOperationT
       ?? (isStoreOperation(options.operation) ? options.operation : undefined);
     this.timeoutMs = options.timeoutMs;
     this.outcome = options.outcome ?? 'indeterminate';
+    this.deadlineExceeded = didStoreOperationReachDeadline({
+      code: this.code, message: this.message, outcome: this.outcome,
+      timeoutMs: this.timeoutMs, deadlineExceeded: options.deadlineExceeded,
+    });
   }
 }
 
@@ -87,6 +96,7 @@ export function isStoreOperationTimeoutError(
       shaped.storeOperationOutcomeTag === undefined
       || shaped.storeOperationOutcomeTag === STORE_OPERATION_OUTCOME_TAG
     )
+    && (shaped.deadlineExceeded === undefined || typeof shaped.deadlineExceeded === 'boolean')
     && (shaped.timeoutMs === undefined || (
       typeof shaped.timeoutMs === 'number' && Number.isFinite(shaped.timeoutMs)
     ))
@@ -95,4 +105,14 @@ export function isStoreOperationTimeoutError(
       || shaped.outcome === 'not_started'
       || shaped.outcome === 'indeterminate'
     );
+}
+
+/** Recovery can interrupt a dispatched operation without exhausting its execution budget. */
+export function didStoreOperationReachDeadline(error: StoreOperationTimeoutErrorLike): boolean {
+  if (error.outcome === 'not_started') return false;
+  if (error.deadlineExceeded !== undefined) return error.deadlineExceeded === true;
+  // Older adapters only passed a timer or the managed evaluator's fixed diagnostic.
+  return typeof error.timeoutMs === 'number'
+    || error.message?.endsWith(' exceeded its server-side query deadline') === true
+    || error.message?.endsWith(' exceeded its store deadline') === true;
 }

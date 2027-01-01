@@ -692,19 +692,19 @@ describe('SparqlHttpStore (test server)', () => {
       expect(await queryFailure).toMatchObject({
         code: 'STORE_OPERATION_TIMEOUT',
         operation: 'query',
-        outcome: 'indeterminate',
+        outcome: 'indeterminate', deadlineExceeded: true,
       });
       expect(await updateFailure).toMatchObject({
         code: 'STORE_OPERATION_TIMEOUT',
         backend: 'oxigraph-server',
         operation: 'insert',
-        outcome: 'indeterminate',
+        outcome: 'indeterminate', deadlineExceeded: false,
       });
 
       await expect(managed.query('ASK { ?s ?p ?o }')).rejects.toMatchObject({
         code: 'STORE_OPERATION_TIMEOUT',
         operation: 'query',
-        outcome: 'not_started',
+        outcome: 'not_started', deadlineExceeded: false,
       });
       expect(fetchCalls).toBe(2);
 

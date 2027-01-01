@@ -75,6 +75,18 @@ describe('what a failed request says about its shape', () => {
     }))).toBe('store-deadline');
   });
 
+  it('uses the storage verdict even when diagnostics or a client timer suggest otherwise', () => {
+    const base = { backend: 'oxigraph-server', operation: 'query' };
+    const recovery = { ...base, message: 'recovery interrupted the query before the deadline' };
+    expect(syncNotServableReasonOf(new StoreOperationTimeoutError(recovery))).toBeUndefined();
+    expect(syncNotServableReasonOf(new StoreOperationTimeoutError({
+      ...recovery, timeoutMs: 100, deadlineExceeded: false,
+    }))).toBeUndefined();
+    const server = new StoreOperationTimeoutError({ ...base, message: 'cancelled', deadlineExceeded: true });
+    expect(syncNotServableReasonOf({ ...server })).toBe('store-deadline');
+    expect(syncNotServableReasonOf({ ...server, outcome: 'not_started' })).toBeUndefined();
+  });
+
   it('does not read a store that never started the query, or was interrupted, as evidence', () => {
     expect(syncNotServableReasonOf(new StoreOperationTimeoutError({
       backend: 'oxigraph-server',
