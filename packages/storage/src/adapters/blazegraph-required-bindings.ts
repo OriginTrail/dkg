@@ -26,21 +26,20 @@ let nextWarning = 0;
 /** Buffered SELECT only. No partial answer escapes before a retry. */
 export async function readCompleteBlazegraphResult(source: string, read: () => Promise<QueryResult>): Promise<QueryResult> {
   let required: Set<string> | undefined;
-  let answer = await read();
-  for (let attempt = 0; attempt < 2; attempt++) {
-    if (answer.type !== 'bindings' || !answer.variables?.length) break;
-    const variables = answer.variables;
-    let retry = false;
+  const needsRetry = (answer: QueryResult): boolean => {
+    if (answer.type !== 'bindings' || !answer.variables?.length) return false;
     for (const row of answer.bindings) {
-      for (const key of variables) {
+      for (const key of answer.variables) {
         if (Object.hasOwn(row, key) && row[key] !== undefined) continue;
         required ??= mandatory(source);
-        if (!required.size) return answer;
-        if (required.has(key)) { retry = true; break; }
+        if (!required.size) return false;
+        if (required.has(key)) return true;
       }
-      if (retry) break;
     }
-    if (!retry) break;
+    return false;
+  };
+  let answer = await read();
+  for (let attempt = 0; attempt < 2 && needsRetry(answer); attempt++) {
     if (Date.now() >= nextWarning) {
       nextWarning = Date.now() + 60_000;
       console.warn('[BlazegraphStore] Missing a required SELECT binding. Retrying the buffered read.');

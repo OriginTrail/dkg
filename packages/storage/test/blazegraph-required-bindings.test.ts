@@ -4,13 +4,20 @@ import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); });
 const query = 'SELECT ?predicate ?object WHERE { GRAPH <urn:g> { <urn:asset> ?predicate ?object } }';
-function fixture(...complete: boolean[]) {
+function fixture(...responses: (boolean | boolean[])[]) {
   let calls = 0;
-  const send = vi.fn(async () => Response.json({
-    head: { vars: ['predicate', 'object'] },
-    results: { bindings: [{ predicate: { type: 'uri', value: 'urn:p' + ++calls },
-      ...(complete.shift() ? { object: { type: 'literal', value: 'value' } } : {}) }] },
-  }));
+  const send = vi.fn(async () => {
+    const response = responses.shift();
+    const rows = Array.isArray(response) ? response : [response];
+    const call = ++calls;
+    return Response.json({
+      head: { vars: ['predicate', 'object'] },
+      results: { bindings: rows.map((complete, i) => ({
+        predicate: { type: 'uri', value: `urn:p${call}${i ? '-' + i : ''}` },
+        ...(complete ? { object: { type: 'literal', value: 'value' } } : {}),
+      })) },
+    });
+  });
   vi.stubGlobal('fetch', send);
   return { send, store: new BlazegraphStore('http://blazegraph.invalid/sparql') };
 }
@@ -21,6 +28,14 @@ it('replaces an incomplete buffered answer and emits only one warning', async ()
   expect(await store.query(query)).toMatchObject({ bindings: [{ predicate: 'urn:p3', object: '"value"' }] });
   expect(send).toHaveBeenCalledTimes(3);
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it('replaces the entire result when a later row is incomplete', async () => {
+  const { send, store } = fixture([true, false], [true, true], false);
+  expect(await store.query(query)).toMatchObject({ bindings: [
+    { predicate: 'urn:p2', object: '"value"' }, { predicate: 'urn:p2-1', object: '"value"' },
+  ] });
+  expect(send).toHaveBeenCalledTimes(2);
 });
 
 it('returns the last partial row after the bounded retries', async () => {
