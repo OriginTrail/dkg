@@ -21,6 +21,7 @@ export type CorsAllowlist = '*' | string[];
 /** Most recent "is this daemon up to date?" result; polled by `/api/status`
  *  and written by the auto-update polling runners. */
 export interface LastUpdateCheck {
+  skippedRollbackVersion?: string;
   upToDate: boolean;
   checkedAt: number;
   latestCommit: string;

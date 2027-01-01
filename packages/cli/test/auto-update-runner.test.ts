@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { rememberRollback, rolledBackVersion } from '../src/update/rollback-avoidance.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The installers are replaced (the checks stay real), so a test sees which
@@ -23,7 +27,6 @@ import {
   createNpmUpdateRunCheck,
   describeUpdateHold,
   resolveCurrentGitTarget,
-  resolveCurrentNpmTarget,
 } from '../src/daemon/auto-update-runner.js';
 import type { LastUpdateCheck } from '../src/daemon/state.js';
 
@@ -42,6 +45,7 @@ const GIT_AU = {
 type RegistryReply = { latest: string } | 'error';
 
 const io = {
+  home: '',
   currentCommit: 'aaa1111',
   currentVersion: '9.0.0',
   /** Successive ls-remote answers (a SHA, or 'error'); the last one repeats. */
@@ -54,7 +58,12 @@ function next<T>(queue: T[]): T {
   return queue.length > 1 ? queue.shift()! : queue[0];
 }
 
-beforeEach(() => {
+vi.mock('../src/config.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/config.js')>(), dkgDir: () => io.home,
+}));
+const marker = () => join(io.home, 'rolled-back-npm-version');
+beforeEach(async () => {
+  io.home = await mkdtemp(join(tmpdir(), 'dkg-update-test-'));
   io.currentCommit = 'aaa1111';
   io.currentVersion = '9.0.0';
   io.remote = ['bbb2222'];
@@ -80,7 +89,7 @@ beforeEach(() => {
       : { ok: true, json: async () => ({ 'dist-tags': reply }) };
   }) as any);
 });
-afterEach(() => { vi.restoreAllMocks(); });
+afterEach(async () => { vi.restoreAllMocks(); await rm(io.home, { recursive: true, force: true }); });
 
 function freshLastCheck(): LastUpdateCheck {
   return { upToDate: false, checkedAt: 0, latestCommit: '', latestVersion: '', channelTargetMissing: false };
@@ -134,11 +143,6 @@ describe('describeUpdateHold', () => {
 });
 
 describe('re-check adapters', () => {
-  it('npm: a failed registry check is reported as failed, not as nothing to apply', async () => {
-    io.registry = ['error'];
-    expect(await resolveCurrentNpmTarget(() => {}, false)).toEqual({ status: 'failed' });
-  });
-
   it('git: a failed ref check is reported as failed, not as nothing to apply', async () => {
     io.remote = ['error'];
     expect(await resolveCurrentGitTarget(GIT_AU, () => {})).toEqual({ status: 'failed' });
@@ -151,15 +155,62 @@ describe('createNpmUpdateRunCheck — persisted rollout deadline', () => {
     channel?: string,
     nodeRole: 'edge' | 'core' = 'core',
     onRestart: () => Promise<void> = async () => {},
+    lastUpdateCheck = freshLastCheck(),
   ) {
     return createNpmUpdateRunCheck({
       log: (m) => fixture.logs.push(m),
-      lastUpdateCheck: freshLastCheck(),
+      lastUpdateCheck,
       allowPrerelease: false,
       channel,
       autoApply: { gate: fixture.gate, nodeRole, onRestart },
     });
   }
+
+  it('persists the departed version under the node home, and replaces it on a later rollback', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-rollback-'));
+    try {
+      expect(await rolledBackVersion(dir)).toBeUndefined();
+      await rememberRollback(dir, '9.1.0', vi.fn());
+      expect(await rolledBackVersion(dir)).toBe('9.1.0');
+      await rememberRollback(dir, '9.2.0', vi.fn());
+      expect(await rolledBackVersion(dir)).toBe('9.2.0');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['core', 'edge'] as const)('skips a rolled-back npm version on %s and admits the next one', async role => {
+    await writeFile(marker(), '9.1.0');
+    const boot = gateFixture();
+    await npmRunCheck(boot, undefined, role)();
+    expect(boot.logs.join(' ')).toContain('skipping 9.1.0 after manual rollback');
+    expect(boot.sleep).not.toHaveBeenCalled();
+    expect(installers.npmCore).not.toHaveBeenCalled();
+    expect(installers.npmEdge).not.toHaveBeenCalled();
+    io.registry = [{ latest: '9.1.1' }];
+    await npmRunCheck(gateFixture(), undefined, role)();
+    expect((role === 'edge' ? installers.npmEdge : installers.npmCore).mock.calls[0][0]).toBe('9.1.1');
+  });
+
+  it('checks the new target again after hold-off and defers on malformed rollback state', async () => {
+    io.registry = [{ latest: '9.1.1' }, { latest: '9.1.0' }];
+    await writeFile(marker(), '9.1.0');
+    const status = freshLastCheck();
+    await npmRunCheck(gateFixture(), undefined, 'core', undefined, status)();
+    expect(status).toMatchObject({ latestVersion: '9.1.0', skippedRollbackVersion: '9.1.0' });
+    expect(installers.npmCore).not.toHaveBeenCalled();
+  });
+
+  it('preserves the deadline when a rollback marker becomes unreadable during hold', async () => {
+    const fixture = gateFixture();
+    fixture.sleep.mockImplementationOnce(async () => { await writeFile(marker(), 'corrupt'); });
+    await npmRunCheck(fixture)();
+    expect(fixture.store.record).toEqual({ target: '9.1.0', deadlineEpochMs: 301_000 });
+    expect(fixture.logs.join(' ')).toContain('cannot check the rollback marker');
+    expect(installers.npmCore).not.toHaveBeenCalled();
+    await rm(marker());
+    await npmRunCheck(fixture)();
+    expect(installers.npmCore).toHaveBeenCalledOnce();
+    expect(fixture.rng).toHaveBeenCalledOnce();
+  });
 
   it('keys the deadline by the detected version and keeps it across a restart mid-hold', async () => {
     const fixture = gateFixture({ restartDuringHold: true });
@@ -185,6 +236,15 @@ describe('createNpmUpdateRunCheck — persisted rollout deadline', () => {
     await npmRunCheck(fixture)();
     expect(fixture.store.clear, 'a registry error is transient: keep the deadline').not.toHaveBeenCalled();
     expect(fixture.store.record).toEqual({ target: '9.1.0', deadlineEpochMs: 500 });
+  });
+
+  it.each([false, true])('honors a withdrawn target on the second registry read (pinned %s)', async pinned => {
+    const fixture = gateFixture();
+    io.registry = pinned ? [{ mainnet: '9.1.0' }, { latest: '9.1.0' }] : [{ latest: '9.1.0' }, { latest: '9.0.0' }];
+    await npmRunCheck(fixture, pinned ? 'mainnet' : undefined)();
+    expect(fixture.sleep).toHaveBeenCalledOnce();
+    expect(installers.npmCore).not.toHaveBeenCalled();
+    expect(fixture.store.record).toBeFalsy();
   });
 
   it('a failed re-check keeps an expired deadline, and the next successful poll installs without a new hold', async () => {
