@@ -346,13 +346,29 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     const attempt = (...ids: number[]) => harness.internals.recoverVmReconcileBatch(
       localCgId, 1n, ids.map(id => harness.targets[id]!), 100, () => true,
     );
-    await attempt(0);
-    await attempt(0, 1);
-    harness.internals.vmReconcileRotationPolicy.clear();
-    await attempt(0);
-    await attempt(2);
-    await attempt(0, 2);
-    expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const interval = DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS;
+    try {
+      await attempt(0);
+      const prior = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      clock.mockReturnValue(start + Math.floor(interval / 2));
+      harness.internals.vmReconcileRotationPolicy.clear();
+      const successful = attempt(0, 1);
+      const active = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      expect(active).toBeDefined();
+      expect(active).not.toBe(prior);
+      await successful;
+      harness.internals.vmReconcileRotationPolicy.clear();
+      await attempt(0);
+      await attempt(2);
+      harness.internals.vmReconcileRotationPolicy.clear();
+      await attempt(0, 2);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+      clock.mockReturnValue(start + interval + 1);
+      await attempt(0, 2);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual([0, 1, 2, 0].map(i => harness.targets[i]!.ual));
+    } finally { clock.mockRestore(); }
   });
 
   it('owns a scoped retry across pruning of the previous deadline', async () => {
