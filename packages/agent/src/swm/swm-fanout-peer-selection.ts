@@ -11,13 +11,13 @@ const DEFAULT_MAX_ENTRIES = 4096;
 const KEY_SEPARATOR = '\0';
 
 interface SwmFanoutPeerEntry {
-  outcome: SwmFanoutPeerOutcome | 'catalogRefusal';
+  outcome: SwmFanoutPeerOutcome;
   expiresAt: number;
   updatedAt: number;
 }
 
 export interface SwmDeliveryAttempt {
-  stage: 'initial' | 'watchdog';
+  stage: 'initial' | 'early' | 'watchdog';
   carriedByCatalog: boolean;
 }
 
@@ -68,13 +68,12 @@ export class SwmFanoutPeerSelector {
   // that lane without sidelining the subscriber for other subgraphs.
   recordDelivery(contextGraphId: string, record: Pick<FanOutPeerRecord, 'outcome' | 'peerId' | 'error'>, attempt: SwmDeliveryAttempt, now = Date.now()): void {
     if (attempt.carriedByCatalog && record.outcome === 'rejected') {
-      this.remember(catalogKey(contextGraphId, record.peerId), 'catalogRefusal', now);
+      this.remember(catalogKey(contextGraphId, record.peerId), 'failed', now);
       return;
     }
     const outcome = classifySwmFanoutPeerOutcome(record);
-    // #1227 A queued initial delivery must remain eligible for the first
-    // watchdog retry. Only subsequent attempts incur the negative TTL.
-    if (attempt.stage === 'initial' && outcome === 'nonTerminal') return;
+    // Keep the initial delivery and early retry eligible for the regular watchdog.
+    if (attempt.stage !== 'watchdog' && outcome === 'nonTerminal') return;
     this.record(contextGraphId, record.peerId, outcome, now);
   }
 
@@ -97,8 +96,7 @@ export class SwmFanoutPeerSelector {
   }
 
   get(contextGraphId: string, peerId: string, now = Date.now()): SwmFanoutPeerOutcome | undefined {
-    const outcome = this.read(cacheKey(contextGraphId, peerId), now);
-    return outcome === 'catalogRefusal' ? undefined : outcome;
+    return this.read(cacheKey(contextGraphId, peerId), now);
   }
 
   private read(key: string, now: number): SwmFanoutPeerEntry['outcome'] | undefined {
@@ -131,7 +129,7 @@ export class SwmFanoutPeerSelector {
 
     for (const peerId of candidatePeers) {
       const refusal = input.carriedByCatalog ? this.read(catalogKey(input.contextGraphId, peerId), now) : undefined;
-      if (refusal === 'catalogRefusal') {
+      if (refusal !== undefined) {
         skippedRecentPeers.push(peerId);
         continue;
       }

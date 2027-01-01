@@ -167,7 +167,6 @@ import {
 } from './swm/ack-quorum.js';
 import {
   createSwmFanoutPeerSelector,
-  classifySwmFanoutPeerOutcome,
   type SwmDeliveryAttempt,
   type SelectSwmFanoutPeersInput,
   type SelectSwmFanoutPeersResult,
@@ -1751,9 +1750,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
         }),
         reason => this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`),
       );
-      if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)
-        && !(sooner && classifySwmFanoutPeerOutcome(classified) === 'nonTerminal')) {
-        this.recordSwmFanoutPeerRecord(cgId, classified, { stage: 'watchdog', carriedByCatalog: quorumRecord.carriedByCatalog });
+      if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
+        this.recordSwmFanoutPeerRecord(cgId, classified, { stage: sooner ? 'early' : 'watchdog', carriedByCatalog: quorumRecord.carriedByCatalog });
       }
       switch (classified.outcome) {
         case 'delivered':
