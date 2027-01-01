@@ -73,6 +73,13 @@ describe('the read-graph partition filter', () => {
     }
   });
 
+  it('keeps each filter beside its graph in a wide query, including comments and multibyte terms', () => {
+    const patterns = Array.from({ length: 256 }, (_, i) => `GRAPH ?g${i} { ?s <urn:p> "🌱${i}" }`);
+    const join = (terms: string[]) => `ASK { ${terms.join(' # 🌱\n')} }`;
+    expect(hidden(join(patterns))).toEqual(join(patterns.map((term, i) =>
+      `${term} ${readGraphPartitionExclusionFilter(`?g${i}`)}`)));
+  });
+
   it('leaves a query without a graph variable as it is', () => {
     const source = 'SELECT ?s WHERE { GRAPH <urn:const> { ?s ?p ?o } }';
     expect(hidden(source)).toBe(source);
