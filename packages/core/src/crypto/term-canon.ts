@@ -202,9 +202,40 @@ function canonDecimal(lex: string): string {
 }
 
 // ── xsd:double / xsd:float ─────────────────────────────────────────────────────
+// A decimal and its nearest binary64 can lie on opposite sides of a
+// binary32 rounding decision only when the latter is exactly a midpoint.
+function roundDecimalToFloat(lex: string, parsed: number): number {
+  const rounded = Math.fround(parsed);
+  if (!Number.isFinite(parsed) || parsed === rounded) return rounded;
+  const value = Math.abs(parsed);
+  const edge = 2 ** 128; // the next spacing step after the largest finite float
+  const near = Number.isFinite(rounded) ? Math.abs(rounded) : edge;
+  if (value > edge) return rounded;
+  const other = 2 * value - near;
+  if (other === near || (other !== edge && Math.fround(other) !== other)) return rounded;
+
+  // All binary32 midpoints are exact multiples of 2^-150. Only convert the
+  // bounded midpoint to BigInt, even for an unusually long source literal.
+  const exact = (BigInt(value * 2 ** 150) * 5n ** 150n).toString();
+  const [mantissa, exponent] = lex.replace(/^[+-]/, '').split(/[eE]/);
+  const [whole, fraction = ''] = mantissa!.split('.');
+  const digits = (whole! + fraction).replace(/^0+/, '');
+  const magnitude = digits.length - fraction.length + Number(exponent ?? 0);
+  // At equal magnitudes, compare significant digits. The first extra
+  // nonzero digit beats the shorter value's implicit zeros.
+  let side = magnitude - (exact.length - 150);
+  if (!side) {
+    const decimal = trimTrailingAsciiZeros(digits), middle = trimTrailingAsciiZeros(exact);
+    side = decimal < middle ? -1 : decimal > middle ? 1 : 0;
+  }
+  if (!side) return rounded; // exact ties retain IEEE ties-to-even
+  const chosen = side < 0 ? Math.min(near, other) : Math.max(near, other);
+  return Math.sign(parsed) * (chosen === edge ? Infinity : chosen);
+}
+
 function canonDouble(lex: string, isFloat: boolean): string {
   let n = parseXsdDouble(lex);
-  if (isFloat) n = Math.fround(n);
+  if (isFloat) n = roundDecimalToFloat(lex, n);
   if (Number.isNaN(n)) return 'NaN';
   if (n === Infinity) return 'INF';
   if (n === -Infinity) return '-INF';
