@@ -487,7 +487,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     outcome: 'not_started' | 'indeterminate',
     cause?: unknown,
   ): StoreOperationTimeoutError {
-    return new StoreOperationTimeoutError({
+    return new StoreOperationTimeoutError({ deadlineExceeded: false,
       backend: 'oxigraph-server',
       operation,
       outcome,
@@ -666,7 +666,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
         this.managedAbandonedWorkRecovery.clientTimedOut(
           operation, deadline, dispatched && !serverFinished ? recoveryToken : null,
         );
-        throw new StoreOperationTimeoutError({
+        throw new StoreOperationTimeoutError({ deadlineExceeded: true,
           backend: this.managedOxigraph ? 'oxigraph-server' : 'sparql-http',
           operation,
           storeOperation,
@@ -752,7 +752,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
         if (isDefinitiveSparqlUpdateRejectionV1(error)) throw error;
         if (timeoutSignal.aborted) {
           this.managedAbandonedWorkRecovery.clientTimedOut(operation, deadline, dispatched ? recoveryToken : null);
-          throw new StoreOperationTimeoutError({
+          throw new StoreOperationTimeoutError({ deadlineExceeded: true,
             backend: this.managedOxigraph ? 'oxigraph-server' : 'sparql-http',
             operation,
             timeoutMs: this.timeout,
@@ -967,7 +967,7 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
     return this.runLogicalMutation('rfc64AuthorCommitCasV1', options, scoped => runSparqlHttpAuthorCommitV1({
       wasDispatched: () => this.logicalMutationScope.hasDispatchedMutation(),
       touchedGraphs: [...plan.touchedGraphs], writeGen: this.writeGen,
-      indeterminateError: (cause) => new StoreOperationTimeoutError({
+      indeterminateError: (cause) => new StoreOperationTimeoutError({ deadlineExceeded: false,
         backend: this.managedOxigraph ? 'oxigraph-server' : 'sparql-http',
         operation: 'rfc64AuthorCommitCasV1', outcome: 'indeterminate',
         message: `RFC-64 CAS outcome is indeterminate: ${cause instanceof Error ? cause.message : 'receipt unavailable'}`,

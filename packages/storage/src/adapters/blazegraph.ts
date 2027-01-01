@@ -178,7 +178,7 @@ function createStoreOperationDeadline(
   let callerAttached = false;
   let outcome: StoreOperationOutcome = 'not_started';
 
-  const timeoutError = () => new StoreOperationTimeoutError({
+  const timeoutError = () => new StoreOperationTimeoutError({ deadlineExceeded: true,
     backend: 'blazegraph',
     operation,
     timeoutMs,
