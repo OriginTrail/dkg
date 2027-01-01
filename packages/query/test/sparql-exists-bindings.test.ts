@@ -581,6 +581,14 @@ describe('Blazegraph projection and order', () => {
     expect(() => preserveExistsBindings(query('?alias'))).toThrow(/Blazegraph cannot evaluate EXISTS/);
     expect(() => preserveExistsBindings(query('*'))).toThrow(/Blazegraph cannot evaluate EXISTS/);
   });
+  it('checks each projection at its assignment and ordering after the entire projection', () => {
+    const expr = 'EXISTS { ?later <urn:p> ?o }';
+    const alias = '(1 * 2 AS ?later)';
+    expect(preserveExistsBindings(prepared(`SELECT (${expr} AS ?e) ${alias} ${body}`)).source).toContain('BIND(EXISTS');
+    for (const source of [`SELECT ${alias} (${expr} AS ?e) ${body}`, `SELECT ${alias} ${body} ORDER BY DESC(${expr})`]) {
+      expect(() => preserveExistsBindings(prepared(source))).toThrow(/Blazegraph cannot evaluate EXISTS/);
+    }
+  });
   it('reserves a fresh variable and leaves literals and ordinary filters alone', () => {
     const scope = prepared(`SELECT ?__dkg_exists_0 (EXISTS { ?s ?p ?o } AS ?e) ${body}`);
     expect(preserveExistsBindings(scope).source).toContain(' AS ?__dkg_exists_00)');

@@ -49,18 +49,33 @@ function referencesIn(scope: PreparedSparqlQuery, from: number, to: number, refe
     if (token.kind !== 'symbol' || token.logicalValue !== '{' || !isSubqueryGroup(scope, i)) continue;
     const close = structure.braces.matchingTokenIndexes[i] ?? -1;
     if (close <= i || close >= to) continue;
-    let wildcard = false;
-    for (let j = i + 2; j < close; j++) {
-      const part = tokens[j]!;
-      if (structure.parentheses.depthBefore[j] !== structure.parentheses.depthBefore[i]) continue;
-      if ((part.kind === 'symbol' && part.logicalValue === '{') || isSparqlKeyword(tokens, j, 'WHERE')) break;
-      if (part.kind === 'symbol' && part.logicalValue === '*') wildcard = true;
-      if (part.kind === 'variable') references.add(part.logicalValue.slice(1));
-      const assignment = readSparqlAssignment(scope, j);
-      if (assignment) references.add(assignment.name);
-    }
+    const { wildcard, names } = readProjection(scope, i + 2, close);
+    for (const name of names) references.add(name);
     if (!wildcard) i = close;
   }
+}
+
+// Projection aliases become visible only after their assignment. SELECT *
+// is a wildcard at projection depth, whereas an inner * may multiply terms.
+function readProjection(scope: PreparedSparqlQuery, start: number, end: number) {
+  const { prepared: { tokens }, structure } = scope;
+  const names = new Set<string>(), aliases = new Map<string, number>();
+  const level = structure.parentheses.depthBefore[start];
+  let wildcard = false;
+  for (let i = start; i < end; i++) {
+    const part = tokens[i]!;
+    if (structure.parentheses.depthBefore[i] !== level) continue;
+    if ((part.kind === 'symbol' && part.logicalValue === '{') || isSparqlKeyword(tokens, i, 'WHERE')) break;
+    if (part.kind === 'symbol' && part.logicalValue === '*') wildcard = true;
+    if (part.kind === 'variable') names.add(part.logicalValue.slice(1));
+    const assignment = readSparqlAssignment(scope, i);
+    if (assignment) {
+      names.add(assignment.name);
+      aliases.set(assignment.name, assignment.closing);
+      i = assignment.closing;
+    }
+  }
+  return { names, aliases, wildcard };
 }
 
 function bindInCurrentSelect(scope: PreparedSparqlQuery, nextExistsVariable: () => string): PreparedSparqlQuery {
@@ -68,36 +83,33 @@ function bindInCurrentSelect(scope: PreparedSparqlQuery, nextExistsVariable: () 
   if (!where || scope.operation !== 'SELECT') return scope;
   const word = (i: number, name: string) => isSparqlKeyword(tokens, i, name);
   const candidates: { start: number; end: number }[] = [];
-  const aliases = new Set<string>();
-  const references = new Set<string>();
+  const { aliases, wildcard } = readProjection(scope, 0, where.openingTokenIndex);
   const reject = (): never => {
     throw new ScopedQueryViolationError('Blazegraph cannot evaluate EXISTS here. Bind it explicitly in the WHERE pattern before grouping or ordering.');
   };
   let unsafe = false;
-  let wildcard = false;
   let ordering = false;
   for (let i = 0; i < tokens.length; i++) {
     if (i === where.openingTokenIndex) { i = where.closingTokenIndex; continue; }
-    const token = tokens[i]!;
     if (structure.braces.depthBefore[i] !== 0) continue;
     if (word(i, 'GROUP') || word(i, 'HAVING') || word(i, 'VALUES') || isAggregateCall(tokens, i)) unsafe = true;
     if (word(i, 'ORDER')) ordering = true;
-    if (i < where.openingTokenIndex && structure.parentheses.depthBefore[i] === 0) {
-      if (token.kind === 'symbol' && token.logicalValue === '*') wildcard = true;
-      const assignment = readSparqlAssignment(scope, i);
-      if (assignment) aliases.add(assignment.name);
-    }
     if (!word(i, 'EXISTS')) continue;
     const closing = structure.braces.matchingTokenIndexes[i + 1] ?? -1;
     if (closing <= i + 1 || (i > where.closingTokenIndex && !ordering)) reject();
     const start = tokens[word(i - 1, 'NOT') ? i - 1 : i]!.start;
     const end = tokens[closing]!.end;
+    const references = new Set<string>();
     referencesIn(scope, i + 2, closing, references);
+    for (const name of references) {
+      const assigned = aliases.get(name);
+      if (assigned !== undefined && assigned < i) reject();
+    }
     candidates.push({ start, end });
     i = closing;
   }
   if (!candidates.length) return scope;
-  if (unsafe || wildcard || [...references].some(name => aliases.has(name))) reject();
+  if (unsafe || wildcard) reject();
   return insertBindings(scope, candidates, nextExistsVariable);
 }
 
