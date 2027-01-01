@@ -226,6 +226,16 @@ describe('mapWithConcurrencyDrained', () => {
 
 
 describe('mapWithConcurrencyAbortAndDrain', () => {
+  it('preserves a synchronous failure and never dispatches the next row', async () => {
+    const failure = new Error('sync');
+    const started: number[] = [];
+    await expect(mapWithConcurrencyAbortAndDrain([0, 1], 2, row => {
+      started.push(row);
+      throw failure;
+    })).rejects.toBe(failure);
+    expect(started).toEqual([0]);
+  });
+
   it('preserves input order under bounded out-of-order completion', async () => {
     let active = 0; let peak = 0;
     expect(await mapWithConcurrencyAbortAndDrain([1, 2, 3, 4], 2, async (n, index, signal) => {

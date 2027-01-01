@@ -23,6 +23,7 @@
  *     with a single trailing re-run if more events land mid-sweep.
  */
 
+import { drainWorkers } from './map-with-concurrency.js';
 import {
   type CursorState,
   type ScanStep,
@@ -496,14 +497,9 @@ export async function reconcileContextGraph(
   if (headUnavailable) {
     restartScan(state);
   } else {
-    const configuredConcurrency = deps.maxOrdinalConcurrency;
-    const ordinalConcurrency = configuredConcurrency === undefined
-      ? 1
-      : Math.max(1, Math.floor(configuredConcurrency));
+    const requested = Math.floor(deps.maxOrdinalConcurrency ?? 1) || 1;
+    const ordinalConcurrency = Math.max(1, Math.min(ordinals.length, requested));
     const outcomes = new Map<number, OrdinalOutcome>();
-    let nextOrdinalIndex = 0;
-    let workerFailed = false;
-    let workerError: unknown;
     // Dispatch walks `ordinals` in ascending order, so every ordinal of this
     // pass up to the highest one dispatched has an outcome or has thrown.
     let highestDispatched: number | undefined;
@@ -516,53 +512,31 @@ export async function reconcileContextGraph(
       advanceScan(state, passPlan.scanAfterFailure(highestDispatched), progressed);
     };
 
-    const runOrdinalWorker = async (): Promise<void> => {
-      // Contain failures instead of racing them: a thrown ordinal must not
-      // leave sibling workers running past this pass's lifetime (their network
-      // and store side effects would overlap the caller's retry). The first
-      // error stops dispatch across all workers, every in-flight ordinal is
-      // drained, and only then does the pass reject with that error.
-      try {
-        while (!staleTarget && !workerFailed) {
-          const index = nextOrdinalIndex;
-          nextOrdinalIndex += 1;
-          if (index >= ordinals.length) return;
-
-          if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
-            staleTarget = true;
-            return;
-          }
-          const ordinal = ordinals[index]!;
-          highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
-          const outcome = await deps.reconcileOrdinal(
-            localCgId,
-            onChainCgId,
-            ordinal,
-            headBlock,
-            { headOrdinal: head },
-          );
-          processed += 1;
-          if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
-            staleTarget = true;
-            return;
-          }
-          outcomes.set(ordinal, outcome);
-        }
-      } catch (error) {
-        if (!workerFailed) {
-          workerFailed = true;
-          workerError = error;
-        }
-      }
-    };
-
-    const workerCount = Math.min(ordinalConcurrency, ordinals.length);
     const scanStartedAt = performance.now();
-    await Promise.all(Array.from({ length: workerCount }, () => runOrdinalWorker()));
-    scanMs = performance.now() - scanStartedAt;
-    if (workerFailed) {
+    const isCurrent = deps.isTargetCurrent && (() => deps.isTargetCurrent!(localCgId, onChainCgId));
+    try {
+      await drainWorkers(ordinals, ordinalConcurrency, async (ordinal, _index, signal, stopDispatch) => {
+        const stale = () => { staleTarget = true; stopDispatch(); };
+        try {
+          if (isCurrent && !await isCurrent()) return stale();
+          if (signal.aborted) return;
+          highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
+          const outcome = await deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head });
+          processed += 1;
+          if (isCurrent && !await isCurrent()) return stale();
+          outcomes.set(ordinal, outcome);
+        } catch (error) {
+          // Stop siblings before an async callback propagates a synchronous throw.
+          stopDispatch();
+          throw error;
+        }
+      });
+    } catch (error) {
+      // In-flight work is drained before any completion moves the scan.
       if (!staleTarget) keepRejectedPassProgress();
-      throw workerError;
+      throw error;
+    } finally {
+      scanMs = performance.now() - scanStartedAt;
     }
 
     const recoveryTargets = ordinals

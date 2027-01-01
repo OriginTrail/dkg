@@ -151,16 +151,26 @@ export function isCanonicalMulticall3Code(code: unknown): boolean {
   return ethers.keccak256(code) === MULTICALL3_RUNTIME_CODE_HASH;
 }
 
+// Every new ReadOpts key requires a batching decision.
+const batchingPolicy = {
+  signal: 'batch', snapshotIdentity: 'direct', policy: 'direct', isRetryable: 'direct',
+  rpcUsageConsumer: 'direct', skipPreferred: 'direct', isEmptyResult: 'direct',
+  endpointSetRetry: 'direct', deadlineMs: 'direct',
+} satisfies Record<keyof ReadOpts, 'batch' | 'direct'>;
+
 /** The read options a batch can honour: cancellation only. */
+const directOnlyKeys = (Object.keys(batchingPolicy) as (keyof ReadOpts)[])
+  .filter(key => batchingPolicy[key] === 'direct');
+
+function hasUnknownReadPolicy(opts: ReadOpts): boolean {
+  for (let current: object | null = opts; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
+    if (Reflect.ownKeys(current).some(key => !Object.hasOwn(batchingPolicy, key) && Reflect.get(opts, key) !== undefined)) return true;
+  }
+  return false;
+}
+
 function hasDefaultReadPolicy(opts: ReadOpts | undefined): boolean {
-  if (opts === undefined) return true;
-  return opts.policy === undefined
-    && opts.isRetryable === undefined
-    && opts.rpcUsageConsumer === undefined
-    && opts.skipPreferred === undefined
-    && opts.isEmptyResult === undefined
-    && opts.endpointSetRetry === undefined
-    && opts.deadlineMs === undefined;
+  return opts === undefined || (directOnlyKeys.every(key => opts[key] === undefined) && !hasUnknownReadPolicy(opts));
 }
 
 export interface BackgroundContractReadBatchingDeps {

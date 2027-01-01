@@ -153,10 +153,27 @@ export async function mapWithConcurrencyAbortAndDrain<T, R>(
   resolve: (row: T, index: number, signal: AbortSignal) => Promise<R>,
   externalSignal?: AbortSignal,
 ): Promise<R[]> {
+  const results: R[] = [];
+  await runPool(rows, concurrency, resolve, externalSignal, results);
+  return results;
+}
+
+export async function drainWorkers<T>(
+  rows: readonly T[], concurrency: number,
+  resolve: (row: T, index: number, signal: AbortSignal, stopDispatch: () => void) => Promise<void>,
+  externalSignal?: AbortSignal,
+): Promise<void> {
+  await runPool(rows, concurrency, resolve, externalSignal);
+}
+
+async function runPool<T, R>(
+  rows: readonly T[], concurrency: number,
+  resolve: (row: T, index: number, signal: AbortSignal, stopDispatch: () => void) => Promise<R>,
+  externalSignal?: AbortSignal, results?: R[],
+): Promise<void> {
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('concurrency must be a positive safe integer');
   externalSignal?.throwIfAborted();
   const controller = new AbortController();
-  const results: R[] = [];
   let next = 0;
   let failed = false;
   let failure: unknown;
@@ -166,16 +183,18 @@ export async function mapWithConcurrencyAbortAndDrain<T, R>(
     failure = error;
     controller.abort(error);
   };
+  const stopDispatch = () => controller.abort();
   const onAbort = () => stop(externalSignal!.reason);
   externalSignal?.addEventListener('abort', onAbort, { once: true });
   try {
     await Promise.all(Array.from({
       length: Math.min(rows.length, concurrency),
     }, async () => {
-      while (!failed && next < rows.length) {
+      while (!controller.signal.aborted && next < rows.length) {
         const index = next++;
         try {
-          results[index] = await resolve(rows[index]!, index, controller.signal);
+          const result = await resolve(rows[index]!, index, controller.signal, stopDispatch);
+          if (results) results[index] = result;
         } catch (error) {
           stop(error);
         }
@@ -185,6 +204,5 @@ export async function mapWithConcurrencyAbortAndDrain<T, R>(
     externalSignal?.removeEventListener('abort', onAbort);
   }
   if (failed) throw failure;
-  return results;
 }
 

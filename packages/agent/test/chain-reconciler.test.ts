@@ -22,6 +22,26 @@ import { makeDeps, recoveryTarget } from './support/chain-reconciler-fixture.js'
  */
 
 describe('reconcileContextGraph — sweep', () => {
+  it.each([0, 3])('caps unlimited concurrency to the %i ordinals in the pass', async count => {
+    let active = 0;
+    let peak = 0;
+    const attempted: number[] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => count, maxOrdinalConcurrency: Infinity,
+      reconcileOrdinal: async (_cg, _onchain, ordinal) => {
+        attempted.push(ordinal);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        return { status: 'reconciled', blockNumber: 0 };
+      },
+    });
+    const result = await reconcileContextGraph(deps, createCursorState(0), 'cg', 1n);
+    expect(attempted).toEqual(Array.from({ length: count }, (_, i) => i));
+    expect(peak).toBe(count);
+    expect(result.watermark).toBe(count);
+  });
+
   it('reconciles [watermark, head) and advances + persists the watermark', async () => {
     const { deps, persisted, attempted } = makeDeps({ getKCCount: async () => 3 });
     const state = createCursorState(0);
@@ -959,6 +979,29 @@ describe('reconcileContextGraph — sweep', () => {
     expect(state.ahead.size).toBe(5);
   });
 
+  it('does not dispatch a late positive check after a sibling invalidates the target', async () => {
+    let checks = 0;
+    const { deps, attempted } = makeDeps({
+      getKCCount: async () => 4,
+      maxOrdinalsPerPass: 4,
+      maxOrdinalConcurrency: 2,
+      isTargetCurrent: async () => {
+        // The second worker invalidates the target while the first awaits its check.
+        if (++checks === 1) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          return true;
+        }
+        return false;
+      },
+    });
+    const state = createCursorState(0);
+    const result = await reconcileContextGraph(deps, state, 'cg', 66n);
+    expect(checks).toBe(2);
+    expect(attempted).toEqual([]);
+    expect(result).toMatchObject({ processed: 0, staleTarget: true });
+    expect(state.watermark).toBe(0);
+  });
+
   it('stops a slice when its captured context-graph binding becomes stale', async () => {
     let current = true;
     const { deps, attempted } = makeDeps({
@@ -1023,6 +1066,24 @@ describe('reconcileContextGraph — sweep', () => {
     expect(state.watermark).toBe(0);
     expect(state.scanOrdinal).toBe(0);
     expect(persisted).toEqual([]);
+  });
+
+  it.each([false, true])('stops dispatch on a synchronous throw with preflight %s', async preflight => {
+    const failure = new Error('synchronous failure');
+    const attempted: number[] = [];
+    const { deps } = makeDeps({
+      ...(preflight ? { isTargetCurrent: async () => true } : {}),
+      getKCCount: async () => 6,
+      maxOrdinalsPerPass: 6,
+      maxOrdinalConcurrency: 2,
+      reconcileOrdinal: (_cg, _onchain, ordinal) => {
+        attempted.push(ordinal);
+        throw failure;
+      },
+    });
+    await expect(reconcileContextGraph(deps, createCursorState(0), 'cg', 1n))
+      .rejects.toBe(failure);
+    expect(attempted).toEqual([0]);
   });
 
   it('contains a worker failure: siblings drain, no new ordinals start, then the pass rejects', async () => {
