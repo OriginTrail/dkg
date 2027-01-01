@@ -22,6 +22,13 @@ import { makeDeps, recoveryTarget } from './support/chain-reconciler-fixture.js'
  */
 
 describe('reconcileContextGraph — sweep', () => {
+  it.each([0, 3])('caps unlimited concurrency to the %i ordinals in the pass', async count => {
+    const { deps, attempted } = makeDeps({ getKCCount: async () => count, maxOrdinalConcurrency: Infinity });
+    const result = await reconcileContextGraph(deps, createCursorState(0), 'cg', 1n);
+    expect(attempted).toEqual(Array.from({ length: count }, (_, i) => i));
+    expect(result.watermark).toBe(count);
+  });
+
   it('reconciles [watermark, head) and advances + persists the watermark', async () => {
     const { deps, persisted, attempted } = makeDeps({ getKCCount: async () => 3 });
     const state = createCursorState(0);

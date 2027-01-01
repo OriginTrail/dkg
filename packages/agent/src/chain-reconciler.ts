@@ -23,7 +23,7 @@
  *     with a single trailing re-run if more events land mid-sweep.
  */
 
-import { forEachWhileCurrent } from './map-with-concurrency.js';
+import { drainWorkers } from './map-with-concurrency.js';
 import {
   type CursorState,
   type ScanStep,
@@ -497,10 +497,8 @@ export async function reconcileContextGraph(
   if (headUnavailable) {
     restartScan(state);
   } else {
-    const configuredConcurrency = deps.maxOrdinalConcurrency;
-    const ordinalConcurrency = configuredConcurrency === undefined
-      ? 1
-      : Math.max(1, Math.floor(configuredConcurrency));
+    const requested = Math.floor(deps.maxOrdinalConcurrency ?? 1) || 1;
+    const ordinalConcurrency = Math.max(1, Math.min(ordinals.length, requested));
     const outcomes = new Map<number, OrdinalOutcome>();
     // Dispatch walks `ordinals` in ascending order, so every ordinal of this
     // pass up to the highest one dispatched has an outcome or has thrown.
@@ -517,16 +515,21 @@ export async function reconcileContextGraph(
     const scanStartedAt = performance.now();
     const isCurrent = deps.isTargetCurrent && (() => deps.isTargetCurrent!(localCgId, onChainCgId));
     try {
-      await forEachWhileCurrent(ordinals, ordinalConcurrency, isCurrent, (ordinal, stale) => {
-        highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
-        // Start synchronously inside the pool so a synchronous failure stops the next worker.
-        return deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head })
-          .then(async outcome => {
-            processed += 1;
-            if (isCurrent && !await isCurrent()) return stale();
-            outcomes.set(ordinal, outcome);
-          });
-      }, () => { staleTarget = true; });
+      await drainWorkers(ordinals, ordinalConcurrency, (ordinal, _index, signal, stopDispatch) => {
+        const stale = () => { staleTarget = true; stopDispatch(); };
+        const run = () => {
+          if (signal.aborted) return Promise.resolve();
+          highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
+          return deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head })
+            .then(async outcome => {
+              processed += 1;
+              if (isCurrent && !await isCurrent()) return stale();
+              outcomes.set(ordinal, outcome);
+            });
+        };
+        // Keep a synchronous failure inside the pool's try before another worker claims a row.
+        return isCurrent ? Promise.resolve(isCurrent()).then(current => current ? run() : stale()) : run();
+      });
     } catch (error) {
       // In-flight work is drained before any completion moves the scan.
       if (!staleTarget) keepRejectedPassProgress();

@@ -156,22 +156,10 @@ export async function mapWithConcurrencyAbortAndDrain<T, R>(
   return drainWorkers(rows, concurrency, resolve, externalSignal);
 }
 
-/** In a scan, a stale target stops admission without turning a completed pass into an error. */
-export async function forEachWhileCurrent<T>(
+export async function drainWorkers<T, R>(
   rows: readonly T[], concurrency: number,
-  current: (() => boolean | Promise<boolean>) | undefined,
-  run: (row: T, stale: () => void) => Promise<void>,
-  onStale: () => void,
-): Promise<void> {
-  await drainWorkers(rows, concurrency, (row, _index, _signal, stale) => run(row, stale), undefined, current, onStale);
-}
-
-async function drainWorkers<T, R>(
-  rows: readonly T[], concurrency: number,
-  resolve: (row: T, index: number, signal: AbortSignal, stale: () => void) => Promise<R>,
+  resolve: (row: T, index: number, signal: AbortSignal, stopDispatch: () => void) => Promise<R>,
   externalSignal?: AbortSignal,
-  current?: () => boolean | Promise<boolean>,
-  onStale?: () => void,
 ): Promise<R[]> {
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('concurrency must be a positive safe integer');
   externalSignal?.throwIfAborted();
@@ -186,10 +174,7 @@ async function drainWorkers<T, R>(
     failure = error;
     controller.abort(error);
   };
-  const stale = () => {
-    onStale?.();
-    controller.abort();
-  };
+  const stopDispatch = () => controller.abort();
   const onAbort = () => stop(externalSignal!.reason);
   externalSignal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -199,9 +184,7 @@ async function drainWorkers<T, R>(
       while (!controller.signal.aborted && next < rows.length) {
         const index = next++;
         try {
-          if (current && !await current()) { stale(); return; }
-          if (controller.signal.aborted) return;
-          results[index] = await resolve(rows[index]!, index, controller.signal, stale);
+          results[index] = await resolve(rows[index]!, index, controller.signal, stopDispatch);
         } catch (error) {
           stop(error);
         }

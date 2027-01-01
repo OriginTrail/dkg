@@ -159,17 +159,18 @@ const batchingPolicy = {
 } satisfies Record<keyof ReadOpts, 'batch' | 'direct'>;
 
 /** The read options a batch can honour: cancellation only. */
-function hasDefaultReadPolicy(opts: ReadOpts | undefined): boolean {
-  if (opts === undefined) return true;
-  // A new request option must opt out by default. Preserve inherited
-  // or non-enumerable policies as well as ordinary option objects.
+const directOnlyKeys = (Object.keys(batchingPolicy) as (keyof ReadOpts)[])
+  .filter(key => batchingPolicy[key] === 'direct');
+
+function hasUnknownReadPolicy(opts: ReadOpts): boolean {
   for (let current: object | null = opts; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
-    for (const key of Reflect.ownKeys(current)) {
-      const supported = Object.hasOwn(batchingPolicy, key) && batchingPolicy[key as keyof ReadOpts] === 'batch';
-      if (!supported && Reflect.get(opts, key) !== undefined) return false;
-    }
+    if (Reflect.ownKeys(current).some(key => !Object.hasOwn(batchingPolicy, key) && Reflect.get(opts, key) !== undefined)) return true;
   }
-  return true;
+  return false;
+}
+
+function hasDefaultReadPolicy(opts: ReadOpts | undefined): boolean {
+  return opts === undefined || (directOnlyKeys.every(key => opts[key] === undefined) && !hasUnknownReadPolicy(opts));
 }
 
 export interface BackgroundContractReadBatchingDeps {
