@@ -20,10 +20,11 @@ import type { AtomicAssetReplacement } from '../atomic-asset-group.js';
  * write checks reject, deletes reject what the grammar refuses.
  */
 import type { SparqlTermPosition } from '@origintrail-official/dkg-core';
-import type { GraphWriteScope } from '../graph-write-gen.js';
+import { patternWriteScope, quadWriteScope, type GraphWriteScope } from '../graph-write-gen.js';
 import type { Rfc64AuthorCommitCasUpdateV1 } from '../rfc64-author-commit-cas.js';
 import type { Quad } from '../triple-store.js';
 import { renderBlankNodeSafeDelete } from './blank-node-safe-delete.js';
+import { assemblePatternDelete } from './pattern-delete-statement.js';
 import { reportInvalidSparqlTerm } from './sparql-term-observer.js';
 import {
   ADAPTER_SPARQL_TERM_POLICIES,
@@ -217,7 +218,7 @@ export function sparqlStatements(
       return update('delete', (render) => {
         const statement = renderBlankNodeSafeDelete(quads, render);
         if (statement === null) return null;
-        return { update: statement, scope: graphs(...new Set(quads.map((q) => q.graph || ''))) };
+        return { update: statement, scope: quadWriteScope(quads) };
       });
     },
 
@@ -232,8 +233,8 @@ export function sparqlStatements(
         // rejects with HTTP 400.
         const graph = pattern.graph ? render.iri(pattern.graph, 'graph') : '?g_ctx';
         return {
-          update: `DELETE { GRAPH ${graph} { ${triple} } } WHERE { GRAPH ${graph} { ${triple} } }`,
-          scope: pattern.graph ? graphs(pattern.graph) : { kind: 'all' },
+          update: assemblePatternDelete(graph, triple),
+          scope: patternWriteScope(pattern),
         };
       });
     },

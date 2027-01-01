@@ -1,3 +1,4 @@
+import { asGraphWriteRevisionSource, quadWriteScope } from '../src/graph-write-gen.js';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -73,6 +74,24 @@ function sentToWorker(): SentRequests {
  * one is refused before anything changes, because SPARQL could name it only by
  * shape; without a plan it deletes exactly that node, as before.
  */
+function plannedUpdateRevisions({ store, inScenario }: ReadGraphWriteContext<ReadGraphTestStore>): void {
+  it('invalidates even unrelated prefixes on raw updates with a read plan', () =>
+    inScenario(async s => {
+      const revisions = asGraphWriteRevisionSource(store())!;
+      const before = revisions.getWriteRevision(s.OUTSIDE);
+      expect(before.stable).toBe(true);
+      await store().update(`INSERT DATA { GRAPH <${s.G1}> { <urn:rg-int:new> <${P}> "value" } }`, planned(s.reference(s.G1)));
+      const after = revisions.getWriteRevision(s.OUTSIDE);
+      expect(after.stable).toBe(true);
+      expect(after.generation).not.toBe(before.generation);
+    }));
+}
+
+it('counts a repeated graph once and includes the default graph', () => {
+  expect(quadWriteScope(['urn:a', '', 'urn:a', ''].map(g => q('a', 'one', g))))
+    .toEqual({ kind: 'graphs', graphs: ['urn:a', ''] });
+});
+
 function blankNodeDeletes({ store, inScenario, graph }: ReadGraphWriteContext<ReadGraphTestStore>): void {
   it('refuses a planned delete of a stored blank node, and deletes exactly that node without a plan', () =>
     inScenario(async (s) => {
@@ -181,6 +200,7 @@ readGraphWriteSuite({
   requests: sentToEngine(),
 }, (context) => {
   const { store, inScenario } = context;
+  plannedUpdateRevisions(context);
   blankNodeDeletes(context);
   injectedTermsChangeNothing(context);
   multiGraphDeletes(context);
@@ -212,6 +232,7 @@ readGraphWriteSuite({
   requests: sentToWorker(),
   replaceAssetGroup: false,
 }, (context) => {
+  plannedUpdateRevisions(context);
   blankNodeDeletes(context);
   injectedTermsChangeNothing(context);
   multiGraphDeletes(context);
