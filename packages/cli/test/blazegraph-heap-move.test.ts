@@ -7,7 +7,7 @@
  * fails. Docker is the in-memory one of _helpers/fake-blazegraph-docker.ts.
  */
 import { describe, expect, it } from 'vitest';
-import { BLAZEGRAPH_IMAGE } from '../src/daemon/blazegraph-docker.js';
+import { BLAZEGRAPH_IMAGE, createBlazegraphContainerSpec } from '../src/daemon/blazegraph-docker.js';
 import {
   applyBlazegraphHeapMove,
   blazegraphHeapMoveBackupName,
@@ -308,6 +308,20 @@ describe('planBlazegraphHeapMove', () => {
 });
 
 describe('applyBlazegraphHeapMove', () => {
+  it('keeps the managed namespace check and startup allowance when recreating a container', async () => {
+    const container = legacyContainer(NAME, PORT);
+    const command = createBlazegraphContainerSpec(NAME, 'node-one').settings(PORT, '').healthCommand!;
+    expect(command).toContain('node-one');
+    container.config.Healthcheck = { Test: ['CMD-SHELL', command], StartPeriod: 120_000_000_000 };
+    const docker = new FakeDocker(container);
+    const move = await plannedMove(docker);
+    const index = move.createArgs.indexOf('--health-cmd');
+    expect(index).toBeGreaterThan(0);
+    expect(move.createArgs.slice(index, index + 4)).toEqual(['--health-cmd', command, '--health-start-period', '2m']);
+    expect(await applyBlazegraphHeapMove(move, deps(docker))).toBe('moved');
+    expect(docker.changes.find(args => args[0] === 'create')).toEqual(move.createArgs);
+  });
+
   it('recreates the container on its volume with the heap, checks it and removes the old one', async () => {
     const docker = new FakeDocker(legacyContainer(NAME, PORT));
     const context = deps(docker);

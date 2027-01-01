@@ -217,6 +217,10 @@ export class FakeDocker implements DockerRunner {
       answers: this.newContainerAnswers,
       config: {
         Image: rest[rest.length - 1], Env: env, Entrypoint: ['/init'], Cmd: null, User: '', WorkingDir: '', Labels: { ...IMAGE_LABELS },
+        ...(value('--health-cmd').length ? { Healthcheck: {
+          Test: ['CMD-SHELL', value('--health-cmd')[0]],
+          StartPeriod: Number.parseInt(value('--health-start-period')[0], 10) * 60_000_000_000,
+        } } : {}),
         // `docker create` sets these for a later `docker start --attach`.
         AttachStdin: false, AttachStdout: true, AttachStderr: true,
       },
