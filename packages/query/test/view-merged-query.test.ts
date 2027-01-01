@@ -230,6 +230,13 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     }
   });
 
+  it('names the asset graphs for an empty GRAPH block', async () => {
+    await fresh();
+    const named = await engine.query('SELECT ?g WHERE { GRAPH ?g {} }', MERGED);
+    expect(named.semantics).toBe('merged');
+    expect(named.bindings.map(row => row.g).sort()).toEqual([G1, G2].sort());
+  });
+
   it('never shows the read graph, or another context graph, to a GRAPH portion', async () => {
     await fresh();
     const graphs = await engine.query('SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }', MERGED);
