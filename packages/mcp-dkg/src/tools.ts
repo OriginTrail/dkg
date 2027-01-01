@@ -34,7 +34,7 @@ import {
 import { EXISTING_CONTEXT_GRAPH_ID_DESCRIPTION } from './tools/context-graph-description.js';
 import { concreteContextGraphId, listContextGraphsForScope } from './tools/context-graph-scope.js';
 import { resolveWorkingMemoryAgentAddress, normalizeRequestedAgentAddress } from './tools/working-memory-identity.js';
-import { noActivityAnswer, noTriplesAnswer, queryWithNote, readEntityEdges, readEntityScopes } from './tools/entity-scope-reads.js';
+import { noActivityAnswer, noTriplesAnswer, queryWithNote, readEntityEdges } from './tools/entity-scope-reads.js';
 import { contextGraphDisplayName } from './project-row.js';
 
 type ToolResult = {

@@ -147,7 +147,8 @@ describe('entity views', () => {
   it('keeps incoming shared edges when a complete published page fills the combined limit', async () => {
     const h = harness();
     const page = Array.from({ length: 50 }, (_, i) => ({ s: `urn:source:${i}`, p: 'urn:knows' }));
-    h.replies(bindings([]), bindings(page), bindings(page),
+    const initial = [{ s: 'urn:initial-only', p: 'urn:knows' }, ...page.slice(0, 49)];
+    h.replies(bindings([]), bindings(initial), bindings(page),
       bindings([{ s: 'urn:shared-edge', p: 'urn:knows' }]));
     const result = text(await h.server.call('dkg_get_entity', { uri: 'urn:entity' }));
     expect(result).toContain('urn:source:49');
@@ -430,11 +431,14 @@ describe('published and shared data in one query while shared memory is not read
   it('reports only published edges if a full page needs a shared retry that is not ready', async () => {
     const h = harness();
     const edge = { s: 'urn:published-edge', p: 'urn:knows' };
-    h.replies(bindings([]), bindings(Array(50).fill(edge)), bindings([edge]));
+    const combined = [{ s: 'urn:shared-only', p: 'urn:knows' }, ...Array(49).fill({ s: 'urn:old', p: 'urn:knows' })];
+    h.replies(bindings([]), bindings(combined), bindings([edge]));
     h.fetcher.mockResolvedValueOnce(Response.json(notReady, { status: 503 }));
     const reply = await h.server.call('dkg_get_entity', { uri: 'urn:entity' });
     expect(reply.isError).toBeFalsy();
     expect(text(reply)).toContain(edge.s);
+    expect(text(reply)).not.toContain('urn:shared-only');
+    expect(text(reply)).not.toContain('urn:old');
     expect(text(reply).endsWith(note)).toBe(true);
   });
   const row = { p: 'http://schema.org/name', o: '"Ana"', s: 'urn:item', a: 'urn:agent', t: 'urn:Task', n: '2' };
