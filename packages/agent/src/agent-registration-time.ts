@@ -56,6 +56,14 @@ function earliestUsableTime(times: Iterable<string | undefined>, nowMs: number):
   return earliest;
 }
 
+export function earliestRegistrationQuad(
+  subject: string, values: Iterable<string | undefined>, nowMs: number,
+): Quad | undefined {
+  const earliest = earliestUsableTime(values, nowMs);
+  if (earliest === undefined) return undefined;
+  return { subject, predicate: AT_TIME, object: `"${earliest}"`, graph: AGENT_REGISTRY_GRAPH };
+}
+
 const timeOf = (quad: Quad): string | undefined => rdfLiteralBody(quad.object, { plainQuoted: true });
 
 async function readHeldTimes(store: TripleStore, registrations: readonly string[], options: QueryOptions): Promise<Map<string, Quad[]>> {
@@ -92,21 +100,27 @@ export async function planAgentRegistrationTimes(
   nowMs: number,
   options: QueryOptions,
 ): Promise<{ readonly insert: readonly Quad[]; readonly remove: readonly Quad[] }> {
+  const held = await readHeldTimes(store, [...updates.keys()], options);
   const insert: Quad[] = [];
   const remove: Quad[] = [];
-  const heldTimes = await readHeldTimes(store, [...updates.keys()], options);
   for (const [subject, update] of updates) {
-    const held = heldTimes.get(subject) ?? [];
-    const earliest = earliestUsableTime([...held, ...update].map(timeOf), nowMs);
-    if (earliest === undefined) continue;
-    const kept: Quad = { subject, predicate: AT_TIME, object: `"${earliest}"`, graph: AGENT_REGISTRY_GRAPH };
-    if (!held.some((quad) => quad.object === kept.object)) insert.push(kept);
-    for (const quad of held) {
-      // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.
-      if (quad.object !== kept.object && !quad.object.startsWith('_:')) remove.push(quad);
-    }
+    const plan = planRegistrationWrites(subject, held.get(subject) ?? [], update, nowMs);
+    if (!plan) continue;
+    if (plan.needsInsert) insert.push(plan.kept);
+    for (const row of plan.remove) remove.push(row);
   }
   return { insert, remove };
+}
+
+/** Return the survivor even when it already exists and needs no insertion. */
+export function planRegistrationWrites(
+  subject: string, held: readonly Quad[], update: readonly Quad[], nowMs: number,
+): { kept: Quad; needsInsert: boolean; remove: Quad[] } | undefined {
+  const kept = earliestRegistrationQuad(subject, [...held, ...update].map(timeOf), nowMs);
+  if (!kept) return undefined;
+  // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.
+  const remove = held.filter(quad => quad.object !== kept.object && !quad.object.startsWith('_:'));
+  return { kept, needsInsert: !held.some(quad => quad.object === kept.object), remove };
 }
 
 /**

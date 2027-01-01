@@ -91,6 +91,7 @@ import {
 import {
   type FinalizedSwmTwinRetirement,
 } from './sync/requester/finalized-swm-twin-reconciliation.js';
+import { RegistrationTimeCleanup } from './registration-time-cleanup.js';
 import { runSwmCleanupRound } from './swm-cleanup-round.js';
 import {
   withOwnedRpcRequestContext,
@@ -2364,6 +2365,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     // operator-tunable; `0` disables.
     const heartbeatMs = this.config.agentProfileHeartbeatMs ?? AGENT_PROFILE_HEARTBEAT_MS;
     if (Number.isFinite(heartbeatMs) && Number.isInteger(heartbeatMs) && heartbeatMs > 0) {
+      const cleanup = new RegistrationTimeCleanup();
       this.agentProfileHeartbeatTimer = setInterval(() => {
         if (this.agentProfileHeartbeatInFlight) {
           this.log.debug?.(ctx, 'Agent profile heartbeat skipped: previous publish still in flight');
@@ -2375,6 +2377,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
             const msg = err instanceof Error ? err.message : String(err);
             this.log.warn(ctx, `Agent profile heartbeat publish failed: ${msg}`);
           })
+          .then(() => cleanup.step(this.store))
+          .catch(err => this.log.warn(ctx, `Registration time cleanup will retry at the next heartbeat: ${String(err)}`))
           .finally(() => {
             this.agentProfileHeartbeatInFlight = false;
           });
