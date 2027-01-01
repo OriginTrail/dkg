@@ -150,6 +150,8 @@ export interface DKGNodeConfig {
    * fall back to the default with a warning.
    */
   relayReservationCount?: number;
+  /** Opt in to spreading secondary relay dials while retaining the first listed relay. */
+  relayReservationOrder?: 'listed' | 'spread';
   /**
    * DKG node-release identifier broadcast to peers via libp2p's
    * `identify` (`/ipfs/id/1.0.0`) handshake. When set, every peer that

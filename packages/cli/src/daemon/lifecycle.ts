@@ -1882,6 +1882,7 @@ async function runDaemonInnerWithStartupOwnership(
     enableRelayServer: serveRelay,
     relayServerCapacity: config.relayServerCapacity,
     relayReservationCount: config.relayReservationCount,
+    relayReservationOrder: config.relayReservationOrder,
     logging: config.logging,
     // `dkg/<semver>` convention: broadcast our release on every libp2p
     // identify exchange so remote operators can answer "which DKG
