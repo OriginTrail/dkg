@@ -7,7 +7,7 @@ export interface DurableSyncCounters extends DurableSyncDiagnostics {
 }
 
 export interface DurableSyncResult extends DurableSyncCounters {
-  /** Observations of multiple slices, separate from the final classification. */
+  /** Explicit zero or multiple slices, separate from the final classification. */
   recoveryAttempts?: import('./catchup-attempt-totals.js').Counts;
   /** Local eligibility lookup failed after progress. No peer fault. */
   eligibilityFailed?: true;

@@ -385,7 +385,7 @@ export class DurableRecoveryRunner {
         ...interrupted,
         result: local && !slices ? skippedDurableSync(local.refusal)
           : { ...diagnostics, ...interrupted, complete: outcome === 'terminal',
-              ...(counts.attempts > 1 ? { recoveryAttempts: counts } : {}) },
+              ...(counts.attempts !== 1 ? { recoveryAttempts: counts } : {}) },
         peerResults: peers.map(({ peerId, diagnostics, counts: perPeer }) => ({ peerId,
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
             ...(perPeer.attempts > 1 ? { recoveryAttempts: perPeer } : {}),

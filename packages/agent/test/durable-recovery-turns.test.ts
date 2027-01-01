@@ -506,7 +506,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   });
   const run = (graph: string, candidatePeerIds?: string[]) => runner.run({
     contextGraphId: graph,
-    ...(candidatePeerIds ? { options: { candidatePeerIds } } : {}),
+    ...(candidatePeerIds ? { options: { candidatePeerIds, restrictToCandidatePeerIds: candidatePeerIds.length === 0 } } : {}),
     dependencies: dependencies(graph),
   });
   /** Release the one slice that holds the slot, which must be `graph`'s. */
@@ -570,6 +570,14 @@ describe('durable recovery under local backpressure', () => {
     expect(removed.every(graph => !node.turns.isDeferred(graph))).toBe(true);
     expect(node.attempts.filter(attempt => attempt.graph.startsWith('removed-'))).toHaveLength(removed.length);
     expect(node.warnings).toEqual([]);
+  });
+
+  it('reports zero durable attempts when recovery has no candidates', async () => {
+    const node = oneSlotNode({ g: [] });
+    expect(await node.run('g', [])).toMatchObject({
+      slices: 0, peerResults: [], result: { recoveryAttempts: { attempts: 0 } },
+    });
+    expect(node.attempts).toEqual([]);
   });
 
   it('returns catalog ownership to a foreground joiner while the slot stays occupied', async () => {

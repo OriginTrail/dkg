@@ -1822,7 +1822,7 @@ describe('DKGAgent sync fetch coalescing', () => {
     }
   });
 
-  it.each([false, true])('keeps clean retries and counts both planes (coordinated=%s)', async (coordinated) => {
+  it.each([false, true, 'empty'] as const)('keeps clean retries and counts both planes (coordinated=%s)', async (coordinated) => {
     const agent = await createAgentWithSend(async () => new Uint8Array(0));
     const remotePeer = { toString: () => PEER_A };
     let sharedCalls = 0;
@@ -1835,7 +1835,10 @@ describe('DKGAgent sync fetch coalescing', () => {
       (agent as any).syncFromPeerDetailed = async () => durable;
       if (coordinated) {
         (agent as any).config.syncContextGraphs = ['coalesced-cg'];
-        (agent as any).syncDurableRecoveryContextGraph = async () => ({
+        (agent as any).syncDurableRecoveryContextGraph = async () => coordinated === 'empty' ? {
+          outcome: 'no-progress', result: { ...durable, complete: false, recoveryAttempts: { attempts: 0 } },
+          slices: 0, peerResults: [], safeOffset: 0,
+        } : ({
           outcome: 'progress', result: durable, peerResults: [{ peerId: PEER_A, result: durable }],
           slices: 1, peerId: PEER_A, safeOffset: 0,
         });
@@ -1860,10 +1863,10 @@ describe('DKGAgent sync fetch coalescing', () => {
       );
 
       expect(sharedCalls).toBe(2);
-      expect(result.peersSucceeded).toBe(1);
+      if (coordinated !== 'empty') expect(result.peersSucceeded).toBe(1);
       expect(result.deferredBackpressure).toBe(0);
       expect(result.diagnostics.attemptTotals).toMatchObject({
-        durable: { attempts: 1, insertedDataTriples: 10 },
+        durable: coordinated === 'empty' ? { attempts: 0 } : { attempts: 1, insertedDataTriples: 10 },
         sharedMemory: { attempts: 2, bytesReceived: 20, completedPhases: 2, failedPhases: 1, deferredBackpressure: 1 },
       });
     } finally {

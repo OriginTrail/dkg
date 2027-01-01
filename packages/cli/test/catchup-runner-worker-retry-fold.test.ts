@@ -99,6 +99,14 @@ describe('worker catch-up retry folding', () => {
     expect(result.diagnostics?.attemptTotals?.sharedMemory.failedPhases).toBe(1);
   });
 
+  it('does not charge an empty graph-owned recovery while shared memory retries', async () => {
+    const answer = { ...durableResult(), ...deferred, deferredBackpressure: 0, complete: false, recoveryAttempts: { attempts: 0 } };
+    const result = await singlePeerRun('cg-empty', [answer], [{ ...sharedResult(), ...deferred }, sharedResult()], true);
+    expect(result.diagnostics?.attemptTotals).toMatchObject({
+      durable: { attempts: 0 }, sharedMemory: { attempts: 2, deferredBackpressure: 1 },
+    });
+  });
+
   it.each([0, 1])('reports combined graph-owned slices only after admission pressure (%i)', async deferredBackpressure => {
     const recoveryAttempts = { attempts: 3, insertedDataTriples: 30, bytesReceived: 300, deferredBackpressure };
     const answer = { ...durableResult(), recoveryAttempts };
