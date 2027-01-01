@@ -6,11 +6,14 @@ import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './s
 import { afterValuesTable } from './sparql-graph-block.js';
 import { readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
-import { createGraphAccess } from './sparql-graph-access.js';
+import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
+import { createGraphAccess, type GraphAccessMode } from './sparql-graph-access.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 
-export interface OptionalRange {
+export type OptionalStrategy = 'preserve' | { kind: 'local-optionals'; ranges: readonly OptionalRange[] };
+
+interface OptionalRange {
   open: number;
   close: number;
   keys: ReadonlySet<string>;
@@ -24,7 +27,7 @@ function isSymbol(token: SparqlLexicalToken | undefined, value: string): boolean
 
 // A graph iterator multiplies solutions that did not require a graph in the
 // first place. Use the scoped FROM dataset for these outer groups instead.
-export function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | null {
+export function singleEvaluation(scope: PreparedSparqlQuery): OptionalStrategy | null {
   const ranges: OptionalRange[] = [];
   const { where, prepared: { tokens } } = scope;
   if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return null;
@@ -60,51 +63,22 @@ export function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | 
   if (hasOuterDefaultGraphPattern(scope)) {
     throw new ScopedQueryViolationError('Blazegraph cannot isolate a projected or ordered graph expression over VALUES or OPTIONAL. Use an explicit GRAPH.');
   }
-  return ranges;
+  return ranges.length ? { kind: 'local-optionals', ranges } : 'preserve';
 }
 
 // Evaluate each OPTIONAL's right side per admitted graph. Wrapping the
 // entire query duplicates an unmatched left row. Using the merged default
 // graph inside it would join triples belonging to different assets.
-export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], ranges: readonly OptionalRange[], distinct: boolean): PreparedSparqlQuery {
+export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], ranges: readonly OptionalRange[], distinct: boolean, mode: GraphAccessMode, compound: (query: PreparedSparqlQuery) => boolean): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const allocate = createVariableAllocator(scope);
-  const access = createGraphAccess('values', [...new Set(graphs)], allocate, 'blazegraph');
+  const unique = [...new Set(graphs)];
+  const access = createGraphAccess(mode, unique, allocate, 'blazegraph');
   let result = '', cursor = 0;
   for (const { open, close, keys, valuesEnd, correlated } of ranges) {
-    const filters: string[] = [];
-    const filterVars = new Set<string>();
-    const variables = new Set<string>();
-    let start = tokens[open]!.end, body = '', depth = 0;
-    for (let i = open + 1; i < close; i++) {
-      const token = tokens[i]!;
-      if (isSparqlKeyword(tokens, i, 'SELECT')) {
-        throw new ScopedQueryViolationError('Blazegraph cannot scope a SELECT inside this OPTIONAL. Move SELECT outside OPTIONAL.');
-      }
-      if (isSymbol(token, '{')) depth++;
-      if (isSymbol(token, '}')) depth--;
-      // Separate the left join condition from the graph-local triples.
-      if (!depth && isSparqlKeyword(tokens, i, 'FILTER')) {
-        const end = readFilterExpressionEnd(scope, i);
-        if (end <= i || end >= close || tokens.slice(i, end).some(t => isSymbol(t, '{'))) {
-          throw new ScopedQueryViolationError('Blazegraph cannot scope a graph expression in an OPTIONAL filter.');
-        }
-        body += scope.source.slice(start, token.start) + ' ';
-        filters.push(scope.source.slice(token.start, tokens[end]!.end));
-        for (const term of tokens.slice(i, end)) {
-          if (term.kind === 'variable') filterVars.add('?' + term.logicalValue.slice(1));
-        }
-        if (isSymbol(tokens[end + 1], '.')) i = end + 1;
-        else i = end;
-        start = tokens[i]!.end;
-        continue;
-      }
-      if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
-    }
-    const end = tokens[close]!.start;
-    body += scope.source.slice(start, end);
-    const inner = transitionGraphScope(scope, `SELECT * WHERE { ${body} }`);
-    if (!hasTopLevelDefaultGraphPattern(inner)) continue;
+    const plan = optionalBody(scope, open, close);
+    if (!plan) continue;
+    const { inner, body, variables, filters, filterVars, end } = plan;
     let bindings = '';
     const local = new Set(variables);
     const where = scope.where!;
@@ -134,7 +108,11 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     const deduplicate = distinct && equalRowsAreOneMatch(inner);
     const numbered = deduplicate ? numberUnionBranches(inner, allocate) : undefined;
     const hidden = numbered?.variables ?? [];
-    const read = access.candidate(hidden.length ? `{ ${numbered!.pattern} }` : body, allocate('__dkgOptionalGraph'));
+    const pattern = hidden.length ? `{ ${numbered!.pattern} }` : body;
+    // Use the same constant-graph fallback as ordinary compound paths.
+    const read = compound(inner) && unique.length && unique.length <= MAX_CALLER_GRAPH_BRANCHES
+      ? `{ ${unique.map(g => `{ GRAPH <${g}> { ${pattern} } }`).join(' UNION ')} }`
+      : access.candidate(pattern, allocate('__dkgOptionalGraph'));
     // Keep a nested optional independent of outer key bindings until its own left join completes.
     const scopedRead = outer.some(v => local.has(v))
       ? `{ SELECT ${[...local, ...hidden].join(' ')} WHERE { ${read} } }` : read;
@@ -145,4 +123,41 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     cursor = end;
   }
   return cursor ? transitionGraphScope(scope, result + scope.source.slice(cursor)) : scope;
+}
+
+function optionalBody(scope: PreparedSparqlQuery, open: number, close: number) {
+  const { tokens } = scope.prepared;
+  const filters: string[] = [];
+  const filterVars = new Set<string>();
+  const variables = new Set<string>();
+  let start = tokens[open]!.end, body = '', depth = 0;
+  for (let i = open + 1; i < close; i++) {
+    const token = tokens[i]!;
+    if (isSparqlKeyword(tokens, i, 'SELECT')) {
+      throw new ScopedQueryViolationError('Blazegraph cannot scope a SELECT inside this OPTIONAL. Move SELECT outside OPTIONAL.');
+    }
+    if (isSymbol(token, '{')) depth++;
+    if (isSymbol(token, '}')) depth--;
+    // Separate the left join condition from the graph-local triples.
+    if (!depth && isSparqlKeyword(tokens, i, 'FILTER')) {
+      const end = readFilterExpressionEnd(scope, i);
+      if (end <= i || end >= close || tokens.slice(i, end).some(t => isSymbol(t, '{'))) {
+        throw new ScopedQueryViolationError('Blazegraph cannot scope a graph expression in an OPTIONAL filter.');
+      }
+      body += scope.source.slice(start, token.start) + ' ';
+      filters.push(scope.source.slice(token.start, tokens[end]!.end));
+      for (const term of tokens.slice(i, end)) {
+        if (term.kind === 'variable') filterVars.add('?' + term.logicalValue.slice(1));
+      }
+      if (isSymbol(tokens[end + 1], '.')) i = end + 1;
+      else i = end;
+      start = tokens[i]!.end;
+      continue;
+    }
+    if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
+  }
+  const end = tokens[close]!.start;
+  body += scope.source.slice(start, end);
+  const inner = transitionGraphScope(scope, `SELECT * WHERE { ${body} }`);
+  return hasTopLevelDefaultGraphPattern(inner) ? { inner, body, variables, filters, filterVars, end } : undefined;
 }

@@ -338,6 +338,22 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
     expect(() => rewriteGraphSet(scope(query), ['urn:g', 'urn:h'], 'values-union', 'blazegraph')).toThrow(/explicit GRAPH/);
   });
 
+  it('keeps a repeated compound path inside a single optional graph', async () => {
+    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+    const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
+    const g = 'urn:path:' + crypto.randomUUID();
+    const graphs = [g, g + ':2'];
+    const step = { subject: 'urn:b', predicate: 'urn:q', object: 'urn:c' };
+    const query = scope('SELECT ?y WHERE { VALUES ?x { <urn:a> } OPTIONAL { ?x (<urn:p>/<urn:q>)+ ?y } }');
+    const run = () => store.query(ready(rewriteGraphSet(query, graphs, 'values-union', 'blazegraph')));
+    try {
+      await store.insert([{ graph: g, subject: 'urn:a', predicate: 'urn:p', object: 'urn:b' }, { graph: g + ':2', ...step }]);
+      expect(await run()).toMatchObject({ bindings: [{}] });
+      await store.insert([{ graph: g, ...step }]);
+      expect(await run()).toMatchObject({ bindings: [{ y: 'urn:c' }] });
+    } finally { for (const graph of graphs) await store.dropGraph(graph); await store.close(); }
+  });
+
   it('evaluates VALUES and an outer optional once over only the admitted dataset', async () => {
     const endpoint = process.env.BLAZEGRAPH_TEST_URL;
     const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
@@ -367,6 +383,10 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
         OPTIONAL { <${prefix}1> <urn:p> ?first } OPTIONAL { <${prefix}2> <urn:p> ?second } }`);
       expect(siblings).toMatchObject({ bindings: [{ first: '"v"', second: '"v"' }] });
       for (const policy of ['deduplicated-values-union', 'distinct-values-union', 'values-union'] as const) {
+        const all = scope(`SELECT * WHERE { VALUES ?k { <urn:key> } OPTIONAL { <${prefix}shared> <urn:common> "v" } }`);
+        const wildcard = await store.query(ready(rewriteGraphSet(all, allowed, policy, 'blazegraph')));
+        if (wildcard.type !== 'bindings') throw new Error('expected rows');
+        expect(wildcard.bindings).toEqual(Array(policy === 'values-union' ? 2 : 1).fill({ k: 'urn:key' }));
         for (const n of [0, 1, 2]) {
           const fixed = scope(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { <${prefix}shared> <urn:common> "v" } }`);
           const graphs = [...allowed.slice(0, n), allowed[2]!];

@@ -5,7 +5,7 @@ import {
   type SparqlLexicalToken,
 } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { singleEvaluation, localOptionals, type OptionalRange } from './sparql-local-optionals.js';
+import { singleEvaluation, localOptionals, type OptionalStrategy } from './sparql-local-optionals.js';
 import { holdsSubquery } from './sparql-graph-block.js';
 import type { GraphAccessMode } from './sparql-graph-access.js';
 import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
@@ -38,7 +38,7 @@ export function graphDatasetRewriteReady(value: PreparedSparqlQuery, graphs: rea
 
 /** Complete policy for graph access, dataset scope, and ordered transformations. */
 export interface GraphDatasetPlan {
-  readonly pattern: 'rewrite' | 'preserve' | { kind: 'local-optionals'; ranges: readonly OptionalRange[] };
+  readonly pattern: 'rewrite' | OptionalStrategy;
   readonly graphAccess: GraphAccessMode;
   /**
    * Every scoped read carries its dataset: FROM sets the default graph and FROM
@@ -186,8 +186,7 @@ export function planGraphDataset(
     graphAccess,
     datasetClauses: graphlessDescription ? ['FROM']
       : !oxigraph || readsDefaultGraph ? ['FROM', 'FROM NAMED'] : ['FROM NAMED'],
-    pattern: optionalRanges?.length ? { kind: 'local-optionals', ranges: optionalRanges }
-      : graphlessDescription || scope.readsOnlyDeclaredNamedSet || optionalRanges !== null ? 'preserve' : 'rewrite',
+    pattern: optionalRanges ?? (graphlessDescription || scope.readsOnlyDeclaredNamedSet ? 'preserve' : 'rewrite'),
     // Oxigraph repeats the rows of a GRAPH ?var block that assigns ?var a constant, at any
     // depth, once per graph it iterates; a constant branch per graph keeps one row per match.
     bindCallerGraphs: !scopedDescription && (oxigraph || graphAccess === 'dataset') && needsCallerGraphBinding(scope, engine),
@@ -247,7 +246,7 @@ export function applyGraphDataset<Reason extends string>(
   }
   const plan = planGraphDataset(scope, engine);
   const result = plan.pattern === 'rewrite' ? rewrite(plan.graphAccess)
-    : sparqlRewriteReady(plan.pattern === 'preserve' ? scope : localOptionals(scope, graphs, plan.pattern.ranges, distinctOptionals));
+    : sparqlRewriteReady(plan.pattern === 'preserve' ? scope : localOptionals(scope, graphs, plan.pattern.ranges, distinctOptionals, plan.graphAccess, hasRepeatedCompoundPath));
   if (result.kind !== 'ready') return result;
   let rewritten = result.value;
   // On Oxigraph a constant graph assignment over more graphs than the branches allow keeps
