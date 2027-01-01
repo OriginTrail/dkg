@@ -370,32 +370,51 @@ describe('read-graph checks under concurrent writes', () => {
     expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
   });
 
-  it.each([
-    ['full', 'a member probe'], ['full', 'the registry read'], ['sampled', 'the wait for the lock'],
-  ] as const)('keeps a %s check through a _meta write that changes no membership, during %s', async (mode, point) => {
+  it.each([true, false])('compares a refreshed cache with the full probe (caught up: %s)', async caughtUp => {
+    const { fixture, layer, adapter, store, wholeVm, observer } = await fullFixture();
+    const stale = { ...fixture.registry, subGraphNames: ['obsolete'] };
+    const { registries } = layer.runtime;
+    registries.set(stale);
+    const refresh = vi.fn(() => registries.set(caughtUp ? fixture.registry : stale));
+    observer.before(async event => { if (event.kind === 'probe' && !refresh.mock.calls.length) refresh(); });
+    try {
+      expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe(caughtUp ? 'consistent' : 'skipped');
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally { await adapter.close(); }
+  });
+
+  it('keeps a sampled check queued behind an unrelated metadata write', async () => {
     const { fixture, layer, adapter, store, wholeVm } = await fullFixture();
-    const meta = contextGraphMetaUri(fixture.registry.contextGraphId);
-    const write = vi.fn(() => store.insert([q('urn:s:unrelated', '"label"', meta)]));
-    let outcome: string;
-    if (point === 'the wait for the lock') {
-      const release = deferred();
-      const holding = layer.runtime.locks.withLocks([wholeVm], () => release.promise);
-      const written = write();
-      const check = checkReadGraph(store, wholeVm, mode);
-      // The write queued for the lock first, so it installs the registry before the check probes.
-      await new Promise((done) => setTimeout(done, 50));
+    const { locks } = layer.runtime;
+    const release = deferred(), writerQueued = deferred(), checkQueued = deferred();
+    const take = locks.withLocks.bind(locks);
+    const holding = take([wholeVm], () => release.promise);
+    const queued = vi.spyOn(locks, 'withLocks')
+      .mockImplementationOnce((graphs, work) => { const wait = take(graphs, work); writerQueued.resolve(); return wait; })
+      .mockImplementationOnce((graphs, work) => { const wait = take(graphs, work); checkQueued.resolve(); return wait; });
+    try {
+      const written = store.insert([q('urn:s:unrelated', '"label"', contextGraphMetaUri(fixture.registry.contextGraphId))]);
+      await writerQueued.promise;
+      const check = checkReadGraph(store, wholeVm, 'sampled');
+      await checkQueued.promise;
       release.resolve();
       await Promise.all([holding, written]);
-      outcome = (await check).outcome;
-    } else {
-      adapter.beforeQuery = async (sparql) => {
-        const here = point === 'a member probe' ? isMissingProbe(sparql) : sparql.startsWith('SELECT DISTINCT ?name ?child');
-        if (here && !write.mock.calls.length) await write();
-      };
-      outcome = (await checkReadGraph(store, wholeVm, mode)).outcome;
-    }
-    expect(write).toHaveBeenCalledOnce();
-    expect(outcome).toBe('consistent');
+      expect((await check).outcome).toBe('consistent');
+    } finally { release.resolve(); queued.mockRestore(); await adapter.close(); }
+  });
+
+  it.each(['a member probe', 'the registry read'])('keeps a full check through a metadata write during %s', async point => {
+    const { fixture, adapter, store, wholeVm } = await fullFixture();
+    const meta = contextGraphMetaUri(fixture.registry.contextGraphId);
+    const write = vi.fn(() => store.insert([q('urn:s:unrelated', '"label"', meta)]));
+    adapter.beforeQuery = async (sparql) => {
+      const here = point === 'a member probe' ? isMissingProbe(sparql) : sparql.startsWith('SELECT DISTINCT ?name ?child');
+      if (here && !write.mock.calls.length) await write();
+    };
+    try {
+      expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
+      expect(write).toHaveBeenCalledOnce();
+    } finally { await adapter.close(); }
   });
 
   it.each([false, true])('restarts at the listing after a write during a recheck (counting %s)', async (counting) => {

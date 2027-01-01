@@ -182,27 +182,28 @@ async function contextOf(store: TripleStore, readGraph: string, options: ReadGra
   const queryOptions: QueryOptions = { signal: options.signal, priority: 'background', source: SOURCE };
   const contextGraphId = key.scope.contextGraphId;
   const { registries } = layer.runtime;
-  const before = registries.get(contextGraphId);
+  const cached = registries.get(contextGraphId);
+  const version = registries.version(contextGraphId);
   const unreadTimes = registries.timesUnread(contextGraphId);
-  // Most writes to a `_meta` graph install the registry again as it was. Only another membership,
-  // or a time in which the registry was left unread, supersedes what a check holds.
-  const stands = (held: ReadGraphRegistrySnapshot) => {
-    const now = registries.get(contextGraphId);
-    return now !== undefined && registries.timesUnread(contextGraphId) === unreadTimes && sameRegistry(now, held);
+  const registry: ReadGraphRegistrySnapshot = cached && !fresh ? cached
+    : await readReadGraphRegistry(target, contextGraphId, queryOptions);
+  // A full probe can see out-of-layer writes before the cache does. An
+  // untouched cache is no evidence against it. After a refresh, compare
+  // the new membership with what we actually probed, even if A became A.
+  const registryCurrent = () => {
+    if (registries.timesUnread(contextGraphId) !== unreadTimes) return false;
+    if (registries.version(contextGraphId) === version) return true;
+    const current = registries.get(contextGraphId);
+    return current !== undefined && sameRegistry(current, registry);
   };
-  const registry = before && !fresh ? before : await readReadGraphRegistry(target, contextGraphId, queryOptions);
-  // A registry fence can pause and resume the row without advancing
-  // its generation. Do not install or probe a superseded snapshot.
-  if (registries.timesUnread(contextGraphId) !== unreadTimes) return undefined;
-  if ((before ?? registries.get(contextGraphId)) && !stands(before ?? registry)) return undefined;
+  if (!registryCurrent()) return undefined;
   if (!registries.get(contextGraphId)) registries.set(registry);
-  const held = registries.get(contextGraphId)!;
   // The row as it is once the registry is read: one that left service meanwhile is not checked.
   const row = layer.runtime.mirror.get(readGraph);
   if (row?.state !== 'ready') return undefined;
   const membership = readGraphMembership(key, registry, layer.runtime.workingMemoryIdentity);
   return {
-    registryCurrent: () => stands(held),
+    registryCurrent,
     layer, target, catalog: store, row, root: contextGraphDataUri(contextGraphId),
     reads: {
       readGraph, membership, query: target.query.bind(target),
