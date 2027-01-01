@@ -28,12 +28,16 @@ export function optionalGraphScenarios(
     const graphs = [g, g + ':2'];
     const step = { subject: 'urn:b', predicate: 'urn:q', object: 'urn:c' };
     const query = scope('SELECT ?y WHERE { VALUES ?x { <urn:a> } OPTIONAL { ?x (<urn:p>/<urn:q>)+ ?y } }');
-    const run = () => store.query(ready(rewriteGraphSet(query, graphs, 'values-union', 'blazegraph')));
+    const run = async () => {
+      const result = await store.query(ready(rewriteGraphSet(query, graphs, 'values-union', 'blazegraph')));
+      if (result.type !== 'bindings') throw new Error('expected rows');
+      return result.bindings;
+    };
     try {
       await store.insert([{ graph: g, subject: 'urn:a', predicate: 'urn:p', object: 'urn:b' }, { graph: g + ':2', ...step }]);
-      expect(await run()).toMatchObject({ bindings: [{}] });
+      expect(await run()).toStrictEqual([{}]);
       await store.insert([{ graph: g, ...step }]);
-      expect(await run()).toMatchObject({ bindings: [{ y: 'urn:c' }] });
+      expect(await run()).toStrictEqual([{ y: 'urn:c' }]);
     } finally { for (const graph of graphs) await store.dropGraph(graph); await store.close(); }
   });
 

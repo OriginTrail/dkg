@@ -6,8 +6,7 @@ import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './s
 import { afterValuesTable } from './sparql-graph-block.js';
 import { readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
-import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
-import { constantGraphBranches, createGraphAccess, type GraphAccessMode } from './sparql-graph-access.js';
+import { useConstantGraphs, constantGraphBranches, createGraphAccess, type GraphAccessMode } from './sparql-graph-access.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 
@@ -16,7 +15,7 @@ export type OptionalStrategy = 'preserve' | { kind: 'local-optionals'; ranges: r
 interface OptionalRange {
   open: number;
   close: number;
-  keys: ReadonlySet<string>;
+  firstSeen: ReadonlyMap<string, number>;
   valuesEnd: number;
   correlated: boolean;
 }
@@ -31,7 +30,12 @@ export function singleEvaluation(scope: PreparedSparqlQuery): OptionalStrategy |
   const ranges: OptionalRange[] = [];
   const { where, prepared: { tokens } } = scope;
   if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return null;
-  const keys = new Set<string>();
+  // Share one index across ranges instead of copying every earlier key.
+  const firstSeen = new Map<string, number>();
+  const record = (variable: string, index: number) => {
+    const key = '?' + variable.slice(1);
+    if (!firstSeen.has(key)) firstSeen.set(key, index);
+  };
   let correlated = true;
   let i = where.openingTokenIndex + 1;
   while (i < where.closingTokenIndex) {
@@ -42,7 +46,7 @@ export function singleEvaluation(scope: PreparedSparqlQuery): OptionalStrategy |
       if (i < 0) return null;
       for (let j = start; j < i; j++) {
         const t = tokens[j]!;
-        if (t.kind === 'variable') keys.add('?' + t.logicalValue.slice(1));
+        if (t.kind === 'variable') record(t.logicalValue, j);
         if (isSparqlKeyword(tokens, j, 'UNDEF')) correlated = false;
       }
       continue;
@@ -52,11 +56,11 @@ export function singleEvaluation(scope: PreparedSparqlQuery): OptionalStrategy |
     if (!isSymbol(tokens[i], '{')) return null;
     const end = scope.structure.braces.matchingTokenIndexes[i] ?? -1;
     if (end <= i) return null;
-    ranges.push({ open: i, close: end, keys: new Set(keys), valuesEnd: tokens[i - 1]!.start, correlated });
+    ranges.push({ open: i, close: end, firstSeen, valuesEnd: tokens[i - 1]!.start, correlated });
     correlated = false;
     for (let j = i + 1; j < end; j++) {
       const t = tokens[j]!;
-      if (t.kind === 'variable') keys.add('?' + t.logicalValue.slice(1));
+      if (t.kind === 'variable') record(t.logicalValue, j);
     }
     i = end + 1;
   }
@@ -75,7 +79,7 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
   const unique = [...new Set(graphs)];
   const access = createGraphAccess(mode, unique, allocate, 'blazegraph');
   let result = '', cursor = 0;
-  for (const { open, close, keys, valuesEnd, correlated } of ranges) {
+  for (const { open, close, firstSeen, valuesEnd, correlated } of ranges) {
     const plan = optionalBody(scope, open, close);
     if (!plan) continue;
     const { inner, body, variables, filters, filterVars, end } = plan;
@@ -83,12 +87,13 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     const local = new Set(variables);
     const where = scope.where!;
     // Mention in a nested OPTIONAL does not guarantee binding on the right.
-    const outer = [...filterVars].filter(v => keys.has(v) || !variables.has(v));
+    const preceding = (v: string) => (firstSeen.get(v) ?? open) < open;
+    const outer = [...filterVars].filter(v => preceding(v) || !variables.has(v));
     if (outer.length) {
       // Blazegraph evaluates filters on the right before joining the left.
       // Carry distinct keys into that evaluation, preserving left duplicates
       // only at the outer join. Never guess at unbound or optional keys.
-      if (!correlated || outer.some(v => !keys.has(v))) {
+      if (!correlated || outer.some(v => !preceding(v))) {
         throw new ScopedQueryViolationError('Use fully bound VALUES before a correlated OPTIONAL filter on Blazegraph.');
       }
       const values = scope.source.slice(where.openEnd, valuesEnd);
@@ -110,7 +115,7 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     const hidden = numbered?.variables ?? [];
     const pattern = hidden.length ? `{ ${numbered!.pattern} }` : body;
     // Use the same constant-graph fallback as ordinary compound paths.
-    const read = compound(inner) && unique.length && unique.length <= MAX_CALLER_GRAPH_BRANCHES
+    const read = useConstantGraphs(inner, unique, compound)
       ? `{ ${constantGraphBranches(hidden.length ? transitionGraphScope(inner, `SELECT * WHERE { ${pattern} }`) : inner, unique)} }`
       : access.candidate(pattern, allocate('__dkgOptionalGraph'));
     // Keep a nested optional independent of outer key bindings until its own left join completes.
