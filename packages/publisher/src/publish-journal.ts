@@ -20,6 +20,7 @@ export interface JournalEntry {
   assertionVersion?: string;
   subGraphName?: string;
   createdAt: number;
+  cleanupStarted?: boolean;
   /** Verified receipt height; absent legacy entries require a safe historical scan. */
   confirmationBlockLowerBound?: number;
   confirmationBoundEvidence?: 'canonical-transaction-v1' | 'canonical-transaction-v2';

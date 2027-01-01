@@ -22,6 +22,7 @@ export function encodePendingPublishJournalEntry(p: PendingPublish, awaitingConf
         }
       : {}),
     createdAt: p.createdAt,
+    ...(p.cleanupStarted ? { cleanupStarted: true } : {}),
     ...(p.confirmationBound ? { confirmationBlockLowerBound: p.confirmationBound.blockNumber,
       confirmationBoundEvidence: p.confirmationBound.kind, confirmationTransactionHash: p.confirmationBound.txHash,
       confirmationBlockHash: p.confirmationBound.blockHash } : {}),
@@ -45,6 +46,7 @@ export function decodePendingPublishJournalEntry(entry: JournalEntry): PendingPu
     expectedChainId: entry.expectedChainId,
     rootEntities: entry.rootEntities ?? [],
     createdAt: entry.createdAt,
+    ...(entry.cleanupStarted ? { cleanupStarted: true } : {}),
     restoredFromJournal: true,
     confirmationBound: decodePublishConfirmationBound(entry),
     ...(scope ? {

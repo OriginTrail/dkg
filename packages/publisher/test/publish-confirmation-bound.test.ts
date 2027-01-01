@@ -459,7 +459,7 @@ describe('publish confirmation range and journal', () => {
 
   it('allows older unmatched entries to expire despite an admission during every poll', async () => {
     vi.useFakeTimers();
-    const original = journalEntry({ createdAt: Date.now(), ual: 'older' });
+    const original = journalEntry({ createdAt: Date.now(), ual: 'urn:older' });
     let loaded = [original];
     const handler = new PublishHandler(new OxigraphStore(), new TypedEventBus(), { confirmationRecovery: 'enabled',
       journal: memoryPublishJournal({ load: async () => loaded, save: async () => {} }),
@@ -467,7 +467,7 @@ describe('publish confirmation range and journal', () => {
     const { adapter } = makeChain({ head: 200 });
     let admissions = 0;
     adapter.listenForEvents = async function* () {
-      loaded = [journalEntry({ createdAt: Date.now(), ual: `new-${++admissions}` })];
+      loaded = [journalEntry({ createdAt: Date.now(), ual: `urn:new-${++admissions}` })];
       await handler.restorePendingPublishes();
       yield* [];
     };
@@ -477,8 +477,8 @@ describe('publish confirmation range and journal', () => {
       for (let i = 0; i < 3; i++) { await poll(owner); await vi.advanceTimersByTimeAsync(12_000); }
       await vi.advanceTimersByTimeAsync(3_600_001);
       const registry = (handler as unknown as { pendingPublishes: { has(key: string): boolean } }).pendingPublishes;
-      expect(registry.has('older')).toBe(false);
-      expect(registry.has(`new-${admissions}`)).toBe(true);
+      expect(registry.has('urn:older')).toBe(false);
+      expect(registry.has(`urn:new-${admissions}`)).toBe(true);
     } finally { await clearPending(handler); }
   });
 

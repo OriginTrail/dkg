@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, decodePublishAck, decodePublishRequest, encodePublishRequest, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
+import { withMaterializationLock } from '../src/metadata.js';
 import { PublishHandler } from '../src/publish-handler.js';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
@@ -151,6 +152,156 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it('does not start deleting until the cleanup marker has been saved', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const blocked = gate();
+    let fail = true;
+    let saved = false;
+    const journal = memoryPublishJournal({ save: async next => {
+      if (!next[0]?.cleanupStarted) return;
+      if (fail) { await blocked.promise; throw new Error('disk busy'); }
+      saved = true;
+    } });
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    try {
+      const remove = vi.spyOn(store, 'delete');
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(remove).not.toHaveBeenCalled();
+      blocked.release();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(remove).not.toHaveBeenCalled();
+      expect(handler.hasPendingPublishes).toBe(true);
+      fail = false;
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(saved).toBe(true);
+      expect(remove).toHaveBeenCalled();
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('keeps expiry out while the first confirmation lookup holds the UAL', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled' });
+    const blocked = gate();
+    const entered = gate();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+        entered.release();
+        await blocked.promise;
+        return query(...args);
+      });
+      const remove = vi.spyOn(store, 'delete');
+      const confirm = handler.confirmPublish(ual);
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(remove).not.toHaveBeenCalled();
+      blocked.release();
+      expect(await confirm).toBe(true);
+      await handler.pausePendingExpiry();
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+    } finally { blocked.release(); await store.close(); }
+  });
+
+  it('does not hide a live UAL with the same root behind an interrupted cleanup', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled' });
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('busy'));
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      const second = `did:dkg:mock:0/${author}/2`;
+      const request = decodePublishRequest(publish);
+      const next = encodePublishRequest({ ...request, ual: second, contextGraphId: 'other', startKAId: 2n, endKAId: 2n,
+        kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(next, publishPeer('second'))).accepted).toBe(true);
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' })).toBe(true);
+      expect(pendingRegistry(handler).get(second)).toBeUndefined();
+      expect(pendingRegistry(handler).get(ual)?.cleanupStarted).toBe(true);
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it.each(['enabled', 'disabled'] as const)('resumes partial cleanup before %s confirmation recovery', async confirmationRecovery => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = [];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => { rows = next; } });
+    const create = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    const handler = create();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      const remove = store.delete.bind(store);
+      vi.spyOn(store, 'delete').mockImplementationOnce(remove).mockRejectedValueOnce(new Error('partial'));
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(rows[0]?.cleanupStarted).toBe(true);
+      const metadata = new GraphManager(store).metaGraphUri('cg');
+      const tentative = () => store.query(`ASK { GRAPH <${metadata}> { <${ual}> <http://dkg.io/ontology/status> "tentative" } }`);
+      await expect(tentative()).resolves.toMatchObject({ value: true });
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('again'))).rejectionReason).toMatch(/expiring/);
+      expect(await handler.confirmPublish(ual)).toBe(false);
+      await handler.pausePendingExpiry();
+      const reopened = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery });
+      expect(await reopened.restorePendingPublishes()).toBe(1);
+      expect(await reopened.confirmPublish(ual)).toBe(false);
+      const registry = pendingRegistry(reopened);
+      expect(registry.confirmationScan.fromBlockAfter(-1)).toBeUndefined();
+      expect(registry.journalSnapshot()[0]?.awaitingConfirmationRecovery).toBeFalsy();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rows).toEqual([]);
+      expect(reopened.hasPendingPublishes).toBe(false);
+      await expect(tentative()).resolves.toMatchObject({ value: false });
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: false });
+      registry.completeRecovery(registry.confirmationScan.revision);
+      expect(rows).toEqual([]);
+    } finally { await store.close(); }
+  });
+
+  it.each([false, true])('journals expiry until storage deletion succeeds (restart %s)', async restart => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = [];
+    const journal = memoryPublishJournal({
+      load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; },
+    });
+    const create = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    let handler = create();
+    const exists = () => store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }');
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rows).toHaveLength(1);
+      const failure = vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('store busy'));
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(failure).toHaveBeenCalledOnce();
+      expect(rows).toHaveLength(1);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await expect(exists()).resolves.toMatchObject({ value: true });
+      if (restart) {
+        await pendingRegistry(handler).pauseExpiry();
+        handler = create();
+        expect(await handler.restorePendingPublishes()).toBe(1);
+        const restored = vi.spyOn(store, 'deleteBySubjectPrefix').mockRejectedValueOnce(new Error('busy again'));
+        await vi.advanceTimersByTimeAsync(10);
+        expect(restored).toHaveBeenCalled();
+        expect(handler.hasPendingPublishes).toBe(true);
+        expect(rows).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(29_990);
+      } else {
+        await vi.advanceTimersByTimeAsync(29_990);
+        expect(failure).toHaveBeenCalledOnce();
+      }
+      await vi.advanceTimersByTimeAsync(15);
+      await expect(exists()).resolves.toMatchObject({ value: false });
+      expect(handler.hasPendingPublishes).toBe(false);
+      expect(rows).toEqual([]);
+    } finally { await pendingRegistry(handler).pauseExpiry(); await store.close(); }
+  });
+
   it('settles old expiry before admitting a replacement UAL', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -289,6 +440,233 @@ describe('default pending publish recovery and expiry', () => {
       await handler.initializePendingConfirmationRecovery();
       expect(writes).toBe(2); expect(rows[0].awaitingConfirmationRecovery).toBeUndefined();
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('skips a stale UAL reference but stops on a live verification failure', async () => {
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled' });
+    const registry = pendingRegistry(handler);
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      const first = registry.get(ual)!;
+      const replaced = { ...first };
+      const entered = gate(), release = gate();
+      const replace = registry.admit(ual, async accept => {
+        entered.release();
+        await release.promise;
+        accept(replaced, async () => {});
+      }, first);
+      await entered.promise;
+      const promote = vi.fn(async () => true);
+      const waiting = registry.confirmCandidate(ual, first, promote);
+      release.release();
+      await replace;
+      expect(await waiting).toBeUndefined();
+      expect(promote).not.toHaveBeenCalled();
+      const second = `did:dkg:mock:0/${author}/2`;
+      await registry.admit(second, async accept => accept({
+        ...first, ual: second, expectedStartKAId: 2n, expectedEndKAId: 2n,
+      }, async () => {}), first);
+      expect(await handler.confirmByMerkleRoot(root, {
+        publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0',
+      })).toBe(false);
+      expect(registry.get(ual)).toBe(replaced);
+      expect(registry.has(second)).toBe(true);
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it.each([false, true])('keeps the later root match available after cleanup starts (restart=%s)', async restart => {
+    vi.useFakeTimers();
+    const blocked = gate(), writing = gate();
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = [];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => {
+      if (next[0]?.cleanupStarted) { writing.release(); await blocked.promise; }
+      rows = next;
+    } });
+    const open = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    let handler = open();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('partial cleanup'));
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      await writing.promise;
+      const request = decodePublishRequest(publish);
+      const second = `did:dkg:mock:0/${author}/2`;
+      const next = encodePublishRequest({ ...request, ual: second, contextGraphId: 'other',
+        startKAId: 2n, endKAId: 2n, kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(next, publishPeer('second'))).accepted).toBe(true);
+      const confirm = () => handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' });
+      const waiting = restart ? undefined : confirm();
+      blocked.release();
+      if (restart) {
+        await handler.pausePendingExpiry();
+        expect(rows[0]?.cleanupStarted).toBe(true);
+        handler = open();
+        expect(await handler.restorePendingPublishes()).toBe(2);
+      }
+      expect(await (waiting ?? confirm())).toBe(true);
+      expect(pendingRegistry(handler).get(ual)?.cleanupStarted).toBe(true);
+      expect(pendingRegistry(handler).get(second)).toBeUndefined();
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('does not persist a rejected marker through another UAL’s waiting save', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const blocked = gate();
+    let rows: JournalEntry[] = [];
+    let fail = true;
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => {
+      if (fail && next.some(row => row.cleanupStarted)) {
+        await blocked.promise;
+        fail = false;
+        throw new Error('disk busy');
+      }
+      rows = next;
+    } });
+    const open = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    let handler = open();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_010);
+      const request = decodePublishRequest(publish);
+      const next = encodePublishRequest({ ...request, ual: `did:dkg:mock:0/${author}/2`, contextGraphId: 'other',
+        startKAId: 2n, endKAId: 2n, kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(next, publishPeer('second'))).accepted).toBe(true);
+      blocked.release();
+      await handler.pausePendingExpiry();
+      expect(rows).toHaveLength(2);
+      expect(rows.some(row => row.cleanupStarted)).toBe(false);
+      handler = open();
+      expect(await handler.restorePendingPublishes()).toBe(2);
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 1n, endKAId: 1n, chainId: 'mock:0' })).toBe(true);
+      expect(pendingRegistry(handler).get(ual)).toBeUndefined();
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('still accepts confirmation after a rejected marker save', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const journal = memoryPublishJournal({ save: async rows => {
+      if (rows[0]?.cleanupStarted) throw new Error('disk busy');
+    } });
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_010);
+      expect(pendingRegistry(handler).get(ual)?.cleanupStarted).toBeUndefined();
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 1n, endKAId: 1n, chainId: 'mock:0' })).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_001);
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('protects a different confirmed UAL that reuses the root during cleanup backoff', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const entry = journalEntry({ ual, contextGraphId: 'cg', createdAt: Date.now() - 7_200_000, rootEntities: ['urn:expiry'] });
+    const journal = memoryPublishJournal({ load: async () => [entry] });
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    const graph = new GraphManager(store).dataGraphUri('cg');
+    const blocked = gate();
+    const prefix = store.deleteBySubjectPrefix.bind(store);
+    vi.spyOn(store, 'deleteBySubjectPrefix').mockImplementation(async (g, subject) => {
+      if (subject === ual + '/') { await blocked.promise; throw new Error('metadata busy'); }
+      return prefix(g, subject);
+    });
+    try {
+      await store.insert(quads.map(q => ({ ...q, graph })));
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      const data = () => store.query(`ASK { GRAPH <${graph}> { <urn:expiry> <urn:p> "retained" } }`);
+      await expect(data()).resolves.toMatchObject({ value: false });
+      const request = decodePublishRequest(publish);
+      const second = encodePublishRequest({ ...request, ual: `did:dkg:mock:0/${author}/2`, startKAId: 2n, endKAId: 2n,
+        kas: [{ ...request.kas[0], tokenId: 2 }] });
+      let settled = false;
+      const admission = handler.handler(second, publishPeer('second')).finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(false);
+      blocked.release();
+      expect(decodePublishAck(await admission).accepted).toBe(true);
+      vi.mocked(store.deleteBySubjectPrefix).mockRestore();
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' })).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(pendingRegistry(handler).journalSnapshot()).toMatchObject([{ ual, cleanupStarted: true }]);
+      await expect(data()).resolves.toMatchObject({ value: true });
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it.each([true, false])('retries failed SWM cleanup under the version lock (replaced=%s)', async replaced => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [],
+      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1' });
+    let rows = [entry];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => { rows = next; } });
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled', journal });
+    const meta = new GraphManager(store).metaGraphUri(entry.contextGraphId);
+    const version = (v: string) => ({ subject: ual, predicate: 'http://dkg.io/ontology/assertionVersion', object: `"${v}"`, graph: meta });
+    const graphs = [MemoryLayer.VerifiableMemory, MemoryLayer.SharedWorkingMemory].map(layer =>
+      knowledgeAssetLayerGraphUri(entry.contextGraphId, layer, createGraphKnowledgeAssetScope(ual, '1')));
+    const drop = store.dropGraph.bind(store);
+    const spy = vi.spyOn(store, 'dropGraph').mockImplementationOnce(drop).mockRejectedValueOnce(new Error('SWM busy'));
+    try {
+      await store.insert([version('1'), ...graphs.map(graph => ({ graph, subject: ual, predicate: 'urn:p', object: '"original"' }))]);
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rows[0]?.cleanupStarted).toBe(true);
+      expect(spy.mock.calls.map(([graph]) => graph)).toEqual(graphs);
+      if (!replaced) {
+        const exists = (graph: string) => store.query(`ASK { GRAPH <${graph}> { <${ual}> ?p ?o } }`);
+        await expect(exists(graphs[1]!)).resolves.toMatchObject({ value: true });
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect(spy.mock.calls.map(([graph]) => graph)).toEqual([...graphs, ...graphs]);
+        for (const graph of [...graphs, meta]) await expect(exists(graph)).resolves.toMatchObject({ value: false });
+        expect(rows).toEqual([]);
+        return;
+      }
+      await withMaterializationLock(meta, ual, async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(rows).toHaveLength(1);
+        await store.delete([version('1')]);
+        await store.insert([version('2'), ...graphs.map(graph => ({ graph, subject: ual, predicate: 'urn:p', object: '"new"' }))]);
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rows).toEqual([]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      await expect(store.query(`ASK { GRAPH <${meta}> { <${ual}> <${version('2').predicate}> "2" } }`)).resolves.toMatchObject({ value: true });
+      for (const graph of graphs) await expect(store.query(`ASK { GRAPH <${graph}> { <${ual}> <urn:p> "new" } }`)).resolves.toMatchObject({ value: true });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('keeps a sibling UAL and its children through restored cleanup and a retry', async () => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [] });
+    let rows = [entry];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => { rows = next; } });
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled', journal });
+    const graph = new GraphManager(store).metaGraphUri(entry.contextGraphId);
+    const row = (subject: string) => ({ subject, predicate: 'urn:metadata', object: '"saved"', graph });
+    const prefix = store.deleteBySubjectPrefix.bind(store);
+    vi.spyOn(store, 'deleteBySubjectPrefix').mockImplementationOnce(async (...args) => {
+      await prefix(...args);
+      throw new Error('response lost');
+    });
+    try {
+      await store.insert([row(ual), row(ual + '/1')]);
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rows[0]?.cleanupStarted).toBe(true);
+      await store.insert([row(ual + '0'), row(ual + '0/1')]);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(rows).toEqual([]);
+      const reply = await store.query(`SELECT ?s WHERE { GRAPH <${graph}> { ?s <urn:metadata> "saved" } } ORDER BY ?s`);
+      expect(reply).toMatchObject({ bindings: [{ s: ual + '0' }, { s: ual + '0/1' }] });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
   });
 
   it.each(['legacy', 'graph'] as const)('retains overdue %s cleanup across disabled-recovery shutdown and restart', async kind => {
@@ -483,15 +861,16 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
-  it.each(['cleanup', 'journal'] as const)('stop drains both active cleanup and journal writes when %s releases first', async first => {
+  it('stop drains cleanup before the journal can forget the publish, then waits for the journal', async () => {
     vi.useFakeTimers();
     const cleanup = gate(); const journal = gate(); const cleanupEntered = gate(); const journalEntered = gate();
     let blockJournal = false;
+    let savingEmpty = false;
     const store = new OxigraphStore();
     let rows = [journalEntry()];
     const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled',
       journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => {
-        if (blockJournal) { journalEntered.release(); await journal.promise; }
+        if (blockJournal && !next.length) { savingEmpty = true; journalEntered.release(); await journal.promise; }
         rows = next;
       } }) });
     const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
@@ -504,13 +883,18 @@ describe('default pending publish recovery and expiry', () => {
         cleanupEntered.release(); await cleanup.promise; return query(...args);
       });
       await vi.advanceTimersByTimeAsync(3_600_001);
-      await Promise.all([cleanupEntered.promise, journalEntered.promise]);
+      await cleanupEntered.promise;
+      expect(savingEmpty).toBe(false);
+      expect(handler.hasPendingPublishes).toBe(true);
+      expect(rows).toHaveLength(1);
       let stopped = false;
       stopping = owner.stop().then(() => { stopped = true; });
       await vi.advanceTimersByTimeAsync(1); expect(stopped).toBe(false);
-      (first === 'cleanup' ? cleanup : journal).release();
+      cleanup.release();
+      await journalEntered.promise;
+      expect(rows).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1); expect(stopped).toBe(false);
-      (first === 'cleanup' ? journal : cleanup).release();
+      journal.release();
       await stopping;
       expect(stopped).toBe(true); expect(rows).toEqual([]); expect(vi.getTimerCount()).toBe(0);
     } finally { cleanup.release(); journal.release(); await stopping; await owner.stop(); await store.close(); }

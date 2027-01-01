@@ -1,3 +1,4 @@
+import { cleanupRestoredPublish } from './restored-publish-cleanup.js';
 import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy, type AcceptPendingPublish, type PendingPublish } from './pending-publish.js';
 import { resolvePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
@@ -126,6 +127,13 @@ function resolveGraphScopedPublishRequest(
   };
 }
 
+interface PublishConfirmation {
+  publisherAddress: string;
+  merkleRoot: Uint8Array;
+  startKAId: bigint;
+  endKAId: bigint;
+}
+
 /**
  * Handles incoming /dkg/publish/1.0.0 protocol messages on the receiving node.
  * Validates the request, verifies the merkle tree, stores public triples
@@ -218,13 +226,10 @@ export class PublishHandler {
   ): Promise<boolean> {
     const merkleHex = ethers.hexlify(merkleRoot);
     for (const [ual, pending] of this.pendingPublishes) {
-      if (ethers.hexlify(pending.expectedMerkleRoot) === merkleHex) {
-        return this.confirmPublish(ual, {
-          publisherAddress: onChainData.publisherAddress,
-          merkleRoot,
-          startKAId: onChainData.startKAId,
-          endKAId: onChainData.endKAId,
-        }, ctx);
+      if (!pending.cleanupStarted && ethers.hexlify(pending.expectedMerkleRoot) === merkleHex) {
+        const confirmed = await this.pendingPublishes.confirmCandidate(ual, pending, candidate =>
+          this.promotePending(candidate, { ...onChainData, merkleRoot }, ctx));
+        if (confirmed !== undefined) return confirmed;
       }
     }
     return false;
@@ -238,17 +243,15 @@ export class PublishHandler {
    */
   async confirmPublish(
     ual: string,
-    onChainData?: {
-      publisherAddress: string;
-      merkleRoot: Uint8Array;
-      startKAId: bigint;
-      endKAId: bigint;
-    },
+    onChainData?: PublishConfirmation,
     ctx?: OperationContext,
   ): Promise<boolean> {
+    return this.pendingPublishes.confirm(ual, pending => this.promotePending(pending, onChainData, ctx));
+  }
+
+  private async promotePending(pending: PendingPublish, onChainData?: PublishConfirmation, ctx?: OperationContext): Promise<boolean> {
+    const { ual } = pending;
     const opCtx = ctx ?? createOperationContext('publish');
-    const pending = this.pendingPublishes.get(ual);
-    if (!pending) return false;
 
     // Dedup guard: if already confirmed (e.g. by FinalizationHandler), skip
     if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
@@ -351,6 +354,7 @@ export class PublishHandler {
       const request = decodePublishRequest(data);
       return await this.pendingPublishes.admit(request.ual, async accept => {
         const pending = this.pendingPublishes.get(request.ual);
+        if (pending?.cleanupStarted) return this.rejectAck(`UAL ${request.ual} is expiring. Retry after cleanup.`);
         if (pending && (pending.contextGraphId !== request.contextGraphId || !pending.graphScoped
           || request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)) {
           return this.rejectAck(`UAL ${request.ual} already has a pending publish`);
@@ -514,7 +518,7 @@ export class PublishHandler {
           rejectionReason: '',
           publicByteSize,
         });
-      });
+      }, { contextGraphId: request.contextGraphId, rootEntities: request.kas.map(ka => ka.rootEntity) });
     } catch (err) {
       this.log.error(ctx, `Publish handling failed: ${err instanceof Error ? err.message : String(err)}`);
       return this.rejectAck(err instanceof Error ? err.message : 'Unknown error');
@@ -755,6 +759,7 @@ export class PublishHandler {
       this.log.info(ctx, `Tentative publish expired, data removed: ${ual}`);
     } catch (err) {
       this.log.error(ctx, `Failed to clean up expired publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     }
   }
 
@@ -782,29 +787,11 @@ export class PublishHandler {
   }
 
   private async expireRestoredPublish(pending: PendingPublish): Promise<void> {
-    const ctx = createOperationContext('publish');
-    const { ual } = pending;
     try {
-      if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
-        this.log.info(ctx, `Restored publish already confirmed, skipping cleanup: ${ual}`);
-        return;
-      }
-      const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
-      if (pending.graphScoped) {
-        await this.store.dropGraph(pending.graphScoped.vmGraph);
-        await this.store.dropGraph(pending.graphScoped.swmGraph);
-      } else {
-        const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
-        for (const rootEntity of pending.rootEntities) {
-          await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
-          await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
-        }
-      }
-      await this.store.deleteBySubjectPrefix(metaGraph, ual);
-      await this.store.delete([getTentativeStatusQuad(ual, pending.contextGraphId)]);
-      this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
+      await cleanupRestoredPublish(this.store, this.graphManager, this.isPublishConfirmed.bind(this), pending);
     } catch (err) {
-      this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+      this.log.error(createOperationContext('publish'), `Failed to clean up expired restored publish: ${pending.ual} — ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     }
   }
 
