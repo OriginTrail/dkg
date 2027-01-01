@@ -124,9 +124,10 @@ test('what a workspace without a routing rule runs is held to full CI', () => {
   assert.deepEqual(required, [
     ['scripts/devnet-publish-helpers.sh', 'install'],
     ['scripts/lib/devnet-ka-publish.mjs', 'install'],
+    ['scripts/lib/qa/mine-blocks.mjs', 'install'],
     ['scripts/audit-dial-protocol.mjs', 'build-output:tools/unmapped'],
   ]);
   for (const [file, text] of required) {
-    assert.equal(requirementCoveredByPlan(text, pullRequestPlan([change(file)]), file), file === 'scripts/lib/devnet-ka-publish.mjs', `${text} ${file}`);
+    assert.equal(requirementCoveredByPlan(text, pullRequestPlan([change(file)]), file), ['scripts/lib/devnet-ka-publish.mjs', 'scripts/lib/qa/mine-blocks.mjs'].includes(file), `${text} ${file}`);
   }
 });
