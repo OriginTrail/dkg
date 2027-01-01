@@ -1,6 +1,7 @@
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import { memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
 import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
+import { inlineExistsThresholds } from './sparql-exists-constants.js';
 import { preserveExistsBindings } from './sparql-exists-bindings.js';
 import { mergedViewMemberRevision } from './merged-view-member-revision.js';
 export { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
@@ -864,7 +865,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
   private async execCallerQuery(scope: PreparedGraphScope, reads: StoreReadLane) {
     // Every other store gets the query as it is, also one whose engine we do not know:
     // only Blazegraph needs the declarations.
-    const sent = this.sparqlEngine === 'blazegraph' ? preserveExistsBindings(scope) : scope;
+    const sent = this.sparqlEngine === 'blazegraph' ? preserveExistsBindings(inlineExistsThresholds(scope)) : scope;
     const sparql = materializePreparedSparql(sent.prepared);
     const endRead = startRoutedRead();
     try {

@@ -327,6 +327,16 @@ describe.each(endpoint ? ['Blazegraph', 'no engine named'] : ['Oxigraph', 'Blaze
     return bag(bindings.map(row => Object.fromEntries(Object.entries(row).map(([key, term]) => [key, value(term)!]))));
   };
 
+  if (kind !== 'no engine named') {
+    it.each(['VALUES ?min { 2 }', 'BIND(2 AS ?min)'])('keeps a constant threshold in EXISTS across assets with %s', async source => {
+      const pattern = `${source} ?s <${KIND}> ?kind
+        FILTER EXISTS { ?s <${SIZE}> ?v FILTER(<http://www.w3.org/2001/XMLSchema#integer>(?v) >= ?min) }`;
+      expect(await ask(`SELECT ?s WHERE { ${pattern} }`, {})).toEqual(bag(items(2, 3)));
+      const reversed = `${pattern.slice(source.length)} ${source}`;
+      expect(await ask(`SELECT ?s WHERE { ${reversed} }`, {})).toEqual(bag(items(2, 3)));
+    });
+  }
+
   describe.each(ROUTES)('$name', ({ name, options }) => {
     it.each(QUESTIONS)('answers %s', async (_name, sparql, layer, _both, shared, sharedView = layer) => {
       const expected = name === 'shared memory without a view' ? shared : name === 'the shared-working-memory view' ? sharedView : layer;
