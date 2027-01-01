@@ -246,6 +246,10 @@ export class PublishHandler {
     },
     ctx?: OperationContext,
   ): Promise<boolean> {
+    return this.pendingPublishes.confirm(ual, () => this.promotePending(ual, onChainData, ctx));
+  }
+
+  private async promotePending(...[ual, onChainData, ctx]: Parameters<PublishHandler['confirmPublish']>): Promise<boolean> {
     const opCtx = ctx ?? createOperationContext('publish');
     const pending = this.pendingPublishes.get(ual);
     if (!pending) return false;

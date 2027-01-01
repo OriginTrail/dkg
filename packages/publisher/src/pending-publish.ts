@@ -20,6 +20,7 @@ export interface PendingPublish {
   expectedChainId: string;
   rootEntities: string[];
   createdAt: number;
+  cleanupStarted?: boolean;
   /** @deprecated Compatibility diagnostic only; confirmation bounds own recovery. */
   restoredFromJournal: boolean;
   confirmationBound?: VerifiedPublishConfirmationBound;
@@ -39,8 +40,7 @@ const TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
 
 interface PendingExpiry {
   expire(): Promise<void>;
-  readonly dueAt: number;
-  retryAfter?: number;
+  nextAttemptAt: number;
   timer?: ReturnType<typeof setTimeout>;
   running: boolean;
   cancelled: boolean;
@@ -122,11 +122,16 @@ export class PendingPublishRegistry {
         // Admission may have replaced this UAL while expiry waited for its gate.
         if (this.paused || expiry.cancelled || this.entries.get(ual) !== record || this.protected(record)) return;
         try {
+          // The first deletion can succeed even if the second fails or times out.
+          // Persist the decision before deleting anything, also on a retry
+          // following a failed journal write.
+          record.pending.cleanupStarted = true;
+          await this.persist();
           await expiry.expire();
         } catch (error) {
           // Keep the original journal deadline for a restart, and avoid a hot
           // timer loop while this process waits for the store to recover.
-          expiry.retryAfter = Date.now() + 30_000;
+          expiry.nextAttemptAt = Date.now() + 30_000;
           throw error;
         }
         if (this.entries.get(ual) === record) this.remove(ual);
@@ -137,7 +142,7 @@ export class PendingPublishRegistry {
         this.activeExpirations.delete(running);
         if (this.entries.get(ual) === record) this.arm(ual, record);
       }).catch(() => {});
-    }, Math.max(1, (expiry.retryAfter ?? expiry.dueAt) - Date.now()));
+    }, Math.max(1, expiry.nextAttemptAt - Date.now()));
   }
   async pauseExpiry(): Promise<void> {
     this.paused = true;
@@ -166,6 +171,12 @@ export class PendingPublishRegistry {
   *values() { for (const record of this.entries.values()) yield record.pending; }
   *[Symbol.iterator](): IterableIterator<[string, PendingPublish]> {
     for (const [ual, record] of this.entries) yield [ual, record.pending];
+  }
+  confirm(ual: string, promote: () => Promise<boolean>): Promise<boolean> {
+    return withKeyedLocks(this.admissionLocks, [ual], async () => {
+      if (this.get(ual)?.cleanupStarted) return false;
+      return promote();
+    });
   }
   /** Serialize the entire storage admission against expiry for this UAL. */
   admit<T>(ual: string, store: (accept: AcceptPendingPublish) => Promise<T>): Promise<T> {
@@ -202,7 +213,7 @@ export class PendingPublishRegistry {
     this.cancelExpiry(pending.ual);
     const record: PendingRecord = { pending, admittedRevision: ++this.admissionRevision,
       recoveryCompleted: false, persistedRecovery,
-      expiry: { expire: cleanup, dueAt: pending.createdAt + TENTATIVE_TIMEOUT_MS, running: false, cancelled: false } };
+      expiry: { expire: cleanup, nextAttemptAt: pending.createdAt + TENTATIVE_TIMEOUT_MS, running: false, cancelled: false } };
     this.entries.set(pending.ual, record);
     this.arm(pending.ual, record);
   }

@@ -151,6 +151,29 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it('cannot promote partially deleted data, even after restart', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = [];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => { rows = next; } });
+    const create = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    const handler = create();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      const remove = store.delete.bind(store);
+      vi.spyOn(store, 'delete').mockImplementationOnce(remove).mockRejectedValueOnce(new Error('partial'));
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(rows[0]?.cleanupStarted).toBe(true);
+      expect(await handler.confirmPublish(ual)).toBe(false);
+      await handler.pausePendingExpiry();
+      const reopened = create();
+      expect(await reopened.restorePendingPublishes()).toBe(1);
+      expect(await reopened.confirmPublish(ual)).toBe(false);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rows).toEqual([]);
+    } finally { await store.close(); }
+  });
+
   it.each([false, true])('journals expiry until storage deletion succeeds (restart %s)', async restart => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -175,6 +198,12 @@ describe('default pending publish recovery and expiry', () => {
         await pendingRegistry(handler).pauseExpiry();
         handler = create();
         expect(await handler.restorePendingPublishes()).toBe(1);
+        const restored = vi.spyOn(store, 'deleteBySubjectPrefix').mockRejectedValueOnce(new Error('busy again'));
+        await vi.advanceTimersByTimeAsync(10);
+        expect(restored).toHaveBeenCalled();
+        expect(handler.hasPendingPublishes).toBe(true);
+        expect(rows).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(29_990);
       } else {
         await vi.advanceTimersByTimeAsync(29_990);
         expect(failure).toHaveBeenCalledOnce();
@@ -522,11 +551,12 @@ describe('default pending publish recovery and expiry', () => {
     vi.useFakeTimers();
     const cleanup = gate(); const journal = gate(); const cleanupEntered = gate(); const journalEntered = gate();
     let blockJournal = false;
+    let savingEmpty = false;
     const store = new OxigraphStore();
     let rows = [journalEntry()];
     const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled',
       journal: memoryPublishJournal({ load: async () => rows, save: async (next: JournalEntry[]) => {
-        if (blockJournal) { journalEntered.release(); await journal.promise; }
+        if (blockJournal && !next.length) { savingEmpty = true; journalEntered.release(); await journal.promise; }
         rows = next;
       } }) });
     const owner = new ChainEventPoller({ chain: new MockChainAdapter(), publishHandler: handler });
@@ -540,6 +570,7 @@ describe('default pending publish recovery and expiry', () => {
       });
       await vi.advanceTimersByTimeAsync(3_600_001);
       await cleanupEntered.promise;
+      expect(savingEmpty).toBe(false);
       expect(handler.hasPendingPublishes).toBe(true);
       expect(rows).toHaveLength(1);
       let stopped = false;
