@@ -5,13 +5,13 @@
  *
  *   blazegraph-tests.mjs plan PLAN              $FILES (all, or paths), $MACHINES. Writes PLAN and prints the machines.
  *   blazegraph-tests.mjs run PLAN MACHINE OUT   $BLAZEGRAPH_TESTS_SERVER, $MINUTES. Needs an installed and built checkout.
- *   blazegraph-tests.mjs summary PLAN RESULTS OUT   $FILES as above, $COMMIT, $IMAGE. Exits with 1 when something new failed or did not run.
+ *   blazegraph-tests.mjs summary PLAN RESULTS OUT   $COMMIT, $IMAGE. Exits with 1 when something new failed or did not run.
  */
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverVitestFiles } from './ci/discover-vitest-files.mjs';
-import { chosen, planMachines, testFiles } from './lib/qa/blazegraph-tests/plan.mjs';
+import { chosen, isAll, planMachines, testFiles } from './lib/qa/blazegraph-tests/plan.mjs';
 import { nextList, nightPage } from './lib/qa/blazegraph-tests/results.mjs';
 import { runFiles } from './lib/qa/blazegraph-tests/run.mjs';
 
@@ -27,14 +27,15 @@ const known = () => json(join(root, 'scripts/lib/qa/blazegraph-tests/known.json'
 const [command, ...args] = process.argv.slice(2);
 
 function plan([file]) {
+  const choice = process.env.FILES ?? '';
   const files = testFiles({
     root,
     configs: (name) => readdirSync(join(root, 'packages', name)),
     listFiles: (name, config) => discoverVitestFiles(join(root, 'packages', name), { config }),
   });
-  const machines = planMachines(chosen(files, process.env.FILES || 'all', known().skip), files,
+  const machines = planMachines(chosen(files, choice, known().skip), files,
     json(join(root, 'scripts/lib/qa/blazegraph-tests/seconds.json')), Number(process.env.MACHINES || 20), readFileSync(join(root, '.nvmrc'), 'utf8').trim());
-  save(file, machines);
+  save(file, { all: isAll(choice), machines });
   for (const { machine, node, files: own } of machines) {
     console.log(`Machine ${machine}, Node ${node}: ${own.length} files, about ${Math.round(own.reduce((sum, { seconds }) => sum + seconds, 0) / 60)} minutes`);
   }
@@ -42,7 +43,7 @@ function plan([file]) {
 }
 
 async function run([file, number, out]) {
-  const { machine, files } = json(file).find((one) => one.machine === Number(number));
+  const { machine, files } = json(file).machines.find((one) => one.machine === Number(number));
   const keep = (result) => {
     save(join(out, 'result', `machine-${machine}.json`), { machine, ...result });
     if (!result.control) process.exitCode = 1;
@@ -53,8 +54,8 @@ async function run([file, number, out]) {
 
 function summary([file, results, out]) {
   const machines = existsSync(results) ? readdirSync(results).filter((one) => one.endsWith('.json')).map((one) => json(join(results, one))) : [];
-  const all = ['', 'all'].includes((process.env.FILES ?? '').trim());
-  const { text, problems, judged, missing, withStore } = nightPage({ commit: process.env.COMMIT ?? 'unknown', image: process.env.IMAGE ?? 'unknown', plan: json(file), machines,
+  const { all, machines: planned } = json(file);
+  const { text, problems, judged, missing, withStore } = nightPage({ commit: process.env.COMMIT ?? 'unknown', image: process.env.IMAGE ?? 'unknown', plan: planned, machines,
     known: known(), all, gone: Object.keys(known().red).filter((one) => !existsSync(join(root, one))) });
   save(join(out, 'results.json'), { problems, missing, files: Object.fromEntries(judged) });
   save(join(out, 'known.json'), { ...nextList(known(), judged), ...(all ? { withStore } : {}) });

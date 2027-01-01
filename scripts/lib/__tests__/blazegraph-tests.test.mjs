@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -372,6 +373,33 @@ test('the next list takes the new cases with their reasons and drops those that 
   assert.deepEqual(Object.keys(before.red[A].clock), ['a', 'gone', 'left', 'other']);
 });
 
+test('the plan says whether it has all files, and only then the page misses the stores of the others', (t) => {
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'dkg-blazegraph-commands-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const inside = (file) => path.join(dir, file);
+  const written = (file) => JSON.parse(fs.readFileSync(inside(file), 'utf8'));
+  // In the place of Vitest, which lists the test files of a package.
+  fs.writeFileSync(inside('pnpm'), `#!${process.execPath}
+console.log(JSON.stringify(require('node:fs').readdirSync('test').filter((file) => file.endsWith('.test.ts')).map((file) => ({ file: 'test/' + file }))));`, { mode: 0o755 });
+  const command = (expected, env, name, ...files) => {
+    const { status, stderr } = spawnSync(process.execPath, [path.join(root, 'scripts/blazegraph-tests.mjs'), name, ...files.map(inside)],
+      { encoding: 'utf8', env: { PATH: `${dir}${path.delimiter}${process.env.PATH}`, ...env } });
+    assert.equal(status, expected, stderr);
+  };
+  const plan = (env) => { command(0, { MACHINES: '1', ...env }, 'plan', 'plan.json'); return written('plan.json'); };
+  assert.deepEqual([plan({}).all, plan({ FILES: ' all ' }).all], [true, true]);
+
+  const file = 'packages/query/test/graph-list-reads.test.ts';
+  const { all, machines } = plan({ FILES: file });
+  assert.deepEqual([all, machines.map(({ files }) => files.map((one) => one.file))], [false, [[file]]]);
+  fs.mkdirSync(inside('result'));
+  fs.writeFileSync(inside('result/machine-1.json'), JSON.stringify({ machine: 1, control: true, files: { [file]: { first: tried({}, ['x']), namespaces: 1 } } }));
+  const storesNotedBy = (expected) => { command(expected, {}, 'summary', 'plan.json', 'result', 'page'); return written('page/known.json').withStore; };
+  assert.equal(storesNotedBy(0), known.withStore);
+  fs.writeFileSync(inside('plan.json'), JSON.stringify({ all: true, machines }));
+  assert.equal(storesNotedBy(1), 1);
+});
+
 test('the nightly starts all files, only warns, and waits longer than all of it can take', () => {
   const { on: started, jobs } = parse(read('.github/workflows/blazegraph-tests.yml'));
   const { jobs: ci } = parse(read('.github/workflows/ci.yml'));
@@ -391,6 +419,8 @@ test('the nightly starts all files, only warns, and waits longer than all of it 
   const minutes = (job) => job['timeout-minutes'];
   const waiting = Object.values(parse(read('.github/workflows/nightly-ci.yml')).jobs).map(minutes);
   assert.ok([ci.changes, ...all].reduce((sum, job) => sum + minutes(job), 0) < Math.max(...waiting));
+  // All machines work at the same time, so their limit counts once.
+  assert.ok(Number(called.inputs.machines.default) <= jobs.tests.strategy['max-parallel']);
   for (const [name, job] of Object.entries(jobs)) {
     const limits = job.steps.map(minutes);
     assert.ok(limits.every(Number.isInteger), `${name}: every step has a limit`);
@@ -400,5 +430,4 @@ test('the nightly starts all files, only warns, and waits longer than all of it 
   const running = jobs.tests.steps.find(({ name }) => name === 'Run the tests');
   // The last file that starts gets up to ten minutes more.
   assert.ok(minutes(running) >= Number(running.env.MINUTES) + 12);
-  assert.equal(jobs.summary.steps.find(({ name }) => name === 'Compare with the list of known cases').env.FILES, '${{ inputs.files }}');
 });

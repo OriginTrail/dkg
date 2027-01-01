@@ -253,7 +253,6 @@ jobs:
       - name: Compare with the list of known cases
         timeout-minutes: 1
         env:
-          FILES: ${{ inputs.files }}
           COMMIT: ${{ needs.build.outputs.commit }}
           IMAGE: ${{ needs.build.outputs.image }}
         run: node scripts/blazegraph-tests.mjs summary /tmp/blazegraph-plan.json /tmp/blazegraph-results /tmp/blazegraph-tests

@@ -35,16 +35,18 @@ export function testFiles({ root, configs, listFiles }) {
 const leftOut = (file, skip) => Object.keys(skip).some((path) =>
   new RegExp(`^${path.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replaceAll('*', '[^/]*')}$`).test(file));
 
+/** Whether somebody asked for all files. */
+export const isAll = (choice) => ['', 'all'].includes(choice.trim());
+
 /**
  * The files that somebody asked for: `all`, or paths of files and folders with spaces between them. A file that the list
  * leaves out runs only when it is named itself.
  */
 export function chosen(files, choice, skip = {}) {
-  const words = choice.trim().split(/\s+/).filter(Boolean);
   const usual = [...files.keys()].filter((file) => !leftOut(file, skip));
-  if (!words.length || words.join() === 'all') return usual;
+  if (isAll(choice)) return usual;
   const found = new Set();
-  for (const word of words) {
+  for (const word of choice.trim().split(/\s+/)) {
     const path = word.replace(/^\.\//, '').replace(/\/$/, '');
     const matching = files.has(path) ? [path] : usual.filter((file) => file.startsWith(`${path}/`));
     if (!matching.length) throw new Error(`No test file that runs here: ${word}`);
