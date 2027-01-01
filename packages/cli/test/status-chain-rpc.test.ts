@@ -10,6 +10,7 @@
  * Pure: an in-process route call and a chain adapter over scripted endpoints, no daemon.
  */
 
+import * as chainMetrics from '@origintrail-official/dkg-chain';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
@@ -217,6 +218,12 @@ describe('/api/status chain endpoint observability', () => {
     expect(response.status).toBe(200);
     return (await response.json() as { chain: Record<string, any> }).chain;
   }
+
+  it('forwards every authority projection count through the HTTP status route', async () => {
+    const counts = { scan: 3, cache: 12, log: 4, 'stale-cache': 1 };
+    vi.spyOn(chainMetrics, 'snapshotAuthorityProjectionSources').mockReturnValue(counts);
+    expect((await statusChain()).authorityProjectionSources).toEqual(counts);
+  });
 
   it('names a primary that every version read passes over, by position and host only', async () => {
     // The reads succeed through the next endpoint; nothing but this says the primary fails.
