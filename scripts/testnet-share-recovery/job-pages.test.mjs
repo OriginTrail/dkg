@@ -1,3 +1,4 @@
+import { campaignRequests } from './campaign-requests.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JOB_PAGE_SIZE, getAllJobPages } from './job-pages.mjs';
@@ -120,10 +121,11 @@ for (const [name, answers] of [
 
 test('rejects a non-adjacent cursor cycle even when pages are empty', async () => {
   const cursors = ['a', 'b', 'a'];
+  let calls = 0;
   await assert.rejects(getAllJobPages(async () => ({
-    status: 200, value: { jobs: [], complete: false, nextCursor: cursors.shift() },
+    status: 200, value: { jobs: [], complete: false, nextCursor: cursors[calls++] },
   }), '/jobs'), /not complete/);
-  assert.equal(cursors.length, 0);
+  assert.equal(calls, 3);
 });
 
 test('rejects contradictory terminal metadata and oversized paged results', async () => {
@@ -143,4 +145,31 @@ test('never returns partial or late evidence when the whole walk times out', asy
   await assert.rejects(getAllJobPages(get, '/jobs', 1, controller.signal), /poll expired/);
   await assert.rejects(getAllJobPages(get, '/jobs', 1, controller.signal), /poll expired/);
   assert.equal(pages, 2);
+});
+
+test('the live observer cancels the pending second fetch at the original walk deadline', async () => {
+  const controller = new AbortController();
+  const signals = [];
+  const events = [];
+  const { requestAllJobs } = campaignRequests({
+    base: 'http://localhost', token: 'test', timeoutMs: 40, log: event => events.push(event),
+    deadline(ms) {
+      assert.equal(ms, 40);
+      return controller.signal;
+    },
+    async fetchImpl(_url, { signal }) {
+      signals.push(signal);
+      if (signals.length === 1) return Response.json({ jobs: [{ jobId: 'a' }], complete: false, nextCursor: 'b' });
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        controller.abort(new Error('walk expired'));
+      });
+    },
+  });
+  const result = await requestAllJobs('/jobs', 'watch');
+  assert.deepEqual(signals, [controller.signal, controller.signal]);
+  assert.deepEqual(events.map(event => event.status), [200, null]);
+  assert.equal(result.status, null);
+  assert.equal(result.error, 'walk expired');
+  assert.equal(result.value, undefined);
 });
