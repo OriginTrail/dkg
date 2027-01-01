@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from math import ceil
 
-from metadata_evidence import preserves_original_operation, operation_pair
+from metadata_evidence import preserves_original_operation
 from rdf_identity import XSD_STRING, quad_multiset, term_identity
 
 
@@ -27,10 +27,11 @@ def exact_property(rows, predicate, expected, kind='literal'):
         return False
 
 
-def reduce_asset(name, *, published, seal, before_seal, lifecycle, before_lifecycle,
+def reduce_asset(name, *, published, seal, before_seal, current, before_lifecycle,
                  graph_proof, inventory, catalog_occurrences, valid_pairs):
-    operation_ids = property_values(lifecycle, 'shareOperationId')
-    final_operation_valid = operation_pair(lifecycle) in valid_pairs
+    lifecycle = current.rows
+    operation_ids = property_values(current.operation, 'shareOperationId')
+    final_operation_valid = current.pair in valid_pairs
     inventory_operation_valid = (
         len(inventory) == 1 and final_operation_valid and len(operation_ids) == 1
         and inventory[0]['share_operation_id'] == operation_ids[0]
@@ -58,9 +59,9 @@ def reduce_asset(name, *, published, seal, before_seal, lifecycle, before_lifecy
         'state': property_values(lifecycle, 'state'),
         'memoryLayer': property_values(lifecycle, 'memoryLayer'),
         'operationId': operation_ids,
-        'originalOperationPreserved': preserves_original_operation(before_lifecycle, lifecycle, valid_pairs),
+        'originalOperationPreserved': preserves_original_operation(before_lifecycle, current, valid_pairs),
         'finalOperationValid': final_operation_valid,
-        'intent': property_values(lifecycle, 'promoteOperationIntent'),
+        'intent': property_values(current.operation, 'promoteOperationIntent'),
         'completion': property_values(lifecycle, 'swmShareComplete'),
         **graph_proof,
         'inventoryOperationValid': inventory_operation_valid,
@@ -78,9 +79,9 @@ def reduce_assets(names, *, context_graph, author, published, index, before, gra
         reduce_asset(
             name,
             published=name in published, valid_pairs=valid_pairs,
-            seal=index[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'],
-            before_seal=before[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'],
-            lifecycle=index[f'urn:dkg:assertion:{context_graph}:{author}:{name}'],
+            seal=index[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'].rows,
+            before_seal=before[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'].rows,
+            current=index[f'urn:dkg:assertion:{context_graph}:{author}:{name}'],
             before_lifecycle=before[f'urn:dkg:assertion:{context_graph}:{author}:{name}'],
             graph_proof=graph_proofs[name],
             inventory=inventory_by_name.get(name, ()),

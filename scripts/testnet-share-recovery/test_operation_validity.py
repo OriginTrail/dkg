@@ -2,8 +2,20 @@ import json
 import unittest
 from unittest.mock import patch
 
-from metadata_evidence import operation_pair, preserves_original_operation
-from verify import valid_operation_pairs
+from metadata_evidence import subject_evidence, preserves_original_operation as preserves
+from verify import valid_operation_pairs as validate
+
+
+def valid_operation_pairs(*indexes):
+    return validate(*({s: subject_evidence(rows) for s, rows in index.items()} for index in indexes))
+
+
+def operation_pair(rows):
+    return subject_evidence(rows).pair
+
+
+def preserves_original_operation(before, after, valid):
+    return preserves(subject_evidence(before), subject_evidence(after), valid)
 
 
 def record(operation='op1', timestamp=1):

@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from campaign_manifest import campaign_counts, load_campaign
-from metadata_evidence import index_authoritative_metadata, operation_pair
+from metadata_evidence import index_authoritative_metadata
 from payload_evidence import audit_graphs
 from publication_evidence import validate_publication_cohort
 from scope_evidence import load_scope_evidence
@@ -21,8 +21,8 @@ def read_json(path):
 
 def valid_operation_pairs(*indexes):
     """Ask the publisher codec once per capture. Reducers perform no I/O."""
-    pairs = list(dict.fromkeys(pair for index in indexes for rows in index.values()
-                               if (pair := operation_pair(rows)) is not None))
+    pairs = list(dict.fromkeys(item.pair for index in indexes for item in index.values()
+                               if item.pair is not None))
     if not pairs:
         return frozenset()
     codec = Path(__file__).with_name('operation-validity.mjs')
@@ -49,7 +49,7 @@ def main(arm, label):
     index = index_authoritative_metadata(rdf, metadata_graph)
     before = index_authoritative_metadata(pre, metadata_graph)
     coordinates = {
-        name: property_values(before[f'did:dkg:context-graph:{cg}/assertion/{author}/{name}'], 'kaUal')[0]
+        name: property_values(before[f'did:dkg:context-graph:{cg}/assertion/{author}/{name}'].rows, 'kaUal')[0]
         for name in names
     }
 

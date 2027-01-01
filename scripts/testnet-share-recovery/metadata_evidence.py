@@ -1,5 +1,6 @@
 """Authoritative metadata selection shared by main-run evidence reducers."""
-from collections import defaultdict
+from collections import Counter, defaultdict
+from typing import NamedTuple, Optional
 from rdf_identity import XSD_STRING, quad_multiset, term_identity
 
 
@@ -9,22 +10,26 @@ def index_authoritative_metadata(rows, metadata_graph):
         if (row['g']['type'] == 'uri' and row['g']['value'] == metadata_graph
                 and row['s']['type'] == 'uri' and row['p']['type'] == 'uri'):
             index[row['s']['value']].append(row)
-    return index
+    return defaultdict(lambda: subject_evidence([]), {s: subject_evidence(rows) for s, rows in index.items()})
 
 
-OPERATION_KEYS = frozenset('http://dkg.io/ontology/' + key
+OPERATION_KEYS = tuple('http://dkg.io/ontology/' + key
                            for key in ('shareOperationId', 'promoteOperationIntent'))
 
 
-def operation_rows(rows):
-    return [row for row in rows if row['p']['value'] in OPERATION_KEYS]
+class SubjectEvidence(NamedTuple):
+    rows: list
+    operation: list
+    pair: Optional[tuple]
 
 
-def operation_pair(rows):
-    """Return the two literal values only when both properties occur exactly once."""
-    from collections import Counter
-    prefix = 'http://dkg.io/ontology/'
-    original = operation_rows(rows)
+def subject_evidence(rows):
+    operation = [row for row in rows if row['p']['value'] in OPERATION_KEYS]
+    return SubjectEvidence(rows, operation, operation_pair(operation))
+
+
+def operation_pair(original):
+    """Both operation properties must occur exactly once as string literals."""
     if Counter(row['p']['value'] for row in original) != Counter(OPERATION_KEYS):
         return None
     values = {}
@@ -37,11 +42,10 @@ def operation_pair(rows):
         if row['s']['type'] != 'uri' or row['p']['type'] != 'uri' or not string_literal:
             return None
         values[row['p']['value']] = obj['value']
-    return (values[prefix + 'shareOperationId'], values[prefix + 'promoteOperationIntent'])
+    return tuple(values[key] for key in OPERATION_KEYS)
 
 
 def preserves_original_operation(before, after, valid_pairs):
     """Preservation is distinct from validity of a newly created final record."""
-    original, current = operation_rows(before), operation_rows(after)
-    return not original or (operation_pair(original) in valid_pairs
-                            and quad_multiset(original) == quad_multiset(current))
+    return not before.operation or (before.pair in valid_pairs
+                                    and quad_multiset(before.operation) == quad_multiset(after.operation))
