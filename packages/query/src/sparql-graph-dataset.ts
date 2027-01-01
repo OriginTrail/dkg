@@ -145,10 +145,47 @@ export function readsNeedGraphList(scope: PreparedSparqlQuery): boolean {
   return scope.hasGraphClause && hasCallerGraphExpressionAssignments(scope);
 }
 
+// A graph iterator multiplies solutions that did not require a graph in the
+// first place. Use the scoped FROM dataset for these outer groups instead.
+function singleEvaluation(scope: PreparedSparqlQuery): boolean {
+  const { where, prepared: { tokens } } = scope;
+  if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return false;
+  let i = where.openingTokenIndex + 1;
+  while (i < where.closingTokenIndex) {
+    if (isSymbol(tokens[i], '.')) { i++; continue; }
+    if (isSparqlKeyword(tokens, i, 'VALUES')) {
+      i++;
+      if (tokens[i]?.kind === 'variable') i++;
+      else if (isSymbol(tokens[i], '(')) i = (scope.structure.parentheses.matchingTokenIndexes[i] ?? -2) + 1;
+      else return false;
+    } else if (isSparqlKeyword(tokens, i, 'OPTIONAL')) i++;
+    else return false;
+    if (!isSymbol(tokens[i], '{')) return false;
+    const end = scope.structure.braces.matchingTokenIndexes[i] ?? -1;
+    if (end <= i) return false;
+    i = end + 1;
+  }
+  return true;
+}
+
+function checkGraphSubqueries(scope: PreparedSparqlQuery): void {
+  for (const target of scope.graphTargets) {
+    if (target.kind !== 'variable') continue;
+    const start = target.targetTokenIndex + 1;
+    const end = scope.structure.braces.matchingTokenIndexes[start] ?? -1;
+    for (let i = start + 1; i < end; i++) {
+      if (isSparqlKeyword(scope.prepared.tokens, i, 'SELECT')) {
+        throw new ScopedQueryViolationError('Blazegraph cannot scope a subquery inside GRAPH ?g. Move SELECT outside GRAPH and use GROUP BY ?g for per-graph aggregates.');
+      }
+    }
+  }
+}
+
 export function planGraphDataset(
   scope: PreparedSparqlQuery,
   engine: SparqlEngineFamily | null,
 ): GraphDatasetPlan {
+  if (engine === 'blazegraph') checkGraphSubqueries(scope);
   const graphlessDescription = scope.operation === 'DESCRIBE' && !scope.where;
   const scopedDescription = scope.operation === 'DESCRIBE' && (graphlessDescription || engine !== 'oxigraph');
   if (scopedDescription && scope.hasGraphClause) {
@@ -171,7 +208,7 @@ export function planGraphDataset(
     graphAccess,
     datasetClauses: graphlessDescription ? ['FROM']
       : !oxigraph || readsDefaultGraph ? ['FROM', 'FROM NAMED'] : ['FROM NAMED'],
-    preservePattern: graphlessDescription || scope.readsOnlyDeclaredNamedSet,
+    preservePattern: graphlessDescription || scope.readsOnlyDeclaredNamedSet || (engine === 'blazegraph' && singleEvaluation(scope)),
     // Oxigraph repeats the rows of a GRAPH ?var block that assigns ?var a constant, at any
     // depth, once per graph it iterates; a constant branch per graph keeps one row per match.
     bindCallerGraphs: !scopedDescription && (oxigraph || graphAccess === 'dataset') && needsCallerGraphBinding(scope, engine),

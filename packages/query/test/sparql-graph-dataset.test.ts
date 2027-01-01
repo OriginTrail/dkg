@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
-  ChangelogStore, OxigraphStore, OxigraphWorkerStore, createManagedOxigraphRuntimeStoreConfigV1, createTripleStore,
+  BlazegraphStore, ChangelogStore, OxigraphStore, OxigraphWorkerStore, createManagedOxigraphRuntimeStoreConfigV1, createTripleStore,
   sparqlEngineOf, type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { TRUST_LEVEL_PREDICATE, TrustLevel } from '@origintrail-official/dkg-core';
@@ -314,6 +314,33 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       const text = ready(rewriteGraphSet(source, graphs, policy, engine));
       expect(text).toContain('GRAPH ?__dkgViewGraph');
       expect(text).not.toContain('UNION');
+    }
+  });
+
+  it.each(['?s', '(COUNT(*) AS ?n)'])('rejects an uncorrelated GRAPH subquery on Blazegraph (%s)', projection => {
+    const source = scope(`SELECT * WHERE { GRAPH ?g { { SELECT ${projection} WHERE { ?s <urn:p> ?o } } } }`);
+    expect(() => rewriteGraphSet(source, graphs, 'values-union', 'blazegraph')).toThrow(/GROUP BY/);
+  });
+
+  it('evaluates VALUES and an outer optional once over only the admitted dataset', async () => {
+    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+    const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
+    const prefix = 'urn:test:' + crypto.randomUUID();
+    const allowed = [prefix + '1', prefix + '2', prefix + 'empty'];
+    try {
+      await store.insert([1, 2, 3].map(n => ({ subject: prefix + n, predicate: 'urn:p', object: '"v"', graph: prefix + n })));
+      for (const pattern of ['VALUES ?s { <urn:a> <urn:b> }', 'OPTIONAL { ?s <urn:p> ?o }']) {
+        const source = scope(`SELECT ?s WHERE { ${pattern} }`);
+        const text = ready(rewriteGraphSet(source, allowed, 'values-union', 'blazegraph'));
+        expect(text).not.toContain('GRAPH ?__dkg');
+        const result = await store.query(text);
+        if (result.type !== 'bindings') throw new Error('expected rows');
+        expect(result.bindings.map(row => row.s).sort()).toEqual(pattern.startsWith('VALUES')
+          ? ['urn:a', 'urn:b'] : allowed.slice(0, 2));
+      }
+    } finally {
+      for (const n of [1, 2, 3]) await store.dropGraph(prefix + n);
+      await store.close();
     }
   });
 
