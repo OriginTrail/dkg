@@ -61,7 +61,7 @@ export function blazegraphInPlaceOfOxigraph() {
           import { OxigraphStore } from ${JSON.stringify(`${MARK}${folder}/oxigraph`)};
           import { registerTripleStoreAdapter } from ${module('../triple-store')};
           import { workerInPlaceOfOxigraph } from ${JSON.stringify(STORE)};
-          export const OxigraphWorkerStore = workerInPlaceOfOxigraph(OxigraphStore, registerTripleStoreAdapter);`;
+          workerInPlaceOfOxigraph(OxigraphStore, registerTripleStoreAdapter);`;
       }
       return `
         import { BlazegraphStore } from ${module('blazegraph')};
