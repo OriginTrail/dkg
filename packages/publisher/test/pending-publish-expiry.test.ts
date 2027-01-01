@@ -206,6 +206,25 @@ describe('default pending publish recovery and expiry', () => {
     } finally { blocked.release(); await store.close(); }
   });
 
+  it('does not hide a live UAL with the same root behind an interrupted cleanup', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled' });
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('busy'));
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      const second = `did:dkg:mock:0/${author}/2`;
+      const request = decodePublishRequest(publish);
+      const next = encodePublishRequest({ ...request, ual: second, contextGraphId: 'other', startKAId: 2n, endKAId: 2n,
+        kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(next, publishPeer('second'))).accepted).toBe(true);
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' })).toBe(true);
+      expect(pendingRegistry(handler).get(second)).toBeUndefined();
+      expect(pendingRegistry(handler).get(ual)?.cleanupStarted).toBe(true);
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it.each(['enabled', 'disabled'] as const)('resumes partial cleanup before %s confirmation recovery', async confirmationRecovery => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -219,6 +238,9 @@ describe('default pending publish recovery and expiry', () => {
       vi.spyOn(store, 'delete').mockImplementationOnce(remove).mockRejectedValueOnce(new Error('partial'));
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(rows[0]?.cleanupStarted).toBe(true);
+      const metadata = new GraphManager(store).metaGraphUri('cg');
+      const tentative = () => store.query(`ASK { GRAPH <${metadata}> { <${ual}> <http://dkg.io/ontology/status> "tentative" } }`);
+      await expect(tentative()).resolves.toMatchObject({ value: true });
       expect(decodePublishAck(await handler.handler(publish, publishPeer('again'))).rejectionReason).toMatch(/expiring/);
       expect(await handler.confirmPublish(ual)).toBe(false);
       await handler.pausePendingExpiry();
@@ -231,6 +253,7 @@ describe('default pending publish recovery and expiry', () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(rows).toEqual([]);
       expect(reopened.hasPendingPublishes).toBe(false);
+      await expect(tentative()).resolves.toMatchObject({ value: false });
       await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: false });
       registry.completeRecovery(registry.confirmationScan.revision);
       expect(rows).toEqual([]);
