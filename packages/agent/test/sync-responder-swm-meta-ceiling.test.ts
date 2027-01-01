@@ -339,17 +339,30 @@ describe('SWM meta lane above the legacy 64,000-row snapshot ceiling (#1847)', (
 
     // Grow a subject the NEXT page's window must read.
     const grownSubject = `urn:dkg:share:${cgId}:${opIds[1]}`;
-    await store.insert([{ graph: metaGraph, subject: grownSubject, predicate: `${DKG_NS}note`, object: '"grown"' }]);
+    await store.insert(Array.from({ length: 50 }, (_, i) => ({
+      graph: metaGraph, subject: grownSubject, predicate: `${DKG_NS}note`, object: `"grown-${i}"`,
+    })));
+    const read = store.query.bind(store);
+    const windowSizes: number[] = [];
+    store.query = async (sparql, options) => {
+      const result = await read(sparql, options);
+      if (sparql.includes('VALUES ?s') && !sparql.includes('COUNT(') && result.type === 'bindings') {
+        windowSizes.push(result.bindings.length);
+      }
+      return result;
+    };
 
     await expect(cap.invoke({ ...base, offset: 5, syncSessionId: 'M1' }))
       .rejects.toThrow(/Shared-memory meta sync plan changed while reading/);
+
+    expect(windowSizes).toEqual([6]); // five planned rows plus the overflow witness
 
     // A fresh session rebuilds the plan and serves the grown store completely.
     const recovered = await collectAllPages(
       cap, { ...base, syncSessionId: 'M2' }, 5,
     );
-    expect(recovered.lines.size).toBe(6 * 5 + 1);
-    expect([...recovered.lines].join('\n')).toContain('"grown"');
+    expect(recovered.lines.size).toBe(6 * 5 + 50);
+    expect([...recovered.lines].join('\n')).toContain('"grown-49"');
     await store.close();
   });
 
