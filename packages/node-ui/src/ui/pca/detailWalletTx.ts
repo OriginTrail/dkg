@@ -27,6 +27,9 @@ export function detailDeviceFlow(action: DetailDeviceAction): WalletTxFlow {
 
 export function describeDetailWalletError(err: unknown, action: DetailDeviceAction): string {
   const info = describeWalletTxError(err, 'action');
+  if (action === 'primary' && info.revertName === 'PrimaryNodeChangeRateLimited') {
+    return 'The primary node already changed this epoch. Try again next epoch.';
+  }
   if (info.kind === 'rejected') return detailActions[action].rejected ?? info.message;
   return info.message;
 }
