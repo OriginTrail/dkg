@@ -118,7 +118,9 @@ it('reads both published and private members in one native Blazegraph snapshot',
       expect((await legacyPublishedPresence(store, direct)).status).toBe('missing');
       expect(reads.mock.calls.map(([, opts]) => opts?.source)).toEqual([
         'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
+        'agent.finalization.legacyPrivateMembers',
         'agent.finalization.legacyRoute', 'agent.finalization.legacyPresence',
+        'agent.finalization.legacyPrivateMembers',
       ]);
 
       await store.insert([first, {

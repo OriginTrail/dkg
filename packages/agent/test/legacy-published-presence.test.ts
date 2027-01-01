@@ -902,6 +902,14 @@ describe('legacy published presence', () => {
     chain.root = computeFlatKCRootV10([ROWS[1]!], []);
     await store.update(`INSERT DATA { ${copy(ROWS[0]!)} }`);
     const query = store.query.bind(store);
+    if (operation === 'reconcile') {
+      const target = handler();
+      // The old copy is complete, but its payload cannot establish the new chain root.
+      await expect(reconcile(target)).resolves.toBe('no-swm');
+      await store.update(`DELETE { ${copy(ROWS[0]!)} } INSERT { ${copy(ROWS[1]!)} } WHERE {}`);
+      await expect(reconcile(target)).resolves.toBe('already-confirmed');
+      return;
+    }
     let replaced = false;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
       const result = await query(sparql, opts);
@@ -915,8 +923,7 @@ describe('legacy published presence', () => {
     });
     const target = handler();
     for (let visit = 0; visit < 2; visit++) {
-      if (operation === 'classify') await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
-      else await expect(reconcile(target)).resolves.toBe('already-confirmed');
+      await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
       expect(replaced).toBe(true);
     }
     expect(await query(`ASK { ${copy(ROWS[0]!)} }`)).toEqual({ type: 'boolean', value: false });
