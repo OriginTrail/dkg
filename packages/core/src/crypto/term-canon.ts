@@ -221,9 +221,13 @@ function roundDecimalToFloat(lex: string, parsed: number): number {
   const [whole, fraction = ''] = mantissa!.split('.');
   const digits = (whole! + fraction).replace(/^0+/, '');
   const magnitude = digits.length - fraction.length + Number(exponent ?? 0);
-  const length = Math.max(exact.length, digits.length);
-  const decimal = digits.padEnd(length, '0'), middle = exact.padEnd(length, '0');
-  const side = magnitude - (exact.length - 150) || (decimal < middle ? -1 : decimal > middle ? 1 : 0);
+  // At equal magnitudes, compare significant digits. The first extra
+  // nonzero digit beats the shorter value's implicit zeros.
+  let side = magnitude - (exact.length - 150);
+  if (!side) {
+    const decimal = trimTrailingAsciiZeros(digits), middle = trimTrailingAsciiZeros(exact);
+    side = decimal < middle ? -1 : decimal > middle ? 1 : 0;
+  }
   if (!side) return rounded; // exact ties retain IEEE ties-to-even
   const chosen = side < 0 ? Math.min(near, other) : Math.max(near, other);
   return Math.sign(parsed) * (chosen === edge ? Infinity : chosen);

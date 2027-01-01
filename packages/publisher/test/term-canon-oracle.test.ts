@@ -62,6 +62,7 @@ const lit = (v: string, dt: string) => `"${v}"^^<${xsd(dt)}>`;
 describe('term-canon oracle: core == oxigraph 0.5.5', () => {
   it('rounds directly to binary32 on both sides of a midpoint', async () => {
     await expectMatchesOxigraph([
+      `${5n ** 150n}e-150`, `${5n ** 150n + 1n}e-150`, `-${5n ** 150n + 1n}e-150`,
       '1.000000059604644775390626', '1.0000000596046448', '-1.0000000596046448',
       '1.000000059604644775390625', '1.000000178813934326171874', '1.000000178813934326171875',
     ].map(value => lit(value, 'float')));
