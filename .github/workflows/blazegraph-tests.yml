@@ -1,0 +1,267 @@
+name: Tests on Blazegraph
+run-name: "Tests on Blazegraph: ${{ inputs.about || inputs.files }} (${{ github.ref_name }})"
+
+# Our test files once more, with a Blazegraph namespace wherever they open the built-in store. So their own expectations
+# check Blazegraph's answers. Started by hand, on the branch or tag chosen under "Use workflow from", and by the nightly in
+# ci.yml with all files, where it only warns. No secret is used and nothing is written back.
+# How to read the result and how to try one file: scripts/lib/qa/README.md, "All test files on Blazegraph".
+on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "all, or paths of test files and folders with spaces between them"
+        type: string
+        default: all
+      machines:
+        description: "How many machines share the work (1 to 40)"
+        type: string
+        default: '20'
+      about:
+        description: "Shown in the name of the run in place of the files"
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      files:
+        type: string
+        default: all
+      machines:
+        type: string
+        default: '20'
+      about:
+        type: string
+        default: ''
+      advisory:
+        description: "Whatever fails only warns"
+        type: boolean
+        default: false
+
+concurrency:
+  group: blazegraph-tests-${{ github.run_id }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build once for Blazegraph
+    runs-on: ubuntu-24.04
+    # Longer than all steps together: GitHub cancels a job at this limit, and the whole run with it. All three jobs
+    # together take less than the three hours that the nightly waits for them.
+    timeout-minutes: 40
+    continue-on-error: ${{ inputs.advisory || false }}
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+      image: ${{ steps.checkout.outputs.image }}
+      port: ${{ steps.checkout.outputs.port }}
+      data: ${{ steps.checkout.outputs.data }}
+      machines: ${{ steps.plan.outputs.machines }}
+      packaged: ${{ steps.packaged.outcome }}
+    steps:
+      # In about one of 90 jobs GitHub doesn't deliver the code within minutes. A second try gets it.
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        id: code
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.code.outcome != 'success'
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        timeout-minutes: 1
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        timeout-minutes: 3
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+      # The image is the one that nodes use, not the older one of the Blazegraph lane in ci.yml.
+      - name: Note the commit and the Blazegraph of our nodes
+        id: checkout
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          field() { node packages/cli/blazegraph-image-metadata.cjs blazegraph-image.json "$1"; }
+          {
+            echo "commit=$(git rev-parse HEAD)"
+            echo "image=$(field image)"
+            echo "port=$(field containerPort)"
+            echo "data=$(field dataPath)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Install dependencies
+        timeout-minutes: 4
+        run: pnpm install --frozen-lockfile
+      - name: Plan the machines
+        id: plan
+        timeout-minutes: 1
+        env:
+          FILES: ${{ inputs.files }}
+          MACHINES: ${{ inputs.machines }}
+        run: node scripts/blazegraph-tests.mjs plan /tmp/blazegraph-plan.json
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        timeout-minutes: 1
+        with:
+          name: blazegraph-plan
+          path: /tmp/blazegraph-plan.json
+          retention-days: 14
+          overwrite: true
+      - name: Set up semantic runtime build tools
+        timeout-minutes: 3
+        uses: ./.github/actions/setup-semantic-runtime
+      - name: Build all Node packages
+        timeout-minutes: 8
+        run: pnpm run build:packages
+        env:
+          DKG_SKIP_EVM_BUILD: "1"
+      - name: Build the dashboard that a node serves
+        timeout-minutes: 2
+        run: pnpm --filter @origintrail-official/dkg-node-ui run build:ui
+      - name: Compile the contracts for the tests
+        timeout-minutes: 6
+        run: pnpm --filter @origintrail-official/dkg-evm-module exec hardhat compile --config hardhat.node.config.ts
+      - name: Package the build
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test -d packages/semantic-runtime/generated
+          test -d packages/adapter-prime-agent/extension/dist
+          mapfile -t built < <(find packages -maxdepth 3 -type d \( -name dist -o -name dist-ui -o -name network \) | sort -u)
+          tar -czf /tmp/blazegraph-build.tgz "${built[@]}" packages/semantic-runtime/generated \
+            packages/evm-module/artifacts packages/evm-module/cache
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        id: packaged
+        timeout-minutes: 2
+        with:
+          name: blazegraph-build
+          path: /tmp/blazegraph-build.tgz
+          # As long as somebody may want to run a failed job again.
+          retention-days: 3
+          overwrite: true
+          if-no-files-found: error
+
+  tests:
+    name: Blazegraph ${{ matrix.machine }}
+    needs: build
+    # A failed build that only warns counts as a success here.
+    if: needs.build.outputs.packaged == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    continue-on-error: ${{ inputs.advisory || false }}
+    strategy:
+      fail-fast: false
+      # Leaves machines for the devnet suites and for the pull requests of the day.
+      max-parallel: 20
+      matrix:
+        # Each with its number and the version of Node that CI uses for these tests.
+        include: ${{ fromJSON(needs.build.outputs.machines) }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        id: code
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.code.outcome != 'success'
+        timeout-minutes: 3
+        with:
+          persist-credentials: false
+      # In memory: every store of a test is a namespace of its own, and Blazegraph waits for the disk at each write.
+      - name: Start Blazegraph
+        timeout-minutes: 3
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          PORT: ${{ needs.build.outputs.port }}
+          DATA: ${{ needs.build.outputs.data }}
+        run: |
+          set -euo pipefail
+          docker run -d --name blazegraph -p "127.0.0.1:9999:$PORT" --tmpfs "$DATA:rw,size=6g,mode=1777" \
+            -e TOMCAT_JAVA_OPTS='-Xmx3g -XX:+ExitOnOutOfMemoryError' "$IMAGE" > /dev/null
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
+        timeout-minutes: 1
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        timeout-minutes: 3
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - name: Install dependencies
+        timeout-minutes: 4
+        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        timeout-minutes: 3
+        with:
+          pattern: blazegraph-{plan,build}
+          merge-multiple: true
+          path: /tmp
+      - name: Restore the build
+        timeout-minutes: 2
+        run: tar -xzf /tmp/blazegraph-build.tgz && rm /tmp/blazegraph-build.tgz
+      - name: Wait for Blazegraph
+        timeout-minutes: 5
+        run: |
+          for _ in $(seq 1 120); do curl -sf -o /dev/null http://127.0.0.1:9999/bigdata/status && exit 0; sleep 2; done
+          echo '::error::Blazegraph did not become ready.'
+          exit 1
+      - name: Run the tests
+        timeout-minutes: 87
+        env:
+          BLAZEGRAPH_TESTS_SERVER: http://127.0.0.1:9999/bigdata
+          MACHINE: ${{ matrix.machine }}
+          MINUTES: '75'
+          NO_COLOR: '1'
+        run: node scripts/blazegraph-tests.mjs run /tmp/blazegraph-plan.json "$MACHINE" /tmp/blazegraph-out
+      - name: Upload the results
+        if: always()
+        timeout-minutes: 3
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: blazegraph-machine-${{ matrix.machine }}
+          path: /tmp/blazegraph-out/result
+          retention-days: 14
+          overwrite: true
+
+  summary:
+    name: What is new on Blazegraph
+    needs: [build, tests]
+    if: always() && needs.build.outputs.packaged == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: ${{ inputs.advisory || false }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        timeout-minutes: 2
+        with:
+          node-version-file: .nvmrc
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        timeout-minutes: 1
+        with:
+          name: blazegraph-plan
+          path: /tmp
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        timeout-minutes: 2
+        with:
+          pattern: blazegraph-machine-*
+          merge-multiple: true
+          path: /tmp/blazegraph-results
+      - name: Compare with the list of known cases
+        timeout-minutes: 1
+        env:
+          FILES: ${{ inputs.files }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+          IMAGE: ${{ needs.build.outputs.image }}
+        run: node scripts/blazegraph-tests.mjs summary /tmp/blazegraph-plan.json /tmp/blazegraph-results /tmp/blazegraph-tests
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        timeout-minutes: 1
+        with:
+          name: blazegraph-tests
+          path: /tmp/blazegraph-tests
+          retention-days: 14
+          overwrite: true
