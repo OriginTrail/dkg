@@ -24,8 +24,9 @@ async function mine(count, port) {
   // Batch responses may arrive in any order. A duplicate ID masks a missing block.
   const pending = new Set(calls.map(call => call.id));
   for (const answer of answers) {
-    if (answer?.jsonrpc !== '2.0' || !pending.delete(answer.id)
+    if (answer?.jsonrpc !== '2.0'
         || Object.hasOwn(answer, 'error') || !Object.hasOwn(answer, 'result')) return 1;
+    if (!pending.delete(answer.id)) return 1;
   }
   return 0;
 }
