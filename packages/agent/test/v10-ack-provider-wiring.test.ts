@@ -1065,10 +1065,10 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
   });
 
   it.each([
-    { deadline: 55_000, nested: undefined, expected: 55_000, timeout: 60_000 },
-    { deadline: 0, nested: undefined, expected: 0, timeout: 20_000 },
+    { deadline: 55_000, nested: undefined, expected: 15_000, timeout: 20_000 },
+    { deadline: 0, nested: undefined, expected: 15_000, timeout: 20_000 },
     { deadline: 55_000, nested: 12_000, expected: 12_000, timeout: 20_000 },
-  ])('uses the top-level StorageACK deadline only as a fallback ($expected ms)', async ({ deadline, nested, expected, timeout }) => {
+  ])('ignores the unused top-level StorageACK deadline ($expected ms)', async ({ deadline, nested, expected, timeout }) => {
     const boot = await bootProviderAgent({
       storageAckHandlerDeadlineMs: deadline,
       ...(nested === undefined ? {} : { storageAckTiming: { handlerDeadlineMs: nested } }),
@@ -1078,15 +1078,11 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config).not.toHaveProperty('storageAckHandlerDeadlineMs');
   });
 
-  it.each([[0, 70_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', String(handlerDeadlineMs));
-    const boot = await bootProviderAgent({
-      storageAckHandlerDeadlineMs: 55_000,
-      storageAckTiming: { handlerDeadlineMs: 30_000, sendTimeoutMs: 70_000, maxConcurrentCollections: 1 },
-      ackHandlerDeadlineMs: 30_000,
-    });
+  it('ignores the unused deadline variable without changing the configured sender', async () => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
+    const boot = await bootProviderAgent({ storageAckTiming: { handlerDeadlineMs: 10_000, sendTimeoutMs: 20_000 } });
     agent = boot.agent;
-    expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
+    expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs: 10_000, sendTimeoutMs: 20_000 });
   });
 
   it('preserves a zero legacy deadline with independent collection concurrency and a fallback', async () => {
@@ -1120,14 +1116,14 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
   );
 
   it.each([undefined, { maxConcurrentCollections: 2 }])(
-    'validates the legacy deadline with timing %j even when the environment overrides it', async storageAckTiming => {
+    'validates the legacy deadline with timing %j even when the unused variable is set', async storageAckTiming => {
       vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
       await expect(DKGAgent.create({
         name: 'ACKInvalidLegacy', ackHandlerDeadlineMs: -1, storageAckTiming,
       })).rejects.toThrow(/ackHandlerDeadlineMs must be a non-negative/);
       const boot = await bootProviderAgent({ ackHandlerDeadlineMs: 0, storageAckTiming });
       agent = boot.agent;
-      expect(boot.internals.config.storageAckTiming.handlerDeadlineMs).toBe(65_000);
+      expect(boot.internals.config.storageAckTiming.handlerDeadlineMs).toBe(0);
     },
   );
 
@@ -1146,9 +1142,9 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config.storageAckTiming).toMatchObject({ maxConcurrentCollections: 3, sendTimeoutMs: 60_000 });
   });
 
-  it('validates a legacy sender against the environment deadline even with nested concurrency', async () => {
+  it('validates a legacy sender against the configured deadline even with nested concurrency', async () => {
     vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-    const storageAckTiming = { maxConcurrentCollections: 3 };
+    const storageAckTiming = { maxConcurrentCollections: 3, handlerDeadlineMs: 65_000 };
     await expect(DKGAgent.create({
       name: 'ACKShortSender', storageAckTiming, ackSendTimeoutMs: 60_000,
     })).rejects.toThrow(/sendTimeoutMs must be at least 5000ms/);
@@ -1157,9 +1153,9 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     expect(boot.internals.config.storageAckTiming).toMatchObject({ handlerDeadlineMs: 65_000, sendTimeoutMs: 80_000 });
   });
 
-  it('checks a legacy sender against the fallback deadline', async () => {
+  it('checks a legacy sender against the explicit legacy deadline', async () => {
     await expect(bootProviderAgent({
-      storageAckHandlerDeadlineMs: 55_000, ackSendTimeoutMs: 20_000,
+      ackHandlerDeadlineMs: 55_000, ackSendTimeoutMs: 20_000,
     })).rejects.toThrow(/sendTimeoutMs/);
   });
 

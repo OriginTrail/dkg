@@ -21,7 +21,7 @@ export interface ResolvedStorageAckTiming extends StorageAckTiming {
 
 // JSON configuration has no marker. A daemon handoff must already have
 // every field and is checked again without applying a second environment.
-function hasResolvedTiming(timing: StorageAckTimingInput | ResolvedStorageAckTiming | null | undefined, label: string): boolean {
+function hasResolvedTiming(timing: StorageAckTimingInput | ResolvedStorageAckTiming | null | undefined, label: string): timing is ResolvedStorageAckTiming {
   if (!timing || !(resolvedTiming in timing) || timing[resolvedTiming] !== true) return false;
   if (timing.handlerDeadlineMs === undefined || timing.sendTimeoutMs === undefined ||
       timing.maxConcurrentCollections === undefined) {
@@ -74,7 +74,8 @@ export function resolveStorageAckTiming(
   }
   // Normalize the handler before deriving or validating the sender budget.
   // In particular, an explicit zero disables the deadline.
-  const raw = hasResolvedTiming(storageAck, label) ? undefined : environmentDeadline?.trim();
+  if (hasResolvedTiming(storageAck, label)) return validateTiming(storageAck, label);
+  const raw = environmentDeadline?.trim();
   const handlerOverride = raw ? requireNonNegativeSafeIntegerMs(
     Number(raw), 'DKG_STORAGE_ACK_HANDLER_DEADLINE_MS',
   ) : requireNonNegativeSafeIntegerMs(
@@ -94,6 +95,15 @@ export function resolveStorageAckTiming(
     STORAGE_ACK_SEND_TIMEOUT_DEFAULT_MS,
     handlerDeadlineMs + STORAGE_ACK_TIMING_SAFETY_MARGIN_MS,
   );
+  return validateTiming({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections }, label);
+}
+
+function validateTiming(
+  { handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections }: StorageAckTiming, label: string,
+): ResolvedStorageAckTiming {
+  requireNonNegativeSafeIntegerMs(handlerDeadlineMs, `${label}.handlerDeadlineMs`);
+  requirePositiveSafeIntegerMs(sendTimeoutMs, `${label}.sendTimeoutMs`);
+  requirePositiveSafeIntegerMs(maxConcurrentCollections, `${label}.maxConcurrentCollections`);
   if (handlerDeadlineMs > MAX_NODE_TIMER_DELAY_MS) throw new Error(`${label}.handlerDeadlineMs exceeds the timer limit of ${MAX_NODE_TIMER_DELAY_MS}ms`);
   if (sendTimeoutMs > MAX_NODE_TIMER_DELAY_MS) throw new Error(`${label}.sendTimeoutMs exceeds the timer limit of ${MAX_NODE_TIMER_DELAY_MS}ms`);
   if (

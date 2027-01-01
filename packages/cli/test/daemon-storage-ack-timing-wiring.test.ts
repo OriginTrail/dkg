@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { resolveStorageAckTiming } from '@origintrail-official/dkg-publisher';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -99,10 +98,9 @@ import {
 } from './helpers/daemon-lifecycle-wiring.js';
 
 describe('runDaemonInner StorageACK timing wiring', () => {
-  afterEach(() => { vi.unstubAllEnvs(); });
-
   const fixture = installDaemonLifecycleWiringFixture();
   const { captureCreateArg } = fixture;
+  afterEach(() => { vi.unstubAllEnvs(); });
 
   it('re-tags managed store ownership after an incomplete wipe requests it', async () => {
     mocks.chainResetWipe.mockResolvedValueOnce({
@@ -534,52 +532,20 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     });
   });
 
-  it('applies the environment even if persisted timing claims to be resolved', async () => {
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '0');
-    const persisted = { source: 'resolved', handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 1 };
-    const arg = await captureCreateArg({ storageAck: persisted });
-    expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs: 0, sendTimeoutMs: 60_000 });
-  });
+  it.each([
+    { storageAck: undefined, handlerDeadlineMs: 15_000, sendTimeoutMs: 20_000 },
+    { storageAck: { handlerDeadlineMs: 45_000, sendTimeoutMs: 50_000 }, handlerDeadlineMs: 45_000, sendTimeoutMs: 50_000 },
+  ])('starts with its own $handlerDeadlineMs ms and says once that the variable has no effect', async (
+    { storageAck, handlerDeadlineMs, sendTimeoutMs },
+  ) => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '60000');
+    const createArg = await captureCreateArg({ storageAck, storageAckHandlerDeadlineMs: 60_000 });
 
-  it('resolves the top-level handler deadline before creating the agent', async () => {
-    const arg = await captureCreateArg({ storageAckHandlerDeadlineMs: 55_000 });
-    expect(arg.storageAckTiming).toMatchObject({
-      handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000, maxConcurrentCollections: 1,
-    });
-    expect(arg).not.toHaveProperty('storageAckHandlerDeadlineMs');
-  });
-
-  it.each([[0, 20_000], [65_000, 70_000]])('honors the handler environment override of %i ms', async (handlerDeadlineMs, sendTimeoutMs) => {
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', String(handlerDeadlineMs));
-    const arg = await captureCreateArg({
-      storageAckHandlerDeadlineMs: 55_000, storageAck: { handlerDeadlineMs: 30_000 },
-    });
-    expect(arg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
-    expect(resolveStorageAckTiming({ ...arg.storageAckTiming }, 'ack', { environmentDeadline: '80000' }))
-      .toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
-  });
-
-  it('rejects an environment-induced sender mismatch before chain reset or startup', async () => {
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '65000');
-    await expect(runDaemonInner(true, {
-      name: 'storage-ack-incompatible-environment',
-      networkConfig: 'mainnet-gnosis', listenPort: 0, nodeRole: 'core',
-      storageAck: { handlerDeadlineMs: 15_000, sendTimeoutMs: 20_000 },
-    } as any, Date.now(), resolveShutdownPolicy(undefined))).rejects.toThrow(/sendTimeoutMs/);
-    expect(mocks.chainResetWipe).not.toHaveBeenCalled();
-    expect(mocks.agentCreate).not.toHaveBeenCalled();
-  });
-
-  it('rejects an invalid handler fallback before chain-reset wipe or startup', async () => {
-    await expect(runDaemonInner(true, {
-      name: 'storage-ack-invalid-fallback-test',
-      networkConfig: 'mainnet-gnosis',
-      listenPort: 0,
-      nodeRole: 'core',
-      storageAckHandlerDeadlineMs: -1,
-    } as any, Date.now(), resolveShutdownPolicy(undefined))).rejects.toThrow(/handlerDeadlineMs/);
-    expect(mocks.chainResetWipe).not.toHaveBeenCalled();
-    expect(mocks.agentCreate).not.toHaveBeenCalled();
+    expect(createArg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
+    const lines = fixture.stdoutLines.join('').split('\n').filter(line => line.includes('[storage-ack]'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS and storageAckHandlerDeadlineMs have no effect');
+    expect(lines[0]).toContain(`Only storageAck.handlerDeadlineMs in the config counts (in use: ${handlerDeadlineMs} ms)`);
   });
 
   it('validates malformed StorageACK timing before chain-reset wipe can run', async () => {
@@ -595,11 +561,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     expect(mocks.agentCreate).not.toHaveBeenCalled();
   });
 
-  it.each([
-    { origin: 'configured', deadline: undefined, storageAck: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 }, expected: 60_000 },
-    { origin: 'environment', deadline: '65000', storageAck: { handlerDeadlineMs: 55_000 }, expected: 70_000 },
-  ])('passes the $origin send timeout through the daemon async publisher startup handoff', async ({ deadline, storageAck, expected }) => {
-    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', deadline);
+  it('passes the resolved send timeout through the daemon async publisher startup handoff', async () => {
     const realSetTimeout = globalThis.setTimeout;
     vi.spyOn(globalThis, 'setTimeout').mockImplementation(((handler: Parameters<typeof setTimeout>[0], timeout?: number, ...args: any[]) => {
       const handle = realSetTimeout(handler, timeout, ...args);
@@ -647,7 +609,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       },
       store: {},
       node: { libp2p: { getMultiaddrs: vi.fn(() => []) } },
-      eventBus: { on: vi.fn(), off: vi.fn() },
+      eventBus: { on: vi.fn() },
       assertion: {
         create: vi.fn(),
         write: vi.fn(),
@@ -691,7 +653,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       promoteQueue: { enabled: false },
       publisher: { enabled: true },
       source: 'monorepo',
-      storageAck,
+      storageAck: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 },
       chain: {
         type: 'evm',
         rpcUrl: 'https://private-rpc.example',
@@ -706,7 +668,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
 
     expect(mocks.startPublisherRuntimeWithOutcome).toHaveBeenCalledTimes(1);
     expect(createACKTransportFactory).toHaveBeenCalledWith(expect.objectContaining({
-      sendTimeoutMs: expected,
+      sendTimeoutMs: 60_000,
       log: expect.any(Function),
     }));
 
@@ -722,7 +684,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
 
     await expect(transport.sendP2P('peer-a', '/dkg/test/storage-ack', payload)).resolves.toEqual(response);
     expect(sendReliable).toHaveBeenCalledWith('peer-a', '/dkg/test/storage-ack', payload, {
-      timeoutMs: expected,
+      timeoutMs: 60_000,
     });
     expect(transport.getConnectedCorePeers('/dkg/test/storage-ack')).toEqual(['peer-a']);
   });

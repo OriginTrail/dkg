@@ -739,9 +739,7 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
     'DKGAgentConfig.storageAckTiming',
     {
       fallbackSendTimeoutMs: config.ackSendTimeoutMs,
-      fallbackHandlerDeadlineMs: config.ackHandlerDeadlineMs === undefined
-        ? config.storageAckHandlerDeadlineMs : config.ackHandlerDeadlineMs,
-      environmentDeadline: process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
+      fallbackHandlerDeadlineMs: config.ackHandlerDeadlineMs,
     },
   );
 

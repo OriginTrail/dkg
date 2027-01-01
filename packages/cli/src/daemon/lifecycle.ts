@@ -47,6 +47,7 @@ import * as osModule from 'node:os';
 import type { NetworkInterfaceInfo } from 'node:os';
 import { formatAuthorityIndexStartupLine } from './authority-index-startup-line.js';
 import { resolveDaemonEvmSigning, type DaemonEvmSigning } from './evm-signing.js';
+import { resolveDaemonStorageAckTiming } from './storage-ack-timing-settings.js';
 import { checkCoreRelayPrereqs } from './core-prereq-check.js';
 import {
   describeDaemonLogRotation,
@@ -146,7 +147,6 @@ import {
   resolveRfc64CatalogActivations,
   resolveRfc64PublicCatalogActivationChainIdentityV1,
   resolveSharedMemoryTtlMs,
-  resolveStorageAckTiming,
   repoDir,
   releasesDir,
   activeSlot,
@@ -1423,12 +1423,7 @@ async function runDaemonInnerWithStartupOwnership(
     log(`[dkg-build-info] WARNING: failed to emit startup telemetry: ${String(err)}`);
   }
 
-  const storageAckTiming = resolveStorageAckTiming(
-    config.storageAck, 'storageAck', {
-      fallbackHandlerDeadlineMs: config.storageAckHandlerDeadlineMs,
-      environmentDeadline: process.env.DKG_STORAGE_ACK_HANDLER_DEADLINE_MS,
-    },
-  );
+  const storageAckTiming = resolveDaemonStorageAckTiming(config, process.env, log);
   // GH#2270 — fail the boot here, at the same boundary as StorageACK timing, on
   // a bad publisher retry knob — but ONLY when the publisher will actually run:
   // with `publisher.enabled` false no retry scheduler is constructed, and a
