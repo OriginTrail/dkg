@@ -692,6 +692,8 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * full rationale.
    */
   relayReservationCount?: number;
+  /** Opt in to spreading secondary relay dials while retaining the first listed relay. */
+  relayReservationOrder?: 'listed' | 'spread';
   /**
    * Operator-preferred relay multiaddrs that take priority over the
    * network/<env>.json public relay set (rc.9 PR-7).

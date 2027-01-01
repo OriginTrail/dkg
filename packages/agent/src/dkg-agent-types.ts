@@ -1552,6 +1552,8 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    * rationale.
    */
   relayReservationCount?: number;
+  /** Opt in to spreading secondary relay dials while retaining the first listed relay. */
+  relayReservationOrder?: 'listed' | 'spread';
   /**
    * DKG node-release identifier the underlying libp2p node advertises
    * to peers via the `identify` protocol. Forwarded straight into

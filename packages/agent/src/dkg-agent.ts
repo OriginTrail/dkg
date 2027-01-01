@@ -1507,6 +1507,7 @@ export class DKGAgent extends DKGAgentBase {
       nodeRole, enableRelayServer: config.enableRelayServer,
       relayServerCapacity: config.relayServerCapacity,
       relayReservationCount: config.relayReservationCount,
+      relayReservationOrder: config.relayReservationOrder,
       nodeVersion: config.nodeVersion,
       networkIdentity,
       ...pickNetworkTunables(config),

@@ -1,3 +1,4 @@
+import { orderedRelayTargets } from './relay-target-order.js';
 import {
   DEFAULT_RELAY_SERVER_CAPACITY,
   RELAY_DEFAULT_DURATION_LIMIT_MS,
@@ -1034,13 +1035,15 @@ export class DKGNode {
     // Connect to relay peers and tag them as keep-alive so libp2p's
     // connection manager maintains the connection and auto-redials.
     // The list `usableRelayCandidates` was already fully filtered
-    // (parse + drop-self + dedup) up top — push it as-is so
+    // (parse + drop-self + dedup) up top — reorder only, so
     // `this.relayTargets` is exactly the same set the clamp sized
     // against. Codex PR #526 round 5 fixed the previous mismatch
     // where the clamp could pass a count larger than what
     // `relayTargets` actually held.
     if (usableRelayCandidates.length > 0) {
-      for (const candidate of usableRelayCandidates) {
+      const order = isEdgeWithRelays && this.config.nodeRole !== 'core' ? this.config.relayReservationOrder : undefined;
+      const targets = orderedRelayTargets(usableRelayCandidates, relayReservationCount, order, this.node.peerId.toString());
+      for (const candidate of targets) {
         this.relayTargets.push(candidate);
 
         // Merge ALL addrs for this peer so libp2p can fall back to
