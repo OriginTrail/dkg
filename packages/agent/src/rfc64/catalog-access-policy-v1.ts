@@ -15,6 +15,7 @@
  * here: it governs VM transaction admission, not SWM synchronization.
  */
 
+import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as sites, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import {
@@ -444,10 +445,7 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
     // The peer first: for one that is no member, the chain isn't asked which
     // of this node's own agents is one. For the others it is asked for every
     // operation that a peer starts, and once per exchange for this node's own.
-    const remoteAgentAddress = await this.#resolveRemoteMemberAddress(
-      boundary.remotePeerId,
-      boundary.contextGraphId,
-    );
+    const remoteAgentAddress = await this.#resolveRemoteMemberAddress(boundary.remotePeerId, boundary.contextGraphId);
     const remoteMember = remoteAgentAddress === null
       ? undefined
       : held.members.get(remoteAgentAddress);
@@ -458,7 +456,8 @@ export class Rfc64CatalogAccessPolicyRegistryV1 {
       : await this.#resolveLocalMemberAddress(boundary.contextGraphId, localAuthorizationScope(held, [known]));
     if (localAgentAddress === null && scoped === undefined) {
       const askedAt = performance.now();
-      localAgentAddress = await this.#resolveLocalMemberAddress(boundary.contextGraphId);
+      const site = OPERATIONS[boundary.operation].startedBy === 'this-node' ? sites.rosterAsk : sites.rosterServe;
+      localAgentAddress = await withRpcUsageSite(site, () => this.#resolveLocalMemberAddress(boundary.contextGraphId));
       noteOwnMemberInExchange(held, askedAt, localAgentAddress !== null && held.members.has(localAgentAddress) ? localAgentAddress : undefined);
     }
     const localMember = localAgentAddress === null ? undefined : held.members.get(localAgentAddress);
