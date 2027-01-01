@@ -7,6 +7,7 @@
  *   blazegraph-tests.mjs run PLAN MACHINE OUT   $BLAZEGRAPH_TESTS_SERVER, $MINUTES. Needs an installed and built checkout.
  *   blazegraph-tests.mjs summary PLAN RESULTS OUT   $COMMIT, $IMAGE. Exits with 1 when something new failed or did not run.
  */
+import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -35,7 +36,7 @@ function plan([file]) {
   });
   const machines = planMachines(chosen(files, choice, known().skip), files,
     json(join(root, 'scripts/lib/qa/blazegraph-tests/seconds.json')), Number(process.env.MACHINES || 20), readFileSync(join(root, '.nvmrc'), 'utf8').trim());
-  save(file, { all: isAll(choice), machines });
+  save(file, { id: randomUUID(), all: isAll(choice), machines });
   for (const { machine, node, files: own } of machines) {
     console.log(`Machine ${machine}, Node ${node}: ${own.length} files, about ${Math.round(own.reduce((sum, { seconds }) => sum + seconds, 0) / 60)} minutes`);
   }
@@ -43,9 +44,10 @@ function plan([file]) {
 }
 
 async function run([file, number, out]) {
-  const { machine, files } = json(file).machines.find((one) => one.machine === Number(number));
+  const { id, machines } = json(file);
+  const { machine, files } = machines.find((one) => one.machine === Number(number));
   const keep = (result) => {
-    save(join(out, 'result', `machine-${machine}.json`), { machine, ...result });
+    save(join(out, 'result', `machine-${machine}.json`), { plan: id, machine, ...result });
     if (!result.control) process.exitCode = 1;
   };
   await runFiles({ files, known: known(), server: process.env.BLAZEGRAPH_TESTS_SERVER, root, work: join(out, 'work'),
@@ -53,8 +55,10 @@ async function run([file, number, out]) {
 }
 
 function summary([file, results, out]) {
-  const machines = existsSync(results) ? readdirSync(results).filter((one) => one.endsWith('.json')).map((one) => json(join(results, one))) : [];
-  const { all, machines: planned } = json(file);
+  const { id, all, machines: planned } = json(file);
+  const found = existsSync(results) ? readdirSync(results).filter((one) => one.endsWith('.json')).map((one) => json(join(results, one))) : [];
+  // The folder may still hold what a machine found with an earlier plan.
+  const machines = found.filter((one) => one.plan === id);
   const { text, problems, judged, missing, withStore } = nightPage({ commit: process.env.COMMIT ?? 'unknown', image: process.env.IMAGE ?? 'unknown', plan: planned, machines,
     known: known(), all, gone: Object.keys(known().red).filter((one) => !existsSync(join(root, one))) });
   save(join(out, 'results.json'), { problems, missing, files: Object.fromEntries(judged) });

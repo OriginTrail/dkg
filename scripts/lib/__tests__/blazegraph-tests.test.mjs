@@ -323,6 +323,7 @@ test('a case on the list that is red for another reason is new again', () => {
   // A case that didn't get to run isn't green.
   assert.deepEqual(judge(A, { first: tried({ [WHOLE_FILE]: 'no' }) }, names).green, []);
   assert.deepEqual(judge(A, { first: tried({}, [], ['a']) }, names).green, []);
+  assert.deepEqual(judge(A, { first: tried({ b: 'no' }, ['a']), second: tried({ [WHOLE_FILE]: 'no' }) }, names).green, []);
   assert.deepEqual(judge(A, { first: tried({ b: 'no' }, ['a']), second: tried({ a: 'one 3' }, ['b']) }, names).green, []);
 });
 
@@ -379,7 +380,7 @@ test('the next list takes the new cases with their reasons and drops those that 
   assert.deepEqual(Object.keys(before.red[A].clock), ['a', 'gone', 'left', 'other']);
 });
 
-test('the plan says whether it has all files, and only then the page misses the stores of the others', (t) => {
+test('the commands of the guide plan some files or all, and write what there is', (t) => {
   const dir = fs.mkdtempSync(path.join(tmpdir(), 'dkg-blazegraph-commands-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const inside = (file) => path.join(dir, file);
@@ -396,14 +397,30 @@ console.log(JSON.stringify(require('node:fs').readdirSync('test').filter((file) 
   assert.deepEqual([plan({}).all, plan({ FILES: ' all ' }).all], [true, true]);
 
   const file = 'packages/query/test/graph-list-reads.test.ts';
-  const { all, machines } = plan({ FILES: file });
+  const { id, all, machines } = plan({ FILES: file });
   assert.deepEqual([all, machines.map(({ files }) => files.map((one) => one.file))], [false, [[file]]]);
   fs.mkdirSync(inside('result'));
-  fs.writeFileSync(inside('result/machine-1.json'), JSON.stringify({ machine: 1, control: true, files: { [file]: { first: tried({}, ['x']), namespaces: 1 } } }));
-  const storesNotedBy = (expected) => { command(expected, {}, 'summary', 'plan.json', 'result', 'page'); return written('page/known.json').withStore; };
-  assert.equal(storesNotedBy(0), known.withStore);
-  fs.writeFileSync(inside('plan.json'), JSON.stringify({ all: true, machines }));
-  assert.equal(storesNotedBy(1), 1);
+  const found = (from, files) => fs.writeFileSync(inside('result/machine-1.json'), JSON.stringify({ plan: from, machine: 1, control: true, files }));
+  const ended = { first: { ...tried({}, ['x']), seconds: 20 }, namespaces: 1 };
+  const summary = (expected) => {
+    fs.rmSync(inside('page'), { recursive: true, force: true });
+    command(expected, {}, 'summary', 'plan.json', 'result', 'page');
+    // The last file that it writes.
+    assert.match(fs.readFileSync(inside('page/blazegraph-tests.md'), 'utf8'), /^# All test files on Blazegraph/);
+    return written('page/results.json').problems;
+  };
+  found(id, { [file]: ended });
+  assert.deepEqual([summary(0), written('page/known.json').withStore], [[], known.withStore]);
+  // Only a plan with all files misses the stores of the others.
+  fs.writeFileSync(inside('plan.json'), JSON.stringify({ id, all: true, machines }));
+  assert.deepEqual([summary(1).length, written('page/known.json').withStore], [1, 1]);
+  // A file that did not end has no time.
+  const late = plan({ FILES: `${file} packages/query/test/query-engine.test.ts` });
+  found(late.id, { [file]: ended, 'packages/query/test/query-engine.test.ts': {} });
+  assert.deepEqual([summary(1), written('page/seconds.json')], [['1 file did not finish.'], { [file]: 20 }]);
+  // What is left in the folder from an earlier plan doesn't count.
+  plan({ FILES: file });
+  assert.deepEqual(summary(1), ['Machine 1 left no results (1 file).']);
 });
 
 test('the nightly starts all files, only warns, and waits longer than all of it can take', () => {
