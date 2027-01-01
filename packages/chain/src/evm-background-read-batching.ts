@@ -151,6 +151,13 @@ export function isCanonicalMulticall3Code(code: unknown): boolean {
   return ethers.keccak256(code) === MULTICALL3_RUNTIME_CODE_HASH;
 }
 
+// Every new ReadOpts key requires a batching decision.
+const batchingPolicy = {
+  signal: 'batch', snapshotIdentity: 'direct', policy: 'direct', isRetryable: 'direct',
+  rpcUsageConsumer: 'direct', skipPreferred: 'direct', isEmptyResult: 'direct',
+  endpointSetRetry: 'direct', deadlineMs: 'direct',
+} satisfies Record<keyof ReadOpts, 'batch' | 'direct'>;
+
 /** The read options a batch can honour: cancellation only. */
 function hasDefaultReadPolicy(opts: ReadOpts | undefined): boolean {
   if (opts === undefined) return true;
@@ -158,7 +165,8 @@ function hasDefaultReadPolicy(opts: ReadOpts | undefined): boolean {
   // or non-enumerable policies as well as ordinary option objects.
   for (let current: object | null = opts; current && current !== Object.prototype; current = Object.getPrototypeOf(current)) {
     for (const key of Reflect.ownKeys(current)) {
-      if (key !== 'signal' && Reflect.get(opts, key) !== undefined) return false;
+      const supported = Object.hasOwn(batchingPolicy, key) && batchingPolicy[key as keyof ReadOpts] === 'batch';
+      if (!supported && Reflect.get(opts, key) !== undefined) return false;
     }
   }
   return true;

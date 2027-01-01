@@ -23,7 +23,7 @@
  *     with a single trailing re-run if more events land mid-sweep.
  */
 
-import { mapWithConcurrencyDrained } from './map-with-concurrency.js';
+import { forEachWhileCurrent } from './map-with-concurrency.js';
 import {
   type CursorState,
   type ScanStep,
@@ -515,31 +515,18 @@ export async function reconcileContextGraph(
     };
 
     const scanStartedAt = performance.now();
-    let dispatchFailed = false;
+    const isCurrent = deps.isTargetCurrent && (() => deps.isTargetCurrent!(localCgId, onChainCgId));
     try {
-      await mapWithConcurrencyDrained(ordinals, ordinalConcurrency, async ordinal => {
-        try {
-          if (staleTarget || dispatchFailed) return;
-          if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
-            staleTarget = true;
-            return;
-          }
-          if (staleTarget || dispatchFailed) return;
-          highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
-          const outcome = await deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head });
-          processed += 1;
-          if (deps.isTargetCurrent && !(await deps.isTargetCurrent(localCgId, onChainCgId))) {
-            staleTarget = true;
-            return;
-          }
-          outcomes.set(ordinal, outcome);
-        } catch (error) {
-          // A synchronous throw must stop siblings even before the
-          // drained pool observes the callback's rejected promise.
-          dispatchFailed = true;
-          throw error;
-        }
-      });
+      await forEachWhileCurrent(ordinals, ordinalConcurrency, isCurrent, (ordinal, stale) => {
+        highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
+        // Start synchronously inside the pool so a synchronous failure stops the next worker.
+        return deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head })
+          .then(async outcome => {
+            processed += 1;
+            if (isCurrent && !await isCurrent()) return stale();
+            outcomes.set(ordinal, outcome);
+          });
+      }, () => { staleTarget = true; });
     } catch (error) {
       // In-flight work is drained before any completion moves the scan.
       if (!staleTarget) keepRejectedPassProgress();

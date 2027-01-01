@@ -95,7 +95,7 @@ export const DEFAULT_CONTRACT_READ_BATCH_MAX_IN_FLIGHT = 4;
 interface PendingRead {
   readonly read: Pick<BatchableContractRead<unknown>, 'target' | 'callData' | 'label'>;
   readonly accept: (data: string) => boolean;
-  readonly direct: () => void;
+  answerDirectly(): boolean;
   readonly reject: (error: unknown) => void;
   readonly detach: () => void;
   settled: boolean;
@@ -181,7 +181,8 @@ export class ContractReadBatcher {
           });
           return true;
         },
-        direct: () => {
+        answerDirectly: () => {
+          if (pending.settled) return false;
           let answer: Promise<T>;
           try { answer = Promise.resolve(read.direct()); }
           catch (error) { answer = Promise.reject(error); }
@@ -189,6 +190,7 @@ export class ContractReadBatcher {
             value => this.#settle(pending, () => resolve(value)),
             error => this.#settle(pending, () => reject(error)),
           );
+          return true;
         },
         reject,
         detach: () => { for (const remove of listeners) remove(); },
@@ -227,7 +229,7 @@ export class ContractReadBatcher {
         if (this.#saturated()) {
           // Nothing more may leave and nothing out is coming back in time:
           // what is waiting goes out the way it does without batching.
-          for (const pending of this.#pending.splice(0)) this.#answerDirectly(pending);
+          for (const pending of this.#pending.splice(0)) pending.answerDirectly();
           return;
         }
         if (this.#now() - this.#newestRequestAt < this.#stallMs) {
@@ -314,11 +316,11 @@ export class ContractReadBatcher {
       }
       let directReads = 0;
       for (const { pending } of batch.entries) {
-        if (this.#answerDirectly(pending)) directReads += 1;
+        if (pending.answerDirectly()) directReads += 1;
       }
       // Paused: nothing still waiting may sit behind another failing request.
       if (!this.accepting) {
-        for (const pending of this.#pending.splice(0)) this.#answerDirectly(pending);
+        for (const pending of this.#pending.splice(0)) pending.answerDirectly();
       }
       this.#observe({ outcome: 'failed', calls: batch.calls.length, readsByLabel, directReads });
       return;
@@ -329,16 +331,9 @@ export class ContractReadBatcher {
       if (pending.settled) continue;
       const result = results[callIndex]!;
       if (result.success && pending.accept(result.returnData)) continue;
-      if (this.#answerDirectly(pending)) directReads += 1;
+      if (pending.answerDirectly()) directReads += 1;
     }
     this.#observe({ outcome: 'served', calls: batch.calls.length, readsByLabel, directReads });
-  }
-
-  /** Hand one read to its direct path. False when its caller has already gone. */
-  #answerDirectly(pending: PendingRead): boolean {
-    if (pending.settled) return false;
-    pending.direct();
-    return true;
   }
 
   #observe(observation: ContractReadBatchObservation): void {
