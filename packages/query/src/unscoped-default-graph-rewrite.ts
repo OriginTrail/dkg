@@ -65,6 +65,7 @@ class DefaultGraphRewriter {
   private readonly variableNames: Map<string, string>;
   /** Depth of MINUS and EXISTS groups, whose contents the survey leaves out. */
   private contained = 0;
+  private projectedExists = false;
 
   constructor(private readonly scope: PreparedSparqlQuery, private readonly excluded: (variable: string) => string) {
     this.tokens = scope.prepared.tokens;
@@ -117,7 +118,10 @@ class DefaultGraphRewriter {
       if (index === skipFrom) { index = skipTo; continue; }
       if (this.keyword(index, 'EXISTS') && this.symbolAt(index + 1, '{')) {
         const closing = this.braceMatch(index + 1);
+        const projected = this.projectedExists;
+        if (skipFrom >= 0) this.projectedExists = true;
         this.walkContained(index + 1, closing);
+        this.projectedExists = projected;
         index = closing;
       }
     }
@@ -147,7 +151,10 @@ class DefaultGraphRewriter {
     const [outer, contained] = [this.survey, this.contained];
     const survey: CountSurvey = { triples: 0, simple: true, besideDropped: false };
     [this.survey, this.contained] = [survey, 0];
+    const projected = this.projectedExists;
+    this.projectedExists = false;
     this.walkGroup(opening, closing);
+    this.projectedExists = projected;
     [this.survey, this.contained] = [outer, contained];
     // Which count the store gives for one pattern beside such elements is not pinned here.
     if (count && survey.triples === 1 && survey.simple && survey.besideDropped) {
@@ -310,6 +317,12 @@ class DefaultGraphRewriter {
     return items.map((item) => {
       if (item.kind === 'union') return item.branches.map(branch => `{ ${this.render(branch)} }`).join(' UNION ');
       const holder = this.fresh('_holder');
+      // A nested FILTER EXISTS inside the projected BIND loses correlation
+      // on Blazegraph. Here only existence matters, so match the admitting
+      // graph directly. Subselects resume the ordinary bag-preserving walk.
+      if (this.projectedExists) {
+        return `GRAPH ${holder} { ${item.subject} ${item.verb} ${item.object} } ${this.excluded(holder)}${item.filter ? ` ${item.filter}` : ''}`;
+      }
       return `${item.subject} ${item.verb} ${item.object} .${item.filter ? ` ${item.filter}` : ''}`
         + ` FILTER EXISTS { GRAPH ${holder} { ${item.subject} ${item.verb} ${item.object} } ${this.excluded(holder)} }`;
     }).join(' ');
