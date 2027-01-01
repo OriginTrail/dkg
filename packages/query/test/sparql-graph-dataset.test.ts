@@ -1,3 +1,4 @@
+import { optionalGraphScenarios } from './support/optional-graph-scenarios.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   ChangelogStore, OxigraphStore, OxigraphWorkerStore, createManagedOxigraphRuntimeStoreConfigV1, createTripleStore,
@@ -133,8 +134,8 @@ describe('hasNestedSelect', () => {
 describe('planGraphDataset', () => {
   const both = ['FROM', 'FROM NAMED'] as const;
   const expected = (graphAccess: 'values' | 'dataset' | 'named', datasetClauses: readonly string[],
-    transforms: Partial<{ preservePattern: boolean; bindCallerGraphs: boolean; wrapDescriptionPattern: boolean }> = {}) => ({
-    graphAccess, datasetClauses, preservePattern: false, bindCallerGraphs: false, wrapDescriptionPattern: false, ...transforms,
+    transforms: Partial<{ pattern: 'preserve' | 'rewrite'; bindCallerGraphs: boolean; wrapDescriptionPattern: boolean }> = {}) => ({
+    graphAccess, datasetClauses, pattern: 'rewrite', bindCallerGraphs: false, wrapDescriptionPattern: false, ...transforms,
   });
   // On Oxigraph every read's named graphs come from its dataset alone, with a default graph where it reads one.
   const named = ['FROM NAMED'] as const;
@@ -145,9 +146,9 @@ describe('planGraphDataset', () => {
     ['ASK { ?s <urn:p>* ?o }', expected('named', named), expected('dataset', both)],
     ['CONSTRUCT { ?s ?p ?o } WHERE { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } }', expected('named', named), expected('dataset', both)],
     ['DESCRIBE ?s WHERE { ?s ?p ?o }', expected('named', both), expected('dataset', both, { wrapDescriptionPattern: true })],
-    ['DESCRIBE <urn:s>', expected('named', ['FROM'], { preservePattern: true }), expected('dataset', ['FROM'], { preservePattern: true })],
+    ['DESCRIBE <urn:s>', expected('named', ['FROM'], { pattern: 'preserve' }), expected('dataset', ['FROM'], { pattern: 'preserve' })],
     ['DESCRIBE ?s WHERE { { SELECT ?s WHERE { ?s ?p ?o } } }', expected('named', both), expected('dataset', both, { wrapDescriptionPattern: true })],
-    ['SELECT ?s WITH { SELECT ?s { ?s ?p ?o } } AS %x { INCLUDE %x }', expected('named', both, { preservePattern: true }), expected('dataset', both, { preservePattern: true })],
+    ['SELECT ?s WITH { SELECT ?s { ?s ?p ?o } } AS %x { INCLUDE %x }', expected('named', both, { pattern: 'preserve' }), expected('dataset', both, { pattern: 'preserve' })],
     ['SELECT * WHERE { GRAPH ?g { ?s (<urn:a>|<urn:b>)+ ?o } }', expected('named', named), expected('dataset', both, { bindCallerGraphs: true })],
     ['SELECT * WHERE { GRAPH ?g { ?s <urn:p>+ ?o } }', expected('named', named), expected('dataset', both)],
     ['SELECT * WHERE { GRAPH ?g { BIND(<urn:g> AS ?g) ?s <urn:p>+ ?o } }', expected('named', named), expected('dataset', both, { bindCallerGraphs: true })],
@@ -316,6 +317,29 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       expect(text).not.toContain('UNION');
     }
   });
+
+  it.each(['?s', '(COUNT(*) AS ?n)'])('rejects an uncorrelated GRAPH subquery on Blazegraph (%s)', projection => {
+    const source = scope(`SELECT * WHERE { GRAPH ?g { { SELECT ${projection} WHERE { ?s <urn:p> ?o } } } }`);
+    expect(() => rewriteGraphSet(source, graphs, 'values-union', 'blazegraph')).toThrow(/GROUP BY/);
+  });
+
+  it.each([
+    'VALUES ?k { UNDEF } OPTIONAL { ?s ?p ?v FILTER(?k = ?v) }',
+    'OPTIONAL { ?k ?p ?o } OPTIONAL { ?s ?p ?v FILTER(?k = ?v) }',
+    'VALUES ?k { 1 } OPTIONAL { ?s ?p ?v FILTER EXISTS { ?s ?p ?k } }',
+  ])('refuses unsafe correlated OPTIONAL in %s', pattern => {
+    expect(() => rewriteGraphSet(scope(`SELECT ?s WHERE { ${pattern} }`), ['urn:g'], 'values-union', 'blazegraph'))
+      .toThrow(/OPTIONAL/);
+  });
+
+  it.each([
+    'SELECT (EXISTS { ?s <urn:p> ?x . ?x <urn:q> ?y } AS ?e) WHERE { VALUES ?s { <urn:a> } }',
+    'SELECT ?s WHERE { OPTIONAL { ?s ?p ?o } } ORDER BY EXISTS { ?s <urn:q> ?x }',
+  ])('refuses outer graph expressions that would read a merged dataset in %s', query => {
+    expect(() => rewriteGraphSet(scope(query), ['urn:g', 'urn:h'], 'values-union', 'blazegraph')).toThrow(/explicit GRAPH/);
+  });
+
+  describe('graph-local OPTIONAL over admitted graphs', () => optionalGraphScenarios(scope, ready));
 
   it('bounds the total expansion across multiple GRAPH operands', () => {
     const source = scope('SELECT * WHERE { GRAPH ?g { ?s (<urn:a>|<urn:b>)+ ?o } GRAPH ?h { ?s (<urn:a>|<urn:b>)+ ?o } }');

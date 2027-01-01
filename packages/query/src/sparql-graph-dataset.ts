@@ -5,6 +5,8 @@ import {
   type SparqlLexicalToken,
 } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
+import { singleEvaluation, localOptionals, type OptionalStrategy } from './sparql-local-optionals.js';
+import { holdsSubquery } from './sparql-graph-block.js';
 import type { GraphAccessMode } from './sparql-graph-access.js';
 import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import {
@@ -36,13 +38,13 @@ export function graphDatasetRewriteReady(value: PreparedSparqlQuery, graphs: rea
 
 /** Complete policy for graph access, dataset scope, and ordered transformations. */
 export interface GraphDatasetPlan {
+  readonly pattern: 'rewrite' | OptionalStrategy;
   readonly graphAccess: GraphAccessMode;
   /**
    * Every scoped read carries its dataset: FROM sets the default graph and FROM
    * NAMED the named graphs to the read's graphs.
    */
   readonly datasetClauses: readonly ('FROM' | 'FROM NAMED')[];
-  readonly preservePattern: boolean;
   readonly bindCallerGraphs: boolean;
   readonly wrapDescriptionPattern: boolean;
 }
@@ -145,10 +147,23 @@ export function readsNeedGraphList(scope: PreparedSparqlQuery): boolean {
   return scope.hasGraphClause && hasCallerGraphExpressionAssignments(scope);
 }
 
+function checkGraphSubqueries(scope: PreparedSparqlQuery): void {
+  for (const target of scope.graphTargets) {
+    if (target.kind !== 'variable') continue;
+    const start = target.targetTokenIndex + 1;
+    const end = scope.structure.braces.matchingTokenIndexes[start] ?? -1;
+    if (holdsSubquery(scope, start, end)) {
+      throw new ScopedQueryViolationError('Blazegraph cannot scope a subquery inside GRAPH ?g. Move SELECT outside GRAPH and use GROUP BY ?g for per-graph aggregates.');
+    }
+  }
+}
+
 export function planGraphDataset(
   scope: PreparedSparqlQuery,
   engine: SparqlEngineFamily | null,
 ): GraphDatasetPlan {
+  if (engine === 'blazegraph') checkGraphSubqueries(scope);
+  const optionalRanges = engine === 'blazegraph' ? singleEvaluation(scope) : null;
   const graphlessDescription = scope.operation === 'DESCRIBE' && !scope.where;
   const scopedDescription = scope.operation === 'DESCRIBE' && (graphlessDescription || engine !== 'oxigraph');
   if (scopedDescription && scope.hasGraphClause) {
@@ -171,7 +186,7 @@ export function planGraphDataset(
     graphAccess,
     datasetClauses: graphlessDescription ? ['FROM']
       : !oxigraph || readsDefaultGraph ? ['FROM', 'FROM NAMED'] : ['FROM NAMED'],
-    preservePattern: graphlessDescription || scope.readsOnlyDeclaredNamedSet,
+    pattern: optionalRanges ?? (graphlessDescription || scope.readsOnlyDeclaredNamedSet ? 'preserve' : 'rewrite'),
     // Oxigraph repeats the rows of a GRAPH ?var block that assigns ?var a constant, at any
     // depth, once per graph it iterates; a constant branch per graph keeps one row per match.
     bindCallerGraphs: !scopedDescription && (oxigraph || graphAccess === 'dataset') && needsCallerGraphBinding(scope, engine),
@@ -222,6 +237,7 @@ export function applyGraphDataset<Reason extends string>(
   graphs: readonly string[],
   engine: SparqlEngineFamily | null,
   rewrite: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
+  distinctOptionals = false,
 ): GraphDatasetRewriteResult<Reason | 'missing-where'> {
   // The last check before a caller's scoped read reaches the store: whatever built
   // these graphs, none of them is in a read-graph partition.
@@ -229,7 +245,8 @@ export function applyGraphDataset<Reason extends string>(
     throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
   }
   const plan = planGraphDataset(scope, engine);
-  const result = plan.preservePattern ? sparqlRewriteReady(scope) : rewrite(plan.graphAccess);
+  const result = plan.pattern === 'rewrite' ? rewrite(plan.graphAccess)
+    : sparqlRewriteReady(plan.pattern === 'preserve' ? scope : localOptionals(scope, graphs, plan.pattern.ranges, distinctOptionals, plan.graphAccess, hasRepeatedCompoundPath));
   if (result.kind !== 'ready') return result;
   let rewritten = result.value;
   // On Oxigraph a constant graph assignment over more graphs than the branches allow keeps

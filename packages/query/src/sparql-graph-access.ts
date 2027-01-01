@@ -1,6 +1,26 @@
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
 import { assertSafeIri } from '@origintrail-official/dkg-core';
-import type { VariableAllocator } from './sparql-rewrite-names.js';
+import type { PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
+
+import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
+
+/** SELECT-free repeated compound paths use constant graphs within the branch budget. */
+export function useConstantGraphs(scope: PreparedSparqlQuery, graphs: readonly string[], compound: (query: PreparedSparqlQuery) => boolean) {
+  return graphs.length > 0 && graphs.length <= MAX_CALLER_GRAPH_BRANCHES && compound(scope);
+}
+
+/** Repeat only the graph-local body. Each branch gets its own blank labels. */
+export function constantGraphBranches(
+  scope: PreparedSparqlQuery, graphs: readonly string[], project?: (read: string) => string,
+): string {
+  const { openEnd, close } = scope.where!;
+  const branch = createBlankNodeRenamer(scope);
+  return graphs.map(graph => {
+    const read = `GRAPH <${assertSafeIri(graph)}> { ${branch(openEnd, close)} }`;
+    return `{ ${project ? project(read) : read} }`;
+  }).join(' UNION ');
+}
 
 /**
  * values: the graphs are listed in the query. dataset: the query's dataset selects them,

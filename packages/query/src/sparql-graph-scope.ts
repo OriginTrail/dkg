@@ -14,13 +14,12 @@ import {
 } from './sparql-rewrite-result.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 import { applyGraphDataset, applyEmptyGraphDataset, hasAlternatives, hasNestedSelect, hasRepeatedCompoundPath, hasRepeatedPathStep, hasUnion, withDatasetClauses, graphDatasetRewriteReady, type GraphDatasetRewriteResult } from './sparql-graph-dataset.js';
-import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
 import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
-import { createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
-import { createBlankNodeRenamer, createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
+import { useConstantGraphs, constantGraphBranches, createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
+import { createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 export { transitionGraphScope } from './sparql-query-transition.js';
 
@@ -177,16 +176,10 @@ function wrapWithGraphUnion(
       `${before} GRAPH <${assertSafeIri(graphUris[0])}> { ${inner} } ${after}`,
     ));
   }
-  const branchSource = createBlankNodeRenamer(scope);
   const variables = scope.whereVariables.map(variable => variable.source).join(' ') || subselect?.empty?.variable;
-  const branches = graphUris
-    .map((graph) => {
-      const read = `GRAPH <${assertSafeIri(graph)}> { ${branchSource(openEnd, close)} }`;
-      return subselect
-        ? `{ SELECT ${variables} WHERE { ${read}${subselect.empty?.bind ?? ''} }${graphSubselectLimit(scope)} }`
-        : `{ ${read} }`;
-    })
-    .join(' UNION ');
+  const branches = constantGraphBranches(scope, graphUris, subselect
+    ? read => `SELECT ${variables} WHERE { ${read}${subselect.empty?.bind ?? ''} }${graphSubselectLimit(scope)}`
+    : undefined);
   return ready(transitionGraphScope(scope, `${before} ${branches} ${after}`));
 }
 
@@ -275,9 +268,11 @@ export function rewriteGraphSet(
   engine: SparqlEngineFamily | null = null,
 ): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if ('kind' in graphUris) return applyEmptyGraphDataset(scope, graphUris.absentGraph);
+  const deduplicate = policy === 'deduplicated-values-union' || policy === 'distinct-values-union';
   return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
-    const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
+    const unique = [...new Set(graphUris)];
+    const access = createGraphAccess(graphAccess, unique, allocate, engine);
     const strategies: ((input: PreparedGraphScope, graphs: readonly string[]) => GraphScopeRewriteResult)[] = [
       (input, graphs) => wrapWithGraphUnion(input, graphs),
     ];
@@ -301,10 +296,10 @@ export function rewriteGraphSet(
     // up to a limit that keeps the query short: above it, the table. So does a query with a nested SELECT, whose count,
     // DISTINCT or LIMIT must cover all graphs. `union-only` writes branches anyway, for both and without a limit.
     if (engine !== 'oxigraph' && (policy === 'union-only' ? hasRepeatedPathStep(scope)
-      : hasRepeatedCompoundPath(scope) && !hasNestedSelect(scope) && new Set(graphUris).size <= MAX_CALLER_GRAPH_BRANCHES)) {
+      : useConstantGraphs(scope, unique, hasRepeatedCompoundPath) && !hasNestedSelect(scope))) {
       strategies.unshift((input, graphs) => wrapWithGraphUnion(input, [...new Set(graphs)], alternatives ? { empty } : undefined));
     }
-    if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
+    if (deduplicate) {
       strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
     }
     let last = unsupported('strategy-rejected');
@@ -314,7 +309,7 @@ export function rewriteGraphSet(
       last = result;
     }
     return last;
-  });
+  }, deduplicate);
 }
 
 /** Scope a read to one graph on a store with this engine. */
