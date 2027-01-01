@@ -7,6 +7,7 @@ import {
   resolveRfc64PublicCatalogActivationChainIdentityV1,
 } from '@origintrail-official/dkg-agent/rfc64/public-catalog-activation-config-v1';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as storage from '@origintrail-official/dkg-storage';
 import { ApiClient } from '../src/api-client.js';
 import { registerLifecycleCommands } from '../src/commands/lifecycle.js';
 import * as manifest from '../src/daemon/manifest.js';
@@ -193,6 +194,20 @@ async function cleanUpStoreQuads(): Promise<void> {
 
 describe('/api/status external-store quad count', () => {
   afterEach(cleanUpStoreQuads);
+
+  it('reports the decorated store incident and omits the field when it clears', async () => {
+    const incident = { since: 1, lastTimeoutAt: 120_001 };
+    const lookup = vi.spyOn(storage, 'blazegraphStall').mockReturnValue(incident);
+    const query = async () => COUNT_123;
+    const store = { innerStore: {}, query };
+    const { server, baseUrl } = await startStatusServer(query, LOCAL_STORE, { agentOverrides: { store } });
+    try {
+      expect((await fetchStatus(baseUrl)).body).toMatchObject({ storeStall: incident });
+      expect(lookup).toHaveBeenCalledWith(store);
+      lookup.mockReturnValue(undefined);
+      expect((await fetchStatus(baseUrl)).body).not.toHaveProperty('storeStall');
+    } finally { await closeServer(server); }
+  });
 
   it('reports the full source commit for exact-build devnet release checks', async () => {
     vi.spyOn(manifest, 'loadBuildInfo').mockReturnValue({
