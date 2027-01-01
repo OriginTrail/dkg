@@ -280,7 +280,15 @@ export function respondWithDaemonError(res: ServerResponse, err: any): void {
     jsonResponse(res, 400, noFundedPublisherWalletBody(typeof err?.message === 'string' ? err.message : String(err)));
   } else if (respondIfPcaFundingUnknown(res, err)) {
     // A rethrowing publish path has the same retryable verdict as /vm/publish.
-  } else if (isListContextGraphsBudgetExceeded(err)) {
+  } else if (!respondIfReadUnavailable(res, err)) {
+    enrichEvmError(err);
+    jsonResponse(res, 500, { error: err?.message ?? String(err) });
+  }
+}
+
+/** Preserve retry and outcome metadata even when a read has a route-specific fallback. */
+export function respondIfReadUnavailable(res: ServerResponse, err: unknown): boolean {
+  if (isListContextGraphsBudgetExceeded(err)) {
     res.setHeader('Retry-After', '1');
     jsonResponse(res, 503, {
       error: 'Context graph listing is temporarily busy; retry the request',
@@ -301,9 +309,9 @@ export function respondWithDaemonError(res: ServerResponse, err: any): void {
     // of 500.
     // Code-keyed, so on-chain reverts (no transport code) fall through to 500.
   } else {
-    enrichEvmError(err);
-    jsonResponse(res, 500, { error: err?.message ?? String(err) });
+    return false;
   }
+  return true;
 }
 
 export function oversizedRdfLiteralResponseBody(err: unknown): Record<string, unknown> {

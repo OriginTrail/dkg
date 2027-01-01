@@ -150,6 +150,30 @@ describe('GET /api/context-graph/list opt-in filters (#3919)', () => {
       };
     });
 
+    it('keeps the retry signal when a listing without a caller exhausts its budget', async () => {
+      agent.listContextGraphs = async (options: unknown) => {
+        seenOptions.push(options);
+        throw { code: 'CONTEXT_GRAPH_LIST_BUDGET_EXCEEDED', retryable: true, timeoutMs: 500 };
+      };
+      const response = await fetch(`${baseUrl}/api/context-graph/list`);
+      expect(seenOptions).toEqual([{ callerAgentAddress: null }]);
+      expect(response.status).toBe(503);
+      expect(response.headers.get('Retry-After')).toBe('1');
+      expect(await response.json()).toMatchObject({ code: 'CONTEXT_GRAPH_LIST_BUDGET_EXCEEDED', retryable: true });
+    });
+
+    it('does not echo internal errors or retry under another identity', async () => {
+      agent.listContextGraphs = async (options: unknown) => {
+        seenOptions.push(options);
+        throw new SyntaxError('internal backend details');
+      };
+      const { status, text } = await listBody('', { headers: { authorization: 'Bearer agent-token' } });
+      expect(seenOptions).toEqual([{ callerAgentAddress: AGENT_ADDRESS }]);
+      expect(status).toBe(500);
+      expect(JSON.parse(text).code).toBe('CONTEXT_GRAPH_LIST_FAILED');
+      expect(text).not.toContain('internal backend details');
+    });
+
     it('asks the agent exactly what it always did when no filter is sent', async () => {
       for (const query of ['', '?', '?unrelated=1', '?NAMED=true&OnChain=false']) {
         const { status, text } = await listBody(query);
