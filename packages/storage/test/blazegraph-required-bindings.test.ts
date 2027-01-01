@@ -88,6 +88,21 @@ it.each([false, true])('checks a projected variable missing from the row even wi
   } finally { await store.close(); }
 });
 
+it('replaces a partial SELECT * response even when the missing column is absent from its header', async () => {
+  const subject = { type: 'uri', value: 'urn:complete' };
+  const send = vi.fn()
+    .mockResolvedValueOnce(Response.json({ head: { vars: ['s'] }, results: { bindings: [{ s: { type: 'uri', value: 'urn:partial' } }] } }))
+    .mockResolvedValueOnce(Response.json({ head: { vars: ['s', 'o'] }, results: { bindings: [{ s: subject, o: { type: 'literal', value: 'ok' } }] } }));
+  vi.stubGlobal('fetch', send);
+  const store = new BlazegraphStore('http://blazegraph.invalid/sparql');
+  try {
+    const result = await store.query('SELECT * WHERE { ?s <urn:predicate> ?o }');
+    if (result.type !== 'bindings') throw new Error('expected bindings');
+    expect(result.bindings).toEqual([{ s: 'urn:complete', o: '"ok"' }]);
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally { await store.close(); }
+});
+
 it('expires a pending retry at the original deadline', async () => {
   vi.useFakeTimers();
   const send = vi.fn().mockImplementationOnce(async () => {

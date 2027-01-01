@@ -1,6 +1,7 @@
 import { readSolutionModifiers, type SparqlSolutionModifiers } from './sparql-solution-modifiers.js';
 import {
   isSparqlKeyword,
+  prepareSparql,
   isSparqlWordPayload,
   type SparqlLexicalToken,
   type ValidPreparedSparql,
@@ -307,4 +308,29 @@ export function prepareSparqlQuery(prepared: ValidPreparedSparql): PreparedSparq
     graphTargets,
     graphVariables,
   };
+}
+
+// Only prove simple mandatory graph patterns. Expressions, subqueries,
+// alternatives and solution modifiers can legitimately leave variables unbound.
+export function requiredSelectBindings(source: string): Set<string> {
+  const prepared = prepareSparql(source);
+  if (prepared.status !== 'valid') return new Set();
+  const scope = prepareSparqlQuery(prepared);
+  if (scope.operation !== 'SELECT' || !scope.where) return new Set();
+  const { tokens } = prepared;
+  const { openingTokenIndex, closingTokenIndex } = scope.where;
+  for (let i = openingTokenIndex + 1; i < closingTokenIndex; i++) {
+    const token = tokens[i]!;
+    if (token.kind === 'word' && !isSparqlKeyword(tokens, i, 'GRAPH') && token.logicalValue !== 'a') return new Set();
+    else if (token.kind === 'symbol' && !['{', '}', '.', ';', ','].includes(token.logicalValue)) return new Set();
+  }
+  const names = new Set(scope.whereVariables.map(variable => variable.logicalName));
+  const projected = new Set<string>();
+  for (let i = prepared.prologue.endTokenIndex; i < openingTokenIndex; i++) {
+    const token = tokens[i];
+    if (!token || scope.structure.parentheses.depthBefore[i] !== 0) continue;
+    if (token.kind === 'symbol' && token.logicalValue === '*') return names;
+    if (token.kind === 'variable' && names.has(token.logicalValue.slice(1))) projected.add(token.logicalValue.slice(1));
+  }
+  return projected;
 }
