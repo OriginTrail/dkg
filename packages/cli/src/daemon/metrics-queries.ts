@@ -100,9 +100,14 @@ interface MetricsAgentQueryResult {
 
 /** Managed Oxigraph is already mapped to its runtime sparql-http backend here.
  * External stores cannot provide an unscoped snapshot with write detection. */
-export function storeCountMetricsForBackend(backend: string | undefined, query: MetricsCountQuery) {
+export function storeCountMetricsForBackend(backend: string | undefined, agent: { query: MetricsCountQuery }) {
   if (isExternalBackend(backend)) return { getStoreCountSnapshot: async () => null };
-  return createStoreCountMetrics(query);
+  // Keep the agent as the receiver. Embedded queries use the agent's
+  // authorization, accounting and background read options.
+  const read: MetricsCountQuery = (sparql, options) => {
+    return agent.query(sparql, options);
+  };
+  return createStoreCountMetrics(read);
 }
 
 interface ReconciledStoreCountSnapshot {

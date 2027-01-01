@@ -8,15 +8,19 @@ import { createStoreCountMetrics, storeCountMetricsForBackend } from '../src/dae
 
 it.each(['blazegraph', 'sparql-http'])('omits unavailable counts without probing %s', async backend => {
   const query = vi.fn();
-  const metrics = storeCountMetricsForBackend(backend, query);
-  expect(await metrics.getStoreCountSnapshot()).toBeNull();
-  expect(await metrics.getStoreCountSnapshot()).toBeNull();
+  const metrics = storeCountMetricsForBackend(backend, { query });
+  const { collector, persisted } = collectorFixture(metrics, () => 42_000);
+  const unavailable = { total_triples: null, total_kcs: null, total_kas: null,
+    confirmed_kcs: null, tentative_kcs: null, contextGraph_count: 2 };
+  expect(await collector.collectAndStore()).toMatchObject(unavailable);
+  expect(persisted).toHaveLength(1);
+  expect(persisted[0]).toMatchObject(unavailable);
   expect(query).not.toHaveBeenCalled();
 });
 
 it.each([undefined, 'oxigraph-worker'])('keeps the exact local snapshot on %s', async backend => {
   const query = vi.fn(async () => countRow('7'));
-  expect(await storeCountMetricsForBackend(backend, query).getStoreCountSnapshot()).toMatchObject({ totalTriples: 7 });
+  expect(await storeCountMetricsForBackend(backend, { query }).getStoreCountSnapshot()).toMatchObject({ totalTriples: 7 });
   expect(query).toHaveBeenCalledOnce();
 });
 
@@ -30,7 +34,7 @@ const countRow = (value: string) => ({ bindings: [{
 }] });
 const askRow = (value: boolean) => ({ bindings: [{ result: String(value) }] });
 
-function collectorFixture(counts: ReturnType<typeof createStoreCountMetrics>, now: () => number) {
+function collectorFixture(counts: Pick<MetricsSource, 'getStoreCountSnapshot'>, now: () => number) {
   const source: MetricsSource = {
     getPeerCount: () => 0,
     getDirectPeerCount: () => 0,
