@@ -118,15 +118,22 @@ export class PendingPublishRegistry {
       if (this.paused || this.entries.get(ual) !== record) return;
       if (this.protected(record)) return;
       expiry.running = true;
-      const running = withKeyedLocks(this.admissionLocks, [ual], async () => {
+      const roots = record.pending.rootEntities.map(root => JSON.stringify([record.pending.contextGraphId, root]));
+      const running = withKeyedLocks(this.admissionLocks, [ual, ...roots], async () => {
         // Admission may have replaced this UAL while expiry waited for its gate.
         if (this.paused || expiry.cancelled || this.entries.get(ual) !== record || this.protected(record)) return;
         try {
           // The first deletion can succeed even if the second fails or times out.
           // Persist the decision before deleting anything, also on a retry
           // following a failed journal write.
-          record.pending.cleanupStarted = true;
-          await this.persist();
+          if (!record.pending.cleanupStarted) {
+            record.pending.cleanupStarted = true;
+            try { await this.persist(); } catch (error) {
+              // No deletion was issued. Confirmation may still win before retry.
+              delete record.pending.cleanupStarted;
+              throw error;
+            }
+          }
           await expiry.expire();
         } catch (error) {
           // Keep the original journal deadline for a restart, and avoid a hot
@@ -180,8 +187,8 @@ export class PendingPublishRegistry {
     });
   }
   /** Serialize the entire storage admission against expiry for this UAL. */
-  admit<T>(ual: string, store: (accept: AcceptPendingPublish) => Promise<T>): Promise<T> {
-    return withKeyedLocks(this.admissionLocks, [ual], () => store((pending, cleanup) => {
+  admit<T>(ual: string, store: (accept: AcceptPendingPublish) => Promise<T>, roots: string[] = []): Promise<T> {
+    return withKeyedLocks(this.admissionLocks, [ual, ...roots], () => store((pending, cleanup) => {
       if (pending.ual !== ual) throw new Error('Pending publish does not match its admission UAL');
       this.register(pending, cleanup);
       void this.persist();

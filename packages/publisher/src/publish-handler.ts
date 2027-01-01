@@ -521,7 +521,7 @@ export class PublishHandler {
           rejectionReason: '',
           publicByteSize,
         });
-      });
+      }, request.kas.map(ka => JSON.stringify([request.contextGraphId, ka.rootEntity])));
     } catch (err) {
       this.log.error(ctx, `Publish handling failed: ${err instanceof Error ? err.message : String(err)}`);
       return this.rejectAck(err instanceof Error ? err.message : 'Unknown error');
@@ -790,37 +790,44 @@ export class PublishHandler {
   }
 
   private async expireRestoredPublish(pending: PendingPublish): Promise<void> {
-    const ctx = createOperationContext('publish');
-    const { ual } = pending;
+    const { ual, graphScoped, contextGraphId } = pending;
+    const meta = this.graphManager.metaGraphUri(contextGraphId);
     try {
-      const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
-      const { graphScoped } = pending;
-      const cleanup = async () => {
-        if (await this.isPublishConfirmed(ual, pending.contextGraphId)) return;
-        if (graphScoped) {
-          // A delayed retry may now refer to a different tentative materialization.
-          const current = await readCurrentAssertionVersion(this.store, metaGraph, ual);
+      if (graphScoped) {
+        await withMaterializationLock(meta, ual, async () => {
+          if (await this.isPublishConfirmed(ual, contextGraphId)) return;
+          const current = await readCurrentAssertionVersion(this.store, meta, ual);
           if (current !== undefined && current !== BigInt(graphScoped.assertionVersion)) return;
           await this.store.dropGraph(graphScoped.vmGraph);
           await this.store.dropGraph(graphScoped.swmGraph);
-        } else {
-          const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
-          for (const rootEntity of pending.rootEntities) {
-            await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
-            await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
-          }
-          // A raw UAL prefix would let a retry for /1 erase a later /10.
-          await this.store.deleteBySubjectPrefix(metaGraph, ual + '/');
-        }
-        await deleteByPatternWithoutCount(this.store, { graph: metaGraph, subject: ual });
-        this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
-      };
-      if (graphScoped) await withMaterializationLock(metaGraph, ual, cleanup);
-      else await cleanup();
+          await deleteByPatternWithoutCount(this.store, { graph: meta, subject: ual });
+        });
+      } else {
+        await this.expireRestoredLegacy(pending, meta);
+      }
     } catch (err) {
-      this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+      this.log.error(createOperationContext('publish'), `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
       throw err;
     }
+  }
+
+  private async expireRestoredLegacy({ ual, contextGraphId, rootEntities }: PendingPublish, meta: string): Promise<void> {
+    if (await this.isPublishConfirmed(ual, contextGraphId)) return;
+    const graph = this.graphManager.dataGraphUri(contextGraphId);
+    // Admission shares the registry's per-context root locks. A newer owner
+    // may already be confirmed (and gone from memory) when a retry starts.
+    for (const root of rootEntities) {
+      const owners = await this.store.query(`SELECT ?owner WHERE { GRAPH <${assertSafeIri(meta)}> {
+        ?owner <http://dkg.io/ontology/rootEntity> <${assertSafeIri(root)}> .
+        FILTER(?owner != <${assertSafeIri(ual)}> && !STRSTARTS(STR(?owner), CONCAT(STR(<${assertSafeIri(ual)}>), "/")))
+      } } LIMIT 1`);
+      if (owners.type !== 'bindings') throw new Error('Missing root ownership result');
+      if (owners.bindings.length) continue;
+      await deleteByPatternWithoutCount(this.store, { graph, subject: root });
+      await this.store.deleteBySubjectPrefix(graph, root + '/.well-known/genid/');
+    }
+    await this.store.deleteBySubjectPrefix(meta, ual + '/');
+    await deleteByPatternWithoutCount(this.store, { graph: meta, subject: ual });
   }
 
   private async isPublishConfirmed(ual: string, contextGraphId: string): Promise<boolean> {

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, decodePublishAck, decodePublishRequest, encodePublishRequest, GRAPH_KA_CONTENT_SCOPE_VERSION, MemoryLayer, createGraphKnowledgeAssetScope, knowledgeAssetLayerGraphUri } from '@origintrail-official/dkg-core';
 import { GraphManager, OxigraphStore } from '@origintrail-official/dkg-storage';
+import { withMaterializationLock } from '../src/metadata.js';
 import { PublishHandler } from '../src/publish-handler.js';
 import { ChainEventPoller } from '../src/chain-event-poller.js';
 import { computeFlatKCRootV10 } from '../src/merkle.js';
@@ -441,6 +442,53 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it('still accepts confirmation after a rejected marker save', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const journal = memoryPublishJournal({ save: async rows => {
+      if (rows[0]?.cleanupStarted) throw new Error('disk busy');
+    } });
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_010);
+      expect(pendingRegistry(handler).get(ual)?.cleanupStarted).toBeUndefined();
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 1n, endKAId: 1n, chainId: 'mock:0' })).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_001);
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
+  it('protects a different confirmed UAL that reuses the root during cleanup backoff', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const entry = journalEntry({ ual, contextGraphId: 'cg', createdAt: Date.now() - 7_200_000, rootEntities: ['urn:expiry'] });
+    const journal = memoryPublishJournal({ load: async () => [entry] });
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    const graph = new GraphManager(store).dataGraphUri('cg');
+    const prefix = store.deleteBySubjectPrefix.bind(store);
+    vi.spyOn(store, 'deleteBySubjectPrefix').mockImplementation(async (g, subject) => {
+      if (subject === ual + '/') throw new Error('metadata busy');
+      return prefix(g, subject);
+    });
+    try {
+      await store.insert(quads.map(q => ({ ...q, graph })));
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      const data = () => store.query(`ASK { GRAPH <${graph}> { <urn:expiry> <urn:p> "retained" } }`);
+      await expect(data()).resolves.toMatchObject({ value: false });
+      vi.mocked(store.deleteBySubjectPrefix).mockRestore();
+      const request = decodePublishRequest(publish);
+      const second = encodePublishRequest({ ...request, ual: `did:dkg:mock:0/${author}/2`, startKAId: 2n, endKAId: 2n,
+        kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(second, publishPeer('second'))).accepted).toBe(true);
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' })).toBe(true);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(handler.hasPendingPublishes).toBe(false);
+      await expect(data()).resolves.toMatchObject({ value: true });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('preserves a newer tentative update when a failed SWM drop is retried', async () => {
     vi.useFakeTimers();
     const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [],
@@ -461,9 +509,14 @@ describe('default pending publish recovery and expiry', () => {
       await vi.advanceTimersByTimeAsync(10);
       expect(rows[0]?.cleanupStarted).toBe(true);
       expect(spy.mock.calls.map(([graph]) => graph)).toEqual(graphs);
-      await store.delete([version('1')]);
-      await store.insert([version('2'), ...graphs.map(graph => ({ graph, subject: ual, predicate: 'urn:p', object: '"new"' }))]);
-      await vi.advanceTimersByTimeAsync(30_001);
+      await withMaterializationLock(meta, ual, async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(rows).toHaveLength(1);
+        await store.delete([version('1')]);
+        await store.insert([version('2'), ...graphs.map(graph => ({ graph, subject: ual, predicate: 'urn:p', object: '"new"' }))]);
+      });
+      await vi.advanceTimersByTimeAsync(1);
       expect(rows).toEqual([]);
       expect(spy).toHaveBeenCalledTimes(2);
       await expect(store.query(`ASK { GRAPH <${meta}> { <${ual}> <${version('2').predicate}> "2" } }`)).resolves.toMatchObject({ value: true });
