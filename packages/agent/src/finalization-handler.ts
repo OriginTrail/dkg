@@ -82,6 +82,7 @@ import {
   resolveConfirmedGraphScopedVm,
   resolveLocallyConfirmedGraphScopedVm,
 } from './confirmed-graph-scoped-vm-resolver.js';
+import { legacyPublishedPresence } from './legacy-published-presence.js';
 import { createUnmatchedOldShares, findPublishedContentInOldShare, giveUpOldShare, hasGraphScopedMetadata } from './published-content-in-old-share.js';
 import {
   exceedsExactGraphReadLimit,
@@ -2392,34 +2393,6 @@ export class FinalizationHandler {
     });
   }
 
-  /**
-   * Read-both (adversarial review F5, RFC ka-metadata-trim): the REQUIRED
-   * `dkg:status "confirmed"` ASK used to target only the per-cgId partition
-   * meta graph — but the minimal partition shape (`restateKaPartition`, the
-   * publisher's own same-graph promote) no longer carries `dkg:status`; the
-   * status row lives in the LABEL `_meta` graph. Without the fallback the
-   * gossip/chain-reconcile dedup never fired on new-shape stores and the
-   * publisher's own broadcast echo re-promoted. Old-shape stores (and the
-   * replica full-move path, which still writes status into the partition)
-   * keep their original semantics via the first GRAPH clause; `labelMetaGraph`
-   * is only consulted as the UNION branch.
-   */
-  private async isAlreadyConfirmed(ual: string, metaGraph: string, labelMetaGraph?: string): Promise<boolean> {
-    try {
-      const safeUal = assertSafeIri(ual);
-      const partitionPattern = `GRAPH <${assertSafeIri(metaGraph)}> { <${safeUal}> <http://dkg.io/ontology/status> "confirmed" }`;
-      const ask = labelMetaGraph && labelMetaGraph !== metaGraph
-        ? `ASK { { ${partitionPattern} } UNION { GRAPH <${assertSafeIri(labelMetaGraph)}> { <${safeUal}> <http://dkg.io/ontology/status> "confirmed" } } }`
-        : `ASK { ${partitionPattern} }`;
-      const result = await this.store.query(ask, {
-        source: 'agent.finalization.alreadyConfirmed',
-      });
-      return result.type === 'boolean' && result.value === true;
-    } catch {
-      return false;
-    }
-  }
-
   /** Constant-time exact graph-scoped reconciliation. */
   private async reconcileExactChainRegisteredKC(
     rawInput: ChainReconciledKCInput,
@@ -2517,19 +2490,17 @@ export class FinalizationHandler {
   ): Promise<ChainReconciledKCOutcome> {
     const exact = await this.reconcileExactChainRegisteredKC(rawInput, ctx);
     if (!exact.legacyMarkerEligible) return exact.outcome;
-    const { contextGraphId, onChainCgId, ual } = exact.input;
-    const rootMetaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
-    const targetMetaGraph = onChainCgId.length > 0
-      ? contextGraphMetaUri(contextGraphId, onChainCgId)
-      : rootMetaGraph;
-
-    // The ordinary compatibility path may retain the historical confirmed
-    // marker shortcut. Exact RFC-64 fetch cannot use this marker because it
-    // proves neither the current assertion version nor the current chain root.
-    const inOlderLayout = await this.isAlreadyConfirmed(ual, targetMetaGraph, rootMetaGraph);
-    const share = await findPublishedContentInOldShare(this.store, this.chain, { ...exact.input, inOlderLayout }, this.unmatchedOldShares);
-    // One in the older layout would count as confirmed below and never be visited again, so it waits for the next pass.
-    const withoutAnswer = inOlderLayout ? 'unverified' : exact.outcome;
+    const { ual } = exact.input;
+    const presence = await legacyPublishedPresence(this.store, exact.input);
+    if (presence.status === 'unknown') {
+      this.log.debug(ctx, `Chain-reconcile: retrying legacy ${ual}: ${presence.reason}`);
+      return 'unverified';
+    }
+    const input = exact.input;
+    const share = await findPublishedContentInOldShare(
+      this.store, this.chain, { ...input, oldShare: presence.oldShare }, this.unmatchedOldShares,
+    );
+    const withoutAnswer = presence.status === 'unmarked' ? exact.outcome : 'unverified';
     if (share.status === 'unknown') {
       this.log.info(ctx, `Chain-reconcile: old share of ${ual} not checked, next pass tries again: ${share.reason}`);
       return withoutAnswer;
@@ -2539,9 +2510,10 @@ export class FinalizationHandler {
       if (stored === 'promoted') return giveUpOldShare(ual, () => this.reconcileConfirmedGraphScopedVmWithoutWorkspaceHead(exact.input, ctx), (why) => this.log.info(ctx, why));
       if (stored !== 'verified-vm-metadata-pending') return stored === 'unverified' ? withoutAnswer : stored;
     }
-    if (inOlderLayout) {
-      this.log.info(ctx, `Chain-reconcile: legacy ${ual} already confirmed in VM, skipping`);
-      return 'already-confirmed';
+    if (presence.status === 'present') return 'already-confirmed';
+    if (presence.status === 'missing') {
+      this.log.info(ctx, `Chain-reconcile: legacy ${ual} lacks a verifiable published copy; requesting recovery`);
+      return 'no-swm';
     }
     return exact.outcome;
   }
@@ -2562,8 +2534,8 @@ export class FinalizationHandler {
    *     `confirmed-vm`, unless an orphaned SWM twin is left to retire;
    *  4. graph-scoped metadata without a head or confirmed copy, or rows in
    *     the KA's own share graph, which may be all there is of it;
-   *  5. the legacy confirmed marker, which that path answers
-   *     `already-confirmed` without reading the root;
+   *  5. a confirmed legacy marker and its published root subjects. Missing
+   *     subjects need recovery and inconclusive store reads need a retry;
    *  6. nothing else is searched, so everything left is `none`.
    *
    * `confirmed-vm` trusts the root the local copy was confirmed at; a newer
@@ -2594,7 +2566,7 @@ export class FinalizationHandler {
   ): Promise<ChainReconcileLocalCandidate> {
     const input = await resolveExactChainReconcileInput(this.store, rawInput, (message) => this.log.warn(ctx, message));
     if (!input) return LOCAL_CANDIDATE_PRESENT;
-    const { contextGraphId, onChainCgId, ual, kaId, batchId, subGraphName } = input;
+    const { contextGraphId, ual, kaId, batchId, subGraphName } = input;
     if (await this.recovery.mayReplayForKnowledgeAsset({
       chainId: this.chain?.chainId ?? 'none',
       contextGraphId,
@@ -2637,13 +2609,12 @@ export class FinalizationHandler {
     }
     if (await hasGraphScopedMetadata(this.store, { contextGraphId, ual, subGraphName }, true)) return LOCAL_CANDIDATE_PRESENT;
 
-    const rootMetaGraph = `did:dkg:context-graph:${contextGraphId}/_meta`;
-    const targetMetaGraph = onChainCgId.length > 0
-      ? contextGraphMetaUri(contextGraphId, onChainCgId)
-      : rootMetaGraph;
-    if (await this.isAlreadyConfirmed(ual, targetMetaGraph, rootMetaGraph)) {
-      return { kind: 'confirmed-vm', layout: 'legacy' };
+    const presence = await legacyPublishedPresence(this.store, input);
+    if (presence.status === 'unknown') {
+      this.log.debug(ctx, `Chain-reconcile: deferring legacy ${input.ual}: ${presence.reason}`);
+      return LOCAL_CANDIDATE_PRESENT;
     }
+    if (presence.status === 'present') return { kind: 'confirmed-vm', layout: 'legacy' };
     return { kind: 'none' };
   }
 
