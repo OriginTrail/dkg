@@ -536,11 +536,12 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
   async readLocalContextGraphRegistrationStatus(
     this: DKGAgent,
     contextGraphId: string,
+    signal?: AbortSignal,
   ): Promise<'registered' | 'unregistered' | 'pending' | null> {
     return new LocalContextGraphRegistrationStatusStore({
       store: this.store,
       markProjectionDirty: (id) => this.contextGraphMetaProjection.markDirty(id),
-    }).read(contextGraphId);
+    }).read(contextGraphId, signal);
   }
 
   /**
@@ -551,10 +552,12 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
   async isLocalFirstUnregisteredContextGraph(
     this: DKGAgent,
     contextGraphId: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
+    signal?.throwIfAborted();
     return this.localContextGraphProvenance.hasLocalCreate(contextGraphId)
       && this.subscribedContextGraphs.get(contextGraphId)?.onChainId === undefined
-      && await this.readLocalContextGraphRegistrationStatus(contextGraphId) === 'unregistered';
+      && await this.readLocalContextGraphRegistrationStatus(contextGraphId, signal) === 'unregistered';
   }
 
   /**
@@ -895,7 +898,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     }
     // A durable local-first graph deliberately has no chain target. RFC-64
     // authenticates that lane from its local owner metadata instead.
-    if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId)) return null;
+    if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId, options.signal)) return null;
 
     const resolution = await this.resolveFinalizedContextGraphAuthorityTargetsV1(
       [contextGraphId],

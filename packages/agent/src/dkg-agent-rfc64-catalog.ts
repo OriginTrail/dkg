@@ -1621,7 +1621,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     signal?: AbortSignal,
     runOptions: Rfc64AuthorityReadRunOptionsV1 & Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ) {
-    if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId)) return null;
+    if (await this.isLocalFirstUnregisteredContextGraph(contextGraphId, signal)) return null;
     return this.rfc64AuthorityReadCoordinatorV1.run(
       signal,
       async (readSignal, evidence) => {
