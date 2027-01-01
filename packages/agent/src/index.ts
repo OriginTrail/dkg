@@ -705,7 +705,7 @@ export { ListContextGraphsBudgetExceeded, isListContextGraphsBudgetExceeded, typ
 
 export { readableViewSemanticsDeltaReport } from './view-semantics-delta-report.js';
 
-export type { ViewSemanticsDeltaKind, ViewSemanticsDeltaSummary } from '@origintrail-official/dkg-query';
+export { VIEW_SEMANTICS_DELTA_KINDS, type ViewSemanticsDeltaKind, type ViewSemanticsDeltaSummary } from '@origintrail-official/dkg-query';
 export type { PublishAuthorSelection } from './internal/knowledge-asset-vm-publish-request.js';
 
 export {

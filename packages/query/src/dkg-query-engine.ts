@@ -394,11 +394,11 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
 
   /** Offer an answered view query to the semantic-delta sampler, when it could be answered merged. */
   private offerViewSemanticsSample(scope: PreparedGraphScope, options: QueryOptions & { contextGraphId: string; view: GetView }): void {
-    offerViewSemanticsSample(scope, options, {
-      sampler: this.viewSemanticsDelta, readGraphs: this.readGraphs,
-      createReads: sampleOptions => this.requireReadDatasets(createQueryStoreReadContext(this.store, sampleOptions)),
-      perAsset: (sampleOptions, reads) => this.queryWithView(scope, options.view, options.contextGraphId, sampleOptions, reads, reads.catalog),
-      merged: (plan, sampleOptions, reads) => this.queryMergedView(scope, plan, sampleOptions, reads, reads.catalog),
+    offerViewSemanticsSample(scope, options, this.viewSemanticsDelta, this.readGraphs, (plan, sample) => {
+      const reads = this.requireReadDatasets(createQueryStoreReadContext(this.store, sample));
+      return sample.semantics === 'per-asset'
+        ? this.queryWithView(scope, sample.view, sample.contextGraphId, sample, reads, reads.catalog)
+        : this.queryMergedView(scope, plan, sample, reads, reads.catalog);
     });
   }
 

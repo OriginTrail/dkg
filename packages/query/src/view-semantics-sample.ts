@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { GetView } from '@origintrail-official/dkg-core';
 import type { QueryOptions, QueryResult } from './query-engine.js';
-import type { QueryStoreReadContext } from './query-store-read-context.js';
 import type { PreparedGraphScope } from './sparql-graph-scope.js';
 import { classifyMeteredQuery, meterQueryScope } from './query-scope-meters.js';
 import {
@@ -11,17 +10,13 @@ import {
 import { VIEW_SEMANTICS_DELTA_SOURCE, type ViewSemanticsDeltaSampler } from './view-semantics-delta.js';
 
 type ViewOptions = QueryOptions & { contextGraphId: string; view: GetView };
-interface SampleExecutors {
-  readonly sampler?: ViewSemanticsDeltaSampler;
-  readonly readGraphs?: ViewReadGraphs;
-  readonly createReads: (options: ViewOptions) => QueryStoreReadContext;
-  readonly perAsset: (options: ViewOptions, reads: QueryStoreReadContext) => Promise<QueryResult>;
-  readonly merged: (plan: MergedViewDatasetPlan, options: ViewOptions, reads: QueryStoreReadContext) => Promise<QueryResult | undefined>;
-}
+type SampleRun = (plan: MergedViewDatasetPlan, options: ViewOptions) => Promise<QueryResult | undefined>;
 
-/** Sample an already-validated query directly, with fresh reads and the captured read-graph plan. */
-export function offerViewSemanticsSample(scope: PreparedGraphScope, options: ViewOptions, executors: SampleExecutors): void {
-  const { sampler, readGraphs } = executors;
+/** Sample the captured plan. The engine owns both executions and their read budgets. */
+export function offerViewSemanticsSample(
+  scope: PreparedGraphScope, options: ViewOptions, sampler: ViewSemanticsDeltaSampler | undefined,
+  readGraphs: ViewReadGraphs | undefined, run: SampleRun,
+): void {
   if (!sampler || !readGraphs) return;
   const plan = mergedViewDatasetPlan(options.view, options.contextGraphId, options, readGraphs);
   if (!plan) return;
@@ -32,10 +27,8 @@ export function offerViewSemanticsSample(scope: PreparedGraphScope, options: Vie
       const sampleOptions: ViewOptions = { ...options, semantics, signal, materializationBudget: undefined,
         source: VIEW_SEMANTICS_DELTA_SOURCE, priority: 'background' };
       classifyMeteredQuery(scope, { kind: 'view', options: sampleOptions }, sampleOptions);
-      const reads = executors.createReads(sampleOptions);
-      if (semantics === 'per-asset') return executors.perAsset(sampleOptions, reads);
-      // Kept-but-not-serving graphs are eligible here. A changed sample is dropped, never replanned.
-      const result = await executors.merged(plan, sampleOptions, reads);
+      const result = await run(plan, sampleOptions);
+      if (semantics === 'per-asset' && result) return result;
       if (!result || !isViewDatasetPlanCurrent(plan, readGraphs)) throw new ViewNotReadyError();
       return { ...result, semantics: 'merged' };
     }),

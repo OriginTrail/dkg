@@ -454,6 +454,37 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     expect(new DKGQueryEngine(store).viewSemanticsDeltaReport()).toEqual([]);
   });
 
+  it('aborts a blocked background store read, releases its lock and counts a skip', async () => {
+    await fresh();
+    let held = false, aborted = false;
+    readGraphs.withWriteLock = async <T>(_graph: string, work: () => Promise<T>) => {
+      held = true;
+      try { return await work(); } finally { held = false; }
+    };
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source !== VIEW_SEMANTICS_DELTA_SOURCE) return query(sparql, options);
+      const signal = options.signal!;
+      return new Promise<never>((_, reject) => {
+        const fallback = setTimeout(() => reject(new Error('sampler failed to abort')), 2_000);
+        const stop = () => {
+          clearTimeout(fallback);
+          aborted = held;
+          reject(signal.reason);
+        };
+        if (signal.aborted) stop();
+        else signal.addEventListener('abort', stop, { once: true });
+      });
+    });
+    const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1, maxSampleMs: 100 });
+    const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    await sampling.query(JOIN, VM);
+    await sampler.idle();
+    expect(aborted).toBe(true);
+    expect(held).toBe(false);
+    expect(sampling.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
+  });
+
   it('keeps the foreground answer but skips sampling when the source supplies no write lock', async () => {
     await fresh();
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });

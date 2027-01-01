@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { ViewSemanticsDeltaKind, ViewSemanticsDeltaSummary } from '@origintrail-official/dkg-agent';
+import { VIEW_SEMANTICS_DELTA_KINDS, type ViewSemanticsDeltaKind, type ViewSemanticsDeltaSummary } from '@origintrail-official/dkg-agent';
 
 /** The report contract shared by the query engine, agent API and CLI. */
 export type ViewSemanticsDeltaReportEntry = ViewSemanticsDeltaSummary;
@@ -14,7 +14,6 @@ const KIND_LABELS: Readonly<Record<ViewSemanticsDeltaKind, string>> = {
   'rows-added': 'rows added',
   'rows-removed-or-changed': 'rows removed or changed',
 };
-const KINDS = Object.keys(KIND_LABELS) as ViewSemanticsDeltaKind[];
 
 const percent = (part: number, whole: number) => (whole === 0 ? '0.0%' : `${((100 * part) / whole).toFixed(1)}%`);
 const minute = (iso: string) => `${iso.slice(0, 16).replace('T', ' ')} UTC`;
@@ -41,7 +40,7 @@ export function formatViewSemanticsDeltaReport(
       lines.push('  No sampled query has been compared yet.');
       continue;
     }
-    for (const kind of KINDS) {
+    for (const kind of VIEW_SEMANTICS_DELTA_KINDS) {
       const label = KIND_LABELS[kind];
       lines.push(`  ${label.padEnd(30)} ${String(graph.kinds[kind]).padStart(7)}  ${percent(graph.kinds[kind], graph.samples).padStart(6)}`);
     }
@@ -52,7 +51,7 @@ export function formatViewSemanticsDeltaReport(
     const shapes = graph.shapes.filter(shape => changedRows(shape.kinds) > 0).slice(0, maxShapes);
     if (shapes.length > 0) lines.push('  Query shapes whose rows would change, most first:');
     for (const shape of shapes) {
-      const parts = KINDS.filter(kind => kind === 'rows-added' || kind === 'rows-removed-or-changed')
+      const parts = VIEW_SEMANTICS_DELTA_KINDS.filter(kind => kind === 'rows-added' || kind === 'rows-removed-or-changed')
         .filter(kind => shape.kinds[kind] > 0).map(kind => `${KIND_LABELS[kind]} ${shape.kinds[kind]}`);
       lines.push(`    ${changedRows(shape.kinds)} of ${shape.samples} samples (${parts.join(', ')}), ${shape.view}:`, `      ${shape.shape}`);
     }
