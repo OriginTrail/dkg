@@ -65,10 +65,12 @@ export async function readEntityEdges(
     sparql: `${prefixes}\n${sparql}`, contextGraphId, subGraphName, ...scope, notReadyIsFinal,
     ...(scope.view === 'working-memory' ? { agentAddress } : {}),
   });
+  const outgoing = (scope: EntityScope, final: boolean) =>
+    query(`SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`, scope, final);
   const incoming = (scope: EntityScope, final: boolean) =>
     query(`SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`, scope, final);
   const initial = await readEntityScopes(scopes, (scope, final) => Promise.all([
-    query(`SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`, scope, final),
+    outgoing(scope, final),
     incoming(scope, final),
   ]));
   const split = scopes.length === 1 && scopes[0]?.includeSharedMemory === true
@@ -79,7 +81,9 @@ export async function readEntityEdges(
   const { note, onlyRead } = split ?? initial;
   return {
     note, onlyRead,
-    out: unique(initial.results.flatMap(([out]) => out.bindings ?? [])),
+    out: split?.onlyRead === 'published data'
+      ? unique((await outgoing({ includeSharedMemory: false }, false)).bindings ?? [])
+      : unique(initial.results.flatMap(([out]) => out.bindings ?? [])),
     inc: unique((split?.results ?? initial.results.map(([, inc]) => inc)).flatMap(inc => inc.bindings ?? [])),
   };
 }

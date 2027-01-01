@@ -151,6 +151,8 @@ describe('entity views', () => {
     h.replies(bindings([]), bindings(initial), bindings(page),
       bindings([{ s: 'urn:shared-edge', p: 'urn:knows' }]));
     const result = text(await h.server.call('dkg_get_entity', { uri: 'urn:entity' }));
+    expect(result.match(/urn:(?:source:\d+|shared-edge|initial-only)/g)?.sort())
+      .toEqual([...page.map(row => row.s), 'urn:shared-edge'].sort());
     expect(result).toContain('urn:source:49');
     expect(result).toContain('urn:shared-edge');
     const bodies = h.bodies();
@@ -432,11 +434,15 @@ describe('published and shared data in one query while shared memory is not read
     const h = harness();
     const edge = { s: 'urn:published-edge', p: 'urn:knows' };
     const combined = [{ s: 'urn:shared-only', p: 'urn:knows' }, ...Array(49).fill({ s: 'urn:old', p: 'urn:knows' })];
-    h.replies(bindings([]), bindings(combined), bindings([edge]));
+    h.replies(bindings([{ p: 'urn:name', o: '"shared-property"' }]), bindings(combined), bindings([edge]));
     h.fetcher.mockResolvedValueOnce(Response.json(notReady, { status: 503 }));
+    h.replies(bindings([{ p: 'urn:name', o: '"published-property"' }]));
     const reply = await h.server.call('dkg_get_entity', { uri: 'urn:entity' });
     expect(reply.isError).toBeFalsy();
     expect(text(reply)).toContain(edge.s);
+    expect(text(reply)).toContain('published-property');
+    expect(text(reply)).not.toContain('shared-property');
+    expect(h.bodies().at(-1)).toMatchObject({ includeSharedMemory: false });
     expect(text(reply)).not.toContain('urn:shared-only');
     expect(text(reply)).not.toContain('urn:old');
     expect(text(reply).endsWith(note)).toBe(true);
