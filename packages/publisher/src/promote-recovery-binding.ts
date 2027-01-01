@@ -8,7 +8,7 @@ import {
 } from '@origintrail-official/dkg-core';
 import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { PublisherAssertionPromoteOptions, AssertionPromoteResult } from './assertion-promote-types.js';
-import { createShareOperationId, createPromoteOperationIntent, normalizeNamedAccess, validatePromoteOperationIntent, assertPromoteOperationIntent,
+import { isRecoveryOperationId, createShareOperationId, createPromoteOperationIntent, normalizeNamedAccess, validatePromoteOperationIntent, assertPromoteOperationIntent,
   serializePromoteOperationIntent, type PromoteOperationIntent } from './promote-operation-intent.js';
 import { decodeWorkspaceOperationTimestamp } from './workspace-operation-timestamp.js';
 
@@ -75,8 +75,7 @@ function assertBindingHeader(value: unknown): asserts value is Omit<PromoteRecov
     || typeof candidate.inventoryRequired !== 'boolean'
     || !['boolean', 'undefined'].includes(typeof candidate.accessPolicyNamed)
     || (candidate.namedAccess !== undefined && !isNamedAccess(candidate.namedAccess))
-    || typeof candidate.intent?.operationId !== 'string'
-    || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(candidate.intent.operationId)) {
+    || !isRecoveryOperationId(candidate.intent?.operationId)) {
     throw recoveryBindingConflict('Missing or invalid immutable share recovery binding');
   }
 }

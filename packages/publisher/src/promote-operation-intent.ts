@@ -5,6 +5,10 @@ export function createShareOperationId(): string {
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+export function isRecoveryOperationId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(value);
+}
+
 /** Durable v1 envelope, shared by creation, replay validation and finalization. */
 export type PromoteOperationIntent = Readonly<{
   version: 1;

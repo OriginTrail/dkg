@@ -2,10 +2,11 @@
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 from campaign_manifest import campaign_counts, load_campaign
-from metadata_evidence import index_authoritative_metadata
+from metadata_evidence import index_authoritative_metadata, subject_evidence
 from payload_evidence import audit_graphs
 from publication_evidence import validate_publication_cohort
 from scope_evidence import load_scope_evidence
@@ -16,6 +17,22 @@ from share_evidence_reducers import (
 
 def read_json(path):
     return json.loads(path.read_text())
+
+
+def valid_operation_pairs(*indexes):
+    """Ask the publisher codec once per capture. Reducers perform no I/O."""
+    pairs = list(dict.fromkeys(item.pair for index in indexes for item in index.values()
+                               if item.pair is not None))
+    if not pairs:
+        return frozenset()
+    codec = Path(__file__).with_name('operation-validity.mjs')
+    result = subprocess.run(['node', str(codec)], input=json.dumps(pairs), text=True,
+                            capture_output=True, check=True, timeout=60)
+    evidence = json.loads(result.stdout)
+    if (not isinstance(evidence, list) or len(evidence) != len(pairs)
+            or any(type(flag) is not bool for flag in evidence)):
+        raise ValueError('Incomplete publisher operation validity evidence')
+    return frozenset(pair for pair, valid in zip(pairs, evidence) if valid)
 
 
 def main(arm, label):
@@ -46,8 +63,14 @@ def main(arm, label):
         rdf, cg, arm, coordinates, published, read_json(root / 'context-graph.json')['value']['onChainId'],
         campaign['triplesPerAsset'],
     )
+    def lifecycle_evidence(rows):
+        return {name: subject_evidence(rows[f'urn:dkg:assertion:{cg}:{author}:{name}']) for name in names}
+
+    current = lifecycle_evidence(index)
+    previous = lifecycle_evidence(before)
     assets = reduce_assets(
         names, context_graph=cg, author=author, published=published, index=index, before=before,
+        current=current, previous=previous, valid_pairs=valid_operation_pairs(current, previous),
         graph_proofs=graph_audit['assets'], inventory=inventory, catalog=catalog,
     )
     summary = {
