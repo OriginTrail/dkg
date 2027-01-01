@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, contextGraphDataUri, contextGraphLayerUri, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10, generateKCMetadata } from '@origintrail-official/dkg-publisher';
 import { EXACT_GRAPH_EXPORT_MAX_RESPONSE_BYTES, EXACT_GRAPH_EXPORT_MAX_ROWS, StoreResponseTooLargeError, type Quad } from '@origintrail-official/dkg-storage';
@@ -7,10 +7,22 @@ import { TRUST_LEVEL_PREDICATE, LEGACY_TRUST_LEVEL_PREDICATE, WORKSPACE_OWNER_PR
 import { legacyPublishedPresence } from '../src/legacy-published-presence.js';
 import { FinalizationHandler } from '../src/finalization-handler.js';
 import {
-  useLegacyAsset, asset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, UAL, DKG, PUBLISHED, ROWS, EXTRA, store, chain, handler, insert, listInOlderLayout, classify, reconcile,
+  createLegacyAsset, asset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, UAL, DKG, PUBLISHED, ROWS, EXTRA, classify,
 } from './_helpers/legacy-asset.js';
 
-useLegacyAsset();
+type Fixture = ReturnType<typeof createLegacyAsset>;
+let store: Fixture['store'];
+let chain: Fixture['chain'];
+let handler: Fixture['handler'];
+let insert: Fixture['insert'];
+let markPublished: Fixture['markPublished'];
+let listMixedMembership: Fixture['listMixedMembership'];
+let reconcile: Fixture['reconcile'];
+beforeEach(() => { ({ store, chain, handler, insert, markPublished, listMixedMembership, reconcile } = createLegacyAsset()); });
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await store.close();
+});
 
 describe('legacy published presence', () => {
   async function expectMissing(target: FinalizationHandler, name?: string) {
@@ -30,14 +42,38 @@ describe('legacy published presence', () => {
     await expect(reconcile(target, name)).resolves.toBe('already-confirmed');
   }
 
+  it('bounds a multi-root token lookup to its own collection amongst unrelated tokens', async () => {
+    const meta = contextGraphMetaUri(CG);
+    const data = contextGraphDataUri(CG);
+    await markPublished();
+    const collections = process.env.DKG_LEGACY_STRESS === '1' ? 3000 : 30;
+    for (let first = 0; first < collections; first += 30) {
+      const rows: Quad[] = [];
+      for (let i = first; i < first + 30; i++) {
+        const owner = i === 0 ? UAL : `urn:unrelated:${i}`;
+        for (let j = 0; j < 20; j++) {
+          const subject = `${owner}/${j}`;
+          const root = `urn:root:${i}:${j}`;
+          rows.push({ subject, predicate: DKG + 'partOf', object: owner, graph: meta },
+            { subject, predicate: DKG + 'entity', object: root, graph: meta },
+            { subject: root, predicate: 'urn:p', object: '"value"', graph: data });
+        }
+      }
+      await store.insert(rows);
+    }
+    const start = performance.now();
+    await expect(legacyPublishedPresence(store, asset)).resolves.toMatchObject({ status: 'present' });
+    if (collections === 3000) console.info('Legacy token lookup (ms)', performance.now() - start);
+    await store.delete([{ subject: 'urn:root:0:19', predicate: 'urn:p', object: '"value"', graph: data }]);
+    await expect(legacyPublishedPresence(store, asset)).resolves.toMatchObject({ status: 'missing' });
+  }, 120_000);
+
   it('settles all direct public roots with just one read of marker, namespace and payload', async () => {
     const graph = contextGraphMetaUri(CG);
     await store.insert(ROWS.map(row => ({ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph })));
     await insert(contextGraphDataUri(CG), ROWS);
     await expectMissing(handler());
-    await store.insert([
-      { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
-    ]);
+    await markPublished();
     const query = vi.spyOn(store, 'query');
     await expect(classify(handler())).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
     expect(query.mock.calls.map(([, opts]) => opts?.source)
@@ -159,7 +195,7 @@ describe('legacy published presence', () => {
   });
 
   it('requires a named asset in its own subgraph even when other graphs contain every root', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG), ROWS);
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS);
     await insert(contextGraphSubGraphUri(CG, 'other'), ROWS);
@@ -172,7 +208,7 @@ describe('legacy published presence', () => {
 
   it.each(['replica', 'author', 'checksummed author'])('resolves a partition-only legacy name for an unhinted %s', async layout => {
     const name = 'requested';
-    await listInOlderLayout();
+    await listMixedMembership();
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"',
       graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) }]);
     await insert(contextGraphDataUri(CG), ROWS);
@@ -187,7 +223,7 @@ describe('legacy published presence', () => {
   });
 
   it.each([true, false])('requests recovery on every conflicting label pass (default payload=%s)', async hasPayload => {
-    await listInOlderLayout();
+    await listMixedMembership();
     if (hasPayload) await insert(contextGraphDataUri(CG), ROWS);
     await store.insert([
       { subject: UAL, predicate: DKG + 'subGraphName', object: '"one"', graph: contextGraphMetaUri(CG) },
@@ -439,7 +475,7 @@ describe('legacy published presence', () => {
     const graph = contextGraphMetaUri(CG);
     const privateRoot = new Uint8Array(32).fill(11);
     const priv = `"${ethers.hexlify(privateRoot)}"`;
-    const capacity = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
+    const capacity = 3 * EXACT_GRAPH_EXPORT_MAX_ROWS;
     const rows = Array.from({ length: capacity - 4 }, (_, i) =>
       ({ ...ROWS[0]!, object: `"v${i}"` }));
     chain.root = computeFlatKCRootV10(rows, [privateRoot]);
@@ -778,14 +814,14 @@ describe('legacy published presence', () => {
   });
 
   it('does not settle a mixed layout on token roots alone', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG), ROWS.slice(1));
     await expect(classify(handler())).resolves.toEqual({ kind: 'none' });
     await expect(reconcile(handler())).resolves.toBe('no-swm');
   });
 
   it('requests missing legacy data without a share and settles only after every root arrives', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     const target = handler();
     await insert(contextGraphDataUri(CG), [{ ...EXTRA, subject: 'urn:other' }]);
     await expectMissing(target);
@@ -808,7 +844,7 @@ describe('legacy published presence', () => {
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
       const result = await query(sparql, opts);
       if (opts?.source === 'agent.finalization.legacyRoute') {
-        expect(result.type === 'bindings' && result.bindings.some(row => row.fact?.includes('detail'))).toBe(true);
+        expect(result.type === 'bindings' && result.bindings.some(row => row.detail !== undefined)).toBe(true);
         const held = await query(`ASK { GRAPH <${graph}> { <${link.subject}> <${link.predicate}> <${link.object}> } }`);
         expect(held).toEqual({ type: 'boolean', value: true });
         reads.push('discovery');
@@ -901,7 +937,7 @@ describe('legacy published presence', () => {
       const graph = contextGraphMetaUri(CG);
       const label = { subject: UAL, predicate: DKG + 'subGraphName', object: '"original"', graph };
       const marker = { subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) };
-      await listInOlderLayout();
+      await listMixedMembership();
       if (change !== 'added') await store.insert([label]);
       await insert(contextGraphSubGraphUri(CG, 'original'), ROWS);
       await insert(contextGraphDataUri(CG), ROWS);

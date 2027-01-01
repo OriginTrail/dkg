@@ -11,17 +11,14 @@ import {
 
 const DKG = 'http://dkg.io/ontology/';
 // The snapshot also includes commitments, member links and the stored anchor.
-// Allow another bounded set of rows for those, with the same byte ceiling.
-const MEMBER_SNAPSHOT_MAX_ROWS = 2 * EXACT_GRAPH_EXPORT_MAX_ROWS;
+// Allow up to three batches of rows while retaining the same byte ceiling.
+const MEMBER_SNAPSHOT_MAX_ROWS = 3 * EXACT_GRAPH_EXPORT_MAX_ROWS;
 export type Asset = AssetInNamespace & { onChainCgId: string; merkleRoot?: Uint8Array };
 const ENTITY_PREDICATES = [DKG_ROOT_ENTITY_LEGACY, DKG_ENTITY];
-const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(' ');
-const routeFacts = ['marked', 'held', 'missing', 'detail', 'private', 'shared'] as const;
-type RouteFact = typeof routeFacts[number];
-const routeFact = (fact: RouteFact) => `"${fact}"`;
-const isRouteFact = (value: string): value is RouteFact => routeFacts.some(fact => fact === value);
+const entityValues = ENTITY_PREDICATES.map(predicate => `<${predicate}>`).join(', ');
+const isEntity = (variable: string) => `FILTER(${variable} IN (${entityValues}))`;
 export type Status = 'present' | 'missing' | 'unknown';
-type MemberCheck = { hasPrivate: boolean; shared: boolean };
+type MemberCheck = { requireCommitment: boolean; includeNeighborAnchors: boolean };
 export type ShareEligibility = { mode: 'skip' } | { mode: 'eligible'; replicas: readonly string[] };
 type Route = {
   data: string[]; meta: string[]; subGraphName?: string; marker: string; namespaceGuard: string;
@@ -29,13 +26,13 @@ type Route = {
   share: ShareEligibility;
 };
 
-type Members = { status: 'check-members'; requirement: MemberCheck };
+type PublicEvidence = { hasPrivate: boolean; shared: boolean; complete: boolean };
 type Settled =
   | { status: 'unknown'; reason: string }
   | { status: 'unmarked' }
   | { status: 'present' | 'missing'; share: ShareEligibility };
 type Discovery = Settled
-  | ({ route: Route } & ({ status: 'check-public' } | Members));
+  | { route: Route; evidence?: PublicEvidence };
 
 function union(graphs: string[], pattern: string): string {
   return graphs.map(graph => `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } }`).join(' UNION ');
@@ -55,8 +52,7 @@ function legacyPublishedGraphs({ contextGraphId: id, onChainCgId, subGraphName, 
 function otherAsset(meta: string[], ual: string): string {
   const metadata = graphs(meta);
   return `VALUES ?ownerGraph { ${metadata} } GRAPH ?ownerGraph {
-    VALUES ?otherPredicate { ${entityValues} }
-    ?other ?otherPredicate ?root .
+    ?other ?otherPredicate ?root . ${isEntity('?otherPredicate')}
     FILTER(?other != <${ual}>)
   }
   FILTER NOT EXISTS {
@@ -76,11 +72,17 @@ function ownerOfOtherAsset(meta: string[], ual: string): string {
     BIND(COALESCE(?parentUal, ?other) AS ?owner)`;
 }
 
-const entity = `VALUES ?entityPredicate { ${entityValues} }`;
-const directLink = (ual: string, variable: '?root' | '?parent') => `${entity} <${ual}> ?entityPredicate ${variable}`;
+const entity = isEntity('?entityPredicate');
+const directLink = (ual: string, variable: '?root' | '?parent') => `<${ual}> ?entityPredicate ${variable} . ${entity}`;
+const directEvidence = (ual: string) => ({
+  marker: `<${ual}> <${DKG}status> "confirmed"`,
+  token: `?entry <${DKG}partOf> <${ual}>`,
+  commitment: `<${ual}> <${DKG}privateMerkleRoot> ?hash`,
+  count: privateCount(`<${ual}>`),
+  link: directLink(ual, '?root'),
+});
 const graphs = (iris: string[]) => iris.map(iri => `<${assertSafeIri(iri)}>`).join(' ');
 const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
-const directCommitment = (ual: string) => `<${ual}> <${DKG}privateMerkleRoot> ?hash`;
 // The last commitment may have disappeared while the publisher's count
 // survives. Legacy data includes both typed integers and plain literals.
 const privateCount = (subject: string) => `${subject} <${DKG}privateTripleCount> ?privateCount .
@@ -96,44 +98,44 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   const meta = [contextGraphMetaUri(id), ...(onChain ? [contextGraphMetaUri(id, onChain)] : [])];
   const publishedGraphs = legacyPublishedGraphs(asset);
   const payload = `VALUES ?d { ${graphs(publishedGraphs.data)} } GRAPH ?d { ${rootPayload} }`;
-  const discovery = await store.query(`SELECT DISTINCT ?fact ?name WHERE {
+  const direct = directEvidence(ual);
+  const discovery = await store.query(`SELECT DISTINCT ?marked ?detail ?hasPrivate ?held ?missing ?shared ?name WHERE {
     {
       VALUES ?g { ${graphs(meta)} }
       GRAPH ?g {
-        { <${ual}> <${DKG}status> "confirmed" . BIND(${routeFact('marked')} AS ?fact) }
-        UNION { ?token <${DKG}partOf> <${ual}> . BIND(${routeFact('detail')} AS ?fact) }
-        UNION { ${directCommitment(ual)} . BIND(${routeFact('private')} AS ?fact) }
-        UNION { ${privateCount(`<${ual}>`)} BIND(${routeFact('private')} AS ?fact) }
+        { ${direct.marker} . BIND(1 AS ?marked) }
+        UNION { ${direct.token} . BIND(1 AS ?detail) }
+        UNION { ${direct.commitment} . BIND(1 AS ?hasPrivate) }
+        UNION { ${direct.count} BIND(1 AS ?hasPrivate) }
         UNION {
-          ${directLink(ual, '?root')} .
-          BIND(IF(EXISTS { ${payload} }, ${routeFact('held')}, ${routeFact('missing')}) AS ?fact)
+          ${direct.link}
+          FILTER EXISTS { ${payload} }
+          BIND(1 AS ?held)
+        }
+        UNION {
+          ${direct.link}
+          FILTER NOT EXISTS { ${payload} }
+          BIND(1 AS ?missing)
         }
       }
     }
     UNION {
       VALUES ?sourceGraph { ${graphs(meta)} }
-      GRAPH ?sourceGraph { ${directLink(ual, '?root')} }
+      GRAPH ?sourceGraph { ${direct.link} }
       FILTER EXISTS { ${otherAsset(meta, ual)} }
-      BIND(${routeFact('shared')} AS ?fact)
+      BIND(1 AS ?shared)
     }
     ${hint === undefined ? `UNION {
       { SELECT DISTINCT ?name WHERE {
         VALUES ?labelGraph { ${graphs(meta)} }
         GRAPH ?labelGraph { <${ual}> <${DKG}subGraphName> ?name }
       } LIMIT 2 }
-      BIND("label" AS ?fact)
     }` : ''}
   }`, { source: 'agent.finalization.legacyRoute' });
   if (discovery.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker result' };
-  const facts = new Set<RouteFact>();
-  const names = new Set<string>();
-  for (const row of discovery.bindings) {
-    const fact = stripLiteral(row.fact ?? '');
-    if (fact === 'label' && row.name !== undefined) names.add(row.name);
-    else if (isRouteFact(fact)) facts.add(fact);
-    else return { status: 'unknown', reason: 'unrecognized presence result' };
-  }
-  if (!facts.has('marked')) return { status: 'unmarked' };
+  const rows = discovery.bindings;
+  if (!rows.some(row => row.marked !== undefined)) return { status: 'unmarked' };
+  const names = new Set(rows.flatMap(row => row.name === undefined ? [] : [row.name]));
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
   if (names.size > 1) return { status: 'missing', share: { mode: 'skip' } };
@@ -144,13 +146,13 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   // For a named payload, a competing link must be checked against
   // its own namespace before it can force an anchor read.
   const subGraphName = hint ?? inferred;
-  const hasPrivate = facts.has('private');
-  const shared = facts.has('shared');
-  if (!hasPrivate && !shared && !facts.has('detail') && inferred === undefined) {
-    const complete = facts.has('held') && !facts.has('missing');
-    return { status: complete ? 'present' : 'missing', share: { mode: 'eligible', replicas: publishedGraphs.replicas } };
-  }
-  const marker = union(meta, `<${ual}> <${DKG}status> "confirmed"`);
+  const hasPrivate = rows.some(row => row.hasPrivate !== undefined);
+  const shared = rows.some(row => row.shared !== undefined);
+  const detail = rows.some(row => row.detail !== undefined);
+  const held = rows.some(row => row.held !== undefined);
+  const missing = rows.some(row => row.missing !== undefined);
+  const complete = held && !missing;
+  const marker = union(meta, direct.marker);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
   const namespaceGuard = hint !== undefined ? '' : inferred === undefined
     ? `FILTER NOT EXISTS { ${labels} }`
@@ -159,15 +161,12 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   const route: Route = {
     marker, meta, namespaceGuard, subGraphName,
     data: inferred === undefined ? publishedGraphs.data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }).data,
-    share: inferred === undefined ? { mode: 'eligible', replicas: publishedGraphs.replicas } : { mode: 'skip' },
+    share: inferred === undefined || (!detail && !hasPrivate && !held && !missing) ? { mode: 'eligible', replicas: publishedGraphs.replicas } : { mode: 'skip' },
   };
-  // Discovery sees counts on the UAL only. With token membership, let
-  // readPublic check token counts across both metadata partitions before
-  // a shared subject can be accepted against a public-only anchor.
-  if (hasPrivate || (shared && !subGraphName && !facts.has('detail'))) {
-    return { status: 'check-members', requirement: { hasPrivate, shared }, route };
-  }
-  return { status: 'check-public', route };
+  // Counts may be split across partitions. Named collisions need the
+  // other owner's namespace. Only an explicit name permits comparison.
+  if (!hasPrivate && (detail || inferred !== undefined || (shared && subGraphName))) return { route };
+  return { route, evidence: { hasPrivate, shared, complete } };
 }
 
 export type PrivateSnapshot = {
@@ -178,7 +177,6 @@ export type PrivateSnapshot = {
 };
 type SnapshotResult = PrivateSnapshot | { kind: 'unknown' | 'missing' };
 
-type PublicEvidence = Members | { status: 'present' | 'missing' } | { status: 'unknown'; reason: string };
 
 export const SKOLEM = '/.well-known/genid/';
 export type ChildScope = 'roots' | 'descendants' | ReadonlySet<string>;
@@ -188,25 +186,32 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
   // Blazegraph expands property paths to UNION. Nesting that UNION in
   // another graph alternative can fail during planning. Bind the two
   // accepted predicates explicitly and keep the alternatives flat.
+  const direct = directEvidence(ual);
   const replica = (pattern: string) => data.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
   const payload = replica(rootPayload);
   const memberLinks = (variable: '?root' | '?parent') => [
     union(meta, directLink(ual, variable)),
-    union(meta, `${entity} ?token <${DKG}partOf> <${ual}> ; ?entityPredicate ${variable}`),
+    union(meta, `${direct.token} ; ?entityPredicate ${variable} . ${entity}`),
   ].join(' UNION ');
   const links = memberLinks('?root');
   // Each token needs a complete pair in one accepted graph. A partial
   // duplicate elsewhere does not invalidate that pair.
   const metadata = graphs(meta);
-  const orphaned = `VALUES ?entryGraph { ${metadata} }
-    GRAPH ?entryGraph { ?entry <${DKG}partOf> <${ual}> }
-    FILTER NOT EXISTS {
-      VALUES ?pairGraph { ${metadata} }
-      GRAPH ?pairGraph {
-        VALUES ?pairPredicate { ${entityValues} }
-        ?entry <${DKG}partOf> <${ual}> ; ?pairPredicate ?named
-      }
+  const orphaned = `{ ${union(meta, direct.token)} }
+    FILTER NOT EXISTS { ${union(meta, `${direct.token} ; ?pairPredicate ?named . ${isEntity('?pairPredicate')}`)} }`;
+  // Bind each token before probing the owner's entity predicates. Keeping
+  // these tests correlated avoids joining an entire token catalog on ?root.
+  const existsMember = (condition: string) => `
+    EXISTS { { ${union(meta, direct.link)} } FILTER(${condition}) }
+    || EXISTS {
+      ${meta.map(graph => `{ GRAPH <${assertSafeIri(graph)}> {
+        ${direct.token}
+        FILTER EXISTS {
+          ?entry ?entityPredicate ?root . ${entity}
+          FILTER(${condition})
+        }
+      } }`).join(' UNION ')}
     }`;
   // Test membership and completeness in one store snapshot. During a
   // replacement the marker can survive deletion of the last entity link.
@@ -216,14 +221,14 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
   // in one snapshot. No row means the earlier routing evidence changed.
   // A bound marker alone means the copy needs recovery.
   const commitments = [
-    union(meta, directCommitment(ual)),
-    union(meta, `${entity} ?member <${DKG}partOf> <${ual}> ; <${DKG}privateMerkleRoot> ?hash ; ?entityPredicate ?paired`),
+    union(meta, direct.commitment),
+    union(meta, `${direct.token} ; <${DKG}privateMerkleRoot> ?hash ; ?entityPredicate ?paired . ${entity}`),
   ].join(' UNION ');
 
   // A token always forces the guarded read. Count and membership may
   // survive in different partitions, even if no commitment did.
   const privateEvidence = `${commitments}
-    UNION ${union(meta, privateCount(`<${ual}>`))}
+    UNION ${union(meta, direct.count)}
     UNION {
       VALUES ?memberGraph { ${metadata} }
       GRAPH ?memberGraph { ?counted <${DKG}partOf> <${ual}> }
@@ -231,7 +236,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
       GRAPH ?countGraph { ${privateCount('?counted')} }
     }`;
 
-  async function readPublic(): Promise<PublicEvidence> {
+  async function readPublic(): Promise<PublicEvidence | { status: 'unknown'; reason: string }> {
     // Only a single valid, different label proves disjoint ownership.
     // Missing, conflicting and excessive metadata keep the guarded path.
     const limit = 65;
@@ -245,7 +250,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
           }
           BIND(1 AS ?shared)
         }`
-      : `OPTIONAL { FILTER EXISTS { { ${links} } ${otherAsset(meta, ual)} } BIND(1 AS ?shared) }`;
+      : `OPTIONAL { FILTER(${existsMember(`EXISTS { ${otherAsset(meta, ual)} }`)}) BIND(1 AS ?shared) }`;
     const result = await store.query(`SELECT DISTINCT ?marked ?complete ?hasPrivate ?shared ?other ?owner ?ownerName WHERE {
       { ${marker} }
       ${namespaceGuard}
@@ -254,9 +259,9 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
       ${ownership}
       OPTIONAL {
         FILTER NOT EXISTS { ${privateEvidence} }
-        FILTER EXISTS { ${links} }
+        FILTER EXISTS { ${union(meta, direct.link)} UNION ${union(meta, direct.token)} }
         FILTER NOT EXISTS { ${orphaned} }
-        FILTER NOT EXISTS { { ${links} } FILTER NOT EXISTS { ${payload} } }
+        FILTER(!(${existsMember(`NOT EXISTS { ${payload} }`)}))
         BIND(1 AS ?complete)
       }
     } LIMIT ${subGraphName ? limit : 1}`, { source: 'agent.finalization.legacyPresence' });
@@ -275,9 +280,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
       names.set(binding.other, label);
       return previous !== undefined && previous !== label;
     });
-    const hasPrivate = row.hasPrivate !== undefined;
-    if (hasPrivate || shared) return { status: 'check-members', requirement: { hasPrivate, shared } };
-    return { status: row.complete !== undefined ? 'present' : 'missing' };
+    return { hasPrivate: row.hasPrivate !== undefined, shared, complete: row.complete !== undefined };
   }
 
   function childPattern(scope: ChildScope): string {
@@ -293,12 +296,12 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
     }`;
   }
 
-  async function readSnapshot(requirement: MemberCheck, scope: ChildScope): Promise<SnapshotResult> {
+  async function readSnapshot(includeNeighborAnchors: boolean, scope: ChildScope): Promise<SnapshotResult> {
     const anchor = union(meta, `<${ual}> <${DKG}merkleRoot> ?hash`);
     // Older collections collapsed all commitments onto the UAL. Detect
     // token metadata independently so that losing a token's commitment
     // cannot silently switch the collection to the collapsed policy.
-    const tokens = union(meta, `?entry <${DKG}partOf> <${ual}>`);
+    const tokens = union(meta, direct.token);
     const snapshot = await store.query(`SELECT DISTINCT ?kind ?copy ?root ?p ?o ?paired ?hash WHERE {
       FILTER EXISTS { ${marker} }
       ${namespaceGuard}
@@ -306,7 +309,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
       ${childPattern(scope)}
       UNION { { ${commitments} } BIND("commitment" AS ?kind) }
       UNION { { ${anchor} } BIND("anchor" AS ?kind) }
-      ${requirement.shared ? `UNION {
+      ${includeNeighborAnchors ? `UNION {
         { ${links} }
         ${ownerOfOtherAsset(meta, ual)}
         VALUES ?statusGraph { ${metadata} }
@@ -399,7 +402,7 @@ function decodePrivateSnapshot(rows: readonly Record<string, string>[]): Snapsho
 export interface MemberRead {
   status: 'check-members';
   share: ShareEligibility;
-  hasPrivate: boolean;
+  requireCommitment: boolean;
   readSnapshot(scope: ChildScope): Promise<SnapshotResult>;
 }
 
@@ -410,12 +413,16 @@ export async function readLegacyPublication(store: TripleStore, asset: Asset): P
   if (!('route' in next)) return next;
   const { share } = next.route;
   const reader = memberReader(store, next.route, asset.ual);
-  const evidence = next.status === 'check-public' ? await reader.readPublic() : next;
-  if (evidence.status === 'unknown') return evidence;
-  if (evidence.status !== 'check-members') return { status: evidence.status, share };
-  const { requirement } = evidence;
+  const evidence = next.evidence ?? await reader.readPublic();
+  if ('status' in evidence) return evidence;
+  if (!evidence.hasPrivate && !evidence.shared) {
+    return { status: evidence.complete ? 'present' : 'missing', share };
+  }
+  const { requireCommitment, includeNeighborAnchors }: MemberCheck = {
+    requireCommitment: evidence.hasPrivate, includeNeighborAnchors: evidence.shared,
+  };
   return {
-    status: 'check-members', share, hasPrivate: requirement.hasPrivate,
-    readSnapshot: scope => reader.readSnapshot(requirement, scope),
+    status: 'check-members', share, requireCommitment,
+    readSnapshot: scope => reader.readSnapshot(includeNeighborAnchors, scope),
   };
 }

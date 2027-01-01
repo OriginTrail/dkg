@@ -1,5 +1,5 @@
 import { ethers } from 'ethers';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, contextGraphDataUri, contextGraphLayerUri, contextGraphMetaUri, contextGraphSubGraphUri } from '@origintrail-official/dkg-core';
 import { computeFlatKCRootV10 } from '@origintrail-official/dkg-publisher';
 import { extractV10KCFromStore } from '@origintrail-official/dkg-random-sampling';
@@ -9,14 +9,27 @@ import { FinalizationHandler } from '../src/finalization-handler.js';
 import { createCursorState } from '../src/reconcile-cursor.js';
 import { createRetireConfirmedGraphScopedSwmTwinIfOrphaned } from '../src/sync/requester/finalized-swm-twin-reconciliation.js';
 import {
-  useLegacyAsset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, KA_ID, UAL, DKG, LOWER_CASE_SHARE, CHECKSUM_SHARE, PUBLISHED, ROWS, EXTRA, store, chain, handler, insert, seedOldShare, listInOlderLayout, classify, reconcile,
+  createLegacyAsset, CG, ON_CHAIN_CG, AUTHOR, NUMBER, KA_ID, UAL, DKG, LOWER_CASE_SHARE, CHECKSUM_SHARE, PUBLISHED, ROWS, EXTRA, classify,
 } from './_helpers/legacy-asset.js';
 
-useLegacyAsset();
+type Fixture = ReturnType<typeof createLegacyAsset>;
+let store: Fixture['store'];
+let chain: Fixture['chain'];
+let handler: Fixture['handler'];
+let insert: Fixture['insert'];
+let seedOldShare: Fixture['seedOldShare'];
+let markPublished: Fixture['markPublished'];
+let listMixedMembership: Fixture['listMixedMembership'];
+let reconcile: Fixture['reconcile'];
+beforeEach(() => { ({ store, chain, handler, insert, seedOldShare, markPublished, listMixedMembership, reconcile } = createLegacyAsset()); });
+afterEach(async () => {
+  vi.restoreAllMocks();
+  await store.close();
+});
 
 describe('a published asset held only as an old share', () => {
   it('skips a matching default share when the only inferred namespace is invalid', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG), ROWS);
     await seedOldShare(ROWS);
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"bad/name"', graph: contextGraphMetaUri(CG) }]);
@@ -168,7 +181,7 @@ describe('a published asset held only as an old share', () => {
 
   it('uses a legacy name only as a read hint until independent namespace evidence exists', async () => {
     const name = 'requested';
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG), ROWS);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
@@ -253,7 +266,7 @@ describe('a published asset held only as an old share', () => {
 
   it.each(['agent.finalization.legacyRoute', 'agent.finalization.legacyPresence'])(
     'defers an inconclusive %s read without settling the ordinal', async source => {
-      await listInOlderLayout();
+      await listMixedMembership();
       const query = store.query.bind(store);
       const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
         if (opts?.source === source) throw new Error('busy');
@@ -274,7 +287,7 @@ describe('a published asset held only as an old share', () => {
 
   it.each(['agent.finalization.legacyRoute', 'agent.finalization.legacyPresence'])(
     'keeps a matching share intact until %s succeeds', async source => {
-      await listInOlderLayout();
+      await listMixedMembership();
       await seedOldShare(ROWS, LOWER_CASE_SHARE);
       const query = store.query.bind(store);
       const busy = vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
@@ -292,7 +305,7 @@ describe('a published asset held only as an old share', () => {
   );
 
   it('gets its published copy although the older layout lists it, when the data is not there', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
     await seedOldShare(ROWS);
 
@@ -302,7 +315,7 @@ describe('a published asset held only as an old share', () => {
   });
 
   it('repairs absent VM metadata even if every share row survives in the per-asset graph', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG), [EXTRA, ...ROWS.slice(1)]);
     await insert(PUBLISHED, ROWS);
     const target = handler();
@@ -327,6 +340,14 @@ describe('a published asset held only as an old share', () => {
     await store.dropGraph(CHECKSUM_SHARE);
     await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'graph-scoped' });
     await expect(reconcile(target)).resolves.toBe('already-confirmed');
+  });
+
+  it('recovers a marker without membership from an exact root share despite a stale label', async () => {
+    await markPublished();
+    await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"archived"', graph: contextGraphMetaUri(CG) }]);
+    await seedOldShare(ROWS, LOWER_CASE_SHARE);
+    await expect(reconcile(handler())).resolves.toBe('promoted');
+    await expect(store.countQuads(PUBLISHED)).resolves.toBe(ROWS.length);
   });
 
   it.each([2, 8])('recovers from a verified old share despite %i stale labels without a marker', async count => {
@@ -359,7 +380,7 @@ describe('a published asset held only as an old share', () => {
     const name = 'requested';
     const replica = contextGraphSubGraphUri(CG, name);
     const namedVm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
-    await listInOlderLayout();
+    await listMixedMembership();
     await store.insert([{ subject: UAL, predicate: DKG + 'subGraphName', object: '"requested"', graph: contextGraphMetaUri(CG) }]);
     await insert(replica, [EXTRA, ...ROWS.slice(1)]);
     await seedOldShare(ROWS, LOWER_CASE_SHARE);
@@ -378,7 +399,7 @@ describe('a published asset held only as an old share', () => {
     const name = 'requested';
     const graph = contextGraphSubGraphUri(CG, name);
     const vm = contextGraphLayerUri(CG, MemoryLayer.VerifiableMemory, AUTHOR, NUMBER, name);
-    await listInOlderLayout();
+    await listMixedMembership();
     // EXTRA keeps the first root present when its matching row goes away.
     await insert(graph, [...ROWS, EXTRA]);
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
@@ -396,7 +417,7 @@ describe('a published asset held only as an old share', () => {
   });
 
   it('is left alone when the older layout holds all of it', async () => {
-    await listInOlderLayout();
+    await listMixedMembership();
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
     await insert(contextGraphDataUri(CG, ON_CHAIN_CG.toString()), ROWS.slice(1));
     await seedOldShare(ROWS);
@@ -419,7 +440,7 @@ describe('a published asset held only as an old share', () => {
     await expect(store.countQuads(CHECKSUM_SHARE)).resolves.toBe(rows.length);
 
     // A listing without data cannot make a mismatched share complete.
-    await listInOlderLayout();
+    await listMixedMembership();
     await expect(reconcile(handler())).resolves.toBe('no-swm');
   });
 
@@ -428,7 +449,7 @@ describe('a published asset held only as an old share', () => {
 
   it.each(WITHOUT_ANSWER)('is visited again when the chain gives no answer (%s)', async (_layout, outcome) => {
     await seedOldShare(ROWS);
-    if (outcome === 'unverified') await listInOlderLayout();
+    if (outcome === 'unverified') await listMixedMembership();
     vi.spyOn(chain, 'leafCount').mockRejectedValueOnce(new Error('no endpoint answers'));
 
     await expect(reconcile(handler())).resolves.toBe(outcome);
@@ -438,7 +459,7 @@ describe('a published asset held only as an old share', () => {
 
   it.each(WITHOUT_ANSWER)('is visited again when the chain fails just before the copy is stored (%s)', async (_layout, outcome) => {
     await seedOldShare(ROWS);
-    if (outcome === 'unverified') await listInOlderLayout();
+    if (outcome === 'unverified') await listMixedMembership();
     vi.spyOn(chain, 'latestRoot').mockRejectedValueOnce(new Error('no endpoint answers'));
     const target = handler();
 
@@ -449,7 +470,7 @@ describe('a published asset held only as an old share', () => {
 
   it.each(WITHOUT_ANSWER)('is visited again when the store fails to read the share (%s)', async (_layout, outcome) => {
     await seedOldShare(ROWS);
-    if (outcome === 'unverified') await listInOlderLayout();
+    if (outcome === 'unverified') await listMixedMembership();
     const query = store.query.bind(store);
     let fails = true;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {

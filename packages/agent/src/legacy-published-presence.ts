@@ -48,14 +48,14 @@ const MAX_LINKED_READS = 4;
 // descendants on a mismatch. Hints never supply evidence: every retry
 // re-reads the marker, namespace, links, payload and anchors together.
 async function verifyMemberSnapshot(
-  { readSnapshot, hasPrivate }: MemberRead, expected?: Uint8Array,
+  { readSnapshot, requireCommitment }: MemberRead, expected?: Uint8Array,
 ): Promise<Status> {
   let scope: ChildScope = 'roots';
   const hints = { children: new Set<string>(), bytes: 0 };
   for (let pass = 0; ; pass++) {
     const snapshot = await readSnapshot(scope);
     if (snapshot.kind !== 'complete') return snapshot.kind;
-    const status = verifyPrivateMembers(snapshot, hasPrivate, expected);
+    const status = verifyPrivateMembers(snapshot, requireCommitment, expected);
     if (status !== 'mismatch') return status;
     // A stale local anchor cannot rule out an intact newer version. Let
     // the ordinal walker check viable candidates against the actual root.
@@ -82,9 +82,9 @@ function extendHints(snapshot: PrivateSnapshot, hints: { children: Set<string>; 
 
 // Missing evidence cannot be repaired by fetching more child statements.
 // Only a candidate payload mismatch warrants a wider read.
-function verifyPrivateMembers(snapshot: PrivateSnapshot, hasPrivate: boolean, expected?: Uint8Array): Status | 'mismatch' {
+function verifyPrivateMembers(snapshot: PrivateSnapshot, requireCommitment: boolean, expected?: Uint8Array): Status | 'mismatch' {
   const { tokenLayout, members, paired, privateRoots, anchors } = snapshot;
-  if (!members.size || (hasPrivate && !privateRoots.size)) return 'missing';
+  if (!members.size || (requireCommitment && !privateRoots.size)) return 'missing';
   if (!expected && snapshot.invalidAnchor) return 'unknown';
   if (!expected && !privateRoots.size && !anchors.size) {
     // A public collision needs the chain root to identify its rows. Only
