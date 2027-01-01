@@ -110,6 +110,27 @@ async function graphRows(store: TripleStore, graph: string) {
 }
 
 describe('async-lift primary request/job persistence', () => {
+  it.each(['claimed', 'recover-reset', 'reaccept'])('a late %s write leaves the broadcast intact', async kind => {
+    const { publisher, inner } = fixture();
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const accepted = await publisher.getStatus(jobId);
+    const claimed = await publisher.claimNext('wallet-1');
+    if (!claimed || accepted?.status !== 'accepted') throw new Error('missing test job');
+    await publisher.update(jobId, 'validated', { validation: KA_VM_VALIDATION });
+    const validated = await publisher.getStatus(jobId);
+    if (validated?.status !== 'validated') throw new Error('missing validation');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const subject = jobSubject(jobId);
+    const status = 'urn:dkg:publisher:status';
+    await inner.deleteByPattern({ graph, subject, predicate: status });
+    await inner.insert([{ graph, subject, predicate: status, object: '"broadcast"' }]);
+    const before = await subjectRows(inner, graph, subject);
+    const previous = kind === 'claimed' ? accepted : kind === 'recover-reset' ? claimed : validated;
+    await expect(persistLiftJobRecord(inner, graph, kind === 'claimed' ? claimed : accepted, { previous }))
+      .rejects.toThrow('not written');
+    expect(await subjectRows(inner, graph, subject)).toEqual(before);
+  });
+
   it.each(['admission', 'claimed-to-validated'] as const)(
     'uses one receiver-bound compound primary call for %s, with no separate request insert',
     async (stage) => {

@@ -10,8 +10,8 @@ import {
   type ReadGraphCapableAdapter,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { CONTROL_CLAIM_TOKEN, CONTROL_PAYLOAD, CONTROL_STATUS, literal, serializeJobRecord } from './async-lift-control-plane.js';
-import type { LiftJob } from './lift-job.js';
+import { CONTROL_CLAIM_TOKEN, CONTROL_PAYLOAD, CONTROL_STATUS, CONTROL_UPDATED_AT, integer, literal, serializeJobRecord } from './async-lift-control-plane.js';
+import type { LiftJob, PersistedLiftJob } from './lift-job.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 
 /** One options object serves every way to write a job: each is one logical write. */
@@ -22,7 +22,7 @@ const WRITE_JOB = controlStoreOptions('publisher', 'publisher.asyncLift.writeJob
  * is used for one attempt, so both together name one record. They hold where the text of the payload would not: the
  * attempt renews its lease with it.
  */
-export type ReplacedLiftJobRecord = 'validated' | 'broadcast' | 'any';
+export type ReplacedLiftJobRecord = 'validated' | 'broadcast' | 'any' | { readonly previous: PersistedLiftJob };
 
 /**
  * Can this store tie a write to the record it replaces? Only if it runs updates one at a time (`serialUpdates`).
@@ -41,8 +41,25 @@ export function canFenceLiftJobRecord(store: TripleStore): boolean {
 export async function persistLiftJobRecord(
   store: TripleStore, graphUri: string, job: LiftJob, over?: ReplacedLiftJobRecord,
 ): Promise<void> {
+  // Claims acquire a new token and both back-edges discard one. Match the
+  // predecessor, never the new token. Even non-serial MODIFY stores can reject
+  // a delayed request once a different state is visible. They cannot prove
+  // that concurrently executing requests are ordered (see canFenceLiftJobRecord).
+  if (typeof over === 'object' && supportsAtomicSparqlModify(store)) {
+    const { previous } = over;
+    if (previous.jobId !== job.jobId) throw new Error('Mismatched LiftJob predecessor');
+    return replaceNamedLiftJobRecord(store, graphUri, job, [
+      { predicate: CONTROL_STATUS, object: literal(previous.status) },
+      { predicate: CONTROL_UPDATED_AT, object: integer(previous.timestamps.updatedAt) },
+      ...(previous.claim?.claimToken ? [{ predicate: CONTROL_CLAIM_TOKEN, object: literal(previous.claim.claimToken) }] : []),
+    ]);
+  }
   const claimToken = job.claim?.claimToken;
-  if (over && claimToken && canFenceLiftJobRecord(store)) return replaceNamedLiftJobRecord(store, graphUri, job, over, claimToken);
+  if (typeof over === 'string' && claimToken && canFenceLiftJobRecord(store)) {
+    const claim = { predicate: CONTROL_CLAIM_TOKEN, object: literal(claimToken) };
+    return replaceNamedLiftJobRecord(store, graphUri, job,
+      over === 'any' ? [claim] : [claim, { predicate: CONTROL_STATUS, object: literal(over) }]);
+  }
   const { jobRef, jobQuads, requestQuads } = serializeJobRecord(job, graphUri);
   // The storage try helper validates both groups before capability dispatch or refusal,
   // so the fallback also rejects malformed input before request reassertion.
@@ -60,7 +77,7 @@ export async function persistLiftJobRecord(
  * not report that, so the payload is read back: a write that did nothing must not count.
  */
 async function replaceNamedLiftJobRecord(
-  store: TripleStore, graphUri: string, job: LiftJob, over: ReplacedLiftJobRecord, claimToken: string,
+  store: TripleStore, graphUri: string, job: LiftJob, replaced: readonly Pick<Quad, 'predicate' | 'object'>[],
 ): Promise<void> {
   const { jobRef, jobQuads } = serializeJobRecord(job, graphUri);
   // The plain replacement checks this in every adapter, an update in none.
@@ -68,8 +85,6 @@ async function replaceNamedLiftJobRecord(
   const row = ({ predicate, object }: Pick<Quad, 'predicate' | 'object'>) =>
     `${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })}`;
   const inJob = (...rows: string[]) => `GRAPH <${graphUri}> { <${jobRef}> ${rows.join(' ;\n')} }`;
-  const claim = { predicate: CONTROL_CLAIM_TOKEN, object: literal(claimToken) };
-  const replaced = over === 'any' ? [claim] : [claim, { predicate: CONTROL_STATUS, object: literal(over) }];
   await tryUpdateWithTouchedGraphs(store,
     `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} }`,
     [graphUri], {
