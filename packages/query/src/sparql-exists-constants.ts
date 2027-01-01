@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
-import { readFilterExpressionEnd } from './sparql-expression-readers.js';
+import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 
 /**
@@ -30,14 +30,15 @@ export function inlineExistsThresholds(scope: PreparedSparqlQuery): PreparedSpar
 
   const constants = new Map<string, { owner: number; literal: string }>();
   const stack: number[] = [];
-  let source = '', cursor = 0;
+  const comparisons: Array<{ name: string; owner: number; start: number; end: number }> = [];
   for (let i = 0; i < tokens.length; i++) {
     if (symbol(i, '{')) stack.push(i);
     if (symbol(i, '}')) stack.pop();
     const owner = stack.at(-1);
     if (owner === undefined) continue;
     const values = word(i, 'VALUES') && symbol(i + 2, '{') && symbol(i + 4, '}');
-    const bind = word(i, 'BIND') && symbol(i + 1, '(') && word(i + 3, 'AS') && symbol(i + 5, ')');
+    const assignment = readBindAssignment(scope, i);
+    const bind = assignment?.closing === i + 5;
     if (values || bind) {
       const target = tokens[i + (values ? 1 : 4)], number = tokens[i + (values ? 3 : 2)];
       if (target.kind === 'variable' && number.kind === 'number' && /^[0-9]{1,15}$/.test(number.logicalValue)) {
@@ -51,10 +52,19 @@ export function inlineExistsThresholds(scope: PreparedSparqlQuery): PreparedSpar
     const end = readFilterExpressionEnd(scope, i);
     const operand = tokens[end - 1], op = tokens[end - 2];
     if (operand?.kind !== 'variable' || op?.kind !== 'symbol' || !['=', '>', '<'].includes(op.logicalValue)) continue;
-    const name = operand.logicalValue.slice(1), constant = constants.get(name);
-    if (!constant || constant.owner !== stack.at(-2) || counts.get(name) !== 2) continue;
-    source += scope.source.slice(cursor, operand.start) + ' ' + constant.literal;
-    cursor = operand.end;
+    const enclosing = stack.at(-2);
+    const name = operand.logicalValue.slice(1);
+    if (enclosing !== undefined && counts.get(name) === 2) {
+      comparisons.push({ name, owner: enclosing, start: operand.start, end: operand.end });
+    }
+  }
+  // A FILTER sees its entire group, including later declarations.
+  let source = '', cursor = 0;
+  for (const comparison of comparisons) {
+    const constant = constants.get(comparison.name);
+    if (constant?.owner !== comparison.owner) continue;
+    source += scope.source.slice(cursor, comparison.start) + ' ' + constant.literal;
+    cursor = comparison.end;
   }
   return cursor ? transitionGraphScope(scope, source + scope.source.slice(cursor)) : scope;
 }

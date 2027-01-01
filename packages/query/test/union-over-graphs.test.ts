@@ -332,6 +332,8 @@ describe.each(endpoint ? ['Blazegraph', 'no engine named'] : ['Oxigraph', 'Blaze
       const pattern = `${source} ?s <${KIND}> ?kind
         FILTER EXISTS { ?s <${SIZE}> ?v FILTER(<http://www.w3.org/2001/XMLSchema#integer>(?v) >= ?min) }`;
       expect(await ask(`SELECT ?s WHERE { ${pattern} }`, {})).toEqual(bag(items(2, 3)));
+      const reversed = `${pattern.slice(source.length)} ${source}`;
+      expect(await ask(`SELECT ?s WHERE { ${reversed} }`, {})).toEqual(bag(items(2, 3)));
     });
   }
 

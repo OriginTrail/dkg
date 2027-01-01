@@ -13,8 +13,9 @@ const inner = '?s <urn:v> ?v FILTER(?v>=?min)';
 const exists = `FILTER NOT EXISTS { ${inner} }`;
 const values = 'VALUES ?min { 3 }';
 
-it('keeps the projected value and the original outer binding', () => {
-  const scope = prepare(`${values} ${exists}`);
+it.each([values, 'BIND(3 AS ?min)'].flatMap(source => [`${source} ${exists}`, `${exists} ${source}`]))(
+  'preserves the projected value and original binding in %s', pattern => {
+  const scope = prepare(pattern);
   expect(inlineExistsThresholds(scope).source).toBe(scope.source.replace('>=?min', '>= 3'));
 });
 
