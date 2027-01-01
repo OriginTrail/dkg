@@ -534,11 +534,13 @@ async function runSessionSyncOnConnect(
       return 'skipped-no-sync';
     }
 
-    const durableContextGraphIds = getDurableSyncContextGraphs?.() ?? [
+    // Each graph gets one durable attempt per peer job, even when system
+    // graphs overlap selections or discovery reports the same ID twice.
+    const durableContextGraphIds = [...new Set(getDurableSyncContextGraphs?.() ?? [
       SYSTEM_CONTEXT_GRAPHS.AGENTS,
       SYSTEM_CONTEXT_GRAPHS.ONTOLOGY,
       ...(getSyncContextGraphs() ?? []),
-    ];
+    ])];
     logInfo(ctx, `Syncing from peer ${shortPeer}...`);
     const knownCgsBefore = new Set(getSyncContextGraphs() ?? []);
     if (durableContextGraphIds.length > 0) {
@@ -581,7 +583,9 @@ async function runSessionSyncOnConnect(
     await runNonTransportStep(() => discoverContextGraphsFromStore());
 
     const allCgsAfter = getSyncContextGraphs() ?? [];
-    const newlyDiscovered = allCgsAfter.filter((id) => !knownCgsBefore.has(id));
+    const newlyDiscovered = [...new Set(allCgsAfter)].filter(
+      id => !knownCgsBefore.has(id) && !syncScope.has(id),
+    );
     if (newlyDiscovered.length > 0) {
       logInfo(ctx, `Discovered ${newlyDiscovered.length} new CG(s) — syncing durable data from ${shortPeer}`);
       const discoverSynced = await syncFromPeer(remotePeer, newlyDiscovered);

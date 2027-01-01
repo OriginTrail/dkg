@@ -1299,6 +1299,31 @@ describe('runSyncOnConnect callbacks', () => {
     expect(syncingPeers.isHeld(remotePeer)).toBe(false);
   });
 
+  it('attempts each durable graph once across reconnect and discovery, preserving first-seen order', async () => {
+    const remotePeer = freshPeerIdString();
+    const contextGraphs = ['selected'];
+    const syncFromPeer = vi.fn(async (_peer: string, _ids?: string[]) => 0);
+    await runSyncOnConnect({
+      signal: ACTIVE_SYNC_LIFETIME, remotePeer,
+      syncingPeers: new InMemoryPeerSyncLease(),
+      getPeerProtocols: async () => [PROTOCOL_SYNC],
+      peerCapabilities: new PeerCapabilityRegistry(),
+      getSyncContextGraphs: () => contextGraphs,
+      getDurableSyncContextGraphs: () => ['agents', 'selected', 'selected'],
+      syncFromPeer,
+      refreshMetaSyncedFlags: async () => {},
+      discoverContextGraphsFromStore: async () => {
+        contextGraphs.push('new-b', 'agents', 'new-a', 'new-b');
+        return 3;
+      },
+      logInfo: noopLog,
+    });
+    expect(syncFromPeer.mock.calls).toEqual([
+      [remotePeer, ['agents', 'selected']],
+      [remotePeer, ['new-b', 'new-a']],
+    ]);
+  });
+
   it('leaves newly discovered durable sync failures eligible for peer backoff', async () => {
     const remotePeer = freshPeerIdString();
     let contextGraphs = ['cg-a'];
