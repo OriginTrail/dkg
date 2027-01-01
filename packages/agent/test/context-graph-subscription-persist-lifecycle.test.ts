@@ -431,8 +431,14 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     const order: string[] = [];
     let present = true;
     const store = agent.config.contextGraphMembershipStore;
-    store.loadAll = async () => [membership];
-    store.upsert = async () => { order.push('upsert'); present = true; };
+    const prior = { ...membership, displayName: 'prior member', role: 'reader' };
+    const writes: ContextGraphMembershipRecord[] = [];
+    store.loadAll = async () => [prior];
+    store.upsert = async (row: ContextGraphMembershipRecord) => {
+      writes.push({ ...row });
+      order.push('upsert');
+      present = true;
+    };
     store.delete = async () => { order.push('remove'); present = false; };
     agent.scheduleRfc64CatalogResponsibilityReconciliationV1 = vi.fn();
     agent.config.contextGraphSubscriptionStore.save = async () => {
@@ -449,6 +455,10 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     await expect(join).rejects.toThrow(/subscription failed/);
     await agent.contextGraphPersistence.closeMembershipAndDrain();
     expect(order).toEqual(['upsert', 'upsert', 'remove']);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject(membership);
+    expect(writes[0]?.displayName).not.toBe(prior.displayName);
+    expect(writes[1]).toMatchObject(prior);
     expect(present).toBe(false);
   });
 

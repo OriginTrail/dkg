@@ -21,7 +21,8 @@ interface RevisionState {
 }
 
 /** The caller has already normalized the principal for the membership store. */
-export function membershipLaneKey(graph: string, type: string, principal: string): string {
+export type MembershipIdentity = { contextGraphId: string; principalType: string; principalId: string };
+function membershipLaneKey(graph: string, type: string, principal: string): string {
   return `${graph}\0${type}\0${principal}`;
 }
 
@@ -72,17 +73,18 @@ export class ContextGraphPersistenceCoordinator {
   readonly projectSubscription = projectContextGraphSubscriptionPersistence;
 
   async persistSnapshot(
-    input: Parameters<typeof projectContextGraphSubscriptionPersistence>[0],
+    requested: Parameters<typeof projectContextGraphSubscriptionPersistence>[0],
     store: ContextGraphSubscriptionStore,
     options: {
       revision?: number;
       acknowledge?: (persisted?: ContextGraphSubscriptionRecord) => void;
       preserveDormantHosting?: boolean;
-      captured: ContextGraphSub | undefined;
       current(): { subscription: ContextGraphSub | undefined; syncScoped: boolean; generationCurrent: boolean };
-      afterWrite(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>, targetCurrent: () => boolean): Promise<void>;
+      afterWrite(snapshot: typeof requested, persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>, targetCurrent: () => boolean): Promise<void>;
     },
   ): Promise<void> {
+    const captured = requested.subscription;
+    const input = { ...requested, subscription: captured && { ...captured } };
     if (this.projectSubscription(input).action === 'skip') {
       this.clearRevisionIfIdle(input.contextGraphId);
       return;
@@ -90,7 +92,7 @@ export class ContextGraphPersistenceCoordinator {
     const revision = options.revision ?? this.revision(input.contextGraphId);
     const targetCurrent = (current: ReturnType<typeof options.current>) => {
       return current.generationCurrent && isContextGraphSubscriptionPersistenceTargetCurrent(
-        options.captured, input, current.subscription,
+        captured, input, current.subscription,
         { revision, pendingRevisions: this.revisions.get(input.contextGraphId)?.pending, syncScoped: current.syncScoped },
       );
     };
@@ -107,7 +109,7 @@ export class ContextGraphPersistenceCoordinator {
         if (!retired && !targetCurrent(current)) return;
         if (persistence.action === 'delete') await store.delete(input.contextGraphId);
         else await store.save(persistence.record);
-        await options.afterWrite(persistence, () => targetCurrent(options.current()));
+        await options.afterWrite(input, persistence, () => targetCurrent(options.current()));
         completed = persistence;
       });
       if (completed && options.acknowledge && this.claimRevision(input.contextGraphId, options.revision)) {
@@ -156,8 +158,7 @@ export class ContextGraphPersistenceCoordinator {
     subscription: Parameters<typeof projectJoinApprovalSubscriptionRecord>[1];
   }): Promise<void> {
     const { contextGraphId, subscription, membership, ...transaction } = input;
-    const key = membershipLaneKey(contextGraphId, membership.principalType, membership.principalId);
-    await this.enqueueMembership(key, () => this.enqueueSubscription(contextGraphId, () =>
+    await this.enqueueMembership(membership, () => this.enqueueSubscription(contextGraphId, () =>
       persistJoinApprovalTransaction({ ...transaction, membership,
         subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription) }),
     ), { strict: true });
@@ -208,10 +209,12 @@ export class ContextGraphPersistenceCoordinator {
   }
 
   enqueueMembership(
-    key: string,
+    identity: MembershipIdentity | string,
     write: () => Promise<void>,
     options?: { strict?: boolean },
   ): Promise<PersistWriteOutcome> {
+    const key = typeof identity === 'string' ? identity :
+      membershipLaneKey(identity.contextGraphId, identity.principalType, identity.principalId);
     return this.membership.enqueue(key, write, options);
   }
 

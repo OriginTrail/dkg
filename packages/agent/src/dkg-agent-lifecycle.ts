@@ -1,4 +1,3 @@
-import { membershipLaneKey } from './context-graph-persistence-coordinator.js';
 import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
 import { catchupPeerVerdict, classifyCatchupPlane } from './sync/catchup-proof.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
@@ -8008,7 +8007,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     const sub = this.subscribedContextGraphs.get(contextGraphId);
     const generation = this.contextGraphBindingState.capture(contextGraphId);
     const input = {
-      contextGraphId, subscription: sub && { ...sub },
+      contextGraphId, subscription: sub,
       syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
       preserveInactiveIntent: options?.preserveInactiveIntent,
     };
@@ -8017,13 +8016,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       acknowledge: options?.updateRehydrationStatus === true
         ? persisted => this.recordContextGraphSubscriptionPersistence(contextGraphId, persisted) : undefined,
       preserveDormantHosting: options?.preserveDormantHosting,
-      captured: sub,
       current: () => ({
         subscription: this.subscribedContextGraphs.get(contextGraphId),
         generationCurrent: this.contextGraphBindingState.isGenerationCurrent(contextGraphId, generation),
         syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
       }),
-      afterWrite: (persistence, targetCurrent) => this.retirePersistedContextGraphNamePredecessors(input, persistence, targetCurrent, options?.retiredNamePredecessor),
+      afterWrite: (snapshot, persistence, targetCurrent) => this.retirePersistedContextGraphNamePredecessors(snapshot, persistence, targetCurrent, options?.retiredNamePredecessor),
     }).catch((err) => {
       this.log.warn(createOperationContext('system'),
         `Failed to persist context-graph subscription for "${contextGraphId}": ${err instanceof Error ? err.message : String(err)}`);
@@ -8206,9 +8204,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       ...record,
       principalId: this.normalizeMembershipPrincipal(record.principalType, record.principalId),
     };
-    const key = membershipLaneKey(normalizedRecord.contextGraphId, normalizedRecord.principalType, normalizedRecord.principalId);
     const write = this.contextGraphPersistence.enqueueMembership(
-      key,
+      normalizedRecord,
       () => store.upsert({ ...normalizedRecord, updatedAt: Date.now() }),
       { strict: options?.strict === true },
     );
@@ -8290,9 +8287,8 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       return;
     }
     const normalizedPrincipalId = this.normalizeMembershipPrincipal(principalType, principalId);
-    const key = membershipLaneKey(contextGraphId, principalType, normalizedPrincipalId);
     void this.contextGraphPersistence.enqueueMembership(
-      key,
+      { contextGraphId, principalType, principalId: normalizedPrincipalId },
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
       { strict: false },
     ).then((outcome) => {
