@@ -390,12 +390,14 @@ describe('tenant-approved asset creation through real Wasm', () => {
     const exact = key('10:40:28.1200-02:00');
     expect(exact).toEqual(key('12:40:28.12Z'));
     expect(exact).not.toEqual(key('12:40:28.1201Z'));
+    expect(key('10:40:28.12010-02:00')).toEqual(key('12:40:28.1201Z'));
     expect(exact).not.toEqual(key('12:40:28.12Z', 'dateTime'));
   });
 
   it('compares offset times across midnight without losing fractional seconds', () => {
     const key = (time: string) => exactStoredTripleKey({ ...quads[0], object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#time>` });
     expect(key('00:30:00.1200+02:00')).toEqual(key('22:30:00.12Z'));
+    expect(key('00:30:00.1201+02:00')).toEqual(key('22:30:00.12010Z'));
     expect(key('00:30:00.1201+02:00')).not.toEqual(key('22:30:00.12Z'));
     expect(key('24:00:00Z')).toEqual(key('00:00:00Z'));
     expect(key('24:00:00.000+02:00')).toEqual(key('22:00:00Z'));
@@ -429,6 +431,12 @@ describe('tenant-approved asset creation through real Wasm', () => {
       const runtime = await f.start();
       await expect(f.invoke(runtime)).rejects.toThrow();
       expect(f.created()[0][1].quads).toHaveLength(2);
+      const stored = await storedTriples(store, target);
+      const changed = input.some(triple => {
+        const actual = stored.find(q => q.predicate === triple.predicate);
+        return actual && actual.object !== triple.object && exactStoredTripleKey(actual) === exactStoredTripleKey(triple);
+      });
+      expect(changed).toBe(true);
       expect((await f.invoke(runtime)).outputs).toHaveLength(1);
       expect(f.agent.assertion.write.mock.calls.filter(([, name]) => name.startsWith('program-asset-'))).toHaveLength(1);
     } finally { await store.dropGraph(target); await store.close(); }
