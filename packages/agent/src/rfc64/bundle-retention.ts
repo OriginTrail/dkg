@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { lstat, opendir, unlink } from 'node:fs/promises';
+import { BUNDLES_DIRECTORY, bundleRelativePath, fileDigest } from './bundle-layout.js';
+import { randomUUID } from 'node:crypto';
+import { lstat, opendir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { assertCanonicalDigest } from '@origintrail-official/dkg-core';
 import { assertRfc64ExistingDirectoryV1 } from './durable-file-store-v1.js';
@@ -10,32 +12,45 @@ const MAX_UNLINKS = 256;
 
 /** Run only while opening the owned persistence root, before returning its handles. */
 export async function sweepOldBundles(root: string, references: () => AsyncIterable<string>, now = Date.now()): Promise<number> {
-  const directory = join(root, 'bundles');
+  const directory = join(root, BUNDLES_DIRECTORY);
   const check = (path: string) => assertRfc64ExistingDirectoryV1(path, 'bundle directory', { access: 'owner-only' });
   await check(root);
   await check(directory);
   const candidates = new Map<string, string>();
   let budget = MAX_FILES;
-  // Rotate the first digest prefix so a large retained prefix cannot starve the rest.
+  // Persist the last name, not a numeric offset that drifts after unlinks.
+  // Sorting costs one shard's directory entries. Only the bounded window
+  // needs file metadata. Invalid cursor contents can never supply a path.
+  const marker = join(root, '.retention-after');
+  const state = await lstat(marker).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+    return null;
+  });
+  const cursor = state?.isFile() && state.size === 66 ? await readFile(marker, 'utf8') : '';
+  const after = /^0x[0-9a-f]{64}$/.test(cursor) ? cursor : '';
   const shards: string[] = [];
   for await (const dir of await opendir(directory)) {
-    if (dir.isDirectory() && /^[0-9a-f]{2}$/.test(dir.name)) shards.push(dir.name);
+    if (dir.isDirectory() && /^[0-9a-f]{2}$/.test(dir.name) && dir.name >= after.slice(2, 4)) shards.push(dir.name);
   }
-  if (!shards.length) return 0;
-  const start = Math.floor(now / 1000) % shards.length;
-  for (const prefix of [...shards.slice(start), ...shards.slice(0, start)]) {
+  let last = '';
+  outer: for (const prefix of shards.sort()) {
     const shard = join(directory, prefix);
     await check(shard);
-    for await (const entry of await opendir(shard)) {
-      if (--budget < 0) break;
-      if (!entry.isFile() || !entry.name.startsWith(prefix) || !/^[0-9a-f]{64}\.bundle$/.test(entry.name)) continue;
-      const path = join(shard, entry.name);
+    for (const name of (await readdir(shard)).sort()) {
+      const digest = fileDigest(prefix, name);
+      if (!digest || digest <= after) continue;
+      const path = join(root, bundleRelativePath(digest));
       const file = await lstat(path);
       if (file.isFile() && file.nlink === 1 && file.mtimeMs <= now - GRACE_MS) {
-        candidates.set('0x' + entry.name.slice(0, 64), path);
+        candidates.set(digest, path);
       }
+      if (--budget === 0) { last = digest; break outer; }
     }
-    if (budget <= 0) break;
+  }
+  if (last || state) {
+    const tmp = marker + '.' + randomUUID();
+    await writeFile(tmp, last, { flag: 'wx', mode: 0o600 });
+    await rename(tmp, marker);
   }
   if (!candidates.size) return 0;
   // No unlink until the last scope has been read successfully.

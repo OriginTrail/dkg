@@ -64,6 +64,7 @@ interface FixtureOptions {
   readonly assertionCoordinate?: string;
   readonly duplicateTarget?: boolean;
   /** Sign a bucket of this many rows, the target first; one row by default. */
+  readonly blobDigest?: typeof BLOB_DIGEST | `0x${string}`;
   readonly rowCount?: number;
   /** The kaId of the bucket's last row, when the bucket has more than one. */
   readonly lastRowKaId?: string;
@@ -155,7 +156,7 @@ async function buildFixture(options: FixtureOptions = {}): Promise<Fixture> {
     projectionId: 'cg-shared-v1',
     sealDigest: SEAL_DIGEST,
     transfer: {
-      blobDigest: BLOB_DIGEST,
+      blobDigest: options.blobDigest ?? BLOB_DIGEST,
       byteLength: '16',
       chunkCount: '1',
       chunkSize: '262144',

@@ -378,6 +378,8 @@ const blockedRfc64Modules = [
   'finalized-vm-held-copy-memory-v1.js',
   'finalized-vm-runtime-v1.js',
   'finalized-vm-store-materializer-v1.js',
+  'bundle-layout.js',
+  'bundle-retention.js',
   'ka-bundle-store-v1-internal.js',
   'ka-bundle-store-v1.js',
   'listed-arrival-store-v1.js',

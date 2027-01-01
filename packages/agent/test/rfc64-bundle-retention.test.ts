@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-import { mkdtemp, mkdir, writeFile, readdir, rm, symlink, utimes } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, writeFile, readdir, rm, symlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
+import { deriveAuthorCatalogScopeFromHeadV1, computeAuthorCatalogScopeDigestV1 } from '@origintrail-official/dkg-core';
+import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
+import { openRfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
+import { bundleRelativePath, fileDigest } from '../src/rfc64/bundle-layout.js';
+import { RFC64_KA_BUNDLE_STORE_RELATIVE_PATH } from '../src/rfc64/persistence-layout-v1.js';
+import { buildFixture } from './support/catalog-row-authorship-fixture.js';
 import { sweepOldBundles } from '../src/rfc64/bundle-retention.js';
 
 it('protects references from every head and recent files, and deletes nothing on an incomplete walk', async () => {
@@ -29,3 +35,60 @@ it('protects references from every head and recent files, and deletes nothing on
     expect((await readdir(dir)).sort()).toEqual([1, 2, 4, 5].map(file));
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+const id = (i: number) => `0x01${String(i).padStart(62, '0')}` as const;
+
+it('resumes within one retained shard and skips malformed or misplaced names', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bundle-budget-'));
+  const shard = join(root, 'bundles', '01');
+  const path = (i: number) => join(root, bundleRelativePath(id(i)));
+  try {
+    await mkdir(shard, { recursive: true, mode: 0o700 });
+    expect(fileDigest('01', path(1).split('/').at(-1)!)).toBe(id(1));
+    expect(fileDigest('02', path(1).split('/').at(-1)!)).toBeNull();
+    expect(fileDigest('01', '01.bundle')).toBeNull();
+    for (let i = 1; i <= 2049; i++) await writeFile(path(i), 'saved');
+    async function* retained() { for (let i = 1; i <= 2048; i++) yield id(i); }
+    const now = Date.now() + 90_000_000;
+    expect(await sweepOldBundles(root, retained, now)).toBe(0);
+    expect(await sweepOldBundles(root, retained, now)).toBe(1);
+    await expect(access(path(2049))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readdir(shard)).toHaveLength(2048);
+  } finally { await rm(root, { recursive: true, force: true }); }
+}, 30_000);
+
+it.each([false, true])('reopens both applied and staged catalogs before deletion, missing bucket %s', async missing => {
+  const dir = await mkdtemp(join(tmpdir(), 'bundle-reopen-'));
+  const open = () => openRfc64PersistenceV1(dir, { yieldAfterPurgeBatch: async () => undefined });
+  const root = join(dir, RFC64_KA_BUNDLE_STORE_RELATIVE_PATH);
+  const path = (i: number) => join(root, bundleRelativePath(id(i)));
+  let store = await open();
+  try {
+    await mkdir(join(root, 'bundles', '01'), { recursive: true, mode: 0o700 });
+    for (const i of [1, 2, 3]) {
+      await writeFile(path(i), 'saved', { mode: 0o600 });
+      await utimes(path(i), 1, 1);
+      if (i === 3) break;
+      const list = await buildFixture({ mode: 'direct', blobDigest: id(i),
+        contextGraphId: `0x1111111111111111111111111111111111111111/catalog-${i}` });
+      for (const envelope of [list.delegation, list.head, list.directory, list.bucket]) {
+        if (missing && i === 2 && envelope === list.bucket) continue;
+        await store.controlObjects.stageVerifiedObjects([{ envelope, issuerSignature: await verifyControlEnvelopeIssuerSignatureV1(envelope) }]);
+      }
+      const scope = deriveAuthorCatalogScopeFromHeadV1(list.head.payload);
+      store.inventory.compareAndSwapAppliedCatalogHeadV1({
+        catalogScopeDigest: computeAuthorCatalogScopeDigestV1(scope), authorAddress: scope.authorAddress,
+        currentCatalogHeadDigest: list.head.objectDigest, expectedCurrentCatalogHeadDigest: null,
+        catalogVersion: list.head.payload.version, inventoryRowCount: list.head.payload.totalRows,
+        appliedInventoryDigest: list.directory.objectDigest, stageOnly: i === 2,
+      });
+    }
+    await store.close();
+    store = await open();
+    expect(store.inventory.listAppliedCatalogHeadsV1()).toHaveLength(2);
+    await access(path(1));
+    await access(path(2));
+    if (missing) await access(path(3));
+    else await expect(access(path(3))).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally { await store.close(); await rm(dir, { recursive: true, force: true }); }
+}, 30_000);
