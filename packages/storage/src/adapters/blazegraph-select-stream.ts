@@ -162,7 +162,7 @@ export async function openBlazegraphSelectStream(request: BlazegraphSelectReques
  * response, the count is still usable. The builder checks ownership before publishing.
  */
 export async function readBlazegraphLongSelect(
-  request: BlazegraphSelectRequest, storeTimeoutMs = LONG_SELECT_TIMEOUT_MS,
+  request: BlazegraphSelectRequest, storeTimeoutMs = LONG_SELECT_TIMEOUT_MS, onDeadline?: () => void,
 ): Promise<SelectResult> {
   const timeoutMs = Math.max(LONG_SELECT_TIMEOUT_MS, storeTimeoutMs);
   const select = new BlazegraphSelect(request, timeoutMs + 5_000);
@@ -170,9 +170,12 @@ export async function readBlazegraphLongSelect(
   let deadline: ReturnType<typeof setTimeout> | undefined;
   try {
     const { answer } = await request.admit(async () => {
-      deadline = setTimeout(() => select.abort(new StoreOperationTimeoutError({
-        backend: 'blazegraph', operation: 'query', timeoutMs, outcome: 'indeterminate',
-      })), timeoutMs);
+      deadline = setTimeout(() => {
+        select.abort(new StoreOperationTimeoutError({
+          backend: 'blazegraph', operation: 'query', timeoutMs, outcome: 'indeterminate',
+        }));
+        onDeadline?.();
+      }, timeoutMs);
       deadline.unref();
       const answer = select.send();
       // It is awaited below, without the slot, unless the admission itself fails first.
@@ -181,6 +184,7 @@ export async function readBlazegraphLongSelect(
     });
     return decodeSparqlJsonQueryResult(await select.readWhole(await answer), 'select') as SelectResult;
   } catch (error) {
+    clearTimeout(deadline);
     const { sent } = select;
     const ranMs = sent && Math.round(performance.now() - sent.at);
     const cancel = await select.cancel();

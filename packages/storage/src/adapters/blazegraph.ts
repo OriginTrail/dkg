@@ -646,7 +646,8 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   /** Admission checks the ordinary deadline before dispatch. Only the count timer and caller apply after dispatch. */
   async longSelect(sparql: string, options?: QueryOptions): Promise<SelectResult> {
-    return readBlazegraphLongSelect(this.selectRequest(sparql, options, 'dispatch'), this.operationTimeoutMs);
+    return readBlazegraphLongSelect(this.selectRequest(sparql, options, 'dispatch'), this.operationTimeoutMs,
+      () => recordBlazegraphTimeout(this, options?.source ?? 'blazegraph.query'));
   }
 
   private selectRequest(sparql: string, options: QueryOptions | undefined, releaseAt: 'dispatch' | 'headers'): BlazegraphSelectRequest {

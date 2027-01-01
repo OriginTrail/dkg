@@ -31,9 +31,9 @@ it('keeps the original error when real adapter reads time out', async () => {
       await new Promise(resolve => setTimeout(resolve, 20));
       return Response.json({ head: { vars: [] }, results: { bindings: [] } });
     }));
-    for (const [time, source] of [[0, 'one'], [60_000, 'two'], [120_000, 'one']] as const) {
+    for (const [time, source] of [[0, 'private-source-one'], [60_000, 'private-source-two'], [120_000, 'private-source-one']] as const) {
       vi.setSystemTime(start + time);
-      const result = store.query('SELECT * WHERE { ?s ?p ?o }', { source }).catch(error => error);
+      const result = store.query('SELECT * WHERE { ?s <urn:private-predicate> ?o }', { source }).catch(error => error);
       await vi.advanceTimersByTimeAsync(25);
       expect(await result).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
       if (time < 120_000) {
@@ -42,6 +42,7 @@ it('keeps the original error when real adapter reads time out', async () => {
       }
     }
     expect(blazegraphStall(store)).toBeDefined();
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/private-source|private-predicate/);
     expect(log).toHaveBeenCalledOnce();
   } finally { vi.useRealTimers(); vi.unstubAllGlobals(); log.mockRestore(); }
 });

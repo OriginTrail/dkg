@@ -7,6 +7,7 @@ import {
   resolveRfc64PublicCatalogActivationChainIdentityV1,
 } from '@origintrail-official/dkg-agent/rfc64/public-catalog-activation-config-v1';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BlazegraphStore } from '@origintrail-official/dkg-storage';
 import { ApiClient } from '../src/api-client.js';
 import { registerLifecycleCommands } from '../src/commands/lifecycle.js';
 import * as manifest from '../src/daemon/manifest.js';
@@ -193,6 +194,32 @@ async function cleanUpStoreQuads(): Promise<void> {
 
 describe('/api/status external-store quad count', () => {
   afterEach(cleanUpStoreQuads);
+
+  it('exposes a decorated backend incident only until the quiet period ends', async () => {
+    const innerStore = new BlazegraphStore('http://test.invalid', { timeout: 10 });
+    const start = Date.now();
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', async () => {
+        await new Promise(resolve => setTimeout(resolve, 20));
+        return Response.json({ head: { vars: [] }, results: { bindings: [] } });
+      });
+      for (const [ms, source] of [[0, 'one'], [60_000, 'two'], [120_000, 'one']] as const) {
+        vi.setSystemTime(start + ms);
+        const read = innerStore.query('SELECT * WHERE { ?s ?p ?o }', { source }).catch(error => error);
+        await vi.advanceTimersByTimeAsync(25);
+        expect(await read).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+      }
+    } finally { vi.unstubAllGlobals(); vi.useRealTimers(); }
+    const query = async () => COUNT_123;
+    const { server, baseUrl } = await startStatusServer(query, LOCAL_STORE, { agentOverrides: { store: { innerStore, query } } });
+    try {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(start + 125_000);
+      expect((await fetchStatus(baseUrl)).body).toMatchObject({ storeStall: { since: expect.any(Number), lastTimeoutAt: expect.any(Number) } });
+      now.mockReturnValue(start + 220_000);
+      expect((await fetchStatus(baseUrl)).body).not.toHaveProperty('storeStall');
+    } finally { await closeServer(server); await innerStore.close(); }
+  });
 
   it('reports the full source commit for exact-build devnet release checks', async () => {
     vi.spyOn(manifest, 'loadBuildInfo').mockReturnValue({

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { recordBlazegraphTimeout, blazegraphStall } from '../src/adapters/blazegraph-stalls.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { LONG_SELECT_TIMEOUT_MS, openBlazegraphSelectStream, readBlazegraphLongSelect } from '../src/adapters/blazegraph-select-stream.js';
 import { getExternalStorePrioritySchedulerSnapshot, StorePriorityScheduler } from '../src/store-priority-scheduler.js';
@@ -254,13 +255,18 @@ describe('Blazegraph streamed SELECT', () => {
         return stall === 'within its answer' ? json(body) : new Response(body, { status: 503 });
       });
       const settled = vi.fn();
-      const reading = new BlazegraphStore(URL_BASE, { timeout }).longSelect(SELECT);
+      const store = new BlazegraphStore(URL_BASE, { timeout });
+      const reading = store.longSelect(SELECT, { source: 'long-count' });
       void reading.then(settled, settled);
       await vi.advanceTimersByTimeAsync(budget - 1);
+      recordBlazegraphTimeout(store, 'other', Date.now() - 120_000);
+      recordBlazegraphTimeout(store, 'other', Date.now() - 60_000);
+      expect(blazegraphStall(store)).toBeUndefined();
       expect(settled).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       const error: unknown = await reading.catch((failure: unknown) => failure);
       expect(error).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT', timeoutMs: budget });
+      expect(blazegraphStall(store)?.lastTimeoutAt).toBe(Date.now());
       const queryId = idOf(seen[0]!);
       expect(cancels().map(idOf)).toEqual([queryId]);
       expect(storeRequestFailureOf(error)).toEqual({
