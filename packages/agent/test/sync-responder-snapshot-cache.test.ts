@@ -632,6 +632,38 @@ describe('sync responder snapshot cache and budget', () => {
     await expect(memo.get('retained', async () => [], { requireExisting: true })).resolves.toBe(retained);
   });
 
+  it('a stale continuation cannot evict the replacement generation while it is loading or retained', async () => {
+    const memo = createResponderSyncRowListMemo(10_000);
+    const rows = [{ s: 'urn:new', p: 'urn:p', o: '"v"', g: 'urn:g' }];
+    const load = deferred<typeof rows>();
+    const unused = vi.fn(async () => []);
+    const stale = { requireExisting: true, refreshGeneration: 'old' };
+    const current = { requireExisting: true, refreshGeneration: 'current' };
+    const owner = memo.get('key', () => load.promise, { refreshGeneration: 'current', refresh: true });
+    const during = memo.get('key', unused, stale);
+    load.resolve(rows);
+    await expect(owner).resolves.toBe(rows);
+    await expect(during).resolves.toBeNull();
+    await expect(memo.get('key', unused, current)).resolves.toBe(rows);
+    await expect(memo.get('key', unused, stale)).resolves.toBeNull();
+    await expect(memo.get('key', unused, current)).resolves.toBe(rows);
+    expect(unused).not.toHaveBeenCalled();
+  });
+
+  it('a stale continuation cannot erase the replacement generation’s paging marker', async () => {
+    const budget = createSyncResponderSnapshotBudget({
+      maxRows: 10, maxBytesEstimate: 100000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 100000,
+    });
+    const memo = createResponderSyncRowListMemo(10_000, 10, { phase: 'durable_data', budget });
+    const row = { s: 'urn:new', p: 'urn:p', o: '"v"', g: 'urn:g' };
+    const load = vi.fn(async () => [row, row]);
+    await expect(memo.get('key', load, { refreshGeneration: 'current' })).rejects.toMatchObject({ reason: 'snapshot_rows' });
+    await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'old' })).resolves.toBeNull();
+    await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'current' }))
+      .rejects.toMatchObject({ reason: 'snapshot_rows' });
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   it('repeats a typed budget result for the same rejected session instead of reporting expiry', async () => {
     const budget = createSyncResponderSnapshotBudget({
       maxRows: 10,

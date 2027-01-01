@@ -340,6 +340,9 @@ export function createResponderSyncRowListMemo(
         if (!pending) break;
         const supersedesPending = options?.refreshGeneration !== undefined &&
           options.refreshGeneration !== pending.refreshGeneration;
+        // A continuation is a read of an existing generation, never a
+        // replacement. It must not wait behind a different generation.
+        if (supersedesPending && options?.requireExisting) return null;
         if (!supersedesPending) {
           return raceAgainstAbort(pending.promise, options?.signal);
         }
@@ -356,6 +359,13 @@ export function createResponderSyncRowListMemo(
       const now = Date.now();
       pruneExpired(now);
       const requestedGeneration = options?.refreshGeneration;
+      if (options?.requireExisting && requestedGeneration !== undefined) {
+        // A stale continuation can reach this memo after page zero replaced
+        // the session. Preserve the replacement's rows and paging/expiry
+        // markers. Only page zero is entitled to retire a different token.
+        const retained = cached.get(key) ?? rejected.get(key) ?? expired.get(key);
+        if (retained && retained.refreshGeneration !== requestedGeneration) return null;
+      }
       const priorExpiry = expired.get(key);
       if (priorExpiry) {
         if (
