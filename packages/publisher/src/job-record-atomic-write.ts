@@ -18,9 +18,10 @@ import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 const WRITE_JOB = controlStoreOptions('publisher', 'publisher.asyncLift.writeJob');
 
 /**
- * The record that a write replaces: the one with this status under the same claim, or any one under it. A claim token
- * is used for one attempt, so both together name one record. They hold where the text of the payload would not: the
- * attempt renews its lease with it.
+ * A string matches the outgoing job’s token and optionally its status.
+ * A previous record supplies its own status, update time and (if claimed)
+ * token for transitions which change or remove the token. String guards
+ * need serial updates. Predecessor guards run on any atomic MODIFY store.
  */
 export type ReplacedLiftJobRecord = 'validated' | 'broadcast' | 'any' | { readonly previous: PersistedLiftJob };
 
@@ -52,7 +53,7 @@ export async function persistLiftJobRecord(
       { predicate: CONTROL_STATUS, object: literal(previous.status) },
       { predicate: CONTROL_UPDATED_AT, object: integer(previous.timestamps.updatedAt) },
       ...(previous.claim?.claimToken ? [{ predicate: CONTROL_CLAIM_TOKEN, object: literal(previous.claim.claimToken) }] : []),
-    ]);
+    ], true);
   }
   const claimToken = job.claim?.claimToken;
   if (typeof over === 'string' && claimToken && canFenceLiftJobRecord(store)) {
@@ -78,18 +79,21 @@ export async function persistLiftJobRecord(
  */
 async function replaceNamedLiftJobRecord(
   store: TripleStore, graphUri: string, job: LiftJob, replaced: readonly Pick<Quad, 'predicate' | 'object'>[],
+  reassertRequest = false,
 ): Promise<void> {
-  const { jobRef, jobQuads } = serializeJobRecord(job, graphUri);
+  const { jobRef, jobQuads, requestRef, requestQuads } = serializeJobRecord(job, graphUri);
+  const quads = reassertRequest ? [...jobQuads, ...requestQuads] : jobQuads;
   // The plain replacement checks this in every adapter, an update in none.
-  assertQuadLiteralsMutf8Safe(jobQuads, { maxBytes: JAVA_WRITE_UTF_MAX_BYTES, label: 'persistLiftJobRecord' });
+  assertQuadLiteralsMutf8Safe(quads, { maxBytes: JAVA_WRITE_UTF_MAX_BYTES, label: 'persistLiftJobRecord' });
   const row = ({ predicate, object }: Pick<Quad, 'predicate' | 'object'>) =>
     `${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })}`;
   const inJob = (...rows: string[]) => `GRAPH <${graphUri}> { <${jobRef}> ${rows.join(' ;\n')} }`;
+  const request = reassertRequest ? `GRAPH <${graphUri}> { <${requestRef}> ${requestQuads.map(row).join(' ;\n')} }` : '';
   await tryUpdateWithTouchedGraphs(store,
-    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} }`,
+    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} ${request} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} }`,
     [graphUri], {
       ...WRITE_JOB, writtenGraphs: [graphUri],
-      change: { removals: [{ graph: graphUri, subject: jobRef }], quads: jobQuads },
+      change: { removals: [{ graph: graphUri, subject: jobRef }], quads },
     });
   const payload = jobQuads.filter(({ predicate }) => predicate === CONTROL_PAYLOAD).map(row);
   const kept = await store.query(`ASK { ${inJob(...payload)} }`, controlStoreOptions('publisher', 'publisher.asyncLift.verifyJob'));

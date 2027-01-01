@@ -4,6 +4,7 @@ import { OxigraphStore, UnsupportedTripleStoreCapabilityError, controlStoreOptio
 import { persistLiftJobRecord } from '../src/job-record-atomic-write.js';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import {
+  CONTROL_STATUS, literal,
   DEFAULT_CONTROL_GRAPH_URI,
   DEFAULT_JOURNAL_GRAPH_URI,
   jobSubject,
@@ -121,14 +122,33 @@ describe('async-lift primary request/job persistence', () => {
     if (validated?.status !== 'validated') throw new Error('missing validation');
     const graph = DEFAULT_CONTROL_GRAPH_URI;
     const subject = jobSubject(jobId);
-    const status = 'urn:dkg:publisher:status';
-    await inner.deleteByPattern({ graph, subject, predicate: status });
-    await inner.insert([{ graph, subject, predicate: status, object: '"broadcast"' }]);
+    await inner.deleteByPattern({ graph, subject, predicate: CONTROL_STATUS });
+    await inner.insert([{ graph, subject, predicate: CONTROL_STATUS, object: literal('broadcast') }]);
     const before = await subjectRows(inner, graph, subject);
     const previous = kind === 'claimed' ? accepted : kind === 'recover-reset' ? claimed : validated;
     await expect(persistLiftJobRecord(inner, graph, kind === 'claimed' ? claimed : accepted, { previous }))
       .rejects.toThrow('not written');
     expect(await subjectRows(inner, graph, subject)).toEqual(before);
+  });
+
+  it('reasserts a missing request under the same guard and rejects a different update time or claim', async () => {
+    const { publisher, inner } = fixture();
+    const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const previous = await publisher.getStatus(id);
+    const claimed = await publisher.claimNext('wallet-1');
+    if (!claimed?.claim || previous?.status !== 'accepted') throw new Error('missing claim');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    await persistLiftJobRecord(inner, graph, previous);
+    const changed = { ...previous, timestamps: { ...previous.timestamps, updatedAt: previous.timestamps.updatedAt + 1 } };
+    await expect(persistLiftJobRecord(inner, graph, claimed, { previous: changed })).rejects.toThrow('not written');
+    const subject = requestSubject(id);
+    const before = await subjectRows(inner, graph, subject);
+    expect(before.length).toBeGreaterThan(0);
+    await inner.deleteByPattern({ graph, subject });
+    await persistLiftJobRecord(inner, graph, claimed, { previous });
+    expect(await subjectRows(inner, graph, subject)).toEqual(before);
+    const wrong = { ...claimed, claim: { ...claimed.claim, claimToken: 'different' } };
+    await expect(persistLiftJobRecord(inner, graph, previous, { previous: wrong })).rejects.toThrow('not written');
   });
 
   it.each(['admission', 'claimed-to-validated'] as const)(
