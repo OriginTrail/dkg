@@ -1,6 +1,6 @@
 import { runInThisContext, constants as vmConstants } from 'node:vm';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -740,8 +740,20 @@ describe('TypeScript direct tools through shared authorization and effects', () 
 });
 
 describe('durable Program management API', () => {
+  it('keeps Programs off on a fresh node after an owner management request', async () => {
+    const f = await fixture();
+    delete f.target.config.semanticRuntime.enabled;
+    const before = structuredClone(f.target.config);
+    const files = readdirSync(f.target.dir);
+    expect(await f.activate()).toMatchObject({ status: 409, body: { code: 'SEMANTIC_RUNTIME_DISABLED' } });
+    expect(f.target.runtime).toBeNull();
+    expect(f.target.config).toEqual(before);
+    expect(readdirSync(f.target.dir)).toEqual(files);
+  });
+
   it('reports Programs as off, with no tools, until the operator turns them on', async () => {
     const f = await fixture();
+    delete f.target.config.semanticRuntime.enabled;
     const tools = async () => (await request(f.target, 'operator', 'GET', '/api/programs/tools')).body;
     // The daemon gives every node a semanticRuntime section, also when Programs were never turned on.
     expect(f.target.config.semanticRuntime.enabled).toBeUndefined();
@@ -1163,7 +1175,7 @@ describe('durable Program management API', () => {
   });
   it('keeps upload and routing separate from execution permission, then signs, executes, restarts, and revokes', async () => {
     const f = await fixture();
-    await f.target.boot(true); // A runtime alone does not grant permission to the uploaded Program.
+    await f.target.boot(); // A runtime alone does not grant permission to the uploaded Program.
     expect((await f.route()).status).toBe(201);
     expect((await f.invoke()).status).toBe(403);
     expect((await f.activate()).status).toBe(201);

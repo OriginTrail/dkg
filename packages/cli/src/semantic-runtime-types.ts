@@ -119,8 +119,6 @@ export interface ConfiguredSemanticRuntimeDeps {
   dataDirectory?: string;
   start?: (options: SemanticRuntimeHostOptions) => Promise<SemanticRuntimeHost>;
   openStore?: () => SemanticRuntimeStore;
-  /** Only a management request already authenticated as owner/operator may opt in. */
-  activate?: boolean;
 }
 
 /** Host-created context; never decoded from an HTTP or inbox payload. */

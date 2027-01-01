@@ -1,25 +1,12 @@
 // Headers for requests to OpenClaw channel targets. Kept out of `openclaw.ts`, which is at its
 // file-size budget; `openclaw.ts` re-exports both functions.
 
-import { isIP } from 'node:net';
+import { isLoopbackBridgeUrl } from '@origintrail-official/dkg-adapter-prime-agent';
 
 import type { OpenClawChannelTarget } from './openclaw.js';
 
 /** True for an http(s) URL on this host's loopback interface: localhost, 127.0.0.0/8 or ::1. */
-export function isOpenClawLoopbackUrl(value: string | undefined): boolean {
-  if (!value) return false;
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-    const host = parsed.hostname.toLowerCase();
-    return host === "localhost"
-      || host === "[::1]"
-      || host === "::1"
-      || (isIP(host) === 4 && host.startsWith("127."));
-  } catch {
-    return false;
-  }
-}
+export const isOpenClawLoopbackUrl = isLoopbackBridgeUrl;
 
 /**
  * Headers for a request to an OpenClaw channel target. The node-operator token (`auth.token`) goes
