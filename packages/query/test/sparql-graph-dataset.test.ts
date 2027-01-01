@@ -334,6 +334,17 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       const rows = await store.query(ready(rewriteGraphSet(across, allowed, 'values-union', 'blazegraph')));
       if (rows.type !== 'bindings') throw new Error('expected rows');
       expect(rows.bindings.sort((a, b) => a.s!.localeCompare(b.s!))).toEqual([{ s: prefix + '1', y: '"ok"' }, { s: prefix + '2' }]);
+      const run = (body: string) => store.query(ready(rewriteGraphSet(scope(body), allowed, 'values-union', 'blazegraph')));
+      const filter = await run(`SELECT ?key ?s WHERE { VALUES ?key { <${prefix}1> <${prefix}3> }
+        OPTIONAL { ?s <urn:p> ?v FILTER(?key = ?s) } } ORDER BY ?key`);
+      expect(filter).toMatchObject({ bindings: [{ key: prefix + '1', s: prefix + '1' }, { key: prefix + '3' }] });
+      if (filter.type !== 'bindings') throw new Error('expected bindings');
+      expect(filter.bindings[1]!.s).toBeUndefined();
+      const empty = await run(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { ?s <${prefix}absent> ?o } }`);
+      if (empty.type !== 'bindings') throw new Error('expected bindings');
+      expect(empty.bindings[0]?.n).toMatch(/^"?1(?:$|")/);
+      expect(() => run('SELECT ?n WHERE { OPTIONAL { { SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?o } } } }'))
+        .toThrow(/SELECT inside this OPTIONAL/);
       for (const pattern of ['VALUES ?s { <urn:a> <urn:b> }', 'OPTIONAL { ?s <urn:p> ?o }']) {
         const source = scope(`SELECT ?s WHERE { ${pattern} }`);
         const text = ready(rewriteGraphSet(source, allowed, 'values-union', 'blazegraph'));

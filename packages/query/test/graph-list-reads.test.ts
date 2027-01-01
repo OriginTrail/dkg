@@ -395,7 +395,12 @@ describe(`reads scoped to a graph list on ${endpoint ? 'Blazegraph' : 'Oxigraph'
     });
 
     it('a nested SELECT inside GRAPH ?g stays on the list', async () => {
-      const found = await select('SELECT ?s ?p ?o WHERE { GRAPH ?g { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } } }', route.options);
+      const result = select('SELECT ?s ?p ?o WHERE { GRAPH ?g { { SELECT ?s ?p ?o WHERE { ?s ?p ?o } } } }', route.options);
+      if (endpoint) {
+        await expect(result).rejects.toThrow(/cannot scope a subquery inside GRAPH/);
+        return;
+      }
+      const found = await result;
       expect(found.filter(fromUnlistedGraph)).toEqual([]);
       expect(found).toEqual(expect.arrayContaining(route.graphs.flatMap(([graph, prefix]) => chains(prefix, graph).map(q => ({ s: q.subject, p: q.predicate, o: q.object })))));
     });
