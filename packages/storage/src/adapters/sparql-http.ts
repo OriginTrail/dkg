@@ -238,8 +238,8 @@ export class SparqlHttpStore implements TripleStore, BoundedQueryResponseCapabil
   readonly rfc64ExactBindingsReadCertifiedV1: true | false;
   readonly rfc64SemanticReadCertifiedV1: true | false;
   /** Known only for the managed runtime; an arbitrary SPARQL URL can front any engine. */
+  readonly estimatedDeleteCounts = true as const;
   readonly sparqlEngine?: SparqlEngineFamily;
-
   private readonly queryEndpoint: string;
   private readonly updateEndpoint: string;
   private readonly timeout: number;

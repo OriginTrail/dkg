@@ -714,6 +714,23 @@ describe('GraphSetIndexStore', () => {
     expect(counting.listGraphsCalls).toBe(2);
   });
 
+  it.each(['pattern', 'prefix', 'all'])('rechecks an estimated zero following a %s delete', async method => {
+    const graph = 'urn:removed';
+    const inner = Object.assign(new OxigraphStore(), { estimatedDeleteCounts: true as const });
+    const store = new GraphSetIndexStore(inner);
+    await store.insert([q(graph, 'urn:remove')]);
+    expect(await store.listGraphs()).toEqual([graph]);
+    const drop = async () => { await inner.dropGraph(graph); return 0; };
+    vi.spyOn(inner, 'deleteBySubjectPrefix').mockImplementation(drop);
+    vi.spyOn(inner, 'deleteByPattern').mockImplementation(drop);
+    const removed = method === 'prefix'
+      ? await store.deleteBySubjectPrefix(graph, 'urn:remove')
+      : await store.deleteByPattern(method === 'all' ? {} : { graph });
+    expect(removed).toBe(0);
+    expect(await store.listGraphs()).toEqual([]);
+    await store.close();
+  });
+
   it('answers exact presence while a dirty full inventory is unavailable', async () => {
     const removed = 'did:dkg:context-graph:dirty-removed';
     const retained = 'did:dkg:context-graph:dirty-retained';
