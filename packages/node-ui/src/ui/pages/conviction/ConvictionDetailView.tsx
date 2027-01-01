@@ -1,10 +1,8 @@
 import React from 'react';
+import { useDetailSigner } from '../../pca/useDetailSigner.js';
 import { useFetch } from '../../hooks.js';
 import { fetchPca, fetchWalletsBalances, type PcaSnapshot } from '../../api.js';
-import { usePinnedOwnerActionSubmitter } from '../../pca/ownerActions.js';
-import { useWalletTxProgress } from '../../pca/useWalletTxProgress.js';
 import { useWalletBootstrap } from '../../hooks/useWalletBootstrap.js';
-import { detailActions, detailDeviceFlow, describeDetailWalletError, type DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import { useAgentsStore } from '../../stores/agents.js';
 import { useWalletStore } from '../../stores/wallet.js';
 import {
@@ -109,35 +107,6 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
       refresh={refresh}
     />
   );
-}
-
-function useDetailSigner<K extends DetailDeviceAction>(
-  access: PcaOwnerAccess, action: K,
-) {
-  const deviceProgress = useWalletTxProgress<DetailDeviceAction>({
-    labels: {
-      idle: 'Confirm on your device',
-      approveActive: 'Confirm on your device (1 of 2): approve TRAC',
-      approveReady: 'Allowance ready — continue to the owner action',
-      actionActive: () => detailActions[action].prompt,
-      submitted: 'Waiting for on-chain confirmation',
-      confirmed: 'Transaction confirmed on-chain',
-      failed: 'Wallet transaction failed',
-    },
-    flow: () => detailDeviceFlow(action),
-    describeActionError: err => describeDetailWalletError(err, action),
-  });
-  const owner = usePinnedOwnerActionSubmitter({
-    // Item 3 (#1375) — resolve the owner submitter ONCE from `access` for THIS account. daemon
-    // pins (server-side); a wallet-owned account re-verifies ownership per write (T1). Wallet
-    // device progress flows through onWalletProgress; the submitter liveness stays per-prompt.
-    access,
-    onWalletProgress: access.mode === 'wallet' ? deviceProgress.onProgress : undefined,
-  });
-  return {
-    submit: owner[detailActions[action].method],
-    deviceProgress: { ...deviceProgress, begin: () => deviceProgress.begin(action) },
-  };
 }
 
 function DetailBody({
@@ -264,7 +233,7 @@ function DetailBody({
       </div>
 
       <PrimaryNodeSection key={accountId} accountId={accountId} current={snapshot.primaryNode} access={access}
-        submit={primary.submit} deviceProgress={primary.deviceProgress} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
+        submit={primary.submit} resetProgress={primary.reset} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
       <FundingSection
         accountId={accountId}
         snapshot={snapshot}
@@ -273,7 +242,6 @@ function DetailBody({
         access={access}
         ownerTitle={ownerTitle}
         submit={funding.submit}
-        deviceProgress={funding.deviceProgress}
         refresh={refresh}
       />
       <PublishingWalletsSection
@@ -284,7 +252,6 @@ function DetailBody({
         access={access}
         ownerTitle={ownerTitle}
         submit={removal.submit}
-        deviceProgress={removal.deviceProgress}
         refresh={refresh}
       />
       <LifecycleSection

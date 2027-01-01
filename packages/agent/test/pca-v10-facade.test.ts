@@ -180,6 +180,7 @@ describe('DKGAgent V10 PCA facade', () => {
     // Extended reads follow the chosen node, including a later owner change.
     const ext = (await agent.getPublishingConvictionAccountInfo(created!.accountId, { extended: true }))!;
     expect(ext.primaryNode).toBe(42n);
+    chain.__advanceEpoch();
     const updated = await agent.setPublishingConvictionPrimaryNode(created!.accountId, 43n);
     expect(updated?.success).toBe(true);
     const next = await agent.getPublishingConvictionAccountInfo(created!.accountId, { extended: true });

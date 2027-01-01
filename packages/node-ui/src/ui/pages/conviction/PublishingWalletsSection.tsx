@@ -6,8 +6,6 @@ import { describeDetailWalletError } from '../../pca/detailWalletTx.js';
 import { PcaAgentList, AddressCrux, WalletRow } from '../../components/Pca/index.js';
 import { ApproveWalletsModal } from './ApproveWalletsModal.js';
 import type { OwnerActionSubmitter } from '../../pca/ownerActions.js';
-import type { WalletTxProgress } from '../../pca/useWalletTxProgress.js';
-import type { DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import type { PcaOwnerAccess } from '../../pca/ownerAccess.js';
 import { Loading } from '../../components/ds/Loading.js';
 
@@ -22,7 +20,6 @@ export function PublishingWalletsSection({
   access,
   ownerTitle,
   submit,
-  deviceProgress,
   refresh,
 }: {
   accountId: string;
@@ -32,7 +29,6 @@ export function PublishingWalletsSection({
   access: PcaOwnerAccess;
   ownerTitle?: string;
   submit: OwnerActionSubmitter['deregisterAgent'];
-  deviceProgress: WalletTxProgress<DetailDeviceAction>;
   refresh: () => void;
 }) {
   const [probe, setProbe] = useState('');
@@ -69,11 +65,6 @@ export function PublishingWalletsSection({
   };
   const runRemove = async (addr: string) => {
     if (!access.writesEnabled) return;
-    if (access.mode === 'wallet') {
-      deviceProgress.begin();
-    } else {
-      deviceProgress.reset();
-    }
     setRemoveState({ busy: true, error: null, result: null });
     try {
       await submit(accountId, addr);

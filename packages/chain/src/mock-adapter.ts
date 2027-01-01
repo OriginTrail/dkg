@@ -899,7 +899,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     lockDurationEpochs: number;
     /** Discount tier (bps) fixed at creation, mirrors the contract. */
     discountBps: number;
-    /** Monotonic mock epoch captured at creation (no chronos in mock). */
+    lastPrimaryNodeChangeEpoch: number;
     createdAtEpoch: number;
     /** OT-RFC-51 designated node identityId this PCA funds (0n = none). */
     primaryNode: bigint;
@@ -907,10 +907,6 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
   }>();
   private agentToConvictionAccount = new Map<string, bigint>();
   private nextConvictionAccountId = 1n;
-  // Mock has no chronos; a monotonic (boundary-aligned) counter stands in
-  // for the creation epoch — a mock-internal model, not contract parity.
-  private mockConvictionEpoch = 0;
-
   // Mirrors chain `ParametersStorage.publishingConvictionEpochs` (12).
   private static readonly MOCK_LOCK_DURATION_EPOCHS = 12;
 
@@ -944,7 +940,8 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       topUpBuffer: 0n,
       lockDurationEpochs: MockChainAdapter.MOCK_LOCK_DURATION_EPOCHS,
       discountBps: MockChainAdapter.convictionDiscountBps(0n),
-      createdAtEpoch: this.mockConvictionEpoch++,
+      createdAtEpoch: Number(this.rsEpoch),
+      lastPrimaryNodeChangeEpoch: Number(this.rsEpoch),
       primaryNode: 0n,
       agents: new Set<string>(),
     });
@@ -973,7 +970,8 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
       lockDurationEpochs: MockChainAdapter.MOCK_LOCK_DURATION_EPOCHS,
       // Tier fixed at creation, identical formula to the contract.
       discountBps: MockChainAdapter.convictionDiscountBps(committedTRAC),
-      createdAtEpoch: this.mockConvictionEpoch++,
+      createdAtEpoch: Number(this.rsEpoch),
+      lastPrimaryNodeChangeEpoch: Number(this.rsEpoch),
       primaryNode,
       agents: new Set<string>(),
     });
@@ -1008,8 +1006,8 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
     };
     if (opts?.extended) {
       info.primaryNode = acct.primaryNode;
-      info.lastPrimaryNodeChangeEpoch = 0;
-      info.currentEpoch = acct.createdAtEpoch;
+      info.lastPrimaryNodeChangeEpoch = acct.lastPrimaryNodeChangeEpoch;
+      info.currentEpoch = Number(this.rsEpoch);
       info.remainingAllowance = baseEpochAllowance + acct.topUpBuffer;
     }
     return info;
@@ -1288,9 +1286,11 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
 
   async setPublishingConvictionPrimaryNode(accountId: bigint, primaryNode: bigint): Promise<TxResult> {
     const acct = this.requireConvictionOwner(accountId);
+    if (this.rsEpoch <= acct.lastPrimaryNodeChangeEpoch) throw new Error('PrimaryNodeChangeRateLimited');
     if (primaryNode === 0n) throw new Error('ZeroPrimaryNode');
     if (primaryNode < 0n || primaryNode > MAX_UINT72) throw new RangeError('primaryNode must fit uint72');
     if (primaryNode === acct.primaryNode) throw new Error('PrimaryNodeUnchanged');
+    acct.lastPrimaryNodeChangeEpoch = Number(this.rsEpoch);
     acct.primaryNode = primaryNode;
     return this.txResult(true);
   }

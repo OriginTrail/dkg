@@ -52,7 +52,7 @@ describe('MockChainAdapter — V10 conviction account create/read', () => {
 
     const ext = (await mock.getPublishingConvictionAccountInfo(accountId, { extended: true }))!;
     expect(ext.primaryNode).toBe(0n); // legacy creation without a primary node
-    expect(ext.lastPrimaryNodeChangeEpoch).toBe(0);
+    expect(ext.lastPrimaryNodeChangeEpoch).toBe(ext.createdAtEpoch);
     expect(typeof ext.currentEpoch).toBe('number');
     expect(ext.remainingAllowance).toBe(ext.baseEpochAllowance + ext.topUpBuffer);
   });
@@ -71,7 +71,7 @@ describe('MockChainAdapter — V10 conviction account create/read', () => {
     expect(info.lastSettledWindow).toBe(0);
     expect(info.fullySwept).toBe(false);
 
-    // createdAtEpoch advances monotonically per account.
+    mock.__advanceEpoch();
     const { accountId: second } = await mock.createPublishingConvictionAccount(COMMITTED);
     const info2 = (await mock.getPublishingConvictionAccountInfo(second))!;
     expect(info2.createdAtEpoch).toBeGreaterThan(info.createdAtEpoch);
@@ -451,10 +451,19 @@ describe('MockChainAdapter — V10 conviction agent-cap parity', () => {
 it('returns the changed node consistently through direct and extended reads', async () => {
   const mock = new MockChainAdapter('mock:31337', SIGNER);
   const { accountId } = await mock.createPublishingConvictionAccount(COMMITTED, 3n);
+  const info = () => mock.getPublishingConvictionAccountInfo(accountId, { extended: true });
+  const epoch = Number(await mock.getCurrentEpoch());
+  await expect(mock.setPublishingConvictionPrimaryNode(accountId, 42n)).rejects.toThrow('PrimaryNodeChangeRateLimited');
+  expect(await info()).toMatchObject({ primaryNode: 3n, currentEpoch: epoch, lastPrimaryNodeChangeEpoch: epoch });
+  mock.__advanceEpoch();
   await expect(mock.setPublishingConvictionPrimaryNode(accountId, 0n)).rejects.toThrow('ZeroPrimaryNode');
   await expect(mock.setPublishingConvictionPrimaryNode(accountId, 3n)).rejects.toThrow('PrimaryNodeUnchanged');
   const node = (1n << 72n) - 1n;
   await mock.setPublishingConvictionPrimaryNode(accountId, node);
   expect(await mock.getConvictionPrimaryNode(accountId)).toBe(node);
-  expect((await mock.getPublishingConvictionAccountInfo(accountId, { extended: true }))?.primaryNode).toBe(node);
+  await expect(mock.setPublishingConvictionPrimaryNode(accountId, 43n)).rejects.toThrow('PrimaryNodeChangeRateLimited');
+  expect(await info()).toMatchObject({ primaryNode: node, currentEpoch: epoch + 1, lastPrimaryNodeChangeEpoch: epoch + 1 });
+  mock.__advanceEpoch();
+  await mock.setPublishingConvictionPrimaryNode(accountId, 43n);
+  expect(await info()).toMatchObject({ primaryNode: 43n, currentEpoch: epoch + 2, lastPrimaryNodeChangeEpoch: epoch + 2 });
 });

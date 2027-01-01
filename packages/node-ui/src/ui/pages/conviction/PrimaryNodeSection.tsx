@@ -5,19 +5,17 @@ import { describePcaError } from '../../api.js';
 import { Button } from '../../components/ds/Button.js';
 import { IDLE, usePcaAction } from '../../pca/pcaAction.js';
 import type { OwnerActionSubmitter } from '../../pca/ownerActions.js';
-import type { WalletTxProgress } from '../../pca/useWalletTxProgress.js';
-import type { DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import type { PcaOwnerAccess } from '../../pca/ownerAccess.js';
 import { ActionFeedback } from './ActionFeedback.js';
 import { positiveNodeId } from '../../pca/positiveNodeId.js';
 
-export function PrimaryNodeSection({ accountId, current, submit, access, ownerTitle, deviceProgress, refresh, explorer }: {
+export function PrimaryNodeSection({ accountId, current, submit, access, ownerTitle, resetProgress, refresh, explorer }: {
   accountId: string;
   current?: string;
   submit: OwnerActionSubmitter['setPrimaryNode'];
   access: PcaOwnerAccess;
   ownerTitle?: string;
-  deviceProgress: WalletTxProgress<DetailDeviceAction>;
+  resetProgress: () => void;
   refresh: () => void;
   explorer: string | null;
 }) {
@@ -27,16 +25,14 @@ export function PrimaryNodeSection({ accountId, current, submit, access, ownerTi
   const [pending, setPending] = useState<{ node: string; txHash: string; checked: boolean }>();
   useEffect(() => {
     if (!pending || current !== pending.node) return;
-    deviceProgress.reset();
+    resetProgress();
     setState(IDLE);
     setPending(undefined);
     setNode(value => value === pending.node ? '' : value);
-  }, [current, pending, setState, deviceProgress]);
+  }, [current, pending, setState, resetProgress]);
   const disabled = state.busy || !access.writesEnabled || (!!pending && !pending.checked);
   const change = async () => {
     if (disabled || !valid || current === node) return;
-    if (access.mode === 'wallet') deviceProgress.begin();
-    else deviceProgress.reset();
     setPending(undefined);
     setState({ busy: true, result: null, error: null });
     try {
@@ -49,7 +45,7 @@ export function PrimaryNodeSection({ accountId, current, submit, access, ownerTi
     } catch (err) {
       if (err instanceof WalletReceiptWaitError && err.txHash) {
         // Stop the failure banner. The receipt is unknown until the account is checked.
-        deviceProgress.reset();
+        resetProgress();
         setPending({ node, txHash: err.txHash, checked: false });
         setState(IDLE);
         return;

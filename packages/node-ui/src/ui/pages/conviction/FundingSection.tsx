@@ -11,8 +11,6 @@ import { formatPcaTrac } from '../../components/Pca/index.js';
 import { usePcaAction } from '../../pca/pcaAction.js';
 import { usePendingTopUpReconciliation } from '../../pca/usePendingTopUpReconciliation.js';
 import type { OwnerActionSubmitter } from '../../pca/ownerActions.js';
-import type { WalletTxProgress } from '../../pca/useWalletTxProgress.js';
-import type { DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import type { PcaOwnerAccess } from '../../pca/ownerAccess.js';
 import { ActionFeedback } from './ActionFeedback.js';
 
@@ -25,7 +23,6 @@ export function FundingSection({
   access,
   ownerTitle,
   submit,
-  deviceProgress,
   refresh,
 }: {
   accountId: string;
@@ -35,7 +32,6 @@ export function FundingSection({
   access: PcaOwnerAccess;
   ownerTitle?: string;
   submit: OwnerActionSubmitter['topUp'];
-  deviceProgress: WalletTxProgress<DetailDeviceAction>;
   refresh: () => void;
 }) {
   const topUpPending = usePcaStore((s) => s.topUpPending[accountId] ?? null);
@@ -49,11 +45,6 @@ export function FundingSection({
   usePendingTopUpReconciliation({ accountId, setFund, refresh });
 
   const runFund = async () => {
-    if (access.mode === 'wallet') {
-      deviceProgress.begin();
-    } else {
-      deviceProgress.reset();
-    }
     setFund({ busy: true, error: null, result: null, warning: null });
     try {
       const res = await submit(accountId, topUp.trim());
