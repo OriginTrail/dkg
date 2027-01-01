@@ -1,4 +1,4 @@
-import { localRoster, verifiedRoster } from './internal/catalog-roster.js';
+import { intersectLocalRoster, localRoster, verifiedRoster } from './internal/catalog-roster.js';
 import type { AuthorityReadResult } from './internal/authority-read-result.js';
 import { selectCatalogLocalAgent } from './internal/catalog-local-agent-selection.js';
 import { describeSeedRequestFailure } from './rfc64-seed-search.js';
@@ -1507,11 +1507,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
             // The clock is the one thing the fences above cannot see.
             || !isApprovedPrivateReplicaDelegationActive(approved.authority)
           ) return { kind: 'answered', value: null };
-          const named = new Set(
-            [...own.allowedAgents, ...own.participantAgents]
-              .map((address) => address.toLowerCase()),
-          );
-          approvedReplicaGate = merged.filter((address) => named.has(address.toLowerCase()));
+          approvedReplicaGate = intersectLocalRoster(merged, own);
         }
       }
     }
@@ -1540,11 +1536,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
 
   async readRfc64VerifiedPrivateMembershipV1(this: DKGAgent, contextGraphId: string): Promise<AuthorityReadResult<boolean>> {
     const roster = await this.readRfc64VerifiedPrivateRosterV1(contextGraphId);
-    return roster.kind === 'unavailable' ? roster : { kind: 'answered', value: selectCatalogLocalAgent({
-      configured: this.config.rfc64CatalogAccessPolicyAuthority?.localAgentAddress,
-      agents: this.listLocalAgents(), defaultAgent: this.defaultAgentAddress,
-      approvedAgent: this.localApprovedAgentByCG.get(contextGraphId),
-    }, roster.value) !== null };
+    return roster.kind === 'unavailable' ? roster : { kind: 'answered', value: selectCatalogLocalAgent(this, contextGraphId, roster.value) !== null };
   }
 
   /**
@@ -1568,8 +1560,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
       authorizationScope,
       () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId, options),
     );
-    const agents = roster === null ? [] : this.findRfc64CatalogLocalAgentsV1(contextGraphId, roster);
-    return agents.length === 1 ? agents[0]! : null;
+    return selectCatalogLocalAgent(this, contextGraphId, roster);
   }
 
   /** The agents of this node on this member list: the one that stands for it, or all when that isn't clear. */

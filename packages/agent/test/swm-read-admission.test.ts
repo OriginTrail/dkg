@@ -1,3 +1,5 @@
+import { createOperationContext } from '@origintrail-official/dkg-core';
+import { GossipSession } from '../src/gossip-session.js';
 import { SharedMemoryGossipAuthorityRead } from '../src/internal/swm-gossip-authority-read.js';
 import { DKGAgent } from '../src/dkg-agent.js';
 import { resolveContextGraphMetadataConfirmationV1 } from '../src/context-graph-meta-confirmation.js';
@@ -78,7 +80,16 @@ it.each(admissionVariants)('gossip and lifecycle share the boolean policy for %j
   const agent = Object.create(DKGAgent.prototype) as DKGAgent;
   Object.defineProperty(agent, 'resolveSharedMemoryReadAdmission', { value: async () => admission });
   const expected = admission.outcome === 'allowed';
-  expect(new SharedMemoryGossipAuthorityRead('fixture', () => true).result(admission)).toBe(expected);
+  const session = new GossipSession();
+  try {
+    const decision = new SharedMemoryGossipAuthorityRead('fixture', () => true).decide(admission, {
+      session, ctx: createOperationContext('system'), log: { info() {}, debug() {} },
+      isRegistered: false, askAgain() {},
+    });
+    expect(decision === 'allow').toBe(expected);
+  } finally {
+    session.authorityRecheck.close();
+  }
   expect(sharedMemoryAdmissionAllowed('fixture', admission)).toBe(expected);
   await expect(agent.canUseSharedMemoryForContextGraph('fixture')).resolves.toBe(expected);
 });

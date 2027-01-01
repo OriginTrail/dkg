@@ -27,9 +27,15 @@ export async function localRoster(agent: DKGAgent, contextGraphId: string, readR
     !await agent.isLocalFirstUnregisteredContextGraph(contextGraphId)
     || readRevision() !== revision
   ) return null;
+  return merged === null ? null : intersectLocalRoster(merged, own);
+}
+
+export function intersectLocalRoster(
+  merged: readonly string[], own: { allowedAgents: Iterable<string>; participantAgents: Iterable<string> },
+): string[] {
   const named = new Set(
     [...own.allowedAgents, ...own.participantAgents]
       .map((address) => address.toLowerCase()),
   );
-  return merged?.filter((address) => named.has(address.toLowerCase())) ?? null;
+  return merged.filter((address) => named.has(address.toLowerCase()));
 }

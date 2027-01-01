@@ -587,15 +587,17 @@ describe('gossip admission at the daemon shutdown boundary', () => {
       expect(host.internals.gossipSession.active).toBe(true);
       expect(host.waiting()).toBe(0);
       await host.reconcile();
+      const dispatch = vi.spyOn(host.internals, 'reconcileSharedMemoryGossipSubscription');
       host.internals.queueSharedMemoryGossipSubscription(localCgId);
       await vi.advanceTimersByTimeAsync(RECHECK_MS * 2);
+      expect(dispatch).not.toHaveBeenCalled();
       await host.settled();
       expect(host.authorityReads).toHaveBeenCalledOnce();
       expect(host.manager.subscribe).not.toHaveBeenCalled();
     } finally { await host.close(); }
   });
 
-  it('discards an allowed read that completes during the HTTP drain before stop', async () => {
+  it.each([false, true])('installs an allowed subscription only before the drain (draining=%s)', async draining => {
     let answer!: (value: ContextGraphLiveAuthority) => void;
     const held = new Promise<ContextGraphLiveAuthority>(resolve => { answer = resolve; });
     const host = await subscribedHost([() => held]);
@@ -604,11 +606,14 @@ describe('gossip admission at the daemon shutdown boundary', () => {
     try {
       await host.settled();
       expect(host.authorityReads).toHaveBeenCalledOnce();
-      host.h.agent.beginShutdown();
+      expect(host.subscribed()).toBe(false);
+      expect(host.internals.sharedMemoryGossipRegistered.has(localCgId)).toBe(false);
+      if (draining) host.h.agent.beginShutdown();
       answer({ active: true, accessPolicy: 0, participantAgents: [] });
       await checking;
-      expect(host.manager.subscribe).not.toHaveBeenCalled();
-      expect(host.manager.onMessage).not.toHaveBeenCalled();
+      expect(host.subscribed()).toBe(!draining);
+      expect(host.manager.subscribe).toHaveBeenCalledTimes(draining ? 0 : 1);
+      expect(host.manager.onMessage).toHaveBeenCalledTimes(draining ? 0 : 1);
       expect(host.hostModeReconciles).not.toHaveBeenCalled();
     } finally {
       answer({ active: false, accessPolicy: 0, participantAgents: [] });

@@ -29,7 +29,6 @@ import {
 import { describeUnansweredAuthorityCheck } from './unanswered-authority-recheck.js';
 
 export class SharedMemoryGossipAuthorityRead {
-  #unanswered: string | undefined;
   /** What the check's "no" waits for, as its `onAuthorityWait` option heard. */
   #wait: SharedMemoryAuthorityWait | undefined;
   /** Whether the graph's member subscription was wanted when the check began. */
@@ -48,45 +47,30 @@ export class SharedMemoryGossipAuthorityRead {
     this.#wait = wait;
   };
 
-  /** Consume the explicit admission outcome, keeping the legacy fail-closed policy. */
-  result(admission: SwmReadAdmission): boolean {
-    if (admission.outcome === 'unavailable') {
-      if (admission.source === 'read-authority' && isUnansweredChainReadAuthorityDecision(admission.decision)) {
-        const { source, reason, dependency } = admission.decision;
-        this.#unanswered = `${source}/${reason}/${dependency}`;
-      }
-    }
-    return sharedMemoryAdmissionAllowed(this.contextGraphId, admission);
-  }
-
   /** The member intent this check started for has been withdrawn. */
   subscriptionWithdrawn(): boolean {
     return this.#subscribedAtCheck && !this.memberSubscribed();
   }
 
-  /**
-   * Call with the check's result. True when the check said "no" because a
-   * chain read got no answer: the graph is then queued to be asked again and
-   * the pass ends, leaving the member subscription as it is. False when the
-   * check was answered: nothing is left to ask and the pass goes on.
-   */
-  deferIfUnanswered(pass: {
+  /** Settle an answered check or defer the same admission without changing the subscription. */
+  decide(admission: SwmReadAdmission, pass: {
     /** The gossip session the pass runs for. Its queue ends with it. */
     readonly session: Pick<GossipSession, 'authorityRecheck'>;
-    readonly canUseSharedMemory: boolean;
     /** Whether the session holds the member subscription's handler now. */
     readonly isRegistered: boolean;
     readonly log: Pick<Logger, 'info' | 'debug'>;
     readonly ctx: OperationContext;
     /** Reconcile the graph's subscription again. */
     askAgain(): void;
-  }): boolean {
+  }): 'allow' | 'deny' | 'defer' {
     const recheck = pass.session.authorityRecheck;
-    const unanswered = this.#unanswered;
-    if (pass.canUseSharedMemory || unanswered === undefined) {
+    const allowed = sharedMemoryAdmissionAllowed(this.contextGraphId, admission);
+    if (allowed || admission.outcome !== 'unavailable' || admission.source !== 'read-authority'
+      || !isUnansweredChainReadAuthorityDecision(admission.decision)) {
       recheck.settle(this.contextGraphId);
-      return false;
+      return allowed ? 'allow' : 'deny';
     }
+    const { source, reason, dependency } = admission.decision;
     const unansweredChecks = recheck.defer(this.contextGraphId, () => {
       // The repeat stands in for this pass. A member subscription that was
       // withdrawn since the check began has nothing left to decide, so the
@@ -100,11 +84,11 @@ export class SharedMemoryGossipAuthorityRead {
     pass.log[unansweredChecks <= 1 ? 'info' : 'debug'](pass.ctx, describeUnansweredAuthorityCheck({
       subject: `SWM gossip subscription for "${this.contextGraphId}"`,
       waitingFor: 'read authority',
-      read: unanswered,
+      read: `${source}/${reason}/${dependency}`,
       meanwhile: pass.isRegistered ? 'the subscription is kept' : 'not subscribed yet',
       unansweredChecks,
     }));
-    return true;
+    return 'defer';
   }
 
   /**

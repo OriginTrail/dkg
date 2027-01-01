@@ -899,18 +899,20 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       contextGraphId,
       () => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
     );
-    const canUseSharedMemory = authorityRead.result(await this.resolveSharedMemoryReadAdmission(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait }));
+    const admission = await this.resolveSharedMemoryReadAdmission(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait });
     if (this.graphScopedStoreClosed || !session.acceptingReconciles || this.gossipSession !== session) return;
-    if (authorityRead.deferIfUnanswered({
-      session, canUseSharedMemory, isRegistered, log: this.log, ctx,
+    const decision = authorityRead.decide(admission, {
+      session, isRegistered, log: this.log, ctx,
       askAgain: () => this.queueSharedMemoryGossipSubscription(contextGraphId),
-    })) {
+    });
+    if (decision === 'defer') {
       // A core that holds no member subscription may still host the curated
       // substrate, as after a refusal (see below).
       if (!isRegistered) await this.reconcileSwmHostModeSubscription(contextGraphId);
       return;
     }
     if (authorityRead.subscriptionWithdrawn()) return;
+    const canUseSharedMemory = decision === 'allow';
     authorityRead.logAnswer({ session, canUseSharedMemory, isRegistered, log: this.log, ctx });
     if (!canUseSharedMemory) {
       if (isRegistered) {
