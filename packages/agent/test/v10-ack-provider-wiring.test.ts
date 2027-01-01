@@ -1056,6 +1056,17 @@ describe('DKGAgent.createV10ACKProvider — structured ACK verifier wiring (PR #
     })).rejects.toThrow(/requires all resolved timing values/);
   });
 
+  it.each([
+    ['handlerDeadlineMs', { ackHandlerDeadlineMs: 15_000 }],
+    ['sendTimeoutMs', { ackSendTimeoutMs: 20_000 }],
+  ] as const)('does not repair a missing resolved %s through a legacy alias', async (field, alias) => {
+    const timing = { ...resolveStorageAckTiming() };
+    Reflect.deleteProperty(timing, field);
+    await expect(DKGAgent.create({
+      name: 'ACKTimingMissingHandoffTest', storageAckTiming: timing, ...alias,
+    })).rejects.toThrow(/requires all resolved timing values/);
+  });
+
   it('rejects conflicting storageAckTiming and legacy ACK timing aliases', async () => {
     await expect(DKGAgent.create({
       name: 'ACKTimingConflictingAliasesTest',

@@ -37,9 +37,9 @@ describe('storage ACK timer resolution', () => {
 
   it('rejects a timer overflow including the derived safety margin', () => {
     const max = 2_147_483_647;
-    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: 0, environmentDeadline: String(max + 1) })).toThrow(/handlerDeadlineMs/);
-    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: max - 4999 })).toThrow(/sendTimeoutMs/);
-    expect(() => resolveStorageAckTiming({ sendTimeoutMs: max + 1, handlerDeadlineMs: 0 })).toThrow(/sendTimeoutMs/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: 0, environmentDeadline: String(max + 1) })).toThrow(/handlerDeadlineMs exceeds the timer limit/);
+    expect(() => resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: max - 4999 })).toThrow(/sendTimeoutMs exceeds the timer limit/);
+    expect(() => resolveStorageAckTiming({ sendTimeoutMs: max + 1, handlerDeadlineMs: 0 })).toThrow(/sendTimeoutMs exceeds the timer limit/);
     expect(resolveStorageAckTiming(undefined, 'storageAck', { fallbackHandlerDeadlineMs: max - 5000 }).sendTimeoutMs).toBe(max);
   });
 
