@@ -1,3 +1,4 @@
+import { readCurrentAssertionVersion } from './materialization-assertion-version.js';
 import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy, type AcceptPendingPublish, type PendingPublish } from './pending-publish.js';
 import { resolvePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
@@ -792,26 +793,30 @@ export class PublishHandler {
     const ctx = createOperationContext('publish');
     const { ual } = pending;
     try {
-      if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
-        this.log.info(ctx, `Restored publish already confirmed, skipping cleanup: ${ual}`);
-        return;
-      }
       const metaGraph = this.graphManager.metaGraphUri(pending.contextGraphId);
-      if (pending.graphScoped) {
-        await this.store.dropGraph(pending.graphScoped.vmGraph);
-        await this.store.dropGraph(pending.graphScoped.swmGraph);
-      } else {
-        const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
-        for (const rootEntity of pending.rootEntities) {
-          await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
-          await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
+      const { graphScoped } = pending;
+      const cleanup = async () => {
+        if (await this.isPublishConfirmed(ual, pending.contextGraphId)) return;
+        if (graphScoped) {
+          // A delayed retry may now refer to a different tentative materialization.
+          const current = await readCurrentAssertionVersion(this.store, metaGraph, ual);
+          if (current !== undefined && current !== BigInt(graphScoped.assertionVersion)) return;
+          await this.store.dropGraph(graphScoped.vmGraph);
+          await this.store.dropGraph(graphScoped.swmGraph);
+        } else {
+          const dataGraph = this.graphManager.dataGraphUri(pending.contextGraphId);
+          for (const rootEntity of pending.rootEntities) {
+            await deleteByPatternWithoutCount(this.store, { graph: dataGraph, subject: rootEntity });
+            await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
+          }
+          // A raw UAL prefix would let a retry for /1 erase a later /10.
+          await this.store.deleteBySubjectPrefix(metaGraph, ual + '/');
         }
-      }
-      // A raw UAL prefix would let a retry for /1 erase a later /10.
-      // Legacy asset rows use a slash-delimited child namespace.
-      if (!pending.graphScoped) await this.store.deleteBySubjectPrefix(metaGraph, ual + '/');
-      await deleteByPatternWithoutCount(this.store, { graph: metaGraph, subject: ual });
-      this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
+        await deleteByPatternWithoutCount(this.store, { graph: metaGraph, subject: ual });
+        this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
+      };
+      if (graphScoped) await withMaterializationLock(metaGraph, ual, cleanup);
+      else await cleanup();
     } catch (err) {
       this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
       throw err;

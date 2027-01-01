@@ -441,6 +441,36 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it('preserves a newer tentative update when a failed SWM drop is retried', async () => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [],
+      contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1' });
+    let rows = [entry];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => { rows = next; } });
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled', journal });
+    const meta = new GraphManager(store).metaGraphUri(entry.contextGraphId);
+    const version = (v: string) => ({ subject: ual, predicate: 'http://dkg.io/ontology/assertionVersion', object: `"${v}"`, graph: meta });
+    const graphs = [MemoryLayer.VerifiableMemory, MemoryLayer.SharedWorkingMemory].map(layer =>
+      knowledgeAssetLayerGraphUri(entry.contextGraphId, layer, createGraphKnowledgeAssetScope(ual, '1')));
+    const drop = store.dropGraph.bind(store);
+    const spy = vi.spyOn(store, 'dropGraph').mockImplementationOnce(drop).mockRejectedValueOnce(new Error('SWM busy'));
+    try {
+      await store.insert([version('1')]);
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rows[0]?.cleanupStarted).toBe(true);
+      expect(spy.mock.calls.map(([graph]) => graph)).toEqual(graphs);
+      await store.delete([version('1')]);
+      await store.insert([version('2'), ...graphs.map(graph => ({ graph, subject: ual, predicate: 'urn:p', object: '"new"' }))]);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(rows).toEqual([]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      await expect(store.query(`ASK { GRAPH <${meta}> { <${ual}> <${version('2').predicate}> "2" } }`)).resolves.toMatchObject({ value: true });
+      for (const graph of graphs) await expect(store.query(`ASK { GRAPH <${graph}> { <${ual}> <urn:p> "new" } }`)).resolves.toMatchObject({ value: true });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('keeps a sibling UAL and its children through restored cleanup and a retry', async () => {
     vi.useFakeTimers();
     const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [] });
