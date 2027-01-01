@@ -491,6 +491,15 @@ describe('a registry above the fast cap without Multicall3', () => {
     expect(slotReads).toEqual([]);
   });
 
+  it('preserves a mixed endpoint refusal ending in depth without scanning slots', async () => {
+    const { adapter, queryEventLogsPage, slotReads } = longRegistry(100n, 2);
+    const mixed = new Error('one endpoint refused span, another refused history', { cause: refused });
+    queryEventLogsPage.mockRejectedValueOnce(mixed);
+    await expect(lookUp(adapter, [100n])).rejects.toBe(mixed);
+    expect(mixed.cause).toBe(refused);
+    expect(slotReads).toEqual([]);
+  });
+
   it('checks the canonical anchor before switching to slots after a depth refusal', async () => {
     const { adapter, queryEventLogsPage, slotReads, setHeadHash } = longRegistry(100n, 2);
     queryEventLogsPage.mockImplementationOnce(async () => {
