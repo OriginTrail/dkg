@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, ROW_ORDER } from '@origintrail-official/dkg-storage';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
 import { estimateStringRowHeapBytes } from '../src/sync/memory-telemetry.js';
 import { readExactGraphPlanSnapshot, readRowsPageFromExactGraphPlan, type ExactGraphPagePlan } from '../src/sync/responder/exact-graph-reader.js';
-import { readSwmMetaPage } from '../src/sync/responder/graph-plan.js';
+import { readDurableDataPage, readSwmMetaPage } from '../src/sync/responder/graph-plan.js';
 import { readResponderRowsPage } from '../src/sync/responder/responder-row-page.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
 import { createResponderSyncRowListMemo } from '../src/sync/responder/snapshot-cache.js';
@@ -13,6 +13,37 @@ const graph = 'did:dkg:context-graph:' + contextGraphId + '/_shared_memory_meta'
 const rows = Array.from({ length: 6 }, (_, i) => ({ s: 'urn:s:' + i, p: 'urn:p', o: '"value"', g: graph }));
 const perRow = estimateStringRowHeapBytes(rows[0].s, rows[0].p, rows[0].o, graph);
 const intrinsic = { maxRows: 1000, maxBytesEstimate: 1024 * 1024 };
+it.each(['metadata', 'delta'])('orders equal-valued RDF terms across legacy %s pages', async lane => {
+  const store = new OxigraphStore();
+  try {
+    const target = lane === 'metadata' ? graph : 'did:dkg:context-graph:' + contextGraphId;
+    const inputs = ['"1"^^<http://www.w3.org/2001/XMLSchema#integer>', '"1.0"^^<http://www.w3.org/2001/XMLSchema#decimal>',
+      '"1"', '"1"@de', '"1"@fr', 'urn:value', '"urn:value"'];
+    await store.insert(inputs.map(object => ({ subject: 'urn:root', predicate: 'urn:p', object, graph: target })));
+    const query = vi.spyOn(store, 'query');
+    const read = (offset: number, limit: number) => {
+      const common = { store, contextGraphId, graphMembership: createGraphMembershipSnapshot([target]), offset, limit };
+      return lane === 'metadata'
+        ? readSwmMetaPage({ ...common, registeredSubGraphNames: [], cutoffIso: null })
+        : readDurableDataPage({ ...common, sinceBatchId: 1n });
+    };
+    const expected = (await read(0, 20)).map(row => row.o);
+    expect(new Set(expected).size).toBe(inputs.length);
+    for (const size of [1, 2, 3]) {
+      const seen: string[] = [];
+      for (let offset = 0; offset < inputs.length; offset += size) {
+        seen.push(...(await read(offset, size)).map(row => row.o));
+      }
+      expect(seen).toEqual(expected);
+    }
+    const pages = query.mock.calls.filter(([text]) => text.includes('OFFSET'));
+    expect(pages.length).toBeGreaterThan(inputs.length);
+    for (const [text] of pages) expect(text).toContain(`ORDER BY ?g ${ROW_ORDER}`);
+  } finally {
+    await store.close();
+  }
+});
+
 function setup(maxRows: number, maxBytesEstimate = intrinsic.maxBytesEstimate) {
   const budget = createSyncResponderSnapshotBudget({
     maxRows, maxBytesEstimate, maxSnapshotRows: intrinsic.maxRows, maxSnapshotBytesEstimate: intrinsic.maxBytesEstimate,

@@ -16,6 +16,7 @@ import {
 import {
   asGraphWriteRevisionSource,
   loadSortedGraphCatalog,
+  ROW_ORDER,
   StoreResponseTooLargeError,
   type QueryOptions,
   type TripleStore,
@@ -1767,7 +1768,7 @@ async function readSwmMetaRowsPage(
         ?s ?p ?o .
       }
     }
-    ORDER BY ?g ?s ?p ?o
+    ORDER BY ?g ${ROW_ORDER}
     OFFSET ${safeOffset}
     LIMIT ${safeLimit}
   `, syncResponderStoreOptions(signal, 'sync.responder.readSwmMetaRowsPage'));
@@ -2784,13 +2785,14 @@ async function readDurableDeltaRowsPageAcrossGraphs(
   const safeLimit = Math.max(0, Math.floor(limit));
   const values = graphValues(graphs);
   if (safeLimit === 0 || !values) return [];
+  // sparql-scan-allow: R3 -- Legacy batch-ID requests supply a row offset and limit over admitted graphs. Current incremental sync uses the changelog.
   const res = await store.query(`
     PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
     SELECT ?g ?s ?p ?o WHERE {
       ${durableDeltaWhereClauseForGraphs(values, metaGraphs)}
     }
     ${durableDeltaGroupClause(metaGraphs, sinceBatchId, true)}
-    ORDER BY ?g ?s ?p ?o
+    ORDER BY ?g ${ROW_ORDER}
     OFFSET ${safeOffset}
     LIMIT ${safeLimit}
   `, syncResponderStoreOptions(signal, 'sync.responder.readDurableDeltaRowsPageAcrossGraphs'));

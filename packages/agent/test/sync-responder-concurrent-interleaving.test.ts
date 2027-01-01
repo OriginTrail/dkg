@@ -129,7 +129,7 @@ function watchBoundedPageQuery(
     const isTargetPageQuery = /^SELECT (?:DISTINCT )?\?s \?p \?o WHERE \{/.test(normalized) &&
       normalized.includes(`GRAPH <${graph}>`) && normalized.includes('ORDER BY');
     const isTargetMultiGraphPageQuery = /^SELECT (?:DISTINCT )?\?g \?s \?p \?o WHERE \{/.test(normalized) &&
-      normalized.includes(`VALUES ?g { <${graph}>`) && normalized.includes('ORDER BY');
+      normalized.includes(`VALUES ?g { <${graph}>`) && hasGlobalGraphOrder(normalized);
     if (isTargetPageQuery || isTargetMultiGraphPageQuery) {
       observedPageQueries++;
       expect(normalized).toMatch(/ORDER BY (\?g )?\?s \?p /);
@@ -187,6 +187,8 @@ function watchBoundedExactGraphSnapshot(store: OxigraphStore, graph: string) {
     },
   };
 }
+
+const hasGlobalGraphOrder = (normalized: string) => /\bORDER BY \?g\b/.test(normalized);
 
 describe('sync responder pagination interleaving', () => {
   it('uses confirmed V2 metadata as the exact VM manifest and omits tentative V2 payloads', async () => {
@@ -1022,7 +1024,7 @@ describe('sync responder pagination interleaving', () => {
       if (
         normalized.startsWith('SELECT ?g ?s ?p ?o WHERE {') &&
         normalized.includes('VALUES ?g') &&
-        normalized.includes('ORDER BY ?g ?s ?p ?o')
+        hasGlobalGraphOrder(normalized)
       ) {
         throw new Error(`durable fallback must not globally sort graph rows: ${normalized}`);
       }
