@@ -5,7 +5,9 @@ import type { QueryArgs } from '../query-args.js';
 const notReadyNote = (shown: string): string =>
   `\n\nShared memory is not ready yet, so only ${shown} is shown. Try again in a moment.`;
 
-type ReadPart = 'published data' | 'working memory';
+type ReadTier = 'published' | 'working';
+const tierLabel = { published: 'published data', working: 'working memory' } as const;
+type ReadPart = typeof tierLabel[ReadTier];
 
 const onlyPartRead = (nothing: string, onlyRead: ReadPart): string =>
   `${nothing} in ${onlyRead}, the part that could be read. `
@@ -30,8 +32,8 @@ export const noActivityAnswer = (onlyRead?: ReadPart): string =>
 export async function readEntityScopes<Scopes extends readonly object[], Result>(
   scopes: Scopes,
   read: (scope: Scopes[number], notReadyIsFinal: boolean) => Promise<Result>,
-): Promise<{ results: Result[]; note: string; onlyRead?: ReadPart }> {
-  let onlyRead: ReadPart | undefined;
+) {
+  let fallback: ReadTier | undefined;
   const results = await Promise.all((scopes as readonly Scopes[number][]).map(async (scope) => {
     const besidePublished = 'includeSharedMemory' in scope && scope.includeSharedMemory === true;
     const canBeLeftOut = besidePublished || (scopes.length > 1 && 'graphSuffix' in scope);
@@ -39,12 +41,13 @@ export async function readEntityScopes<Scopes extends readonly object[], Result>
       return [await read(scope, canBeLeftOut)];
     } catch (error) {
       if (!canBeLeftOut || !isNotReady(error)) throw error;
-      onlyRead = besidePublished || scopes.some(item => 'includeSharedMemory' in item)
-        ? 'published data' : 'working memory';
+      fallback = besidePublished || scopes.some(item => 'includeSharedMemory' in item)
+        ? 'published' : 'working';
       return besidePublished ? [await read({ ...scope, includeSharedMemory: false }, false)] : [];
     }
   }));
-  return { results: results.flat() as Result[], note: onlyRead ? notReadyNote(onlyRead) : '', onlyRead };
+  const onlyRead = fallback && tierLabel[fallback];
+  return { fallback, results: results.flat() as Result[], note: onlyRead ? notReadyNote(onlyRead) : '', onlyRead };
 }
 
 /** One query, by the same rule: its answer, and the note when shared memory was left out. */
@@ -73,16 +76,19 @@ export async function readEntityEdges(
     outgoing(scope, final),
     incoming(scope, final),
   ]));
-  const split = scopes.length === 1 && scopes[0]?.includeSharedMemory === true
-    && !initial.onlyRead && (initial.results[0]?.[1].bindings?.length ?? 0) >= 50
-    ? await readEntityScopes([{ includeSharedMemory: false }, { graphSuffix: '_shared_memory' as const, includeSharedMemory: false }], incoming)
+  const fullCombinedPage = scopes.length === 1 && scopes[0]?.includeSharedMemory === true
+    && !initial.fallback && (initial.results[0]?.[1].bindings?.length ?? 0) >= 50;
+  const published = { includeSharedMemory: false };
+  const shared = { graphSuffix: '_shared_memory' as const, includeSharedMemory: false };
+  const split = fullCombinedPage
+    ? await readEntityScopes([published, shared], incoming)
     : undefined;
   const unique = <T>(rows: T[]) => [...new Map(rows.map(row => [JSON.stringify(row), row])).values()];
   const { note, onlyRead } = split ?? initial;
   return {
     note, onlyRead,
-    out: split?.onlyRead === 'published data'
-      ? unique((await outgoing({ includeSharedMemory: false }, false)).bindings ?? [])
+    out: split?.fallback === 'published'
+      ? unique((await outgoing(published, false)).bindings ?? [])
       : unique(initial.results.flatMap(([out]) => out.bindings ?? [])),
     inc: unique((split?.results ?? initial.results.map(([, inc]) => inc)).flatMap(inc => inc.bindings ?? [])),
   };

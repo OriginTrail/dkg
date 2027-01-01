@@ -102,7 +102,7 @@ function suiteQueries(kind: string) {
   return { query, rows, names };
 }
 
-function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
+function graphLocalJoins({ rows, names }: ReturnType<typeof suiteQueries>) {
   it('pages a fixed pattern once, then restores both graphs for a sibling join', async () => {
     const fixed = (slice: string) => names(`SELECT ?name WHERE {
       { SELECT * WHERE { <urn:item:e> <${NAME}> "e" } ${slice} }
@@ -201,6 +201,15 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
   it('binds the alias before a graph-local sort check and keeps its private variable local', async () => {
     const text = `SELECT ?s ?size WHERE {
       { SELECT (?subject AS ?s) WHERE { ?subject <${SIZE}> ?value }
+        ORDER BY DESC(EXISTS { ?s <${NOTE}> ?note }) ?s LIMIT 1 }
+      ?s <${SIZE}> ?size
+    }`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:b', size: '10' }]);
+  });
+
+  it('binds a chain of projection aliases before sorting a nested page by EXISTS', async () => {
+    const text = `SELECT ?s ?size WHERE {
+      { SELECT (?subject AS ?first) (?first AS ?second) (?second AS ?s) WHERE { ?subject <${SIZE}> ?value }
         ORDER BY DESC(EXISTS { ?s <${NOTE}> ?note }) ?s LIMIT 1 }
       ?s <${SIZE}> ?size
     }`;
@@ -333,7 +342,9 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
     expect(await rows(page.replace('LIMIT 1', 'LIMIT 1 OFFSET 1')))
       .toEqual([{ x: 'urn:item:a', y: 'urn:item:a' }]);
   });
+}
 
+function orderedPages({ rows }: ReturnType<typeof suiteQueries>) {
   it.each(['', 'ORDER BY ?s LIMIT 3'])('renders nested pages from complete child spans (%s)', async slice => {
     const text = `SELECT ?s WHERE {
       { SELECT ?s WHERE { { SELECT ?s WHERE { ?s <${NAME}> ?n } ${slice} } } ORDER BY ?s LIMIT 1 OFFSET 1 }
@@ -496,7 +507,9 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
     expect(await rows(text, scope)).toEqual([{ s: 'urn:both', via: 'extra' }]);
     expect(await rows(text.replace('"shared"', '"published"'), scope)).toEqual([]);
   });
+}
 
+function generatedIdentifiers({ rows }: ReturnType<typeof suiteQueries>) {
   it.each(['?s (UUID() AS ?id)', '?s ?id', '*'])('keeps a volatile projection bound across sibling joins (%s)', async projection => {
     const bind = projection.includes('UUID()') ? '' : 'BIND(UUID() AS ?id)';
     const text = `SELECT ?s ?id WHERE {
@@ -710,7 +723,9 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
     } LIMIT 1 } }`;
     await expect(rows(page)).rejects.toThrow(/volatile expression/);
   });
+}
 
+function outerForms({ query, rows, names }: ReturnType<typeof suiteQueries>) {
   it('deduplicates a sliced SELECT inside CONSTRUCT before counting the page', async () => {
     // e occurs in both layers. Its second copy must not displace f.
     const built = await query(`CONSTRUCT { ?s <urn:result> ?s } WHERE {
@@ -766,12 +781,15 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
     const grouped = await rows(`${prefix} SELECT ?s (COUNT(*) AS ?n) WHERE { ${pattern} } GROUP BY ?s`, { contextGraphId: HIDDEN });
     expect({ all, grouped }).toEqual({ all: [{ n }], grouped: [{ s: 'urn:h', n }] });
   });
-
 }
 
 describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])('published and shared data together (%s)', (kind) => {
-  const { query, rows, names } = suiteQueries(kind);
-  nestedPages({ query, rows, names });
+  const queries = suiteQueries(kind);
+  const { query, rows, names } = queries;
+  graphLocalJoins(queries);
+  orderedPages(queries);
+  generatedIdentifiers(queries);
+  outerForms(queries);
   it('excludes matching subjects in an ordered flat MINUS', async () => {
     expect(await rows(`SELECT ?s WHERE { ?s <${NAME}> ?n MINUS { ?s <${KIND}> ?value } } ORDER BY ?s LIMIT 20`)).toEqual([]);
   });

@@ -314,6 +314,21 @@ describe('activity summaries', () => {
 });
 
 describe('agent profile lookup', () => {
+  it('orders ambiguous matches by URI and name and follows the first URI for both reads', async () => {
+    const h = harness();
+    h.replies(
+      bindings([{ a: 'urn:alpha', name: 'A' }, { a: 'urn:alpha', name: 'Z' }, { a: 'urn:beta', name: 'A' }]),
+      bindings([{ p: 'http://schema.org/name', o: '"Alpha"' }]),
+      bindings([]),
+    );
+    await h.server.call('dkg_get_agent', { nameOrHandle: 'a' });
+    const [lookup, profile, counts] = h.bodies();
+    expect(lookup.sparql).toMatch(/ORDER BY STR\(\?a\) STR\(\?name\) LIMIT 1/);
+    for (const read of [profile, counts]) {
+      expect(read.sparql).toContain('<urn:alpha>');
+      expect(read.sparql).not.toContain('<urn:beta>');
+    }
+  });
   it('resolves an escaped name before fetching its profile and authored counts', async () => {
     const h = harness();
     h.replies(
@@ -433,7 +448,7 @@ describe('published and shared data in one query while shared memory is not read
   it('reports only published edges if a full page needs a shared retry that is not ready', async () => {
     const h = harness();
     const edge = { s: 'urn:published-edge', p: 'urn:knows' };
-    const combined = [{ s: 'urn:shared-only', p: 'urn:knows' }, ...Array(49).fill({ s: 'urn:old', p: 'urn:knows' })];
+    const combined = [{ s: 'urn:shared-only', p: 'urn:knows' }, ...Array.from({ length: 49 }, (_, i) => ({ s: `urn:old:${i}`, p: 'urn:knows' }))];
     h.replies(bindings([{ p: 'urn:name', o: '"shared-property"' }]), bindings(combined), bindings([edge]));
     h.fetcher.mockResolvedValueOnce(Response.json(notReady, { status: 503 }));
     h.replies(bindings([{ p: 'urn:name', o: '"published-property"' }]));
@@ -443,8 +458,7 @@ describe('published and shared data in one query while shared memory is not read
     expect(text(reply)).toContain('published-property');
     expect(text(reply)).not.toContain('shared-property');
     expect(h.bodies().at(-1)).toMatchObject({ includeSharedMemory: false });
-    expect(text(reply)).not.toContain('urn:shared-only');
-    expect(text(reply)).not.toContain('urn:old');
+    for (const { s } of combined) expect(text(reply)).not.toContain(s);
     expect(text(reply).endsWith(note)).toBe(true);
   });
   const row = { p: 'http://schema.org/name', o: '"Ana"', s: 'urn:item', a: 'urn:agent', t: 'urn:Task', n: '2' };

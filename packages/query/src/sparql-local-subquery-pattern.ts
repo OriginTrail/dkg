@@ -170,15 +170,23 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginS
       ? [...new Set(outside.filter(name => !visible.has(name)))].map(name => '?' + name) : [];
     const aliases: (SourceSpan & { variable: string })[] = [];
     if (checks.length && select.where) {
+      const assignments = [];
       for (let i = select.entry.projectionTokenIndex; i < select.where.openingTokenIndex; i++) {
         const assignment = projectedAssignment(scope, select, i);
         if (!assignment || assignment.bind) continue;
-        if (assignment.references.some(ref => checks.some(c => ref.start >= c.start && ref.end <= c.end))) {
-          if (existenceChecks(scope, i, assignment.closing).length) return { kind: 'compound' };
-          aliases.push({ ...assignment.span, variable: '?' + assignment.name });
-        }
+        assignments.push({ assignment, opening: i });
         i = assignment.closing;
       }
+      // Resolve dependencies backwards, then emit BINDs in SELECT order.
+      // Without this, a moved alias can read an earlier, still unbound alias.
+      const needed: SourceSpan[] = [...checks];
+      for (const { assignment, opening } of assignments.reverse()) {
+        if (!assignment.references.some(ref => needed.some(c => ref.start >= c.start && ref.end <= c.end))) continue;
+        if (existenceChecks(scope, opening, assignment.closing).length) return { kind: 'compound' };
+        needed.push(assignment.span);
+        aliases.push({ ...assignment.span, variable: '?' + assignment.name });
+      }
+      aliases.reverse();
     }
     hidden = { kind: 'hidden', ...expression, inputs, checks, aliases };
   }
