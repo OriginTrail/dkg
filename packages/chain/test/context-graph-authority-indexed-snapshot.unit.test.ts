@@ -427,6 +427,33 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     expect(before).toMatchObject(failures);
   });
 
+  it('discards a successful old-contract read when a rotation happens during the head lookup', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    const adapter = harness.adapter as any;
+    const previous = adapter.contracts.contextGraphStorage;
+    const movedTo = `0x${'99'.repeat(20)}`;
+    const { getBlock, getLogs } = harness.provider;
+    let rotated = false;
+    harness.provider.getBlock = async tag => {
+      const block = await getBlock(tag);
+      if (tag === 'latest' && !rotated) {
+        rotated = true;
+        adapter.contracts.contextGraphStorage = {
+          connect: () => ({ ...previous.connect(), getAddress: async () => movedTo }),
+          getAddress: async () => movedTo,
+        };
+        adapter.finalizeKnownHubRotation();
+      }
+      return block;
+    };
+    harness.provider.getLogs = filter => getLogs({ ...filter, address: GOVERNANCE });
+    bindProductionRpcTipReader(harness);
+    await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
+      contextGraphId: '9', governanceContract: movedTo,
+    });
+    expect(rotated).toBe(true);
+  });
+
   it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
     const harness = makeIndexedAuthorityAdapter();
     bindProductionRpcTipReader(harness);

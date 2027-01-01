@@ -435,7 +435,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     for (;;) {
       const { resets } = dependencies.index;
       try {
-        return await read();
+        const value = await read();
+        assertOpen();
+        // A rotation during the tip lookup can precede scan admission. The
+        // old scope then finishes successfully, without a cleared-scan error.
+        if (resets === dependencies.index.resets) return value;
       } catch (error) {
         if (closed || !(error instanceof ContextGraphAuthorityIndexClearedError
           || (resets !== dependencies.index.resets && isContextGraphAuthorityIndexRetryableError(error)))) throw error;
