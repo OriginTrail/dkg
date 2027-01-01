@@ -17,6 +17,8 @@ import {
   type Rfc64KaBundleStoreV1,
 } from './ka-bundle-store-v1.js';
 import { openRfc64KaBundleStoreForOwnedPersistenceRootV1 } from './ka-bundle-store-v1-internal.js';
+import { sweepOldBundles } from './bundle-retention.js';
+import { readRfc64AppliedCatalogV1 } from './applied-catalog-authority-transition-v1.js';
 import { resolveRfc64PersistenceRootV1 } from './persistence-layout-v1.js';
 import { getRfc64PersistenceRootOwnershipForInventoryV1 } from
   './persistence-root-ownership-v1-internal.js';
@@ -272,6 +274,16 @@ export async function openRfc64PersistenceV1(
     const ownership = getRfc64PersistenceRootOwnershipForInventoryV1(inventory);
     controlObjectStore = await openRfc64ControlObjectStoreForOwnedPersistenceRootV1(ownership);
     kaBundleStore = await openRfc64KaBundleStoreForOwnedPersistenceRootV1(ownership);
+    // Startup has the exclusive inventory lease. The stale candidate purge is
+    // complete, and no reader or writer has been given the bundle store yet.
+    // listAppliedCatalogHeadsV1 includes local authors and staged heads.
+    const controlObjects = controlObjectStore;
+    await sweepOldBundles(kaBundleStore.rootPath, async function* () {
+      for (const appliedHead of inventory.listAppliedCatalogHeadsV1()) {
+        const list = await readRfc64AppliedCatalogV1({ controlObjects, appliedHead });
+        for (const row of await list.readRows()) yield row.transfer.blobDigest;
+      }
+    }).catch(() => { /* Leave the cache intact if the inventory cannot be proved. */ });
     const owedShareInventories =
       await openRfc64OwedShareInventoryStoreForOwnedPersistenceRootV1(ownership);
     const listedArrivals = await openRfc64ListedArrivalStoreForOwnedPersistenceRootV1(ownership);
