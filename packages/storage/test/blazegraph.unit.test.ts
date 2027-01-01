@@ -655,7 +655,7 @@ describe('BlazegraphStore (mocked HTTP)', () => {
       const blockingStore = new BlazegraphStore(baseUrl, { timeout: 30_000 });
       for (let i = 0; i < normalSlots; i++) {
         blockers.push(blockingStore.query(
-          `SELECT ?s WHERE { # queue-blocker-${i}\n?s ?p ?o }`,
+          `SELECT ?name WHERE { # queue-blocker-${i}\n?name ?p ?o }`,
           { priority: 'normal' },
         ));
       }

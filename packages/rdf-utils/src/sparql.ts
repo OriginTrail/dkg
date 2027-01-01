@@ -20,6 +20,7 @@ export {
 
 export {
   prepareSparqlQuery,
+  requiredSelectBindings,
   readSparqlQueryBoundaries,
   type PreparedSparqlQuery,
   type SparqlQueryGroupRange,
