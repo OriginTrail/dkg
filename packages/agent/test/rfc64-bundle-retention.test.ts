@@ -14,8 +14,8 @@ import { sweepOldBundles } from '../src/rfc64/bundle-retention.js';
 it('protects references from every head and recent files, and deletes nothing on an incomplete walk', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bundle-retention-'));
   const dir = join(root, 'bundles', '01');
-  const file = (i: number) => '01' + String(i).padStart(62, '0') + '.bundle';
-  const digest = (i: number) => '0x' + file(i).slice(0, 64);
+  const file = (i: number) => bundleRelativePath(id(i)).split('/').at(-1)!;
+  const digest = id;
   try {
     await mkdir(dir, { recursive: true, mode: 0o700 });
     for (let i = 1; i <= 4; i++) {
@@ -68,13 +68,14 @@ it('continues after unlink failure, observes the grace boundary and caps each sw
     const sweep = () => sweepOldBundles(root, async function* () {}, now);
     expect(await sweep()).toBe(0);
     expect(await readdir(shard)).toHaveLength(259);
+    // The same prefix stays blocked, but the tail must be reachable.
+    expect(await sweep()).toBe(1);
+    await expect(access(path(257))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readdir(shard)).toHaveLength(258);
     block.clear();
-    block.add(path(0));
-    expect(await sweep()).toBe(255);
-    expect(await readdir(shard)).toHaveLength(4);
-    expect(await sweep()).toBe(2);
-    expect(await readdir(shard)).toHaveLength(2);
-    await access(path(0));
+    expect(await sweep()).toBe(256);
+    expect(await sweep()).toBe(1);
+    expect(await readdir(shard)).toHaveLength(1);
     await access(path(258));
   } finally { block.clear(); await rm(root, { recursive: true, force: true }); }
 }, 30_000);
@@ -88,13 +89,13 @@ it('resumes within one retained shard and skips malformed or misplaced names', a
     expect(fileDigest('01', path(1).split('/').at(-1)!)).toBe(id(1));
     expect(fileDigest('02', path(1).split('/').at(-1)!)).toBeNull();
     expect(fileDigest('01', '01.bundle')).toBeNull();
-    for (let i = 1; i <= 2049; i++) await writeFile(path(i), 'saved');
+    for (let i = 1; i <= 2051; i++) await writeFile(path(i), 'saved');
     async function* retained() { for (let i = 3; i <= 2048; i++) yield id(i); }
     const now = Date.now() + 90_000_000;
     expect(await sweepOldBundles(root, retained, now)).toBe(2);
-    await access(path(2049));
-    expect(await sweepOldBundles(root, retained, now)).toBe(1);
-    await expect(access(path(2049))).rejects.toMatchObject({ code: 'ENOENT' });
+    await access(path(2051));
+    expect(await sweepOldBundles(root, retained, now)).toBe(3);
+    await expect(access(path(2051))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readdir(shard)).toHaveLength(2046);
   } finally { await rm(root, { recursive: true, force: true }); }
 }, 30_000);
