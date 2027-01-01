@@ -401,6 +401,9 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       ...options,
       source: options?.source ?? 'blazegraph.insert',
     }, async (deadline) => {
+      // The caller retains the input while the scheduler queues this operation.
+      checkBlazegraphObjects(quads);
+      statements.checkIris.insert(quads);
       assertQuadLiteralsMutf8Safe(quads, {
         maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
         label: 'BlazegraphStore.insert',
@@ -510,6 +513,8 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     for (const a of assets) checkBlazegraphObjects(a.graphQuads, a.metadataQuads);
     statements.checkIris.replaceAssetGroup(assets);
     await this.withStoreAdmission('replaceAssetGroup', options, async deadline => {
+      for (const a of assets) checkBlazegraphObjects(a.graphQuads, a.metadataQuads);
+      statements.checkIris.replaceAssetGroup(assets);
       // Choose the write strategy after admission. Receipt confirmation ends
       // publication; reclamation drains under the same physical scheduler slot.
       const bulk = buildBulkAssetGroupPlan(assets);
