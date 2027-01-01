@@ -385,6 +385,19 @@ describe('sync responder snapshot cache and budget', () => {
     expect(loads).toBe(1);
   });
 
+  it('retains the current expiry marker when a different generation asks for a later page', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(0);
+    const memo = createResponderSyncRowListMemo(10);
+    const load = vi.fn(async () => [{ s: 'urn:s', p: 'urn:p', o: '"v"', g: 'urn:g' }]);
+    await memo.get('key', load, { refreshGeneration: 'current' });
+    vi.setSystemTime(11);
+    await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'old' })).resolves.toBeNull();
+    await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'current' }))
+      .rejects.toThrow('snapshot expired before page completion');
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   it('rebuilds an expired snapshot when the same session safely retries offset zero', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
@@ -641,7 +654,13 @@ describe('sync responder snapshot cache and budget', () => {
     const current = { requireExisting: true, refreshGeneration: 'current' };
     const owner = memo.get('key', () => load.promise, { refreshGeneration: 'current', refresh: true });
     const during = memo.get('key', unused, stale);
+    // Give a synchronous cache miss one event-loop turn to settle, while the
+    // replacement loader is still blocked.
+    const beforeRelease = await Promise.race([
+      during, new Promise<'blocked'>(resolve => setImmediate(() => resolve('blocked'))),
+    ]);
     load.resolve(rows);
+    expect(beforeRelease).toBeNull();
     await expect(owner).resolves.toBe(rows);
     await expect(during).resolves.toBeNull();
     await expect(memo.get('key', unused, current)).resolves.toBe(rows);

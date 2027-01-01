@@ -328,6 +328,9 @@ export function createResponderSyncRowListMemo(
     snapshotHeadroom: (key) => memoOptions.budget?.headroom(cached.get(key)?.budgetEntryId),
     async get(key, loadRows, options) {
       throwIfAborted(options?.signal);
+      const requestedGeneration = options?.refreshGeneration;
+      const differentGeneration = (entry: { refreshGeneration?: string }) =>
+        requestedGeneration !== undefined && entry.refreshGeneration !== requestedGeneration;
       // A page-zero request carrying a new responder-session token is an
       // explicit snapshot refresh. If the prior session is still loading,
       // coalescing onto that in-flight promise would return the OLD row set to
@@ -338,8 +341,7 @@ export function createResponderSyncRowListMemo(
       while (true) {
         const pending = inflight.get(key);
         if (!pending) break;
-        const supersedesPending = options?.refreshGeneration !== undefined &&
-          options.refreshGeneration !== pending.refreshGeneration;
+        const supersedesPending = differentGeneration(pending);
         // A continuation is a read of an existing generation, never a
         // replacement. It must not wait behind a different generation.
         if (supersedesPending && options?.requireExisting) return null;
@@ -358,30 +360,23 @@ export function createResponderSyncRowListMemo(
 
       const now = Date.now();
       pruneExpired(now);
-      const requestedGeneration = options?.refreshGeneration;
-      if (options?.requireExisting && requestedGeneration !== undefined) {
-        // A stale continuation can reach this memo after page zero replaced
-        // the session. Preserve the replacement's rows and paging/expiry
-        // markers. Only page zero is entitled to retire a different token.
-        const retained = cached.get(key) ?? rejected.get(key) ?? expired.get(key);
-        if (retained && retained.refreshGeneration !== requestedGeneration) return null;
-      }
+      // A continuation is never entitled to retire another generation's state.
       const priorExpiry = expired.get(key);
       if (priorExpiry) {
+        if (options?.requireExisting && differentGeneration(priorExpiry)) return null;
         if (
           options?.refresh ||
           options?.refreshExpired ||
-          (requestedGeneration !== undefined &&
-            priorExpiry.refreshGeneration !== requestedGeneration)
+          differentGeneration(priorExpiry)
         ) deleteExpired(key);
         else throw new Error('Durable data sync session snapshot expired before page completion');
       }
       const priorRejection = rejected.get(key);
       if (priorRejection) {
+        if (options?.requireExisting && differentGeneration(priorRejection)) return null;
         if (
           options?.refresh ||
-          (requestedGeneration !== undefined &&
-            priorRejection.refreshGeneration !== requestedGeneration)
+          differentGeneration(priorRejection)
         ) deleteRejected(key);
         else {
           // An intrinsically oversized snapshot deliberately uses the
@@ -402,11 +397,8 @@ export function createResponderSyncRowListMemo(
       }
 
       let existing = cached.get(key);
-      if (
-        existing &&
-        requestedGeneration !== undefined &&
-        existing.refreshGeneration !== requestedGeneration
-      ) {
+      if (existing && differentGeneration(existing)) {
+        if (options?.requireExisting) return null;
         // prepareResponderSession installs a new token before its page-zero
         // snapshot finishes. If that request aborts while waiting for an older
         // generation, or its own refresh load fails, the older snapshot can
