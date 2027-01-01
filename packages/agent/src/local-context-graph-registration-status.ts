@@ -196,7 +196,8 @@ export class LocalContextGraphRegistrationStatusStore {
    * every change that this node makes. So while there is one, also a damaged one, the graph is
    * pending, unless it is registered.
    */
-  async read(contextGraphId: string): Promise<LocalContextGraphRegistrationStatus | null> {
+  async read(contextGraphId: string, signal?: AbortSignal): Promise<LocalContextGraphRegistrationStatus | null> {
+    signal?.throwIfAborted();
     const graph = contextGraphMetaGraphUri(contextGraphId);
     const subject = `did:dkg:context-graph:${contextGraphId}`;
     const result = await this.#store.query(
@@ -205,8 +206,9 @@ export class LocalContextGraphRegistrationStatusStore {
         UNION
         { GRAPH <${SENT_REGISTRATIONS_GRAPH}> { <${subject}> <${SENT_REGISTRATION}> ?sent } }
       }`,
-      { source: 'agent.contextGraph.registrationStatus' },
+      { source: 'agent.contextGraph.registrationStatus', ...(signal ? { signal } : {}) },
     );
+    signal?.throwIfAborted();
     if (result.type !== 'bindings') return null;
     const statuses = new Set(result.bindings
       .map((binding) => binding['status'])
