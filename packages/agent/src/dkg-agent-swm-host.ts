@@ -1,4 +1,5 @@
 import { checkResolvedName, refusesResolvedName } from './context-graph-auto-follow.js';
+import { pausedRecoveryOrdinal, extendRecoveryPauses } from './internal/vm-recovery-pauses.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -6326,9 +6327,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     } else {
       const gate = this.vmReconcileFetchCooldowns.get(localCgId);
       if (gate?.pausedOrdinals) priorPause = { owner: gate.owner, pausedOrdinals: gate.pausedOrdinals };
-      const at = Date.now();
-      const waits = (ordinal: number) => !newOrdinals.has(ordinal)
-        && (!priorPause || (priorPause.pausedOrdinals.get(ordinal) ?? -Infinity) > at);
+      const waits = pausedRecoveryOrdinal(priorPause?.pausedOrdinals, newOrdinals, Date.now());
       admittedTargets = currentTargets.filter(({ ordinal }) => !waits(ordinal));
       admission = this.vmReconcileRotationPolicy.beginBatch(admittedTargets, observedCandidatePeerIds);
       if (admission.firstEligibleOrdinal === undefined) {
@@ -6985,19 +6984,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
     } else {
       const owner = activeFetchCooldownOwner ?? priorPause?.owner;
       if (owner !== undefined && this.readVmReconcileActiveFetchCooldown(localCgId)?.owner === owner) {
-        // Keep earlier expiries intact. A second unsuccessful slice must not
-        // restart a minute for the first one. Bound the ledger even on a
-        // graph with millions of gaps, reverting to the old gate on overflow.
         const at = Date.now();
-        const slots = new Map<number, number>();
-        for (const [ordinal, until] of priorPause?.pausedOrdinals ?? []) {
-          if (until > at) slots.set(ordinal, until);
-        }
-        for (const { target } of older) {
-          slots.set(target.ordinal, at + DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS);
-          if (slots.size > 256) break;
-        }
-        this.installVmReconcileActiveFetchCooldown(localCgId, at, slots.size > 256 ? undefined : slots);
+        const slots = extendRecoveryPauses(priorPause?.pausedOrdinals, older, at, DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS);
+        this.installVmReconcileActiveFetchCooldown(localCgId, at, slots);
       }
     }
     timing.finish(eligible.length, preparation ? () => preparation.stats() : undefined);
