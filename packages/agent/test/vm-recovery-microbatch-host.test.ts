@@ -348,9 +348,42 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     );
     await attempt(0);
     await attempt(0, 1);
+    harness.internals.vmReconcileRotationPolicy.clear();
+    await attempt(0);
     await attempt(2);
     await attempt(0, 2);
     expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+  });
+
+  it('owns a scoped retry across pruning of the previous deadline', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/pruned';
+    const harness = await createRecoveryHarness({
+      name: 'Pruned', localCgId, peers: ['12D3KooWBridgeCooldownHolder'], targetCount: 2,
+      onFetch: () => 'incomplete',
+    });
+    agents.push(harness.agent);
+    const attempt = (id: number) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, [harness.targets[id]!], 100, () => true,
+    );
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const interval = DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS;
+    try {
+      await attempt(0);
+      const prior = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      clock.mockReturnValue(start + interval - 1);
+      const pending = attempt(1);
+      const current = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      expect(current).toBeDefined();
+      expect(current).not.toBe(prior);
+      clock.mockReturnValue(start + interval + 1);
+      harness.internals.pruneVmReconcileState(Date.now());
+      expect(harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner).toBe(current);
+      await Promise.all([pending, attempt(1)]);
+      harness.internals.vmReconcileRotationPolicy.clear();
+      await attempt(1);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+    } finally { clock.mockRestore(); }
   });
 
   it('retries only the first failed slice between two expiry times', async () => {

@@ -6269,15 +6269,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
       cooldownOnly,
     });
     let activeFetchCooldownOwner: symbol | undefined;
+    let priorPause: { startedAt: number; pausedOrdinals: ReadonlyMap<number, number> } | undefined;
+    const releaseFetch = () => {
+      if (activeFetchCooldownOwner === undefined
+        || !this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner)) return;
+      if (priorPause && Date.now() - priorPause.startedAt < DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS) {
+        this.installVmReconcileActiveFetchCooldown(localCgId, priorPause.startedAt, priorPause.pausedOrdinals);
+      }
+    };
     const staleRecovery = (): PendingOrdinalRecoveryResult => {
       // Active-fetch admission installs this cooldown before any async
       // provider or transport boundary. If the target lifecycle changes while
       // one of those boundaries is pending, the discarded attempt must not
       // delay the replacement lifecycle by a full reconcile sweep. Ownership
       // prevents a late stale attempt from clearing the replacement's token.
-      if (activeFetchCooldownOwner !== undefined) {
-        this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-      }
+      releaseFetch();
       return noRecovery();
     };
     if (!isRecoveryCurrent()) return staleRecovery();
@@ -6320,13 +6326,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // New assets neither wait for this cooldown nor change it (#4550): it is about those
     // that the graph has been missing for longer, and goes on for them meanwhile.
     let heldBackOrdinal: number | undefined;
-    let priorPause: { owner: symbol; pausedOrdinals: ReadonlyMap<number, number> } | undefined;
     let admittedTargets = currentTargets;
     if (this.shouldRunVmReconcileActiveFetch(localCgId)) {
       activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
     } else {
       const gate = this.vmReconcileFetchCooldowns.get(localCgId);
-      if (gate?.pausedOrdinals) priorPause = { owner: gate.owner, pausedOrdinals: gate.pausedOrdinals };
+      if (gate?.pausedOrdinals) priorPause = { startedAt: gate.startedAt, pausedOrdinals: gate.pausedOrdinals };
       const waits = pausedRecoveryOrdinal(priorPause?.pausedOrdinals, newOrdinals, Date.now());
       admittedTargets = currentTargets.filter(({ ordinal }) => !waits(ordinal));
       admission = this.vmReconcileRotationPolicy.beginBatch(admittedTargets, observedCandidatePeerIds);
@@ -6336,6 +6341,11 @@ export class SwmHostModeMethods extends DKGAgentBase {
       }
       const suppressedOrdinals = new Set(suppressedRecords.map(({ ordinal }) => ordinal));
       heldBackOrdinal = currentTargets.find(({ ordinal }) => waits(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
+      // Replace the completed gate before the first await. A fresh-only batch
+      // never takes ownership of another batch's active or completed gate.
+      if (priorPause && admittedTargets.some(({ ordinal }) => !newOrdinals.has(ordinal))) {
+        activeFetchCooldownOwner = this.installVmReconcileActiveFetchCooldown(localCgId, Date.now());
+      }
     }
 
     // Capture the authenticated join-approval hint before consulting metadata:
@@ -6950,9 +6960,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // negative backoff applies exactly as before.
     if (!isRecoveryCurrent()) return staleRecovery();
     if (localAdmissionDeferred) {
-      if (activeFetchCooldownOwner !== undefined) {
-        this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-      }
+      releaseFetch();
       return {
         outcomes,
         attemptedOrdinals: [...attemptedOrdinals],
@@ -6978,11 +6986,9 @@ export class SwmHostModeMethods extends DKGAgentBase {
       || older.some((entry) => !attemptedOrdinals.has(entry.target.ordinal) || hasPeerLeftToAsk(entry) || arrived(entry.target.ordinal))
       || older.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
     ) {
-      if (activeFetchCooldownOwner !== undefined) {
-        this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-      }
+      releaseFetch();
     } else {
-      const owner = activeFetchCooldownOwner ?? priorPause?.owner;
+      const owner = activeFetchCooldownOwner;
       if (owner !== undefined && this.readVmReconcileActiveFetchCooldown(localCgId)?.owner === owner) {
         const at = Date.now();
         const slots = extendRecoveryPauses(priorPause?.pausedOrdinals, older, at, DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS);
