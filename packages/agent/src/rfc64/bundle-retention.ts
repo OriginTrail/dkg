@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { BUNDLES_DIRECTORY, bundleRelativePath, fileDigest } from './bundle-layout.js';
+import { BUNDLES_DIRECTORY, bundleRelativePath, fileDigest, parseBundleDigest } from './bundle-layout.js';
 import { replaceFile } from './replace-file.js';
 import { lstat, opendir, readFile, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -27,7 +27,7 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
     return null;
   });
   const cursor = state?.isFile() && state.size === 66 ? await readFile(marker, 'utf8') : '';
-  const after = /^0x[0-9a-f]{64}$/.test(cursor) ? cursor : '';
+  const after = parseBundleDigest(cursor) ?? '';
   const shards: string[] = [];
   for await (const dir of await opendir(directory)) {
     if (dir.isDirectory() && /^[0-9a-f]{2}$/.test(dir.name) && dir.name >= after.slice(2, 4)) shards.push(dir.name);
@@ -54,11 +54,11 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
     assertCanonicalDigest(digest, 'listed bundle');
     candidates.delete(digest);
   }
-  let removed = 0;
+  let removed = 0, attempts = 0;
   for (const path of candidates.values()) {
     // One inaccessible file must not starve other eligible bundles.
-    try { await unlink(path); } catch { continue; }
-    if (++removed === MAX_UNLINKS) break;
+    if (++attempts > MAX_UNLINKS) break;
+    try { await unlink(path); removed++; } catch { continue; }
   }
   return removed;
 }

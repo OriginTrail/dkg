@@ -13,8 +13,9 @@ export function bundleRelativePath(blobDigest: Digest32V1): string {
 export function fileDigest(shard: string, name: string): Digest32V1 | null {
   if (!name.endsWith(SUFFIX)) return null;
   const hex = name.slice(0, -SUFFIX.length);
-  if (!hex.startsWith(shard) || !/^[0-9a-f]{64}$/.test(hex)) return null;
-  const digest = '0x' + hex;
-  assertCanonicalDigest(digest);
-  return digest;
+  return hex.startsWith(shard) ? parseBundleDigest('0x' + hex) : null;
+}
+
+export function parseBundleDigest(value: string): Digest32V1 | null {
+  try { assertCanonicalDigest(value); return value; } catch { return null; }
 }
