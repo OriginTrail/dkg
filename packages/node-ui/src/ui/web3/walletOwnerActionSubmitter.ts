@@ -37,7 +37,7 @@ import { WalletReceiptWaitError } from './walletTxError.js';
 import type { OwnerActionSubmitter } from '../pca/ownerActions.js';
 import { useWalletStore } from '../stores/wallet.js';
 
-const MAX_UINT72 = (1n << 72n) - 1n;
+import { positiveNodeId } from '../pca/positiveNodeId.js';
 const MAX_UINT96 = (1n << 96n) - 1n;
 
 export type MinimalPublicClient = BrowserWalletPublicClient;
@@ -121,20 +121,17 @@ function parsePositivePrimaryNode(raw: unknown): bigint {
   if (typeof raw !== 'string' && typeof raw !== 'number') {
     throw new WalletOwnerActionSubmitterError('primaryNode must be a positive integer node identityId.');
   }
-  const s = String(raw).trim();
-  if (!/^\d+$/.test(s)) {
-    throw new WalletOwnerActionSubmitterError('primaryNode must be a positive integer node identityId.');
+  const parsed = positiveNodeId(String(raw));
+  if (parsed.ok) return parsed.value;
+  if (parsed.reason === 'range') {
+    throw new WalletOwnerActionSubmitterError('primaryNode exceeds the uint72 node identityId range.');
   }
-  const primaryNode = BigInt(s);
-  if (primaryNode <= 0n) {
+  if (parsed.reason === 'zero') {
     throw new WalletOwnerActionSubmitterError(
       'primaryNode must be > 0 before signing; choose an active Core Node for this PCA.',
     );
   }
-  if (primaryNode > MAX_UINT72) {
-    throw new WalletOwnerActionSubmitterError('primaryNode exceeds the uint72 node identityId range.');
-  }
-  return primaryNode;
+  throw new WalletOwnerActionSubmitterError('primaryNode must be a positive integer node identityId.');
 }
 
 function formatTracAmount(amount: bigint): string {
@@ -233,28 +230,16 @@ async function approveExactIfNeeded(
 async function writePcaContract(
   ctx: WalletTxContext,
   deps: WalletOwnerActionSubmitterDeps,
-  request:
-    | { functionName: 'createAccount'; args: readonly [bigint, bigint] }
-    | { functionName: 'setPrimaryNode'; args: readonly [bigint, bigint] }
-    | { functionName: 'topUp'; args: readonly [bigint, bigint] }
-    | { functionName: 'registerAgent'; args: readonly [bigint, Address] }
-    | { functionName: 'deregisterAgent'; args: readonly [bigint, Address] },
+  write: (wallet: BrowserWalletClient, call: {
+    account: WalletTxContext['account']; chain: WalletTxContext['chain'];
+    address: Address; abi: typeof publishingConvictionNftAbi;
+  }) => Promise<Hex>,
 ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
   return submitBrowserWalletTransaction(
     ctx,
     ctx.runtimeDeps,
     connectionPolicy,
-    walletClient => {
-      const call = { account: ctx.account, chain: ctx.chain, address: ctx.nft, abi: publishingConvictionNftAbi };
-      // Narrow each ABI tuple before viem infers the contract arguments.
-      switch (request.functionName) {
-        case 'registerAgent': return walletClient.writeContract({ ...call, ...request });
-        case 'deregisterAgent': return walletClient.writeContract({ ...call, ...request });
-        case 'setPrimaryNode': return walletClient.writeContract({ ...call, ...request });
-        case 'createAccount': return walletClient.writeContract({ ...call, ...request });
-        case 'topUp': return walletClient.writeContract({ ...call, ...request });
-      }
-    },
+    wallet => write(wallet, { account: ctx.account, chain: ctx.chain, address: ctx.nft, abi: publishingConvictionNftAbi }),
     'action',
     {
       signing: () => deps.onProgress?.({ step: 'action', state: 'active' }),
@@ -279,10 +264,11 @@ export function walletOwnerActionSubmitter(
       const amount = parsePositiveTokenAmount(args.tokens, 'tokens');
       const ctx = loadContext(deps);
       await approveExactIfNeeded(ctx, deps, amount);
-      const { hash, receipt } = await writePcaContract(ctx, deps, {
+      const { hash, receipt } = await writePcaContract(ctx, deps, (wallet, call) => wallet.writeContract({
+        ...call,
         functionName: 'createAccount',
         args: [amount, primaryNode],
-      });
+      }));
       let accountId: string;
       try {
         accountId = extractAccountId(receipt, ctx.nft, ctx.owner).toString();
@@ -304,10 +290,11 @@ export function walletOwnerActionSubmitter(
       const id = parseAccountId(accountId);
       const agent = normalizeAddress(address, 'Publishing wallet');
       const ctx = loadContext(deps);
-      const { hash, receipt } = await writePcaContract(ctx, deps, {
+      const { hash, receipt } = await writePcaContract(ctx, deps, (wallet, call) => wallet.writeContract({
+        ...call,
         functionName: 'registerAgent',
         args: [id, agent],
-      });
+      }));
       return {
         accountId,
         agent,
@@ -322,10 +309,11 @@ export function walletOwnerActionSubmitter(
       const id = parseAccountId(accountId);
       const agent = normalizeAddress(address, 'Publishing wallet');
       const ctx = loadContext(deps);
-      const { hash, receipt } = await writePcaContract(ctx, deps, {
+      const { hash, receipt } = await writePcaContract(ctx, deps, (wallet, call) => wallet.writeContract({
+        ...call,
         functionName: 'deregisterAgent',
         args: [id, agent],
-      });
+      }));
       return {
         accountId,
         agent,
@@ -338,9 +326,10 @@ export function walletOwnerActionSubmitter(
     async setPrimaryNode(accountId, node) {
       const id = parseAccountId(accountId);
       const primaryNode = parsePositivePrimaryNode(node);
-      const { hash, receipt } = await writePcaContract(loadContext(deps), deps, {
+      const { hash, receipt } = await writePcaContract(loadContext(deps), deps, (wallet, call) => wallet.writeContract({
+        ...call,
         functionName: 'setPrimaryNode', args: [id, primaryNode],
-      });
+      }));
       return { accountId, primaryNode: primaryNode.toString(), txHash: receipt.transactionHash ?? hash, blockNumber: blockNumberOf(receipt) };
     },
 
@@ -349,10 +338,11 @@ export function walletOwnerActionSubmitter(
       const amount = parsePositiveTokenAmount(tokens, 'tokens');
       const ctx = loadContext(deps);
       await approveExactIfNeeded(ctx, deps, amount);
-      const { hash, receipt } = await writePcaContract(ctx, deps, {
+      const { hash, receipt } = await writePcaContract(ctx, deps, (wallet, call) => wallet.writeContract({
+        ...call,
         functionName: 'topUp',
         args: [id, amount],
-      });
+      }));
       // H-D must persist/reconcile by this top-up txHash. Unlike create, topUp
       // mints no NFT and has no accountId extraction path.
       return {

@@ -408,6 +408,51 @@ describe('ConvictionDetailView §8A owner-gating', () => {
     await unmount();
   });
 
+  it('keeps the primary receipt separate while the top-up still needs approval', async () => {
+    useWalletStore.setState({
+      provider: { request: vi.fn() } as any,
+      providerInfo: null,
+      address: CONNECTED_OWNER as `0x${string}`,
+      chainId: 84532,
+      expectedChainId: 84532,
+      bootstrap: CONTRACTS,
+    });
+    mocks.fetchWalletsBalances.mockResolvedValue(OWNER_WB);
+    mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '1' }));
+    const topUp = Promise.withResolvers<never>();
+    const change = Promise.withResolvers<never>();
+    mocks.walletTopUp.mockImplementation(() => topUp.promise);
+    mocks.walletPrimary.mockImplementation(() => {
+      const { onProgress } = mocks.walletOwnerActionSubmitter.mock.calls.at(-1)![0];
+      onProgress({ step: 'action', state: 'submitted', txHash: '0xprimary' });
+      return change.promise;
+    });
+    const { container, unmount } = await render(React.createElement(ConvictionDetailView, { accountId: '7' }));
+    try {
+      await waitForText(container, 'It signs top-ups, wallet approvals');
+      await act(async () => {
+        setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="New primary node ID"]')!, '42');
+        setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="Top-up amount in TRAC"]')!, '100');
+      });
+      await act(async () => { btn(container, '[data-testid="pca-topup-btn"]').click(); });
+      await act(async () => { btn(container, '[data-testid="pca-primary-btn"]').click(); });
+      expect(mocks.walletTopUp).toHaveBeenCalledTimes(1);
+      expect(mocks.walletPrimary).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('Waiting for on-chain confirmation');
+      expect(container.textContent).toContain('Confirm on your device (1 of 2): approve TRAC');
+      await act(async () => { change.reject(new WalletReceiptWaitError('0xprimary', new Error('timeout'), 'action')); });
+      expect(container.textContent).toContain('0xprimary');
+      expect(container.textContent).not.toContain('Waiting for on-chain confirmation');
+      expect(container.textContent).toContain('Confirm on your device (1 of 2): approve TRAC');
+    } finally {
+      await act(async () => {
+        if (mocks.walletTopUp.mock.calls.length) topUp.reject(new Error('cancelled'));
+        if (mocks.walletPrimary.mock.calls.length) change.reject(new Error('cancelled'));
+      });
+      await unmount();
+    }
+  });
+
   it.each([
     ['transferred', new Error('must not sign'), 'owner wallet'],
     ['refused', new WalletTxStepError('action', Object.assign(new Error('user rejected'), { code: 4001 })), 'You rejected the primary node change'],
@@ -442,7 +487,8 @@ describe('ConvictionDetailView §8A owner-gating', () => {
       expect(mocks.pcaSetPrimaryNode).not.toHaveBeenCalled();
       await waitForText(container, feedback);
       if (scenario === 'unconfirmed') {
-        expect(container.textContent).toContain('Wallet transaction failed');
+        expect(container.textContent).not.toContain('Wallet transaction failed');
+        expect(container.textContent).toContain('may still confirm');
         const submit = btn(container, '[data-testid="pca-primary-btn"]');
         expect(submit.disabled).toBe(true);
         await act(async () => { submit.click(); });
@@ -454,14 +500,21 @@ describe('ConvictionDetailView §8A owner-gating', () => {
         expect(container.textContent).toContain('0xpendingprimary');
         await act(async () => { check.click(); });
         expect(submit.disabled).toBe(true);
-        mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '42' }));
         const recheck = Array.from(submit.closest('section')!.querySelectorAll('button'))
           .find(button => button.textContent === 'Recheck')!;
         await act(async () => { recheck.click(); });
         await waitForText(container, 'It signs top-ups, wallet approvals');
+        expect(container.textContent).toContain('0xpendingprimary');
+        expect(submit.disabled).toBe(true);
+        expect(mocks.walletPrimary).toHaveBeenCalledTimes(1);
+        await act(async () => { check.click(); });
+        await act(async () => { setInputValue(container.querySelector<HTMLInputElement>('input[aria-label="New primary node ID"]')!, '43'); });
+        mocks.fetchPca.mockResolvedValue(snap({ owner: CONNECTED_OWNER, primaryNode: '42' }));
+        await act(async () => { recheck.click(); });
+        await waitForText(container, 'It signs top-ups, wallet approvals');
         const input = container.querySelector<HTMLInputElement>('input[aria-label="New primary node ID"]')!;
         expect(input.disabled).toBe(false);
-        expect(input.value).toBe('');
+        expect(input.value).toBe('43');
         expect(container.textContent).not.toContain('0xpendingprimary');
         expect(container.textContent).not.toContain('Wallet transaction failed');
         expect(container.textContent).toContain('Node #42');

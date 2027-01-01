@@ -1,6 +1,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { NoChainAdapter, ChainRpcTransportError } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
+import { MockChainAdapter, NoChainAdapter, ChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import { handlePcaRoutes } from '../src/daemon/routes/pca.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -1775,6 +1776,27 @@ describe('changing a PCA primary node', () => {
     expect(res.statusCode).toBe(400);
     expect(setPublishingConvictionPrimaryNode).not.toHaveBeenCalled();
   });
+  it('returns the node written through the agent in the next extended account read', async () => {
+    const chainAdapter = new MockChainAdapter('mock:31337', ethers.Wallet.createRandom().address);
+    const agent = await DKGAgent.create({
+      name: 'PcaRoute', listenHost: '127.0.0.1', listenPort: 0, chainAdapter, nodeRole: 'core',
+    });
+    try {
+      const created = await agent.createPublishingConvictionAccount(1_000n, 42n);
+      const path = `/api/pca/${created!.accountId}`;
+      const node = ((1n << 72n) - 1n).toString();
+      const write = runCtx('POST', `${path}/primary-node`, agent, { node });
+      await write.done;
+      expect(write.res.statusCode).toBe(200);
+      const read = runCtx('GET', `${path}?extended=1`, agent);
+      await read.done;
+      expect(read.res.statusCode).toBe(200);
+      expect(JSON.parse(read.res.body).primaryNode).toBe(node);
+    } finally {
+      await agent.stop();
+    }
+  });
+
   it('retains all 72 bits and returns the receipt', async () => {
     const node = ((1n << 72n) - 1n).toString();
     const setPublishingConvictionPrimaryNode = vi.fn().mockResolvedValue({ hash: '0xabc', blockNumber: 3 });

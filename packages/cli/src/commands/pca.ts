@@ -10,6 +10,7 @@ import { ethers } from 'ethers';
 import { resolveRpcUrls } from '@origintrail-official/dkg-chain';
 import {
   dkgAuthTokenPath,
+  parseUint72Decimal,
   FAUCET_WALLETS_PER_REQUEST,
   getFundableWalletAddresses,
   requestFaucetFunding,
@@ -162,7 +163,7 @@ pcaCmd
   .description('Direct future publishing rewards to a staked Core Node. The daemon wallet must own the PCA')
   .action(async (accountId: string, identityId: string) => {
     try {
-      if (!/^[1-9]\d*$/.test(accountId) || !/^[1-9]\d{0,21}$/.test(identityId) || BigInt(identityId) >= (1n << 72n)) {
+      if (!/^[1-9]\d*$/.test(accountId) || !/^[1-9]\d*$/.test(identityId) || !parseUint72Decimal(identityId).ok) {
         throw new Error('Enter a positive PCA ID and a staked node identity ID in the uint72 range.');
       }
       const client = await ApiClient.connect();

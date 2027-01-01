@@ -8,12 +8,13 @@ import type { OwnerActionSubmitter } from '../../pca/ownerActions.js';
 import type { WalletTxProgress } from '../../pca/useWalletTxProgress.js';
 import type { DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import type { PcaOwnerAccess } from '../../pca/ownerAccess.js';
-import { ActionFeedback } from './FundingSection.js';
+import { ActionFeedback } from './ActionFeedback.js';
+import { positiveNodeId } from '../../pca/positiveNodeId.js';
 
-export function PrimaryNodeSection({ accountId, current, owner, access, ownerTitle, deviceProgress, refresh, explorer }: {
+export function PrimaryNodeSection({ accountId, current, submit, access, ownerTitle, deviceProgress, refresh, explorer }: {
   accountId: string;
   current?: string;
-  owner: OwnerActionSubmitter;
+  submit: OwnerActionSubmitter['setPrimaryNode'];
   access: PcaOwnerAccess;
   ownerTitle?: string;
   deviceProgress: WalletTxProgress<DetailDeviceAction>;
@@ -22,27 +23,24 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
 }) {
   const [node, setNode] = useState('');
   const [state, setState] = usePcaAction();
-  const valid = /^[1-9]\d{0,21}$/.test(node) && BigInt(node) < (1n << 72n);
-  const [checked, setChecked] = useState(false);
-  const [pendingNode, setPendingNode] = useState<string>();
+  const valid = /^[1-9]\d*$/.test(node) && positiveNodeId(node).ok;
+  const [pending, setPending] = useState<{ node: string; txHash: string; checked: boolean }>();
   useEffect(() => {
-    if (!state.warning || !pendingNode || current !== pendingNode) return;
+    if (!pending || current !== pending.node) return;
     deviceProgress.reset();
     setState(IDLE);
-    setPendingNode(undefined);
-    setChecked(false);
-    setNode(value => value === pendingNode ? '' : value);
-  }, [current, pendingNode, state.warning, setState, deviceProgress]);
-  const disabled = state.busy || !access.writesEnabled || (!!state.warning && !checked);
+    setPending(undefined);
+    setNode(value => value === pending.node ? '' : value);
+  }, [current, pending, setState, deviceProgress]);
+  const disabled = state.busy || !access.writesEnabled || (!!pending && !pending.checked);
   const change = async () => {
     if (disabled || !valid || current === node) return;
     if (access.mode === 'wallet') deviceProgress.begin('primary');
     else deviceProgress.reset();
-    setChecked(false);
-    setPendingNode(undefined);
+    setPending(undefined);
     setState({ busy: true, result: null, error: null });
     try {
-      const result = await owner.setPrimaryNode(accountId, node);
+      const result = await submit(accountId, node);
       setNode('');
       setState({ busy: false, error: null, result: {
         message: `Primary node changed to #${result.primaryNode}.`, txHash: result.txHash,
@@ -50,11 +48,10 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
       refresh();
     } catch (err) {
       if (err instanceof WalletReceiptWaitError && err.txHash) {
-        setPendingNode(node);
-        setState({ busy: false, result: null, error: null, warning: {
-          txHash: err.txHash,
-          message: 'The primary node change was submitted and may still confirm. Check the account before submitting another change.',
-        } });
+        // Stop the failure banner. The receipt is unknown until the account is checked.
+        deviceProgress.reset();
+        setPending({ node, txHash: err.txHash, checked: false });
+        setState(IDLE);
         return;
       }
       setState({ busy: false, result: null, error: err instanceof WalletTxStepError
@@ -70,10 +67,13 @@ export function PrimaryNodeSection({ accountId, current, owner, access, ownerTit
         value={node} disabled={disabled} onChange={e => setNode(e.target.value.trim())} />
       <Button onClick={change} disabled={disabled || !valid || current === node}
         title={ownerTitle} data-testid="pca-primary-btn">{state.busy ? 'Changing…' : 'Change primary node'}</Button>
-      <ActionFeedback state={state} explorer={explorer} onRecheck={refresh} />
-      {state.warning && current !== pendingNode && (
+      <ActionFeedback state={pending ? { ...IDLE, warning: {
+        txHash: pending.txHash,
+        message: 'The primary node change was submitted and may still confirm. Check the account before submitting another change.',
+      } } : state} explorer={explorer} onRecheck={refresh} />
+      {pending && current !== pending.node && (
         <label>
-          <input type="checkbox" checked={checked} onChange={event => setChecked(event.target.checked)} />
+          <input type="checkbox" checked={pending.checked} onChange={event => setPending({ ...pending, checked: event.target.checked })} />
           I checked the transaction and confirmed it failed or was dropped.
         </label>
       )}

@@ -21,7 +21,7 @@ export function PublishingWalletsSection({
   explorer,
   access,
   ownerTitle,
-  owner,
+  submit,
   deviceProgress,
   refresh,
 }: {
@@ -31,7 +31,7 @@ export function PublishingWalletsSection({
   explorer: string | null;
   access: PcaOwnerAccess;
   ownerTitle?: string;
-  owner: OwnerActionSubmitter;
+  submit: OwnerActionSubmitter['deregisterAgent'];
   deviceProgress: WalletTxProgress<DetailDeviceAction>;
   refresh: () => void;
 }) {
@@ -75,7 +75,7 @@ export function PublishingWalletsSection({
     }
     setRemoveState({ busy: true, error: null, result: null });
     try {
-      await owner.deregisterAgent(accountId, addr);
+      await submit(accountId, addr);
       setRemoveState({ busy: false, error: null, result: { message: `Removed ${addr}.` } });
       setConfirmRemove(null);
       refresh();

@@ -1,3 +1,4 @@
+import { PCA_NFT_ABI } from '../src/ui/wallet/pcaWrites.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { encodeFunctionData, pad, parseEther, type Address, type Hex, type TransactionReceipt } from 'viem';
@@ -400,7 +401,9 @@ describe('walletOwnerActionSubmitter action shapes', () => {
       });
       return receipt(SECOND_ACTION_HASH, 'reverted');
     });
-    await expect(h.submitter.setPrimaryNode('7', '42')).rejects.toMatchObject({ txHash: SECOND_ACTION_HASH });
+    const change = h.submitter.setPrimaryNode('7', '42');
+    await expect(change).rejects.toBeInstanceOf(WalletReceiptRevertedError);
+    await expect(change).rejects.toMatchObject({ txHash: SECOND_ACTION_HASH });
     expect(h.progress.at(-1)).toMatchObject({ state: 'failed', txHash: SECOND_ACTION_HASH });
   });
 
@@ -411,6 +414,7 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     const abi = JSON.parse(readFileSync(new URL('../../chain/abi/DKGPublishingConvictionNFT.json', import.meta.url), 'utf8'));
     const call = h.writeContract.mock.calls[0]![0];
     expect(encodeFunctionData(call)).toBe(encodeFunctionData({ abi, functionName: 'setPrimaryNode', args: [7n, node] }));
+    expect(encodeFunctionData(call)).toBe(encodeFunctionData({ abi: PCA_NFT_ABI, functionName: 'setPrimaryNode', args: [7n, node] }));
     expect(h.readContract).not.toHaveBeenCalled();
     expect(h.writeContract).toHaveBeenCalledTimes(1);
     expect(h.writeContract.mock.calls[0]![0]).toMatchObject({

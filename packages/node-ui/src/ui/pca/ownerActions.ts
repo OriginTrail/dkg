@@ -270,20 +270,16 @@ function resolvingCreate(args: ResolvingOwnerActionSubmitterArgs): OwnerActionSu
 // Internal (NOT a hook) — the per-call resolving submitter. Exposed to components via
 // `useResolvingOwnerActionSubmitter`, and reused by the pinned submitter's fallback branches.
 function resolvingOwnerActionSubmitter(args: ResolvingOwnerActionSubmitterArgs = {}): OwnerActionSubmitter {
+  const write = async <T>(accountId: string, submit: (owner: OwnerActionSubmitter) => Promise<T>) => {
+    const owner = await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress });
+    return submit(owner);
+  };
   return {
     create: resolvingCreate(args),
-    async registerAgent(accountId, address) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).registerAgent(accountId, address);
-    },
-    async deregisterAgent(accountId, address) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).deregisterAgent(accountId, address);
-    },
-    async setPrimaryNode(accountId, node) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).setPrimaryNode(accountId, node);
-    },
-    async topUp(accountId, tokens) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).topUp(accountId, tokens);
-    },
+    registerAgent: (id, address) => write(id, owner => owner.registerAgent(id, address)),
+    deregisterAgent: (id, address) => write(id, owner => owner.deregisterAgent(id, address)),
+    setPrimaryNode: (id, node) => write(id, owner => owner.setPrimaryNode(id, node)),
+    topUp: (id, tokens) => write(id, owner => owner.topUp(id, tokens)),
     settle: daemonOwnerActionSubmitter.settle,
   };
 }

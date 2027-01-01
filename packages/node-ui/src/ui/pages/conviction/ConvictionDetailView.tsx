@@ -4,7 +4,7 @@ import { fetchPca, fetchWalletsBalances, type PcaSnapshot } from '../../api.js';
 import { usePinnedOwnerActionSubmitter } from '../../pca/ownerActions.js';
 import { useWalletTxProgress } from '../../pca/useWalletTxProgress.js';
 import { useWalletBootstrap } from '../../hooks/useWalletBootstrap.js';
-import { detailDeviceFlow, describeDetailWalletError, type DetailDeviceAction } from '../../pca/detailWalletTx.js';
+import { detailActions, detailDeviceFlow, describeDetailWalletError, type DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import { useAgentsStore } from '../../stores/agents.js';
 import { useWalletStore } from '../../stores/wallet.js';
 import {
@@ -110,14 +110,15 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
   );
 }
 
-function useDetailSigner(access: PcaOwnerAccess) {
+function useDetailSigner<M extends (typeof detailActions)[DetailDeviceAction]['method']>(
+  access: PcaOwnerAccess, action: { method: M },
+) {
   const deviceProgress = useWalletTxProgress<DetailDeviceAction>({
     labels: {
       idle: 'Confirm on your device',
       approveActive: 'Confirm on your device (1 of 2): approve TRAC',
       approveReady: 'Allowance ready — continue to the owner action',
-      actionActive: (v) =>
-        v === 'primary' ? 'Confirm the primary node change on your device' : v === 'remove' ? 'Confirm on your device: remove wallet' : 'Confirm on your device (2 of 2): top up',
+      actionActive: (v) => detailActions[v ?? 'topup'].prompt,
       submitted: 'Waiting for on-chain confirmation',
       confirmed: 'Transaction confirmed on-chain',
       failed: 'Wallet transaction failed',
@@ -132,7 +133,7 @@ function useDetailSigner(access: PcaOwnerAccess) {
     access,
     onWalletProgress: access.mode === 'wallet' ? deviceProgress.onProgress : undefined,
   });
-  return { owner, deviceProgress };
+  return { submit: owner[action.method], deviceProgress };
 }
 
 function DetailBody({
@@ -158,9 +159,9 @@ function DetailBody({
   onRetryWallets: () => void;
   refresh: () => void;
 }) {
-  const primary = useDetailSigner(access);
-  const funding = useDetailSigner(access);
-  const removal = useDetailSigner(access);
+  const primary = useDetailSigner(access, detailActions.primary);
+  const funding = useDetailSigner(access, detailActions.topup);
+  const removal = useDetailSigner(access, detailActions.remove);
   const health = healthForSnapshot(snapshot);
   const ownerTitle = guidance.disabledReason;
 
@@ -251,7 +252,7 @@ function DetailBody({
       </div>
 
       <PrimaryNodeSection key={accountId} accountId={accountId} current={snapshot.primaryNode} access={access}
-        owner={primary.owner} deviceProgress={primary.deviceProgress} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
+        submit={primary.submit} deviceProgress={primary.deviceProgress} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
       <FundingSection
         accountId={accountId}
         snapshot={snapshot}
@@ -259,7 +260,7 @@ function DetailBody({
         explorer={explorer}
         access={access}
         ownerTitle={ownerTitle}
-        owner={funding.owner}
+        submit={funding.submit}
         deviceProgress={funding.deviceProgress}
         refresh={refresh}
       />
@@ -270,7 +271,7 @@ function DetailBody({
         explorer={explorer}
         access={access}
         ownerTitle={ownerTitle}
-        owner={removal.owner}
+        submit={removal.submit}
         deviceProgress={removal.deviceProgress}
         refresh={refresh}
       />

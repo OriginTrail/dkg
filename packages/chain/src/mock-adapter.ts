@@ -1,3 +1,4 @@
+import { MAX_UINT72 } from '@origintrail-official/dkg-core';
 import { ContextGraphNameHashAmbiguousError, normalizeContextGraphNameHashBatch } from './context-graph-name-hash-resolver.js';
 import { verifyMockACKIdentity } from './mock-ack-identity.js';
 import type {
@@ -1289,7 +1290,7 @@ export class MockChainAdapter extends MockMarketplaceMethods implements ChainAda
   async setPublishingConvictionPrimaryNode(accountId: bigint, primaryNode: bigint): Promise<TxResult> {
     const acct = this.requireConvictionOwner(accountId);
     if (primaryNode === 0n) throw new Error('ZeroPrimaryNode');
-    if (primaryNode < 0n || primaryNode >= (1n << 72n)) throw new RangeError('primaryNode must fit uint72');
+    if (primaryNode < 0n || primaryNode > MAX_UINT72) throw new RangeError('primaryNode must fit uint72');
     if (primaryNode === acct.primaryNode) throw new Error('PrimaryNodeUnchanged');
     acct.primaryNode = primaryNode;
     return this.txResult(true);
