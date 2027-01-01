@@ -333,6 +333,17 @@ function makeIndexedAuthorityAdapter(
   };
 }
 
+/** Record the actual address before delegating to the single-address chain fixture. */
+function trackRotationLogReads(harness: IndexedAuthorityHarness): string[] {
+  const addresses: string[] = [];
+  const { getLogs } = harness.provider;
+  harness.provider.getLogs = filter => {
+    addresses.push(filter.address);
+    return getLogs({ ...filter, address: GOVERNANCE });
+  };
+  return addresses;
+}
+
 function bindAbortableTipReader(harness: IndexedAuthorityHarness): void {
   (harness.adapter as any).readTipProvider = createAbortableTipReader(
     harness.provider,
@@ -443,9 +454,9 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
 
   it('discards a successful old-contract read when a rotation happens during the head lookup', async () => {
     const harness = makeIndexedAuthorityAdapter();
-    const addresses: string[] = [];
+    const addresses = trackRotationLogReads(harness);
     const movedTo = `0x${'99'.repeat(20)}`;
-    const { getBlock, getLogs } = harness.provider;
+    const { getBlock } = harness.provider;
     let rotated = false;
     harness.provider.getBlock = async tag => {
       const block = await getBlock(tag);
@@ -455,16 +466,12 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
       }
       return block;
     };
-    harness.provider.getLogs = filter => {
-      addresses.push(filter.address);
-      return getLogs({ ...filter, address: GOVERNANCE });
-    };
     bindProductionRpcTipReader(harness);
     await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
       contextGraphId: '9', governanceContract: movedTo,
     });
     expect(rotated).toBe(true);
-    expect(addresses).toContain(movedTo);
+    expect(new Set(addresses)).toEqual(new Set([movedTo]));
   });
 
   it('restarts when the provider returns a successful projection just as the binding rotates', async () => {
@@ -473,12 +480,7 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     const movedTo = `0x${'99'.repeat(20)}`;
     const adapter = harness.adapter as any;
     const original = adapter.readTipProvider;
-    const { getLogs } = harness.provider;
-    const addresses: string[] = [];
-    harness.provider.getLogs = filter => {
-      addresses.push(filter.address);
-      return getLogs({ ...filter, address: GOVERNANCE });
-    };
+    const addresses = trackRotationLogReads(harness);
     let rotated = false;
     adapter.readTipProvider = async (...args: unknown[]) => {
       const value = await original(...args);
@@ -513,12 +515,7 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     const harness = makeIndexedAuthorityAdapter();
     bindProductionRpcTipReader(harness);
     const movedTo = `0x${'99'.repeat(20)}`;
-    const { getLogs } = harness.provider;
-    const addresses: string[] = [];
-    harness.provider.getLogs = async (filter) => {
-      addresses.push(filter.address);
-      return getLogs({ ...filter, address: GOVERNANCE }); // The stand-in chain knows one address.
-    };
+    const addresses = trackRotationLogReads(harness);
     const gate = harness.holdIndexPageRead();
     const pending = Promise.all(Array.from({ length: reads }, () => harness.adapter.getContextGraphAuthoritySnapshot(9n)));
     await gate.entered;
