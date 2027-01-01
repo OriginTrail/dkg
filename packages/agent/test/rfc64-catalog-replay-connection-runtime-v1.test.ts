@@ -28,6 +28,10 @@ describe('RFC-64 catalog replay connection debounce', () => {
     runtime.prepareConnectionOpen('peer')!.admit();
     await vi.advanceTimersByTimeAsync(59_000);
     runtime.prepareGraphActivation('peer', 'cg')!.admit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(runtime.status().peers[0]).toMatchObject({
+      started: 2, startedLastMinute: 2, triggersLastMinute: { connectionOpen: 1, graphActivation: 1 },
+    });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(runtime.status().peers[0]).toMatchObject({
       started: 2, startedLastMinute: 1, triggersLastMinute: { connectionOpen: 0, graphActivation: 1 },
