@@ -35,7 +35,7 @@ interface WriteAheadExecution<T> {
 }
 type WriteAheadSuccess<T> = { readonly kind: 'succeeded'; readonly value: T };
 type PublishExecutionResult<T> =
-  | (WriteAheadSuccess<T> & { readonly recordedDurable: boolean })
+  | WriteAheadSuccess<T>
   | { readonly kind: 'failed'; readonly error: unknown; readonly evidence: ExecutionFailureEvidence };
 
 /**
@@ -45,7 +45,9 @@ type PublishExecutionResult<T> =
  * No state is exposed until execution returns, and claim loss remains control flow.
  * A returned failure becomes evidence here: the adapter and the classifiers see the store's own error.
  */
-async function executeWithWriteAhead<T>(input: WriteAheadExecution<T>): Promise<PublishExecutionResult<T>> {
+async function executeWithWriteAhead<T>(
+  input: WriteAheadExecution<T>, confirmation: (value: T) => Confirmation | undefined,
+): Promise<PublishExecutionResult<T>> {
   let recordedDurable = false;
   let mayStillLand = false;
   let writeAhead: Promise<void> | undefined;
@@ -65,25 +67,22 @@ async function executeWithWriteAhead<T>(input: WriteAheadExecution<T>): Promise<
     if (error instanceof StaleLiftJobClaimError) throw error;
     return { kind: 'failed', error, evidence: { neverDispatched: !recordedDurable, mayStillLand } };
   }
-  return { kind: 'succeeded', value, recordedDurable };
+  if (!recordedDurable) {
+    // Preserve the previous handoff turn for observers. A hook settling in
+    // that turn cannot change the confirmation-time durability decision.
+    await Promise.resolve();
+    try {
+      const result = confirmation(value);
+      if (result?.status === 'confirmed' && result.onChainResult?.txHash) {
+        log.warn(createOperationContext('publish'), 'Executor confirmed a transaction without a durable onBeforeBroadcast record');
+      }
+    } catch { /* diagnostics cannot change the execution result */ }
+  }
+  return { kind: 'succeeded', value };
 }
 
-// The two entry points keep their own success shapes. The generic
-// write-ahead operation snapshots durability before any continuation.
-function warnIfUnrecorded(recordedDurable: boolean, result: Confirmation): void {
-  if (recordedDurable) return;
-  try {
-    if (result.status === 'confirmed' && result.onChainResult?.txHash) {
-      log.warn(createOperationContext('publish'), 'Executor confirmed a transaction without a durable onBeforeBroadcast record');
-    }
-  } catch { /* observational only */ }
-}
-
-export async function executePublishWithWriteAhead<T extends Confirmation>(input: WriteAheadExecution<T>) {
-  const result = await executeWithWriteAhead(input);
-  if (result.kind === 'failed') return result;
-  warnIfUnrecorded(result.recordedDurable, result.value);
-  return { kind: 'succeeded' as const, value: result.value };
+export function executePublishWithWriteAhead<T extends Confirmation>(input: WriteAheadExecution<T>) {
+  return executeWithWriteAhead(input, value => value);
 }
 
 type KnowledgeAssetVmPublishExecutionResult<T> =
@@ -95,12 +94,9 @@ type KnowledgeAssetVmPublishExecutionResult<T> =
 export async function executeKnowledgeAssetVmPublishWithWriteAhead<T extends VmOutcome>(
   input: WriteAheadExecution<T>,
 ): Promise<KnowledgeAssetVmPublishExecutionResult<T>> {
-  const result = await executeWithWriteAhead(input);
-  if (result.kind === 'succeeded') {
-    const { value, recordedDurable } = result;
-    if (value.kind === 'published') warnIfUnrecorded(recordedDurable, value.publishResult);
-    return { kind: 'succeeded', value };
-  }
+  const result = await executeWithWriteAhead(input, value =>
+    value.kind === 'published' ? value.publishResult : undefined);
+  if (result.kind === 'succeeded') return result;
   if (!result.evidence.neverDispatched && !isDefinitivePreAcceptanceSendFailure(result.error)) {
     return { kind: 'ambiguousBroadcast' };
   }
