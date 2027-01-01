@@ -409,12 +409,16 @@ describe('the search for the settings of a public graph that is not registered o
 
   it('asks the connected peers and the listed node of the owner, and nobody else, when nobody has the settings', async () => {
     const node = await subscribingNode({
-      connected: { ...all(cores, without()), ...all(edges.slice(0, 2), older) },
+      connected: { ...all(cores, without()), ...all(edges.slice(0, 2), older), [cores[0]!]: { speaks: false, ms: 200 } },
       reachable: { [ownerNode]: without(), [edges[9]!]: holder() },
       registry: [ownerEntry(ownerNode)],
     });
 
     expect((await node.subscribe()).outcome).toBe('owner-node-without-settings');
+    const distinct = new Set(node.attempts.map(({ peerId }) => peerId));
+    expect(node.attempts.length).toBeGreaterThan(distinct.size);
+    expect(node.info).toHaveBeenCalledWith(expect.anything(), expect.stringContaining(
+      `RFC-64 subscribe settings result=owner-node-without-settings peers=${distinct.size} tookMs=`));
     expect(node.askedOnce().sort()).toEqual([...cores, ...edges.slice(0, 2), ownerNode].sort());
     expect(node.dialled.map(({ peerId }) => peerId)).toEqual([ownerNode]);
   });

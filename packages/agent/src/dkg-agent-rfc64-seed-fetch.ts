@@ -400,7 +400,7 @@ export class Rfc64SeedFetchMethods extends DKGAgentBase {
     });
     if (options.connectToOwner) {
       this.log.info(createOperationContext('system'),
-        `RFC-64 subscribe settings graph=${contextGraphId} result=${outcome} peers=${askedPeers} tookMs=${Math.round(performance.now() - started)}`);
+        `RFC-64 subscribe settings${outcome === 'fetched' ? ` graph=${contextGraphId}` : ''} result=${outcome} peers=${askedPeers} tookMs=${Math.round(performance.now() - started)}`);
     }
     if (outcome !== 'fetched' && outcome !== 'no-connected-peers') {
       this.log.debug(

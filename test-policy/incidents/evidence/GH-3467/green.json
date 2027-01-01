@@ -15,10 +15,10 @@
     "--outputFile=<report>"
   ],
   "exitCode": 0,
-  "rawReportSha256": "958806481b79f2ad10846d47cec354c613792bd6364bc6d257da1979848a065c",
+  "rawReportSha256": "a85e6386273ab1641edfa2800ee61dcc80fd13b9d09f05c23cf537cac3f36f7e",
   "retainedReport": {
     "file": "test-policy/incidents/evidence/GH-3467/green-report.json",
-    "sha256": "e88c936fa2c9b8df0fa7c3fe2268376f794d1819287325cf067960abaed15009",
+    "sha256": "f5178989264eb04d2c5cf59c74cf13a1eab4de478a68adac0ef996ef8f7e8910",
     "normalization": "checkout and linked dependency roots replaced with <checkout>; JSON formatted"
   },
   "assertions": [
@@ -29,7 +29,7 @@
       "fullName": "Rfc64SeedFetchMethods replica peer selection reserves window slots for non-core peers so a lone edge author is asked in the first window",
       "status": "passed",
       "title": "reserves window slots for non-core peers so a lone edge author is asked in the first window",
-      "duration": 23.928750000006403,
+      "duration": 17.228541999997105,
       "failureMessages": [],
       "meta": {},
       "tags": []

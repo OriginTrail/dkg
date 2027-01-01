@@ -702,6 +702,7 @@ describe('Rfc64SeedFetchMethods replica fetch outcomes', () => {
     expect(hitService.fetchUnregisteredAuthorityFromPeers).toHaveBeenCalledOnce();
     expect(hitService.fetchUnregisteredAuthorityFromPeers.mock.calls[0]![0]).toEqual({
       networkId: NETWORK_ID,
+      onDispatch: expect.any(Function),
       contextGraphId: CONTEXT_GRAPH_ID,
       peerIds: ['peer-a', 'peer-b'],
       signal,
@@ -833,7 +834,10 @@ describe('Rfc64SeedFetchMethods replica fetch outcomes', () => {
       peerId: { toString: () => 'peer-self' },
       getPeers: () => [...input.cores, ...input.edges].map((peerId) => ({ toString: () => peerId })),
     };
-    const fetchUnregisteredAuthorityFromPeers = vi.fn(async ({ peerIds }: { peerIds: readonly string[] }) => {
+    const fetchUnregisteredAuthorityFromPeers = vi.fn(async ({ peerIds, onDispatch }: {
+      peerIds: readonly string[]; onDispatch: (peerId: string) => void;
+    }) => {
+      peerIds.forEach(onDispatch);
       input.onFetch?.();
       return input.author !== undefined && input.seed !== undefined && peerIds.includes(input.author)
         ? {
