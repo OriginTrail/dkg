@@ -4,6 +4,7 @@ import { readSparqlAssignment } from './sparql-expression-readers.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 
+import { createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
 import { isAggregateCall } from './sparql-solution-set-modifiers.js';
 import { applyEdits, type SourceEdit } from './query-source-edits.js';
 import { isSubqueryGroup } from './sparql-graph-block.js';
@@ -12,12 +13,31 @@ import { isSubqueryGroup } from './sparql-graph-block.js';
  * the same solution pattern, before projection and ordering, only when the
  * pattern still has exactly the mapping the expression should see. */
 export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQuery {
+  if (!scope.prepared.tokens.some((_, i, tokens) => isSparqlKeyword(tokens, i, 'EXISTS'))) return scope;
+  return inSelect(scope, createVariableAllocator(scope, true), 0);
+}
+
+function inSelect(input: PreparedSparqlQuery, allocate: VariableAllocator, depth: number): PreparedSparqlQuery {
+  if (depth > 32) throw new ScopedQueryViolationError('Too many nested SELECT scopes to move EXISTS safely.');
+  const nested: SourceEdit[] = [];
+  const stream = input.prepared.tokens;
+  for (let i = 0; i < stream.length; i++) {
+    const open = stream[i]!;
+    if (open.kind !== 'symbol' || open.logicalValue !== '{' || !isSubqueryGroup(input, i)) continue;
+    const close = input.structure.braces.matchingTokenIndexes[i] ?? -1;
+    if (close <= i) continue;
+    const start = open.end, end = stream[close]!.start;
+    const subquery = transitionGraphScope(input, input.source.slice(start, end));
+    const result = inSelect(subquery, allocate, depth + 1);
+    if (result !== subquery) nested.push({ start, end, text: result.source });
+    i = close;
+  }
+  const scope = nested.length ? transitionGraphScope(input, applyEdits(input.source, nested)) : input;
   const { where, structure, prepared: { tokens }, source } = scope;
   if (!where || scope.operation !== 'SELECT') return scope;
   const word = (i: number, name: string) => isSparqlKeyword(tokens, i, name);
   const edits: SourceEdit[] = [];
   const binds: string[] = [];
-  const names = new Set(scope.queryVariables.map(v => v.logicalName));
   const aliases = new Set<string>();
   const references = new Set<string>();
   const reject = (): never => {
@@ -25,7 +45,6 @@ export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQ
   };
   let unsafe = false;
   let wildcard = false;
-  let next = 0;
   let ordering = false;
   for (let i = 0; i < tokens.length; i++) {
     if (i === where.openingTokenIndex) { i = where.closingTokenIndex; continue; }
@@ -47,10 +66,9 @@ export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQ
       const inner = tokens[k]!;
       if (inner.kind === 'variable') references.add(inner.logicalValue.slice(1));
     }
-    let name: string;
-    do { name = '__dkg_exists_' + next++; } while (names.has(name));
-    edits.push({ start, end, text: ` ?${name} ` });
-    binds.push(` BIND(${source.slice(start, end)} AS ?${name}) `);
+    const variable = allocate('__dkg_exists_');
+    edits.push({ start, end, text: ` ${variable} ` });
+    binds.push(` BIND(${source.slice(start, end)} AS ${variable}) `);
     i = closing;
   }
   if (!edits.length) return scope;

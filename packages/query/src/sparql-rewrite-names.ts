@@ -1,10 +1,10 @@
 import type { PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
-function freshNames(taken: Iterable<string>): (preferred: string) => string {
+function freshNames(taken: Iterable<string>, numbered = false): (preferred: string) => string {
   const used = new Set(taken);
   return (preferred) => {
-    let name = preferred;
     let suffix = 0;
+    let name = numbered ? `${preferred}${suffix++}` : preferred;
     while (used.has(name)) name = `${preferred}${suffix++}`;
     used.add(name);
     return name;
@@ -14,8 +14,8 @@ function freshNames(taken: Iterable<string>): (preferred: string) => string {
 export type VariableAllocator = (preferred: string) => string;
 
 /** One allocator per rewrite, seeded with logical names (including UCHAR spellings). */
-export function createVariableAllocator(scope: PreparedSparqlQuery): VariableAllocator {
-  const fresh = freshNames(scope.queryVariables.map(variable => variable.logicalName));
+export function createVariableAllocator(scope: PreparedSparqlQuery, numbered = false): VariableAllocator {
+  const fresh = freshNames(scope.queryVariables.map(variable => variable.logicalName), numbered);
   return preferred => `?${fresh(preferred)}`;
 }
 

@@ -559,7 +559,20 @@ describe('Blazegraph projection and order', () => {
     const store = new OxigraphStore();
     try {
       await store.update('INSERT DATA { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" }');
-      expect(await store.query(preserveExistsBindings(scope).source)).toEqual(await store.query(scope.source));
+      const rewritten = preserveExistsBindings(scope).source;
+      expect(rewritten).toMatch(/LIMIT 1\s*}\s*BIND\(EXISTS/);
+      expect(rewritten).toContain('?__dkg_exists_0 AS ?e');
+      expect(await store.query(rewritten)).toEqual(await store.query(scope.source));
+    } finally { await store.close(); }
+  });
+  it('binds projected EXISTS inside the SELECT that owns it', async () => {
+    const original = prepared('SELECT ?s ?e WHERE { SELECT ?s (EXISTS { ?s <urn:p> "1" } AS ?e) WHERE { ?s <urn:p> ?o } LIMIT 1 }');
+    const rewritten = preserveExistsBindings(original).source;
+    expect(rewritten).toMatch(/BIND\(EXISTS.*AS \?__dkg_exists_0\)\s*} LIMIT 1/);
+    const store = new OxigraphStore();
+    try {
+      await store.update('INSERT DATA { <urn:a> <urn:p> "1" }');
+      expect(await store.query(rewritten)).toEqual(await store.query(original.source));
     } finally { await store.close(); }
   });
   it('reserves a fresh variable and leaves literals and ordinary filters alone', () => {
