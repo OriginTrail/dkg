@@ -48,6 +48,8 @@ import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
 import { readReadGraphRegistry } from './registry.js';
+import { sameRegistry } from './registry-recognition.js';
+import type { ReadGraphRegistrySnapshot } from './membership.js';
 import type { ReadGraphObservation } from './runtime.js';
 import type { ReadGraphStateRow } from './state.js';
 import {
@@ -108,6 +110,7 @@ interface CheckRead extends ReadGraphTarget {
 }
 
 interface CheckContext {
+  readonly registryCurrent: () => boolean;
   readonly reads: CheckRead;
   readonly layer: ReadGraphStore;
   readonly target: TripleStore;
@@ -178,14 +181,29 @@ async function contextOf(store: TripleStore, readGraph: string, options: ReadGra
   const target = readGraphPartitionMaintenanceStore(store);
   const queryOptions: QueryOptions = { signal: options.signal, priority: 'background', source: SOURCE };
   const contextGraphId = key.scope.contextGraphId;
-  const cached = layer.runtime.registries.get(contextGraphId);
-  const registry = cached && !fresh ? cached : await readReadGraphRegistry(target, contextGraphId, queryOptions);
-  if (!cached) layer.runtime.registries.set(registry);
+  const { registries } = layer.runtime;
+  const cached = registries.get(contextGraphId);
+  const version = registries.version(contextGraphId);
+  const unreadTimes = registries.timesUnread(contextGraphId);
+  const registry: ReadGraphRegistrySnapshot = cached && !fresh ? cached
+    : await readReadGraphRegistry(target, contextGraphId, queryOptions);
+  // A full probe can see out-of-layer writes before the cache does. An
+  // untouched cache is no evidence against it. After a refresh, compare
+  // the new membership with what we actually probed, even if A became A.
+  const registryCurrent = () => {
+    if (registries.timesUnread(contextGraphId) !== unreadTimes) return false;
+    if (registries.version(contextGraphId) === version) return true;
+    const current = registries.get(contextGraphId);
+    return current !== undefined && sameRegistry(current, registry);
+  };
+  if (!registryCurrent()) return undefined;
+  if (!registries.get(contextGraphId)) registries.set(registry);
   // The row as it is once the registry is read: one that left service meanwhile is not checked.
   const row = layer.runtime.mirror.get(readGraph);
   if (row?.state !== 'ready') return undefined;
   const membership = readGraphMembership(key, registry, layer.runtime.workingMemoryIdentity);
   return {
+    registryCurrent,
     layer, target, catalog: store, row, root: contextGraphDataUri(contextGraphId),
     reads: {
       readGraph, membership, query: target.query.bind(target),
@@ -333,7 +351,7 @@ async function mismatch(context: CheckContext, direction: ReadGraphCheckDirectio
 /** The row this check started from is still the mirror's. */
 function unchanged(context: CheckContext): boolean {
   const row = context.layer.runtime.mirror.get(context.reads.readGraph);
-  return row !== undefined && row.state === 'ready' && row.generation === context.row.generation;
+  return row !== undefined && row.state === 'ready' && row.generation === context.row.generation && context.registryCurrent();
 }
 
 /**
