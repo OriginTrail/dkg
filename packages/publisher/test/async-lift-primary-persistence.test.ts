@@ -113,8 +113,9 @@ async function graphRows(store: TripleStore, graph: string) {
 }
 
 describe('async-lift primary request/job persistence', () => {
-  it('requires the same tokenless failure generation to reaccept a job', async () => {
+  it.each([true, false])('requires the same tokenless failure generation to reaccept a job (serial=%s)', async serialUpdates => {
     const { publisher, inner } = fixture();
+    Object.defineProperty(inner, 'readGraphCapabilities', { value: { ...inner.readGraphCapabilities, serialUpdates } });
     const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
     const accepted = await publisher.getStatus(id);
     if (accepted?.status !== 'accepted') throw new Error('missing admission');
