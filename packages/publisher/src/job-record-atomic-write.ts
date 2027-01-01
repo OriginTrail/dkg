@@ -73,8 +73,7 @@ async function replaceNamedLiftJobRecord(
   if (previous && previous.jobId !== job.jobId) throw new Error('Mismatched LiftJob predecessor');
   const token = (previous ?? job).claim?.claimToken;
   const status = previous?.status ?? over;
-  const accepted = previous?.status === 'accepted' ? previous : undefined;
-  const epoch = accepted?.timestamps.lastRecoveredAt;
+  const epoch = previous?.timestamps.lastRecoveredAt;
   const replaced = [
     ...(epoch !== undefined ? [{ predicate: CONTROL_LAST_RECOVERED_AT, object: integer(epoch) }] : []),
     ...(typeof status === 'string' && status !== 'any' ? [{ predicate: CONTROL_STATUS, object: literal(status) }] : []),
@@ -89,11 +88,14 @@ async function replaceNamedLiftJobRecord(
     `${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })}`;
   const inSubject = (subject: string, rows: string[]) => `GRAPH <${graphUri}> { <${subject}> ${rows.join(' ;\n')} }`;
   const inJob = (...rows: string[]) => inSubject(jobRef, rows);
-  const firstAdmission = accepted && epoch === undefined
-    ? `FILTER NOT EXISTS { ${inJob(`<${CONTROL_LAST_RECOVERED_AT}> ?reset`)} }` : '';
+  const absent = (predicate: string) => `FILTER NOT EXISTS { ${inJob(`<${predicate}> ?present`)} }`;
+  const missing = [
+    previous && epoch === undefined ? absent(CONTROL_LAST_RECOVERED_AT) : '',
+    previous && !token ? absent(CONTROL_CLAIM_TOKEN) : '',
+  ].join(' ');
   const request = previous ? inSubject(requestRef, requestQuads.map(row)) : '';
   await tryUpdateWithTouchedGraphs(store,
-    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} ${request} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} ${firstAdmission} }`,
+    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} ${request} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} ${missing} }`,
     [graphUri], {
       ...WRITE_JOB, writtenGraphs: [graphUri],
       change: { removals: [{ graph: graphUri, subject: jobRef }], quads },

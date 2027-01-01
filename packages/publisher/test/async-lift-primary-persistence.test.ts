@@ -1,3 +1,4 @@
+import { createLiftJobFailureMetadata, type LiftJobAccepted } from '../src/lift-job.js';
 import { buildLiftJobAcceptedReset } from '../src/async-lift-publisher-utils.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OVERSIZED_RDF_LITERAL_ERROR_CODE } from '@origintrail-official/dkg-core';
@@ -5,7 +6,7 @@ import { OxigraphStore, UnsupportedTripleStoreCapabilityError, controlStoreOptio
 import { persistLiftJobRecord } from '../src/job-record-atomic-write.js';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import {
-  CONTROL_STATUS, literal,
+  CONTROL_CLAIM_TOKEN, CONTROL_STATUS, literal,
   DEFAULT_CONTROL_GRAPH_URI,
   DEFAULT_JOURNAL_GRAPH_URI,
   jobSubject,
@@ -112,6 +113,37 @@ async function graphRows(store: TripleStore, graph: string) {
 }
 
 describe('async-lift primary request/job persistence', () => {
+  it('requires the same tokenless failure generation to reaccept a job', async () => {
+    const { publisher, inner } = fixture();
+    const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const accepted = await publisher.getStatus(id);
+    if (accepted?.status !== 'accepted') throw new Error('missing admission');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const now = accepted.timestamps.updatedAt;
+    const fail = (job: LiftJobAccepted, message: string) => ({
+      ...job, status: 'failed' as const, timestamps: { ...job.timestamps, failedAt: now },
+      failure: createLiftJobFailureMetadata({
+        failedFromState: 'accepted', code: 'workspace_slice_not_found', message, errorPayloadRef: 'urn:error:test',
+      }),
+    });
+    const first = fail(accepted, 'old');
+    await persistLiftJobRecord(inner, graph, first);
+    const reset = buildLiftJobAcceptedReset(first, {
+      now, recoveredFrom: undefined, txHashChecked: undefined, stampRetriedAt: true,
+    });
+    await persistLiftJobRecord(inner, graph, reset, { previous: first });
+    const second = fail(reset, 'new');
+    await persistLiftJobRecord(inner, graph, second);
+    const before = await subjectRows(inner, graph, jobSubject(id));
+    await expect(persistLiftJobRecord(inner, graph, reset, { previous: first })).rejects.toThrow('not written');
+    expect(await subjectRows(inner, graph, jobSubject(id))).toEqual(before);
+    await inner.insert([{ graph, subject: jobSubject(id), predicate: CONTROL_CLAIM_TOKEN, object: literal('new owner') }]);
+    await expect(persistLiftJobRecord(inner, graph, reset, { previous: second })).rejects.toThrow('not written');
+    await inner.deleteByPattern({ graph, subject: jobSubject(id), predicate: CONTROL_CLAIM_TOKEN });
+    await persistLiftJobRecord(inner, graph, reset, { previous: second });
+    expect((await publisher.getStatus(id))?.status).toBe('accepted');
+  });
+
   it('rejects delayed claims across repeated recovery resets with a fixed clock', async () => {
     const { publisher, inner } = fixture();
     const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
