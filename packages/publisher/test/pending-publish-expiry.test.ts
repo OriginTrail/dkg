@@ -442,6 +442,40 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it('does not persist a rejected marker through another UAL’s waiting save', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const blocked = gate();
+    let rows: JournalEntry[] = [];
+    let fail = true;
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => {
+      if (fail && next.some(row => row.cleanupStarted)) {
+        await blocked.promise;
+        fail = false;
+        throw new Error('disk busy');
+      }
+      rows = next;
+    } });
+    const open = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    let handler = open();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_010);
+      const request = decodePublishRequest(publish);
+      const next = encodePublishRequest({ ...request, ual: `did:dkg:mock:0/${author}/2`, contextGraphId: 'other',
+        startKAId: 2n, endKAId: 2n, kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(next, publishPeer('second'))).accepted).toBe(true);
+      blocked.release();
+      await handler.pausePendingExpiry();
+      expect(rows).toHaveLength(2);
+      expect(rows.some(row => row.cleanupStarted)).toBe(false);
+      handler = open();
+      expect(await handler.restorePendingPublishes()).toBe(2);
+      expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 1n, endKAId: 1n, chainId: 'mock:0' })).toBe(true);
+      expect(pendingRegistry(handler).get(ual)).toBeUndefined();
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('still accepts confirmation after a rejected marker save', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -466,9 +500,10 @@ describe('default pending publish recovery and expiry', () => {
     const journal = memoryPublishJournal({ load: async () => [entry] });
     const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
     const graph = new GraphManager(store).dataGraphUri('cg');
+    const blocked = gate();
     const prefix = store.deleteBySubjectPrefix.bind(store);
     vi.spyOn(store, 'deleteBySubjectPrefix').mockImplementation(async (g, subject) => {
-      if (subject === ual + '/') throw new Error('metadata busy');
+      if (subject === ual + '/') { await blocked.promise; throw new Error('metadata busy'); }
       return prefix(g, subject);
     });
     try {
@@ -477,16 +512,21 @@ describe('default pending publish recovery and expiry', () => {
       await vi.advanceTimersByTimeAsync(10);
       const data = () => store.query(`ASK { GRAPH <${graph}> { <urn:expiry> <urn:p> "retained" } }`);
       await expect(data()).resolves.toMatchObject({ value: false });
-      vi.mocked(store.deleteBySubjectPrefix).mockRestore();
       const request = decodePublishRequest(publish);
       const second = encodePublishRequest({ ...request, ual: `did:dkg:mock:0/${author}/2`, startKAId: 2n, endKAId: 2n,
         kas: [{ ...request.kas[0], tokenId: 2 }] });
-      expect(decodePublishAck(await handler.handler(second, publishPeer('second'))).accepted).toBe(true);
+      let settled = false;
+      const admission = handler.handler(second, publishPeer('second')).finally(() => { settled = true; });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(false);
+      blocked.release();
+      expect(decodePublishAck(await admission).accepted).toBe(true);
+      vi.mocked(store.deleteBySubjectPrefix).mockRestore();
       expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' })).toBe(true);
       await vi.advanceTimersByTimeAsync(30_001);
       expect(handler.hasPendingPublishes).toBe(false);
       await expect(data()).resolves.toMatchObject({ value: true });
-    } finally { await handler.pausePendingExpiry(); await store.close(); }
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
   });
 
   it('preserves a newer tentative update when a failed SWM drop is retried', async () => {

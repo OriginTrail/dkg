@@ -521,7 +521,7 @@ export class PublishHandler {
           rejectionReason: '',
           publicByteSize,
         });
-      }, request.kas.map(ka => JSON.stringify([request.contextGraphId, ka.rootEntity])));
+      }, { contextGraphId: request.contextGraphId, rootEntities: request.kas.map(ka => ka.rootEntity) });
     } catch (err) {
       this.log.error(ctx, `Publish handling failed: ${err instanceof Error ? err.message : String(err)}`);
       return this.rejectAck(err instanceof Error ? err.message : 'Unknown error');

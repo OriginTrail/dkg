@@ -5,10 +5,14 @@ export class PublishJournalWriter {
   private queue: Promise<void> = Promise.resolve();
   constructor(private readonly journal: PublishJournalStore | undefined, private readonly onError: (error: unknown) => void) {}
 
-  save(entries: JournalEntry[]): Promise<void> {
+  save(snapshot: () => JournalEntry[], committed?: () => void): Promise<void> {
     const journal = this.journal;
-    if (!journal) return Promise.resolve();
-    const write = this.queue.then(() => journal.save(entries));
+    if (!journal) { committed?.(); return Promise.resolve(); }
+    // A waiting write observes only the last committed cleanup decisions.
+    const write = this.queue.then(async () => {
+      await journal.save(snapshot());
+      committed?.();
+    });
     this.queue = write.catch(this.onError);
     return write;
   }
