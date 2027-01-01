@@ -74,19 +74,42 @@ it('does not take inherited properties for bindings', async () => {
   expect(send).toHaveBeenCalledTimes(3);
 });
 
+it.each([false, true])('checks a projected variable missing from the row even with a truncated header (%s)', async truncated => {
+  const head = { vars: ['object', 'derived'] };
+  const send = vi.fn()
+    .mockResolvedValueOnce(Response.json({ head: truncated ? { vars: ['derived'] } : head, results: { bindings: [{}] } }))
+    .mockResolvedValueOnce(Response.json({ head, results: { bindings: [{ object: { type: 'literal', value: 'ok' } }] } }));
+  vi.stubGlobal('fetch', send);
+  const store = new BlazegraphStore('http://blazegraph.invalid/sparql');
+  try {
+    const result = await store.query('SELECT ?object (1/0 AS ?derived) WHERE { <urn:asset> ?predicate ?object }');
+    expect(result).toMatchObject({ bindings: [{ object: '"ok"' }] });
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally { await store.close(); }
+});
+
 it('expires a pending retry at the original deadline', async () => {
   vi.useFakeTimers();
   const send = vi.fn().mockImplementationOnce(async () => {
     await new Promise(resolve => setTimeout(resolve, 60));
     return Response.json({ head: { vars: ['object'] }, results: { bindings: [{}] } });
-  }).mockImplementation(async () => {
-    await new Promise(resolve => setTimeout(resolve, 60));
+  }).mockImplementation(async (_url: string, init: RequestInit) => {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, 60);
+      init.signal?.addEventListener('abort', () => {
+        clearTimeout(timer);
+        reject(init.signal?.reason);
+      }, { once: true });
+    });
     return Response.json({ head: { vars: ['object'] }, results: { bindings: [] } });
   });
   vi.stubGlobal('fetch', send);
   const store = new BlazegraphStore('http://blazegraph.invalid/sparql', { timeout: 100 });
-  const result = store.query(query).catch(error => error);
-  await vi.advanceTimersByTimeAsync(165);
+  let settled = false;
+  const result = store.query(query).catch(error => error).finally(() => { settled = true; });
+  await vi.advanceTimersByTimeAsync(100);
+  expect(settled).toBe(true);
+  await vi.advanceTimersByTimeAsync(65);
   expect(send).toHaveBeenCalledTimes(2);
   expect(await result).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
 });
