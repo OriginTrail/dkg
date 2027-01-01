@@ -10,7 +10,7 @@ import {
   type ReadGraphCapableAdapter,
   type TripleStore,
 } from '@origintrail-official/dkg-storage';
-import { CONTROL_CLAIM_TOKEN, CONTROL_PAYLOAD, CONTROL_STATUS, CONTROL_UPDATED_AT, integer, literal, serializeJobRecord } from './async-lift-control-plane.js';
+import { CONTROL_CLAIM_TOKEN, CONTROL_PAYLOAD, CONTROL_LAST_RECOVERED_AT, CONTROL_STATUS, CONTROL_UPDATED_AT, integer, literal, serializeJobRecord } from './async-lift-control-plane.js';
 import type { LiftJob, PersistedLiftJob } from './lift-job.js';
 import { replaceSubjectAtomicallyOrFallback } from './subject-atomic-write.js';
 
@@ -46,12 +46,10 @@ export async function persistLiftJobRecord(
   // predecessor, never the new token. Even non-serial MODIFY stores can reject
   // a delayed request once a different state is visible. They cannot prove
   // that concurrently executing requests are ordered (see canFenceLiftJobRecord).
-  if (typeof over === 'object' && supportsAtomicSparqlModify(store)) {
-    return replaceNamedLiftJobRecord(store, graphUri, job, over);
-  }
-  if (typeof over === 'string' && job.claim?.claimToken && canFenceLiftJobRecord(store)) {
-    return replaceNamedLiftJobRecord(store, graphUri, job, over);
-  }
+  const guard = typeof over === 'object'
+    ? supportsAtomicSparqlModify(store) && over
+    : over && job.claim?.claimToken && canFenceLiftJobRecord(store) && over;
+  if (guard) return replaceNamedLiftJobRecord(store, graphUri, job, guard);
   const { jobRef, jobQuads, requestQuads } = serializeJobRecord(job, graphUri);
   // The storage try helper validates both groups before capability dispatch or refusal,
   // so the fallback also rejects malformed input before request reassertion.
@@ -75,7 +73,10 @@ async function replaceNamedLiftJobRecord(
   if (previous && previous.jobId !== job.jobId) throw new Error('Mismatched LiftJob predecessor');
   const token = (previous ?? job).claim?.claimToken;
   const status = previous?.status ?? over;
+  const accepted = previous?.status === 'accepted' ? previous : undefined;
+  const epoch = accepted?.timestamps.lastRecoveredAt;
   const replaced = [
+    ...(epoch !== undefined ? [{ predicate: CONTROL_LAST_RECOVERED_AT, object: integer(epoch) }] : []),
     ...(typeof status === 'string' && status !== 'any' ? [{ predicate: CONTROL_STATUS, object: literal(status) }] : []),
     ...(previous ? [{ predicate: CONTROL_UPDATED_AT, object: integer(previous.timestamps.updatedAt) }] : []),
     ...(token ? [{ predicate: CONTROL_CLAIM_TOKEN, object: literal(token) }] : []),
@@ -88,9 +89,11 @@ async function replaceNamedLiftJobRecord(
     `${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })}`;
   const inSubject = (subject: string, rows: string[]) => `GRAPH <${graphUri}> { <${subject}> ${rows.join(' ;\n')} }`;
   const inJob = (...rows: string[]) => inSubject(jobRef, rows);
+  const firstAdmission = accepted && epoch === undefined
+    ? `FILTER NOT EXISTS { ${inJob(`<${CONTROL_LAST_RECOVERED_AT}> ?reset`)} }` : '';
   const request = previous ? inSubject(requestRef, requestQuads.map(row)) : '';
   await tryUpdateWithTouchedGraphs(store,
-    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} ${request} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} }`,
+    `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} ${request} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} ${firstAdmission} }`,
     [graphUri], {
       ...WRITE_JOB, writtenGraphs: [graphUri],
       change: { removals: [{ graph: graphUri, subject: jobRef }], quads },
