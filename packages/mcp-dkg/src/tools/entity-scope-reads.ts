@@ -39,7 +39,8 @@ export async function readEntityScopes<Scopes extends readonly object[], Result>
       return [await read(scope, canBeLeftOut)];
     } catch (error) {
       if (!canBeLeftOut || !isNotReady(error)) throw error;
-      onlyRead = besidePublished ? 'published data' : 'working memory';
+      onlyRead = besidePublished || scopes.some(item => 'includeSharedMemory' in item)
+        ? 'published data' : 'working memory';
       return besidePublished ? [await read({ ...scope, includeSharedMemory: false }, false)] : [];
     }
   }));

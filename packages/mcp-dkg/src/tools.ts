@@ -342,7 +342,7 @@ export function registerReadTools(
         // injects one that scopes to the requested CG. Adding our own skips that
         // scoping and lets results bleed across other context graphs on the same
         // node. See `wrapWithGraph` in `packages/query/src/dkg-query-engine.ts`.
-        const { results: resultPairs, note, onlyRead } = await readEntityScopes(scopes, (scope, notReadyIsFinal) => Promise.all([
+        const read = (targets: (typeof scopes)[number][]) => readEntityScopes(targets, (scope, notReadyIsFinal) => Promise.all([
             client.query({
               sparql: `${PREFIXES}
 SELECT DISTINCT ?p ?o WHERE { <${uri}> ?p ?o }`,
@@ -360,6 +360,13 @@ SELECT DISTINCT ?s ?p WHERE { ?s ?p <${uri}> } LIMIT 50`,
               ...('view' in scope && scope.view === 'working-memory' ? { agentAddress } : {}),
             }),
           ]));
+        const initial = await read(scopes);
+        // A full combined page can displace every edge from one tier.
+        // Bound each side independently only when truncation is possible.
+        const { results: resultPairs, note, onlyRead } = !view && !subGraphName && includeSharedMemory !== false
+          && !initial.onlyRead && (initial.results[0]?.[1].bindings?.length ?? 0) >= 50
+          ? await read([{ includeSharedMemory: false }, { graphSuffix: '_shared_memory' as const }])
+          : initial;
         const dedupeBindings = <T>(bindings: T[]): T[] =>
           [...new Map(bindings.map((binding) => [JSON.stringify(binding), binding])).values()];
         const out = dedupeBindings(resultPairs.flatMap(([outgoing]) => outgoing.bindings ?? []));
@@ -730,7 +737,7 @@ SELECT DISTINCT ?a ?name WHERE {
   OPTIONAL { ?a rdfs:label ?name }
   FILTER(CONTAINS(LCASE(STR(?a)), LCASE("${escapeSparqlLiteral(nameOrHandle)}"))
       || CONTAINS(LCASE(STR(COALESCE(?name, ""))), LCASE("${escapeSparqlLiteral(nameOrHandle)}")))
-} LIMIT 1`;
+} ORDER BY STR(?a) STR(?name) LIMIT 1`;
           const r = await queryWithNote(client, {
             sparql: findQ,
             contextGraphId: pid,

@@ -1,6 +1,5 @@
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { adaptCombinedAsk } from './sparql-solution-set-modifiers.js';
 import { reportGraphScopeRewrite } from './query-scope-meters.js';
 import { rewriteGraphRoute, rewriteGraphSet, type GraphRouteSelection, type PreparedGraphScope } from './sparql-graph-scope.js';
 
@@ -60,7 +59,6 @@ export async function resolveLegacyRouteScope(scope: PreparedGraphScope, {
 export async function resolveCombinedRouteScope(
   scope: PreparedGraphScope, targets: readonly RouteTarget[], options: RouteGraphOptions,
 ): Promise<PreparedGraphScope> {
-  const routed = reportGraphScopeRewrite(
+  return reportGraphScopeRewrite(
     rewriteGraphSet(scope, await selectRouteGraphs(targets, options), 'distinct-values-union', options.engine));
-  return adaptCombinedAsk(routed, options.engine === 'blazegraph');
 }

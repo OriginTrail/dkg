@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createVariableAllocator } from './sparql-rewrite-names.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
-import { type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { groupBindingVariables, isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 const AGGREGATES = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'SAMPLE', 'GROUP_CONCAT']);
 
@@ -27,10 +27,39 @@ export function hasAggregation(scope: PreparedSparqlQuery): boolean {
   });
 }
 
+// Graph injection introduces a shared variable even for a disjoint MINUS.
+// Drop only top-level, non-subquery operands with no possible common
+// binding, before the private graph key is introduced.
+function removeDisjointMinus(scope: PreparedSparqlQuery): PreparedSparqlQuery {
+  const { where, prepared: { tokens } } = scope;
+  if (!where || scope.solutionPlan.nested.length) return scope;
+  let source = scope.source;
+  const spans: { start: number; end: number }[] = [];
+  for (let i = where.openingTokenIndex + 1; i < where.closingTokenIndex; i++) {
+    if (tokens[i]?.raw === '{') {
+      i = scope.structure.braces.matchingTokenIndexes[i] ?? i;
+      continue;
+    }
+    if (!isSparqlKeyword(tokens, i, 'MINUS') || tokens[i + 1]?.raw !== '{') continue;
+    const end = scope.structure.braces.matchingTokenIndexes[i + 1];
+    if (end === undefined || end === null || end <= i || end >= where.closingTokenIndex) continue;
+    const left = groupBindingVariables(scope, where.openingTokenIndex, i, []).names;
+    const right = groupBindingVariables(scope, i + 1, end, []).names;
+    if (![...right.keys()].some(name => left.has(name))) {
+      spans.push({ start: tokens[i]!.start, end: tokens[end + 1]?.raw === '.' ? tokens[end + 1]!.end : tokens[end]!.end });
+    }
+    i = end;
+  }
+  for (const { start, end } of spans.reverse()) source = source.slice(0, start) + ' ' + source.slice(end);
+  return spans.length ? transitionGraphScope(scope, source) : scope;
+}
+
 /** Preserve the combined route's binding deduplication before slicing.
  * DISTINCT is applied to the caller's projection, not to the graph input.
  * Existing aggregate answers already use one read and remain unchanged. */
 export function combinedSolutionScope(scope: PreparedSparqlQuery): PreparedSparqlQuery | undefined {
+  if (!scope.solutionPlan.modified && !hasAggregation(scope)) return;
+  scope = removeDisjointMinus(scope);
   if (hasAggregation(scope)) return scope;
   const { prepared, source } = scope;
   const { tokens } = prepared;

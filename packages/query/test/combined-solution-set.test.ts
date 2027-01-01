@@ -92,72 +92,17 @@ afterAll(async () => {
   await store?.close().catch(() => {});
 }, 30_000);
 
-describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])('published and shared data together (%s)', (kind) => {
+function suiteQueries(kind: string) {
   const query = (sparql: string, options: QueryOptions = {}) => new DKGQueryEngine(kind === 'Blazegraph query text' ? asBlazegraph(store) : store)
     .query(sparql, { contextGraphId: ID, includeSharedMemory: true, ...options });
   const rows = async (sparql: string, options?: QueryOptions) => (await query(sparql, options)).bindings
     .map(row => Object.fromEntries(Object.entries(row).map(([key, term]) => [key, value(term)])));
   const names = async (sparql: string) => (await rows(sparql)).map(row => row.name);
 
-  it('counts what is only shared, and equal numbers in both parts', async () => {
-    expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }', { contextGraphId: ONLY_SHARED })).toEqual([{ n: '15' }]);
-    expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
-    expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }', { contextGraphId: ONLY_SHARED, includeSharedMemory: undefined, includeWorkspace: true }))
-      .toEqual([{ n: '15' }]);
-  });
+  return { query, rows, names };
+}
 
-  it.each([
-    ['a flat pattern', `?s <${NAME}> ?name`],
-    ['a pattern with OPTIONAL', `?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind }`],
-    ['a pattern with VALUES', `VALUES ?p { <${NAME}> } ?s ?p ?name`],
-  ])('counts a match that both parts hold once, in %s', async (_name, pattern) => {
-    expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`)).toEqual([{ n: '6' }]);
-    expect(await rows(`SELECT * WHERE { ${pattern} }`)).toHaveLength(6);
-  });
-
-  it('adds up and compares over both parts', async () => {
-    expect(await rows(`SELECT (SUM(?n) AS ?sum) (MIN(?n) AS ?min) (MAX(?n) AS ?max) WHERE { ?s <${SIZE}> ?n }`)).toEqual([{ sum: '11', min: '1', max: '10' }]);
-  });
-
-  it('gives each group once', async () => {
-    expect(await rows(`SELECT ?kind (COUNT(?s) AS ?n) WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind ORDER BY ?kind`))
-      .toEqual([{ kind: 'urn:kind:x', n: '3' }, { kind: 'urn:kind:y', n: '2' }, { kind: 'urn:kind:z', n: '1' }]);
-    expect(await rows(`SELECT ?kind WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind HAVING(COUNT(?s) > 2)`)).toEqual([{ kind: 'urn:kind:x' }]);
-  });
-
-  it('sorts, limits and skips groups over both parts', async () => {
-    const groups = `SELECT ?kind (COUNT(?s) AS ?n) WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind ORDER BY DESC(?n)`;
-    const kinds = async (sparql: string) => (await rows(sparql)).map(row => row.kind);
-    expect(await kinds(`${groups} LIMIT 2`)).toEqual(['urn:kind:x', 'urn:kind:y']);
-    expect(await kinds(`${groups} LIMIT 1 OFFSET 1`)).toEqual(['urn:kind:y']);
-  });
-
-  it('sorts and pages once across published and shared matches', async () => {
-    const ordered = `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name`;
-    expect(await names(ordered)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
-    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a']);
-    expect(await names(`${ordered} LIMIT 2 OFFSET 1`)).toEqual(['b', 'c']);
-    expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
-    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).toHaveLength(5);
-    expect(await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5 } }`,
-      { contextGraphId: BUSY })).toHaveLength(5);
-    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
-      { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
-      .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
-  });
-
-  it('deduplicates projected bindings before sorting and paging', async () => {
-    const scope = { contextGraphId: PROJECTED };
-    const plain = `?name WHERE { ?s <${NAME}> ?name }`;
-    const unique = (await rows(`SELECT ${plain}`, scope)).map(row => row.name).sort();
-    expect(unique).toEqual(['published', 'shared']);
-    for (const select of ['SELECT', 'SELECT DISTINCT', 'SELECT REDUCED']) {
-      const ordered = `${select} ${plain} ORDER BY ?name`;
-      expect((await rows(ordered, scope)).map(row => row.name)).toEqual(unique);
-      expect(await rows(`${ordered} LIMIT 1 OFFSET 1`, scope)).toEqual([{ name: 'shared' }]);
-    }
-  });
-
+function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
   it('pages a fixed pattern once, then restores both graphs for a sibling join', async () => {
     const fixed = (slice: string) => names(`SELECT ?name WHERE {
       { SELECT * WHERE { <urn:item:e> <${NAME}> "e" } ${slice} }
@@ -811,6 +756,79 @@ describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])
     const all = await rows(`${prefix} SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`, { contextGraphId: HIDDEN });
     const grouped = await rows(`${prefix} SELECT ?s (COUNT(*) AS ?n) WHERE { ${pattern} } GROUP BY ?s`, { contextGraphId: HIDDEN });
     expect({ all, grouped }).toEqual({ all: [{ n }], grouped: [{ s: 'urn:h', n }] });
+  });
+
+}
+
+describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])('published and shared data together (%s)', (kind) => {
+  const { query, rows, names } = suiteQueries(kind);
+  nestedPages({ query, rows, names });
+  it('retains every left row for a flat MINUS with disjoint domains', async () => {
+    const subjectRows = await rows(`SELECT ?s WHERE { ?s <${NAME}> ?n MINUS { ?other <${NAME}> ?value } } ORDER BY ?s LIMIT 20`, { contextGraphId: BUSY });
+    expect(subjectRows).toHaveLength(13);
+  });
+
+  it('counts what is only shared, and equal numbers in both parts', async () => {
+    expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }', { contextGraphId: ONLY_SHARED })).toEqual([{ n: '15' }]);
+    expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }', { contextGraphId: EVEN })).toEqual([{ n: '6' }]);
+    expect(await rows('SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }', { contextGraphId: ONLY_SHARED, includeSharedMemory: undefined, includeWorkspace: true }))
+      .toEqual([{ n: '15' }]);
+  });
+
+  it.each([
+    ['a flat pattern', `?s <${NAME}> ?name`],
+    ['a pattern with OPTIONAL', `?s <${NAME}> ?name OPTIONAL { ?s <${KIND}> ?kind }`],
+    ['a pattern with VALUES', `VALUES ?p { <${NAME}> } ?s ?p ?name`],
+  ])('counts a match that both parts hold once, in %s', async (_name, pattern) => {
+    expect(await rows(`SELECT (COUNT(*) AS ?n) WHERE { ${pattern} }`)).toEqual([{ n: '6' }]);
+    expect(await rows(`SELECT * WHERE { ${pattern} }`)).toHaveLength(6);
+  });
+
+  it('adds up and compares over both parts', async () => {
+    expect(await rows(`SELECT (SUM(?n) AS ?sum) (MIN(?n) AS ?min) (MAX(?n) AS ?max) WHERE { ?s <${SIZE}> ?n }`)).toEqual([{ sum: '11', min: '1', max: '10' }]);
+  });
+
+  it('gives each group once', async () => {
+    expect(await rows(`SELECT ?kind (COUNT(?s) AS ?n) WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind ORDER BY ?kind`))
+      .toEqual([{ kind: 'urn:kind:x', n: '3' }, { kind: 'urn:kind:y', n: '2' }, { kind: 'urn:kind:z', n: '1' }]);
+    expect(await rows(`SELECT ?kind WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind HAVING(COUNT(?s) > 2)`)).toEqual([{ kind: 'urn:kind:x' }]);
+  });
+
+  it('sorts, limits and skips groups over both parts', async () => {
+    const groups = `SELECT ?kind (COUNT(?s) AS ?n) WHERE { ?s <${KIND}> ?kind } GROUP BY ?kind ORDER BY DESC(?n)`;
+    const kinds = async (sparql: string) => (await rows(sparql)).map(row => row.kind);
+    expect(await kinds(`${groups} LIMIT 2`)).toEqual(['urn:kind:x', 'urn:kind:y']);
+    expect(await kinds(`${groups} LIMIT 1 OFFSET 1`)).toEqual(['urn:kind:y']);
+  });
+
+  it('sorts and pages once across published and shared matches', async () => {
+    const ordered = `SELECT ?name WHERE { ?s <${NAME}> ?name } ORDER BY ?name`;
+    expect(await names(ordered)).toEqual(['a', 'b', 'c', 'd', 'e', 'f']);
+    expect(await names(`${ordered} LIMIT 1`)).toEqual(['a']);
+    expect(await names(`${ordered} LIMIT 2 OFFSET 1`)).toEqual(['b', 'c']);
+    expect(await names(`${ordered} OFFSET 4`)).toEqual(['e', 'f']);
+    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`, { contextGraphId: BUSY })).toHaveLength(5);
+    expect(await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5 } }`,
+      { contextGraphId: BUSY })).toHaveLength(5);
+    const all = await rows(`SELECT ?s ?name WHERE { { SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 13 } }`,
+      { contextGraphId: BUSY });
+    expect(all).toHaveLength(13);
+    expect(all.map(row => row.s)).toContain('urn:busy:shared');
+    expect(await rows(`SELECT ?s ?name WHERE { ?s <${NAME}> ?name } LIMIT 5`,
+      { contextGraphId: BUSY, graphSuffix: '_shared_memory', includeSharedMemory: false }))
+      .toEqual([{ s: 'urn:busy:shared', name: 'shared' }]);
+  });
+
+  it('deduplicates projected bindings before sorting and paging', async () => {
+    const scope = { contextGraphId: PROJECTED };
+    const plain = `?name WHERE { ?s <${NAME}> ?name }`;
+    const unique = (await rows(`SELECT ${plain}`, scope)).map(row => row.name).sort();
+    expect(unique).toEqual(['published', 'shared']);
+    for (const select of ['SELECT', 'SELECT DISTINCT', 'SELECT REDUCED']) {
+      const ordered = `${select} ${plain} ORDER BY ?name`;
+      expect((await rows(ordered, scope)).map(row => row.name)).toEqual(unique);
+      expect(await rows(`${ordered} LIMIT 1 OFFSET 1`, scope)).toEqual([{ name: 'shared' }]);
+    }
   });
 
   it('counts a match that both parts hold twice where equal rows can be different matches', async () => {

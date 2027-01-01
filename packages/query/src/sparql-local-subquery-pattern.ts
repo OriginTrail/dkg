@@ -4,7 +4,7 @@ import type { GraphAccess } from './sparql-graph-access.js';
 import { hasAggregation } from './sparql-solution-set-modifiers.js';
 import { createBlankNodeRenamer, type VariableAllocator } from './sparql-rewrite-names.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
-import { isSparqlKeyword, orderExpressions, visitGroupBindings, readSparqlAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { isSparqlKeyword, orderExpressions, groupBindingVariables, projectedAssignment, resolveSelectProjection, selectBodyVariables, type SolutionSelect, type ResolvedSelect, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 
 // One budget for the entire expansion, including copies inside replays.
 const MAX_SUBQUERY_BRANCHES = 128;
@@ -19,16 +19,16 @@ interface ScopePlan extends SourceSpan { children: Operand[] }
 interface SelectLayout {
   head: SourceSpan;
   prefix: SourceSpan;
-  body: ScopePlan;
   closing: SourceSpan;
   order: SourceSpan;
   slice: SourceSpan;
   trailing: SourceSpan;
 }
+type Once = { kind: 'once'; body: SourceSpan; checks: SourceSpan[]; names: string[]; projection: string;
+  sort: OriginSort; labeledBlank?: SourceSpan; tieBreak: string };
+type Page = { kind: 'page'; body: ScopePlan; page: PageProjection; tieBreak: string };
 type SelectPlan = { volatile: boolean } & ({ kind: 'literal'; source: string } | SelectLayout & (
-  | { kind: 'direct'; projection: string }
-  | { kind: 'once'; checks: SourceSpan[]; names: string[]; projection: string; sort: OriginSort; labeledBlank?: SourceSpan }
-  | { kind: 'page'; page: PageProjection; tieBreak: string }
+  | { kind: 'direct'; body: ScopePlan; projection: string } | Once | Page
 ));
 
 interface PageProjection {
@@ -64,21 +64,14 @@ function deferredOutput(scope: PreparedSparqlQuery, select: ResolvedSelect, call
   // readSparqlAssignment marks only zero-argument calls as standalone.
   const open = call - 1;
   if (open < entry.projectionTokenIndex || tokens[open]!.raw !== '(') return;
-  const assignment = readSparqlAssignment(scope, open);
+  const assignment = projectedAssignment(scope, select, open);
   if (!assignment?.standaloneCall || assignment.expressionStart !== call ||
       expressionCall(scope, call) !== 'fresh') return;
   const close = assignment.closing;
   const variable = outputs.find(output => output.logicalName === assignment.name);
   if (!variable) return;
-  const bind = isSparqlKeyword(tokens, open - 1, 'BIND');
-  if (bind ? close + 1 !== where.closingTokenIndex : open >= where.openingTokenIndex) return;
-  const omit = [{ start: tokens[bind ? open - 1 : open]!.start, end: tokens[close]!.end }];
-  for (let i = entry.projectionTokenIndex; i < entry.endTokenIndex; i++) {
-    const token = tokens[i]!;
-    if (token.kind !== 'variable' || token.logicalValue.slice(1) !== variable.logicalName || i === assignment.targetIndex) continue;
-    if (!bind || i >= where.openingTokenIndex || scope.structure.parentheses.depthBefore[i] !== scope.structure.parentheses.depthBefore[entry.selectTokenIndex]) return;
-    omit.unshift({ start: token.start, end: token.end });
-  }
+  if (assignment.references.some(ref => !assignment.bind || !ref.projected)) return;
+  const omit = [...assignment.references, assignment.span];
   const visible = new Set(outputs.map(output => output.logicalName));
   const hidden = selectBodyVariables(scope, select)
     .filter(output => !visible.has(output.logicalName)).map(output => output.source);
@@ -249,18 +242,12 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
       if (last == null || last >= close) throw new ScopedQueryViolationError('invalid MINUS operand');
       const inside = nodes.filter(({ entry }) => entry.selectTokenIndex > i && entry.selectTokenIndex < last);
       if (inside.length) {
-        const names = new Map<string, string>();
-        visitGroupBindings(scope, i + 1, last, (index, name) => names.set(name, tokens[index]!.raw), index => {
-          const select = nested.get(index);
-          if (!select) return;
-          for (const output of select.outputs) names.set(output.logicalName, output.source);
-          return select.entry.endTokenIndex;
-        });
+        const { names } = groupBindingVariables(scope, i + 1, last, inside);
         const span = { start: tokens[i]!.start, end: tokens[last]!.end };
         if (names.size) {
           const body = { start: tokens[i + 1]!.end, end: tokens[last]!.start,
             children: planGroup(inside, i + 1, last, willReplay) };
-          operands.push({ ...span, kind: 'minus', domain: [...names.values()], body });
+          operands.push({ ...span, kind: 'minus', domain: [...names.values()].map(output => output.source), body });
         } else {
           // Removing the empty-domain group must consume its separator too.
           const separator = tokens[last + 1];
@@ -281,6 +268,7 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     const { entry, where } = select;
     const from = tokens[entry.selectTokenIndex]!.start, to = tokens[entry.endTokenIndex]!.start;
     const local = localCalls(scope, select);
+    if (willReplay && local.volatile && !where) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
     if (!where) return { kind: 'literal', source: source.slice(from, to), volatile: local.volatile };
     const first = tokens[entry.projectionTokenIndex]!;
     const opening = tokens[where.openingTokenIndex]!, closing = tokens[where.closingTokenIndex]!;
@@ -291,43 +279,40 @@ function planLocalSubqueries(scope: PreparedSparqlQuery): ScopePlan | undefined 
     const projection = entry.wildcard ? names.join(' ') + ' ' : '';
     const order = { start: closing.end, end: slice };
     const deferred = sliced && local.calls.length === 1 ? deferredOutput(scope, select, local.calls[0]!) : undefined;
-    function chooseStrategy() {
-      if (!sliced) return { kind: 'direct' as const, projection };
-      if (!willReplay && !select.children.length && names.length && !deferred) {
-        const sort = originSort(scope, select);
-        if (sort.kind !== 'compound') {
-          return {
-            kind: 'once' as const, sort, names, projection, labeledBlank: local.labeledBlank,
-            checks: existenceChecks(scope, entry.projectionTokenIndex, where!.openingTokenIndex),
-          };
-        }
-        if (local.volatile) {
-          throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
-        }
-      }
-      if (local.volatile && !deferred && !willReplay) {
-        throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
-      }
-      return { kind: 'page' as const };
+    if (willReplay && local.volatile && !deferred) {
+      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
     }
-    const strategy = chooseStrategy();
-    const children = planGroup(select.children, where.openingTokenIndex, where.closingTokenIndex, willReplay || strategy.kind === 'page');
-    const descendant = children.some(isVolatile);
-    const volatile = local.volatile || descendant;
+    const bodySpan = { start: opening.end, end: closing.start };
     const layout: SelectLayout = {
       head: { start: from, end: first.start },
       prefix: { start: entry.wildcard ? first.end : first.start, end: opening.end },
-      body: { start: opening.end, end: closing.start, children },
       closing: { start: closing.start, end: closing.end },
       order,
       slice: { start: slice, end: trailing },
       trailing: { start: trailing, end: to },
     };
-    if (strategy.kind !== 'page') return { ...layout, ...strategy, volatile };
+    if (sliced && !willReplay && !select.children.length && names.length && !deferred) {
+      const sort = originSort(scope, select);
+      if (sort.kind !== 'compound') {
+        return { ...layout, kind: 'once', body: bodySpan, volatile: local.volatile,
+          sort, names, projection, labeledBlank: local.labeledBlank,
+          tieBreak: local.volatile || entry.orderTokenIndex === undefined ? '' : replayOrder(entry, names),
+          checks: existenceChecks(scope, entry.projectionTokenIndex, where.openingTokenIndex) };
+      }
+      if (local.volatile) throw new ScopedQueryViolationError('unsupported compound hidden ordering on a volatile nested page');
+    }
+    if (sliced && local.volatile && !deferred) {
+      throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
+    }
+    const children = planGroup(select.children, where.openingTokenIndex, where.closingTokenIndex, willReplay || sliced);
+    const body = { ...bodySpan, children };
+    const descendant = children.some(isVolatile);
+    const volatile = local.volatile || descendant;
+    if (!sliced) return { ...layout, body, kind: 'direct', projection, volatile };
     if (descendant) throw new ScopedQueryViolationError('cannot replay a volatile expression in a nested solution page');
     const page = pageProjection(select, deferred);
-    const tieBreak = willReplay && page.keys.length ? replayOrder(entry, page.keys) : '';
-    return { ...layout, ...strategy, volatile, page, tieBreak };
+    const tieBreak = (willReplay || entry.orderTokenIndex !== undefined) && page.keys.length ? replayOrder(entry, page.keys) : '';
+    return { ...layout, body, kind: 'page', volatile, page, tieBreak };
   }
 
   const children = planGroup(top.map(entry => resolveSelectProjection(scope, entry)), openingTokenIndex, closingTokenIndex, false);
@@ -387,68 +372,81 @@ function renderLocalSubqueries(
     const head = part(plan.head);
     const trailing = part(plan.trailing);
     const slice = part(plan.slice);
+    if (plan.kind === 'once') {
+      reserve(1, 'solution pages');
+      return renderOnce(plan, part);
+    }
     const matchBody = (mode: Copy, deferred?: DeferredProjection) =>
       render(plan.prefix.start, plan.closing.end, plan.body.children, mode, deferred);
     if (plan.kind === 'direct') {
       return `${head}${graph} ${plan.projection}${matchBody(copy)}${part(plan.order)}${slice}${trailing}`;
     }
     reserve(1, 'solution pages');
-    if (plan.kind === 'once') {
-      const { projection, sort, names } = plan;
-      // Evaluate volatile filters once. Page the projected bindings with
-      // their contributing graph IRIs and expand only the winning groups.
-      // SPARQL IRIs cannot contain literal spaces.
-      const origins = allocate('__dkgOrigins');
-      const outputs = names.join(' ');
-      const origin = allocate('__dkgOrigin');
-      // Some stores intern BNODE(label) across all input solutions.
-      // Preserve argument errors and allocate once per occurrence. Multiple
-      // calls may share a label within a solution and must stay together.
-      const original = (span: SourceSpan) => {
-        const call = plan.labeledBlank;
-        if (!call || call.start < span.start || call.end > span.end) return part(span);
-        return source.slice(span.start, call.start) + `IF(isBlank(${part(call)}), BNODE(STRUUID()), (1 / 0))`
-          + source.slice(call.end, span.end);
-      };
-      // Blazegraph can leave an EXISTS in a SELECT expression unbound.
-      // Compute its truth with a correlated left join inside the same
-      // active graph. The optional marker yields at most one row.
-      let predicates = '';
-      const inputs = sort.kind === 'hidden' ? [...sort.inputs] : [];
-      const checked = (span: SourceSpan, checks: SourceSpan[], carry = false) => {
-        let cursor = span.start, result = '';
-        for (const check of checks) {
-          const marker = allocate('__dkgExists');
-          if (carry) inputs.push(marker);
-          result += original({ start: cursor, end: check.start }) + `(BOUND(${marker}))`;
-          predicates += ` OPTIONAL { BIND(true AS ${marker}) FILTER ${original(check)} }`;
-          cursor = check.end;
-        }
-        return result + original({ start: cursor, end: span.end });
-      };
-      const prefix = checked(plan.prefix, plan.checks);
-      const { bindings, aggregates, order } = renderOriginSort(source, plan.order, sort, allocate,
-        (span, checks) => checked(span, checks, inputs.length > 0));
-      // A trailing VALUES joins the completed WHERE mappings before projection.
-      // Keep it outside the original group so it cannot influence its filters.
-      const joinValues = predicates.length > 0 && plan.trailing.start < plan.trailing.end;
-      const body = joinValues ? `{ ${original(plan.body)} } ${trailing}
+    return renderReplay(plan, copy, part, matchBody);
+  }
+
+  type Part = (span: SourceSpan) => string;
+  function renderOnce(plan: SelectLayout & Once, part: Part) {
+    const head = part(plan.head), trailing = part(plan.trailing), slice = part(plan.slice);
+    const { projection, sort, names } = plan;
+    // Evaluate volatile filters once. Page the projected bindings with
+    // their contributing graph IRIs and expand only the winning groups.
+    // SPARQL IRIs cannot contain literal spaces.
+    const origins = allocate('__dkgOrigins');
+    const outputs = names.join(' ');
+    const origin = allocate('__dkgOrigin');
+    // Some stores intern BNODE(label) across all input solutions.
+    // Preserve argument errors and allocate once per occurrence. Multiple
+    // calls may share a label within a solution and must stay together.
+    const original = (span: SourceSpan) => {
+      const call = plan.labeledBlank;
+      if (!call || call.start < span.start || call.end > span.end) return part(span);
+      return source.slice(span.start, call.start) + `IF(isBlank(${part(call)}), BNODE(STRUUID()), (1 / 0))`
+        + source.slice(call.end, span.end);
+    };
+    // Blazegraph can leave an EXISTS in a SELECT expression unbound.
+    // Compute its truth with a correlated left join inside the same
+    // active graph. The optional marker yields at most one row.
+    let predicates = '';
+    const inputs = sort.kind === 'hidden' ? [...sort.inputs] : [];
+    const checked = (span: SourceSpan, checks: SourceSpan[], carry = false) => {
+      let cursor = span.start, result = '';
+      for (const check of checks) {
+        const marker = allocate('__dkgExists');
+        if (carry) inputs.push(marker);
+        result += original({ start: cursor, end: check.start }) + `(BOUND(${marker}))`;
+        predicates += ` OPTIONAL { BIND(true AS ${marker}) FILTER ${original(check)} }`;
+        cursor = check.end;
+      }
+      return result + original({ start: cursor, end: span.end });
+    };
+    const prefix = checked(plan.prefix, plan.checks);
+    const { bindings, aggregates, order } = renderOriginSort(source, plan.order, sort, allocate,
+      (span, checks) => checked(span, checks, inputs.length > 0));
+    // A trailing VALUES joins the completed WHERE mappings before projection.
+    // Keep it outside the original group so it cannot influence its filters.
+    const joinValues = predicates.length > 0 && plan.trailing.start < plan.trailing.end;
+    const body = joinValues ? `{ ${original(plan.body)} } ${trailing}
 ` : original(plan.body);
-      const after = joinValues ? '' : trailing;
-      const matches = prefix + ' ' + access.origins(body + predicates, origin) + ' ' + part(plan.closing);
-      const ranked = inputs.length
-        ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
-            { ${head}${origin} ${inputs.join(' ')} ${projection}${matches} ${after}\n}
-          }`
-        : `${head}${origin} ${bindings} ${projection}${matches} ${after}`;
-      return `{ SELECT ${graph} ${outputs} WHERE {
-        { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
-          { ${ranked}\n}
-        } GROUP BY ${outputs} ${order}${slice}\n}
-        ${access.expand(graph)}
-        FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
-      } }`;
-    }
+    const after = joinValues ? '' : trailing;
+    const matches = prefix + ' ' + access.origins(body + predicates, origin) + ' ' + part(plan.closing);
+    const ranked = inputs.length
+      ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
+          { ${head}${origin} ${inputs.join(' ')} ${projection}${matches} ${after}\n}
+        }`
+      : `${head}${origin} ${bindings} ${projection}${matches} ${after}`;
+    return `{ SELECT ${graph} ${outputs} WHERE {
+      { SELECT ${outputs} ${aggregates} (GROUP_CONCAT(DISTINCT STR(${origin}); SEPARATOR=" ") AS ${origins}) WHERE {
+        { ${ranked}\n}
+      } GROUP BY ${outputs} ${order}${plan.tieBreak}${slice}\n}
+      ${access.expand(graph)}
+      FILTER(CONTAINS(CONCAT(" ", ${origins}, " "), CONCAT(" ", STR(${graph}), " ")))
+    } }`;
+  }
+
+  function renderReplay(plan: SelectLayout & Page, copy: Copy, part: Part,
+    matchBody: (mode: Copy, deferred?: DeferredProjection) => string) {
+    const head = part(plan.head), trailing = part(plan.trailing), slice = part(plan.slice);
     const { keys: names, visible, matchProjection, deferred } = plan.page;
     const body = matchBody(copy, deferred) + part(plan.order) + plan.tieBreak + slice + trailing;
     // The distinct page owns its slice. Restore the graph of each selected

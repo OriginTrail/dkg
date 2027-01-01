@@ -1,4 +1,4 @@
-import { visitGroupBindings } from './sparql-expression-readers.js';
+import { readSparqlAssignment, visitGroupBindings } from './sparql-expression-readers.js';
 import { readSolutionAnalysis, type SparqlSolutionModifiers, type SolutionSelect } from './sparql-solution-modifiers.js';
 import {
   isSparqlKeyword,
@@ -350,6 +350,40 @@ function variableCollector(scope: PreparedSparqlQuery) {
   return { names, add };
 }
 
+export function groupBindingVariables(
+  scope: PreparedSparqlQuery, opening: number, closing: number, children: readonly ResolvedSelect[],
+) {
+  const { names, add } = variableCollector(scope);
+  const nested = new Map(children.map(child => [child.entry.selectTokenIndex, child]));
+  visitGroupBindings(scope, opening, closing, add, index => {
+    const child = nested.get(index);
+    if (!child) return;
+    for (const output of child.outputs) names.set(output.logicalName, output);
+    return child.entry.endTokenIndex;
+  });
+  return { names, add };
+}
+
+/** Locate a projected alias or a terminal BIND and classify each other use of its target. */
+export function projectedAssignment(scope: PreparedSparqlQuery, select: ResolvedSelect, opening: number) {
+  const { where, entry } = select;
+  const { tokens } = scope.prepared;
+  if (!where || opening < entry.projectionTokenIndex) return;
+  const assignment = readSparqlAssignment(scope, opening);
+  if (!assignment) return;
+  const bind = isSparqlKeyword(tokens, opening - 1, 'BIND');
+  if (bind ? assignment.closing + 1 !== where.closingTokenIndex : opening >= where.openingTokenIndex) return;
+  const span = { start: tokens[bind ? opening - 1 : opening]!.start, end: tokens[assignment.closing]!.end };
+  const references = [];
+  for (let i = entry.projectionTokenIndex; i < entry.endTokenIndex; i++) {
+    const t = tokens[i]!;
+    if (t.kind !== 'variable' || t.logicalValue.slice(1) !== assignment.name || i === assignment.targetIndex) continue;
+    references.push({ start: t.start, end: t.end, projected: i < where.openingTokenIndex &&
+      scope.structure.parentheses.depthBefore[i] === scope.structure.parentheses.depthBefore[entry.selectTokenIndex] });
+  }
+  return { ...assignment, span, bind, references };
+}
+
 /** Variables visible from a SELECT body, including only the projected outputs of its children. */
 export function selectBodyVariables(
   scope: PreparedSparqlQuery,
@@ -357,14 +391,7 @@ export function selectBodyVariables(
 ): SparqlQueryVariable[] {
   if (!where) return [];
   const { valuesTokenIndex, endTokenIndex } = entry;
-  const { names, add } = variableCollector(scope);
-  const nested = new Map(children.map(child => [child.entry.selectTokenIndex, child]));
-  visitGroupBindings(scope, where.openingTokenIndex, where.closingTokenIndex, add, index => {
-    const child = nested.get(index);
-    if (!child) return;
-    for (const output of child.outputs) names.set(output.logicalName, output);
-    return child.entry.endTokenIndex;
-  });
+  const { names, add } = groupBindingVariables(scope, where.openingTokenIndex, where.closingTokenIndex, children);
   if (valuesTokenIndex !== undefined) for (let i = valuesTokenIndex + 1; i < endTokenIndex; i++) add(i);
   return [...names.values()];
 }

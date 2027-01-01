@@ -144,6 +144,16 @@ describe('query rendering', () => {
 });
 
 describe('entity views', () => {
+  it('keeps incoming shared edges when a complete published page fills the combined limit', async () => {
+    const h = harness();
+    const page = Array.from({ length: 50 }, (_, i) => ({ s: `urn:source:${i}`, p: 'urn:knows' }));
+    h.replies(bindings([]), bindings(page), bindings([]), bindings(page),
+      bindings([]), bindings([{ s: 'urn:shared-edge', p: 'urn:knows' }]));
+    const result = text(await h.server.call('dkg_get_entity', { uri: 'urn:entity' }));
+    expect(result).toContain('urn:source:49');
+    expect(result).toContain('urn:shared-edge');
+  });
+
   it('deduplicates edges across private and shared memory and preserves typed/language values', async () => {
     const h = harness();
     const outgoing = { p: 'http://schema.org/name', o: '"Živa"@sl' };

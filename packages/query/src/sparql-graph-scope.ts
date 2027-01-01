@@ -1,3 +1,4 @@
+import { adaptCombinedAsk } from './sparql-solution-set-modifiers.js';
 import {
   prepareSparqlQuery,
   type PreparedSparqlQuery,
@@ -279,8 +280,8 @@ export function rewriteGraphSet(
   policy: GraphSetRoutingPolicy,
   engine: SparqlEngineFamily | null = null,
 ): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
-  if ('kind' in graphUris) return applyEmptyGraphDataset(scope, graphUris.absentGraph);
-  return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
+  const rewrite = 'kind' in graphUris ? applyEmptyGraphDataset(scope, graphUris.absentGraph)
+    : applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
     const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
     const strategies: ((input: PreparedGraphScope, graphs: readonly string[]) => GraphScopeRewriteResult)[] = [
@@ -329,6 +330,8 @@ export function rewriteGraphSet(
     }
     return last;
   });
+  if (policy !== 'distinct-values-union' || rewrite.kind !== 'ready') return rewrite;
+  return { ...rewrite, value: adaptCombinedAsk(rewrite.value, engine === 'blazegraph') };
 }
 
 /** Scope a read to one graph on a store with this engine. */
