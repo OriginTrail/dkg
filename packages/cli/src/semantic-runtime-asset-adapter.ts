@@ -34,7 +34,7 @@ function checkBlazegraphTemporal(value: string, datatype: string): void {
   }
 }
 
-function normalizeTriple(q: Triple, blazegraph: boolean): Triple {
+function normalizeTriple(q: Triple, validateTemporal?: typeof checkBlazegraphTemporal): Triple {
   const iri = (term: string) => {
     if (!/^[a-z][a-z0-9+.-]*:/i.test(term)) throw new Error('INVALID_ASSET_IRI');
     return sparqlIri(term);
@@ -43,7 +43,7 @@ function normalizeTriple(q: Triple, blazegraph: boolean): Triple {
   if (parsed.length !== 1 || parsed[0].subject.termType !== 'NamedNode'
     || !['NamedNode', 'Literal'].includes(parsed[0].object.termType)) throw new Error('INVALID_ASSET_TRIPLE');
   const term = parsed[0].object;
-  if (blazegraph && term.termType === 'Literal') checkBlazegraphTemporal(term.value, term.datatype.value);
+  if (term.termType === 'Literal') validateTemporal?.(term.value, term.datatype.value);
   const object = term.termType === 'Literal'
     ? JSON.stringify(term.value) + (term.language ? `@${term.language.toLowerCase()}`
       : term.datatype.value === 'http://www.w3.org/2001/XMLSchema#string' ? '' : `^^${iri(term.datatype.value)}`)
@@ -181,11 +181,11 @@ export function createAssetCreationAdapter(
       if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some((key) => key !== 'quads')) throw new Error('INVALID_ASSET_CONTENT');
       const quads = (value as AssetInput).quads;
       if (!Array.isArray(quads) || !quads.length || quads.length > MAX_QUADS || Buffer.byteLength(canonical(value)) > MAX_BYTES) throw new Error('INVALID_ASSET_CONTENT');
-      const blazegraph = sparqlEngineOf(agent.store) === 'blazegraph';
+      const validateTemporal = sparqlEngineOf(agent.store) === 'blazegraph' ? checkBlazegraphTemporal : undefined;
       const normalized = quads.map((q) => {
         if (!q || Object.keys(q).sort().join(',') !== 'object,predicate,subject'
           || [q.subject, q.predicate, q.object].some((term) => typeof term !== 'string' || term.length > 16_384)) throw new Error('INVALID_ASSET_TRIPLE');
-        return normalizeTriple(q, blazegraph);
+        return normalizeTriple(q, validateTemporal);
       });
       return { quads: [...new Map(normalized.map((q) => [inputTripleKey(q), q])).values()].sort((a, b) => inputTripleKey(a).localeCompare(inputTripleKey(b))) };
     },

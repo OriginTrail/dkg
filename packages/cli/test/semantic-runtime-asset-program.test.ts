@@ -2,11 +2,11 @@ import { DKGAgent, KaNumberAllocator } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { DKGPublisher } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ExecutionReceiptJournal, hashCanonicalPlan } from '@origintrail-official/dkg-semantic-runtime';
 import { ethers } from 'ethers';
 import { persistExecutionKnowledgeAsset } from '../src/semantic-runtime-execution-persistence.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ import { SemanticRuntimeStore, type SemanticProgramBinding, type SemanticRuntime
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSemanticQueryPin, queryOutputSchemaSha256 } from '../src/semantic-runtime-query-pins.js';
+import { exactStoredTripleKey } from '../src/semantic-runtime-rdf.js';
 import { createAssetCreationAdapter } from '../src/semantic-runtime-asset-adapter.js';
 import { invokeBoundSemanticProgram, startConfiguredSemanticRuntime, validateSemanticRuntimeConfig } from '../src/semantic-runtime.js';
 
@@ -378,6 +379,46 @@ describe('tenant-approved asset creation through real Wasm', () => {
     expect(f.agent.assertion.create).not.toHaveBeenCalled();
   });
 
+  it('compares offset times across midnight without losing fractional seconds', () => {
+    const key = (time: string) => exactStoredTripleKey({ ...quads[0], object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#time>` });
+    expect(key('00:30:00.1200+02:00')).toEqual(key('22:30:00.12Z'));
+    expect(key('00:30:00.1201+02:00')).not.toEqual(key('22:30:00.12Z'));
+    expect(key('22:30:00.12')).not.toEqual(key('22:30:00.12Z'));
+  });
+
+  it.skipIf(!process.env.BLAZEGRAPH_TEST_URL)('reconciles offset literals after a lost Blazegraph write response', async () => {
+    const store = new BlazegraphStore(process.env.BLAZEGRAPH_TEST_URL!);
+    const target = `urn:test:offset:${randomUUID()}`;
+    const f = fixture();
+    Object.assign(f.agent.store, { sparqlEngine: 'blazegraph' });
+    const input = [
+      { ...quads[0], object: '"10:40:28.001+02:00"^^<http://www.w3.org/2001/XMLSchema#time>' },
+      { ...quads[1], object: '"2026-11-03T10:40:28.120000-02:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>' },
+    ];
+    f.state.source = source.replace(JSON.stringify(JSON.stringify({ quads })), JSON.stringify(JSON.stringify({ quads: input })));
+    f.binding.program.sourceHash = createHash('sha256').update(f.state.source).digest('hex');
+    const query = f.agent.assertion.query.getMockImplementation()!;
+    f.agent.assertion.query.mockImplementation(async (cg, name) => {
+      if (!name.startsWith('program-asset-')) return query(cg, name);
+      const response = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${target}> { ?s ?p ?o } }`);
+      if (response.type !== 'quads') throw new Error('Expected stored triples');
+      return response.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object }));
+    });
+    const write = f.agent.assertion.write.getMockImplementation()!;
+    f.agent.assertion.write.mockImplementationOnce(async (cg, name, triples) => {
+      await store.insert(triples.map(q => ({ ...q, graph: target })));
+      await write(cg, name, triples);
+      throw new Error('lost response');
+    });
+    try {
+      const runtime = await f.start();
+      await expect(f.invoke(runtime)).rejects.toThrow();
+      expect(f.created()[0][1].quads).toHaveLength(2);
+      expect((await f.invoke(runtime)).outputs).toHaveLength(1);
+      expect(f.agent.assertion.write.mock.calls.filter(([, name]) => name.startsWith('program-asset-'))).toHaveLength(1);
+    } finally { await store.dropGraph(target); await store.close(); }
+  }, 30_000);
+
   it('recovers a lost write response after reopening the durable journal, without another asset or duplicate triples', async () => {
     const f = fixture();
     const dir = mkdtempSync(join(tmpdir(), 'program-asset-')); dirs.push(dir);
@@ -457,6 +498,14 @@ describe('tenant-approved asset creation through real Wasm', () => {
 
 describe('asset input boundary', () => {
   it.each([
+    ['time', '10:40:28.3001Z', false],
+    ['time', '10:40:28', false],
+    ['time', '10:40:28.300Z', true],
+    ['time', '10:40:28.123000+02:00', true],
+    ['dateTimeStamp', '2026-11-03T10:40:28.3001Z', false],
+    ['dateTimeStamp', '2026-11-03T10:40:28', false],
+    ['dateTimeStamp', '2026-11-03T10:40:28.001Z', true],
+    ['dateTimeStamp', '2026-11-03T10:40:28.120000-02:00', true],
     ['dateTime', '2026-11-03T10:40:28.3001Z', false],
     ['dateTime', '2026-11-03T10:40:28', false],
     ['date', '2026-11-03+02:00', false],
