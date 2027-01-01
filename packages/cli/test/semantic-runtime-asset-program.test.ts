@@ -456,6 +456,24 @@ describe('tenant-approved asset creation through real Wasm', () => {
 });
 
 describe('asset input boundary', () => {
+  it.each([
+    ['dateTime', '2026-11-03T10:40:28.3001Z', false],
+    ['dateTime', '2026-11-03T10:40:28', false],
+    ['date', '2026-11-03+02:00', false],
+    ['date', '2026-11-03Z', false],
+    ['dateTime', '2026-11-03T10:40:28.3000Z', true],
+    ['dateTime', '2026-11-03T10:40:28.012-03:00', true],
+    ['date', '2026-11-03', true],
+    ['string', '2026-11-03T10:40:28', true],
+  ] as const)('checks the store before approving %s %s', (type, value, supported) => {
+    const input = { quads: [{ ...quads[1], object: `"${value}"^^<http://www.w3.org/2001/XMLSchema#${type}>` }] };
+    const validate = (sparqlEngine: string) => () => createAssetCreationAdapter({
+      store: { innerStore: { sparqlEngine } },
+    } as any, graph, 'wm', executor, undefined, async () => undefined).validateInput(input);
+    expect(validate('oxigraph')).not.toThrow();
+    if (supported) expect(validate('blazegraph')).not.toThrow();
+    else expect(validate('blazegraph')).toThrow(value);
+  });
   const adapter = () => createAssetCreationAdapter({} as any, graph, 'wm', executor, undefined, async () => undefined);
   it.each(['contextGraphId', 'layer', 'agentAddress', 'name', 'alsoPublishVm'])('rejects destination override %s', (field) => {
     expect(() => adapter().validateInput({ quads, [field]: 'other' })).toThrow('INVALID_ASSET_CONTENT');
