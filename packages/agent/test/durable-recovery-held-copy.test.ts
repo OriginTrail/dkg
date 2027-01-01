@@ -459,17 +459,19 @@ describe('recovering a graph-scoped copy this node already holds', () => {
   });
 });
 
+function recoveryConsumer(materialize: Parameters<typeof materializedAssetConsumer>[0]['materialize']) {
+  const accumulator = createDurableSyncAccumulator();
+  const committed: string[] = [];
+  const consume = materializedAssetConsumer({
+    context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
+    materialize, accumulator, committedExactAssetUals: committed,
+  });
+  return { accumulator, committed, consume };
+}
+
 describe('counting an unchanged recovery write', () => {
   it('counts it as a held asset and as committed for an exact request, not as inserted data', async () => {
-    const accumulator = createDurableSyncAccumulator();
-    const committed: string[] = [];
-    const consume = materializedAssetConsumer({
-      context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
-      materialize: async () => 'unchanged',
-      accumulator,
-      committedExactAssetUals: committed,
-    });
-
+    const { committed, accumulator, consume } = recoveryConsumer(async () => 'unchanged');
     await consume(asset(), Date.now() + 1_000);
 
     expect(committed).toEqual([ual]);
@@ -572,12 +574,9 @@ describe('counting an unchanged recovery write', () => {
     try {
       const checkRecovery = async (status: 'stored' | 'held') => {
         const expected = status === 'stored' ? 1 : 0;
-        const accumulator = createDurableSyncAccumulator();
-        const consume = materializedAssetConsumer({
-          context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
-          materialize: run, accumulator, committedExactAssetUals: [],
-        });
+        const { accumulator, committed, consume } = recoveryConsumer(run);
         await consume(recovered, Date.now() + 60_000);
+        expect(committed).toEqual([ual]);
         expect(syncProgressUsage.take()).toMatchObject({ assetsStored: expected, storedGraphs: expected });
         expect(accumulator.diagnosticsSnapshot()).toMatchObject({
           verifiedHeldAssets: expected ? 0 : 1, insertedDataTriples: expected ? recovered.dataQuads.length : 0,
