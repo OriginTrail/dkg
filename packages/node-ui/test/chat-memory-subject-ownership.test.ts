@@ -18,13 +18,17 @@ describe('chat turn subject ownership and precedence', () => {
     try {
       const { tools } = createChatTurnStoreFixture(store);
       await manager.storeChatExchange('a', 'question', '', undefined, { turnId: '1', persistenceState: 'pending' });
+      const original = await tools.query(`SELECT ?msg WHERE { ?turn <${DKG}hasAssistantMessage> ?msg }`);
+      if (original.type !== 'bindings' || original.bindings.length !== 1) throw new Error('missing original assistant');
+      const assistant = original.bindings[0]!.msg!.replace(/^<(.+)>$/, '$1');
+      await manager.recordChatTurnPersistenceTransition('a', '1', 'stored', { assistantReply: 'answer' });
       const lookup = () => completedTurnAssistant('a', '1', async q => {
         const result = await tools.query(q);
         if (result.type !== 'bindings') throw new Error('expected SELECT results');
         return result;
       });
       const message = await lookup();
-      expect(message).toMatch(/^urn:dkg:chat:msg:/);
+      expect(message).toBe(assistant);
       await insert([message!, 'http://schema.org/isPartOf', `${CHAT}session:b`]);
       expect(await lookup()).toBeUndefined();
     } finally { await store.close(); }

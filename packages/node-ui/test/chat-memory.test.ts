@@ -1013,7 +1013,12 @@ describe('ChatMemoryManager WM write discipline', () => {
     (manager as any).callMentionExtraction = extract;
     const msg = '<urn:dkg:chat:msg:m1>';
     mockQuery.returns.push({ bindings: [] }, { bindings: [{ msg }, { msg: 'urn:dkg:chat:msg:m2' }] }, { bindings: [{ msg }] });
-    for (let i = 0; i < 3; i++) await manager.enrichCompletedReply('s1', 't1', 'Alice answered');
+    for (let i = 0; i < 2; i++) {
+      await manager.enrichCompletedReply('s1', 't1', 'Alice answered');
+      expect(extract.calls).toHaveLength(0);
+      expect(mockWriteAssertion.calls).toHaveLength(0);
+    }
+    await manager.enrichCompletedReply('s1', 't1', 'Alice answered');
     expect(extract.calls).toHaveLength(1);
     expect(mockWriteAssertion.calls).toHaveLength(1);
     const quads = mockWriteAssertion.calls[0]![2] as Array<{ predicate: string; object: string }>;

@@ -506,6 +506,19 @@ describe('persistOpenClawTurn', () => {
     expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, payload.assistantReply);
   });
 
+  it('does not hold the completion or its duplicate behind pending enrichment', async () => {
+    let release!: () => void;
+    const work = new Promise<void>(resolve => { release = resolve; });
+    const enrichCompletedReply = vi.fn(() => work);
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    try {
+      await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+      expect((await persistOpenClawTurn(manager, payload, undefined)).body).toMatchObject({ transitioned: true });
+      expect((await persistOpenClawTurn(manager, payload, undefined)).body).toMatchObject({ duplicate: true });
+      expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    } finally { release(); }
+  });
+
   it('enriches the winning reply when two distinct completions arrive together', async () => {
     const enrichCompletedReply = vi.fn().mockResolvedValue(undefined);
     const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
