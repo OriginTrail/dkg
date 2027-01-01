@@ -78,7 +78,7 @@ function network() {
         vi.spyOn(agent, 'isLocalFirstUnregisteredContextGraph').mockResolvedValue(false);
         vi.spyOn(agent, 'hasConfirmedMetaState').mockResolvedValue(true);
         // Questions that come together share one read, as they do on the way to the chain.
-        vi.spyOn(agent, 'getMemberRecoveryRosterSource').mockImplementation(() => {
+        vi.spyOn(agent, 'readMemberRecoveryRoster').mockImplementation(async () => {
           count.asked += 1;
           read ??= new Promise((resolve) => {
             setTimeout(() => {
@@ -87,7 +87,7 @@ function network() {
               resolve([...chain.members]);
             }, 0);
           });
-          return read;
+          return { kind: 'answered' as const, value: await read };
         });
       },
     });

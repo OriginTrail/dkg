@@ -3,7 +3,6 @@ import { followDiscoveredContextGraph, isHeldBack, needsFollowCheck, recordRegis
 import { givesWayToOuter, resolveForeignSubGraphOwner } from './context-graph-names.js';
 import { keptContextGraphIdsInside } from './sync/owned-graphs.js';
 import { releaseSyncScheduler } from './sync/backpressure.js';
-import { sharedMemoryAuthorityRecheckOf } from './gossip-session.js';
 import { announceOnChainChange, sendHeldAnnouncements } from './announce-on-chain-change.js';
 import type { PublicFinalizeOptions, PublicFinalizeResult, WithFinalizeGuard, WithFinalizeOutcome } from './assertion-finalize-types.js';
 import { queryAssertionHistory } from './assertion-history-query.js';
@@ -2655,6 +2654,7 @@ export class DKGAgent extends DKGAgentBase {
 
   /** End admission waits and peer-event sync before the daemon drains HTTP or SDK stop drains work. */
   beginShutdown(): void {
+    this.gossipSession.stopReconciles();
     endRfc64LegacySwmBoundaryAdmissionWaitsV1(this);
     this.rfc64BackgroundWorkDispatcherV1.close();
     this.peerSyncSession.close();
@@ -2664,7 +2664,6 @@ export class DKGAgent extends DKGAgentBase {
 
   async stop(): Promise<void> {
     if (!this.started) return;
-    sharedMemoryAuthorityRecheckOf(this.gossipSession).close();
     // Held announcements go out now; the drain of the detached sends below waits for them.
     const announced = sendHeldAnnouncements(this.gossipSession.live()?.manager);
     if (announced) {

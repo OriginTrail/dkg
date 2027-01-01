@@ -846,7 +846,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     };
 
     await expect(WorkspaceCryptoMethods.prototype.getMemberRecoveryRosterSource.call(
-      host as never,
+      { ...host, readMemberRecoveryRoster: WorkspaceCryptoMethods.prototype.readMemberRecoveryRoster } as never,
       CONTEXT_GRAPH_ID,
     )).resolves.toEqual([member.address]);
     expect(getLocalMetadataMemberRecoveryGate).not.toHaveBeenCalled();
@@ -874,7 +874,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     };
 
     await expect(WorkspaceCryptoMethods.prototype.getMemberRecoveryRosterSource.call(
-      host as never,
+      { ...host, readMemberRecoveryRoster: WorkspaceCryptoMethods.prototype.readMemberRecoveryRoster } as never,
       CONTEXT_GRAPH_ID,
     )).resolves.toEqual([invitedMember.address]);
     expect(getLocalMetadataMemberRecoveryGate).toHaveBeenCalledOnce();
@@ -909,7 +909,7 @@ describe('accepted private RFC-64 SWM authority precedence', () => {
     };
 
     await expect(WorkspaceCryptoMethods.prototype.getMemberRecoveryRosterSource.call(
-      host as never,
+      { ...host, readMemberRecoveryRoster: WorkspaceCryptoMethods.prototype.readMemberRecoveryRoster } as never,
       CONTEXT_GRAPH_ID,
     )).resolves.toEqual([chainMember.address]);
     expect(resolveRegisteredContextGraphAuthority).toHaveBeenCalledTimes(2);

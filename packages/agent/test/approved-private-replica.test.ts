@@ -1995,8 +1995,8 @@ describe('approved private bare-name replica authorization', () => {
 
   it('refreshes an approved private catalog without depending on its own active recovery gate', async () => {
     const fixture = await approvedBareNameReplicaFixture();
-    const recoveryGate = vi.spyOn(fixture.receiver, 'getMemberRecoveryRosterSource')
-      .mockResolvedValue(null);
+    const recoveryGate = vi.spyOn(fixture.receiver, 'readMemberRecoveryRoster')
+      .mockResolvedValue({ kind: 'answered', value: null });
 
     await expect(fixture.receiver.reconcileRfc64CatalogAccessAuthorityV1(
       CONTEXT_GRAPH_ID,
@@ -2038,8 +2038,8 @@ describe('approved private bare-name replica authorization', () => {
       undefined,
       { kind: 'finalized-absence' },
     );
-    const recoveryGate = vi.spyOn(fixture.receiver, 'getMemberRecoveryRosterSource')
-      .mockResolvedValue(null);
+    const recoveryGate = vi.spyOn(fixture.receiver, 'readMemberRecoveryRoster')
+      .mockResolvedValue({ kind: 'answered', value: null });
 
     await expect(fixture.receiver.resolveRfc64VerifiedPrivateRosterV1(CONTEXT_GRAPH_ID))
       .resolves.toEqual([OWNER, fixture.memberAddress].sort());

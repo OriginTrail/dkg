@@ -680,7 +680,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   queueSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): void {
-    if (this.graphScopedStoreClosed) return;
+    if (this.graphScopedStoreClosed || !this.gossipSession.acceptingReconciles) return;
     void this.reconcileSharedMemoryGossipSubscription(contextGraphId).catch((err) => {
       this.log.warn(
         createOperationContext('system'),
@@ -845,7 +845,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
   }
 
   async reconcileSharedMemoryGossipSubscription(this: DKGAgent, contextGraphId: string): Promise<void> {
-    if (this.graphScopedStoreClosed) return;
+    if (this.graphScopedStoreClosed || !this.gossipSession.acceptingReconciles) return;
     const session = this.gossipSession;
     const live = session.live();
     if (live === null) return;
@@ -899,18 +899,20 @@ export class SwmSubstrateMethods extends DKGAgentBase {
       contextGraphId,
       () => this.subscribedContextGraphs.get(contextGraphId)?.subscribed === true,
     );
-    const canUseSharedMemory = await authorityRead.run(() => this.canUseSharedMemoryForContextGraph(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait }));
-    if (this.graphScopedStoreClosed || !session.active || this.gossipSession !== session) return;
-    if (authorityRead.deferIfUnanswered({
-      session, canUseSharedMemory, isRegistered, log: this.log, ctx,
+    const admission = await this.resolveSharedMemoryReadAdmission(contextGraphId, { onAuthorityWait: authorityRead.onAuthorityWait });
+    if (this.graphScopedStoreClosed || !session.acceptingReconciles || this.gossipSession !== session) return;
+    const decision = authorityRead.decide(admission, {
+      session, isRegistered, log: this.log, ctx,
       askAgain: () => this.queueSharedMemoryGossipSubscription(contextGraphId),
-    })) {
+    });
+    if (decision === 'defer') {
       // A core that holds no member subscription may still host the curated
       // substrate, as after a refusal (see below).
       if (!isRegistered) await this.reconcileSwmHostModeSubscription(contextGraphId);
       return;
     }
     if (authorityRead.subscriptionWithdrawn()) return;
+    const canUseSharedMemory = decision === 'allow';
     authorityRead.logAnswer({ session, canUseSharedMemory, isRegistered, log: this.log, ctx });
     if (!canUseSharedMemory) {
       if (isRegistered) {

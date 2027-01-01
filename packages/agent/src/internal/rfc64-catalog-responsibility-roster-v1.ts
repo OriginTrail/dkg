@@ -13,7 +13,7 @@
  */
 
 import { createOperationContext, type Logger } from '@origintrail-official/dkg-core';
-import { UnansweredAuthorityObservation } from './context-graph-authority/unanswered-authority-read.js';
+import type { AuthorityReadResult } from './authority-read-result.js';
 import {
   describeUnansweredAuthorityCheck,
   unansweredAuthorityRecheckFor,
@@ -52,23 +52,10 @@ export interface Rfc64CatalogResponsibilityRosterDecisionV1 {
 }
 
 export class Rfc64CatalogResponsibilityRosterV1 {
-  readonly #rosterRead: UnansweredAuthorityObservation;
-
-  constructor(private readonly input: Rfc64CatalogResponsibilityRosterInputV1) {
-    this.#rosterRead = new UnansweredAuthorityObservation(input.contextGraphId);
-  }
-
-  /**
-   * Run the membership check so that a roster read without an answer is
-   * noticed. Returns exactly what the check returns: awaiting it through here
-   * takes no more turns than awaiting it directly.
-   */
-  read<T>(check: () => T): T {
-    return this.#rosterRead.run(check);
-  }
+  constructor(private readonly input: Rfc64CatalogResponsibilityRosterInputV1) {}
 
   /** Call when the membership check has ended, or was not needed. */
-  decide(privateMembershipVerified: boolean): Rfc64CatalogResponsibilityRosterDecisionV1 {
+  decide(membership: AuthorityReadResult<boolean>): Rfc64CatalogResponsibilityRosterDecisionV1 {
     const { input } = this;
     const { contextGraphId } = input;
     const lifecycleFacts = {
@@ -79,7 +66,7 @@ export class Rfc64CatalogResponsibilityRosterV1 {
     } as const;
     const reason = resolveRfc64CatalogResponsibilityReasonV1({
       ...lifecycleFacts,
-      privateMembershipVerified,
+      privateMembershipVerified: membership.kind === 'answered' && membership.value,
     });
     if (!input.isCurrent()) return { keep: input.registry.read(contextGraphId), reason };
     const authorityRecheck = unansweredAuthorityRecheckFor(input.owner, input.lifecycleSignal);
@@ -87,7 +74,7 @@ export class Rfc64CatalogResponsibilityRosterV1 {
       ...lifecycleFacts,
       privateMembershipVerified: true,
     });
-    const unansweredRosterRead = this.#rosterRead.unanswered;
+    const unansweredRosterRead = membership.kind === 'unavailable' ? membership.reason : undefined;
     if (unansweredRosterRead === undefined || memberReason === reason) {
       authorityRecheck.settle(contextGraphId);
       return { reason };

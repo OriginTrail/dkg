@@ -401,7 +401,6 @@ import {
   type ContextGraphReadAuthorityDecision,
   type ContextGraphReadAuthorityInput,
 } from './context-graph-read-authority.js';
-import { observedReadAuthorityDecision } from './internal/context-graph-authority/unanswered-authority-read.js';
 import { runBoundedOperation } from './bounded-operation.js';
 import { logCompletedQuery, queryPreview } from './query-log.js';
 import { isRfc64UnregisteredOwnerUnresolvedErrorV1 } from './dkg-agent-rfc64-catalog.js';
@@ -713,7 +712,7 @@ export class QueryMethods extends DKGAgentBase {
       () => this.resolveContextGraphReadAuthority(contextGraphId, readOpts),
     );
     onReadAuthorityDecision?.(decision);
-    return observedReadAuthorityDecision(contextGraphId, decision).outcome === 'allowed';
+    return decision.outcome === 'allowed';
   }
 
   /** Candidate owners that must enter the same canonical authority resolver as scoped reads. */

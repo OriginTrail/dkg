@@ -325,7 +325,7 @@ describe('finalized authority on the SWM host/sync and share paths', () => {
       participantAgents: [member.agentAddress],
     });
     vi.spyOn(agent, 'resolveMetadataConfirmation').mockResolvedValue({ outcome: 'confirmed' });
-    const accessChecks = vi.spyOn(agent, 'canUseSharedMemoryForContextGraph');
+    const accessChecks = vi.spyOn(agent, 'resolveSharedMemoryReadAdmission');
     // Only the recipient resolver asks for the live roster. Each of its reads
     // after the first, one per stability attempt, starts a reconcile.
     const readTransport = agent.resolveSwmTransportAuthority.bind(agent);
