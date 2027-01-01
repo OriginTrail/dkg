@@ -56,7 +56,7 @@ import {
   resolveRequiredWriteContextGraphId,
   isNoFundedPublisherWalletLike,
   noFundedPublisherWalletBody,
-  respondIfPcaFundingUnknown, respondIfFeeCapBelowBaseFee,
+  respondIfPublishPreflightUnavailable,
   SMALL_BODY_BYTES,
   type UnavailableResponseRenderer,
 } from "../http-utils.js";
@@ -1552,7 +1552,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         if (isNoFundedPublisherWalletLike(e)) {
           return jsonResponse(res, 400, noFundedPublisherWalletBody(msg));
         }
-        if (respondIfPcaFundingUnknown(res, e) || respondIfFeeCapBelowBaseFee(res, e)) return;
+        if (respondIfPublishPreflightUnavailable(res, e)) return;
         // A transient chain-RPC transport failure (all endpoints exhausted /
         // receipt lookup failed / timeout) is retryable -> 503/504, matching
         // /api/context-graph/register. Keyed strictly on err.code, so an

@@ -237,25 +237,19 @@ export function noFundedPublisherWalletBody(message: string): { code: string; er
   return { code: NO_FUNDED_PUBLISHER_WALLET_CODE, error: message };
 }
 
-/** The cap is checked before broadcast. Do not classify reverts or text matches as safe retries. */
-export function respondIfFeeCapBelowBaseFee(res: ServerResponse, err: unknown): boolean {
-  if ((err as { code?: unknown } | null)?.code !== 'FEE_CAP_BELOW_BASE_FEE') return false;
-  res.setHeader('Retry-After', '12');
-  jsonResponse(res, 503, { code: 'FEE_CAP_BELOW_BASE_FEE', retryable: true,
-    error: 'chain.maxFeePerGasWei is below the current base fee. Retry when the base fee falls.' });
-  return true;
-}
-
-/** A strict PCA funding read was inconclusive, not a proved wallet shortfall.
- * Use a fixed message: the underlying RPC error may contain private endpoint
- * details and its transport code is intentionally not the public error code. */
-export function respondIfPcaFundingUnknown(res: ServerResponse, err: unknown): boolean {
-  if ((err as { code?: unknown } | null)?.code !== PCA_FUNDING_UNKNOWN_CODE) return false;
-  res.setHeader('Retry-After', '1');
+/**
+ * Both failures precede broadcast. Classify only by code, never by revert
+ * text, and keep endpoint details out of the public response.
+ */
+export function respondIfPublishPreflightUnavailable(res: ServerResponse, err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code !== 'FEE_CAP_BELOW_BASE_FEE' && code !== PCA_FUNDING_UNKNOWN_CODE) return false;
+  const feeCap = code === 'FEE_CAP_BELOW_BASE_FEE';
+  res.setHeader('Retry-After', feeCap ? '12' : '1');
   jsonResponse(res, 503, {
-    code: PCA_FUNDING_UNKNOWN_CODE,
-    error: PCA_FUNDING_UNKNOWN_MESSAGE,
-    retryable: true,
+    code, retryable: true,
+    error: feeCap ? 'chain.maxFeePerGasWei is below the current base fee. Retry when the base fee falls.'
+      : PCA_FUNDING_UNKNOWN_MESSAGE,
   });
   return true;
 }
@@ -270,7 +264,6 @@ export function respondIfPcaFundingUnknown(res: ServerResponse, err: unknown): b
  */
 export function respondWithDaemonError(res: ServerResponse, err: any): void {
   if (res.headersSent || res.writableEnded) return;
-  if (respondIfFeeCapBelowBaseFee(res, err)) return;
   if (isPayloadTooLargeError(err)) {
     jsonResponse(res, 413, payloadTooLargeResponseBody(err));
   } else if (err instanceof SyntaxError) {
@@ -288,7 +281,7 @@ export function respondWithDaemonError(res: ServerResponse, err: any): void {
     // Funded-wallet selection found no operational wallet with gas + TRAC — a
     // user-actionable funding condition (4xx), not a server bug.
     jsonResponse(res, 400, noFundedPublisherWalletBody(typeof err?.message === 'string' ? err.message : String(err)));
-  } else if (respondIfPcaFundingUnknown(res, err)) {
+  } else if (respondIfPublishPreflightUnavailable(res, err)) {
     // A rethrowing publish path has the same retryable verdict as /vm/publish.
   } else if (isListContextGraphsBudgetExceeded(err)) {
     res.setHeader('Retry-After', '1');
