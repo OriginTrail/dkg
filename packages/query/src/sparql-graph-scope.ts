@@ -314,7 +314,7 @@ export function rewriteGraphSet(
       last = result;
     }
     return last;
-  });
+  }, policy === 'deduplicated-values-union' || policy === 'distinct-values-union');
 }
 
 /** Scope a read to one graph on a store with this engine. */

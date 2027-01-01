@@ -335,11 +335,24 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       if (rows.type !== 'bindings') throw new Error('expected rows');
       expect(rows.bindings.sort((a, b) => a.s!.localeCompare(b.s!))).toEqual([{ s: prefix + '1', y: '"ok"' }, { s: prefix + '2' }]);
       const run = (body: string) => store.query(ready(rewriteGraphSet(scope(body), allowed, 'values-union', 'blazegraph')));
-      const filter = await run(`SELECT ?key ?s WHERE { VALUES ?key { <${prefix}1> <${prefix}3> }
+      const filter = await run(`SELECT ?key ?s WHERE { VALUES ?key { <${prefix}1> <${prefix}1> <${prefix}3> }
         OPTIONAL { ?s <urn:p> ?v FILTER(?key = ?s) } } ORDER BY ?key`);
-      expect(filter).toMatchObject({ bindings: [{ key: prefix + '1', s: prefix + '1' }, { key: prefix + '3' }] });
+      expect(filter).toMatchObject({ bindings: [{ key: prefix + '1', s: prefix + '1' }, { key: prefix + '1', s: prefix + '1' }, { key: prefix + '3' }] });
       if (filter.type !== 'bindings') throw new Error('expected bindings');
-      expect(filter.bindings[1]!.s).toBeUndefined();
+      expect(filter.bindings[2]!.s).toBeUndefined();
+      const nested = () => run(`SELECT ?key ?s WHERE { VALUES ?key { <urn:a> }
+        OPTIONAL { ?s <urn:p> ?v OPTIONAL { ?s <urn:key> ?key } FILTER(?key = <urn:a>) } } ORDER BY ?s`);
+      expect(await nested()).toMatchObject({ bindings: [{ s: prefix + '1' }, { s: prefix + '2' }] });
+      await store.insert([{ graph: prefix + '2', subject: prefix + '2', predicate: 'urn:key', object: 'urn:b' }]);
+      expect(await nested()).toMatchObject({ bindings: [{ s: prefix + '1' }] });
+      const common = { subject: prefix + 'shared', predicate: 'urn:common', object: '"v"' };
+      await store.insert([1, 2].map(n => ({ ...common, graph: prefix + n })));
+      for (const policy of ['deduplicated-values-union', 'distinct-values-union', 'values-union'] as const) {
+        const count = scope('SELECT (COUNT(*) AS ?n) WHERE { VALUES ?key { 1 1 } OPTIONAL { ?s <urn:common> ?v } }');
+        const result = await store.query(ready(rewriteGraphSet(count, allowed, policy, 'blazegraph')));
+        if (result.type !== 'bindings') throw new Error('expected count');
+        expect(result.bindings[0]?.n).toMatch(policy === 'values-union' ? /^"?4(?:$|")/ : /^"?2(?:$|")/);
+      }
       const empty = await run(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { ?s <${prefix}absent> ?o } }`);
       if (empty.type !== 'bindings') throw new Error('expected bindings');
       expect(empty.bindings[0]?.n).toMatch(/^"?1(?:$|")/);

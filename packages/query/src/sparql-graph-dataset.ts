@@ -180,7 +180,7 @@ function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | null {
 // Evaluate each OPTIONAL's right side per admitted graph. Wrapping the
 // entire query duplicates an unmatched left row. Using the merged default
 // graph inside it would join triples belonging to different assets.
-function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], ranges: readonly OptionalRange[]): PreparedSparqlQuery {
+function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], ranges: readonly OptionalRange[], distinct: boolean): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const allocate = createVariableAllocator(scope);
   const access = createGraphAccess('values', [...new Set(graphs)], allocate, 'blazegraph');
@@ -218,14 +218,16 @@ function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], r
     const end = tokens[close]!.start;
     body += scope.source.slice(start, end);
     let bindings = '';
-    const outer = [...filterVars].filter(v => !variables.has(v));
+    const local = new Set(variables);
+    const where = scope.where!;
+    const left = tokens.slice(where.openingTokenIndex + 1, open - 1);
+    const keys = new Set(left.filter(t => t.kind === 'variable').map(t => '?' + t.logicalValue.slice(1)));
+    // Mention in a nested OPTIONAL does not guarantee binding on the right.
+    const outer = [...filterVars].filter(v => keys.has(v) || !variables.has(v));
     if (outer.length) {
       // Blazegraph evaluates filters on the right before joining the left.
       // Carry distinct keys into that evaluation, preserving left duplicates
       // only at the outer join. Never guess at unbound or optional keys.
-      const where = scope.where!;
-      const left = tokens.slice(where.openingTokenIndex + 1, open - 1);
-      const keys = new Set(left.filter(t => t.kind === 'variable').map(t => '?' + t.logicalValue.slice(1)));
       if (left.some((_t, i) => isSparqlKeyword(left, i, 'OPTIONAL') || isSparqlKeyword(left, i, 'UNDEF'))
         || outer.some(v => !keys.has(v))) {
         throw new ScopedQueryViolationError('Use fully bound VALUES before a correlated OPTIONAL filter on Blazegraph.');
@@ -236,8 +238,11 @@ function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], r
     }
     if (!variables.size) continue;
     const read = access.candidate(body, allocate('__dkgOptionalGraph'));
+    // Keep a nested optional independent of outer key bindings until its own left join completes.
+    const scopedRead = outer.some(v => local.has(v))
+      ? `{ SELECT ${[...local].join(' ')} WHERE { ${read} } }` : read;
     result += scope.source.slice(cursor, tokens[open]!.end)
-      + ` SELECT ${[...variables].join(' ')} WHERE { ${bindings} ${read} ${filters.join(' ')} } `;
+      + ` SELECT ${distinct ? 'DISTINCT ' : ''}${[...variables].join(' ')} WHERE { ${scopedRead} ${bindings} ${filters.join(' ')} } `;
     cursor = end;
   }
   return cursor ? transitionGraphScope(scope, result + scope.source.slice(cursor)) : scope;
@@ -334,6 +339,7 @@ export function applyGraphDataset<Reason extends string>(
   graphs: readonly string[],
   engine: SparqlEngineFamily | null,
   rewrite: (access: GraphAccessMode) => SparqlRewriteResult<PreparedSparqlQuery, Reason>,
+  distinctOptionals = false,
 ): GraphDatasetRewriteResult<Reason | 'missing-where'> {
   // The last check before a caller's scoped read reaches the store: whatever built
   // these graphs, none of them is in a read-graph partition.
@@ -341,7 +347,7 @@ export function applyGraphDataset<Reason extends string>(
     throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
   }
   const plan = planGraphDataset(scope, engine);
-  const preserved = plan.optionalRanges?.length ? localOptionals(scope, graphs, plan.optionalRanges) : scope;
+  const preserved = plan.optionalRanges?.length ? localOptionals(scope, graphs, plan.optionalRanges, distinctOptionals) : scope;
   const result = plan.preservePattern ? sparqlRewriteReady(preserved) : rewrite(plan.graphAccess);
   if (result.kind !== 'ready') return result;
   let rewritten = result.value;
