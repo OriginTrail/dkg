@@ -258,6 +258,7 @@ import {
   shortId,
   sleep,
   deriveBlockExplorerUrl,
+  respondIfReadUnavailable,
   classifyChainRpcTransportStatus,
   sanitizeRpcMessage,
 } from '../http-utils.js';
@@ -2430,13 +2431,20 @@ export async function handleContextGraphRoutes(ctx: RequestContext): Promise<voi
     if (!listQuery.ok) {
       return jsonResponse(res, 400, { error: listQuery.error, code: listQuery.code });
     }
-    const contextGraphs = await agent.listContextGraphs({
-      callerAgentAddress: requestAgentAddress ?? null,
-      ...(listQuery.filter ? { filter: listQuery.filter } : {}),
-    });
-    return jsonResponse(res, 200, {
-      contextGraphs,
-    });
+    let contextGraphs;
+    try {
+      contextGraphs = await agent.listContextGraphs({
+        callerAgentAddress: requestAgentAddress ?? null,
+        ...(listQuery.filter ? { filter: listQuery.filter } : {}),
+      });
+    } catch (err) {
+      if (respondIfReadUnavailable(res, err)) return;
+      return jsonResponse(res, 500, {
+        code: 'CONTEXT_GRAPH_LIST_FAILED',
+        error: 'Could not enumerate context graphs. Check the node and store status.',
+      });
+    }
+    return jsonResponse(res, 200, { contextGraphs });
   }
 
   // GET /api/context-graph/exists
