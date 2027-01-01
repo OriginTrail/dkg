@@ -2839,6 +2839,10 @@ function durableDeltaWhereClauseForGraphs(
       VALUES ?g { ${graphValuesClause} }
       GRAPH ?g { ?s ?p ?o }
       OPTIONAL {
+        # Bind the correlation keys inside the right side of the left join.
+        # sparql-scan-allow: R2 -- the same admitted data graphs as the outer pattern
+        VALUES ?g { ${graphValuesClause} }
+        GRAPH ?g { ?s ?p ?o }
         {
           SELECT ?deltaRoot ?deltaGraph ?deltaBid WHERE {
             VALUES ?deltaMg { ${values} }
