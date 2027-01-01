@@ -48,6 +48,11 @@ export const CONTEXT_GRAPH_AUTHORITY_RPC_SITES = Object.freeze({
   publicProbe: 'cgAuth.publicProbe',
   /** `resolveRfc64VerifiedPrivateRosterV1` — RFC-64 roster establishment. */
   rfc64Roster: 'cgAuth.rfc64Roster',
+  /** Fresh own-membership reads split by initiator and by maintenance path. */
+  rosterAsk: 'cgAuth.rosterAsk',
+  rosterServe: 'cgAuth.rosterServe',
+  rosterResponsibility: 'cgAuth.rosterResponsibility',
+  rosterRefresh: 'cgAuth.rosterRefresh',
   /**
    * Host-mode gossip admission chain fallback inside the publisher's private
    * agent-gate resolver. Currently always outranked — both callers label

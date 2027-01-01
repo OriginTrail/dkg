@@ -2226,7 +2226,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         askAgain: () => this.scheduleRfc64CatalogResponsibilityReconciliationV1(contextGraphId),
       });
       const decision = roster.decide(accessPolicy === 'private'
-        && await roster.read(() => this.hasRfc64VerifiedPrivateMembershipV1(contextGraphId)));
+        && await roster.read(() => withRpcUsageSite(CG_AUTH_RPC_SITES.rosterResponsibility,
+          () => this.hasRfc64VerifiedPrivateMembershipV1(contextGraphId))));
       if (decision.keep !== undefined) return decision.keep;
       const next = commit(decision.reason);
       recordRfc64FollowDecisionV1(this, contextGraphId, subscription);
@@ -3057,7 +3058,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
         if (snapshot.accessPolicy === 1) {
           metadataAuthorityRevision = this.contextGraphMetaProjection
             .readContextGraphAuthorityFactsRevision(contextGraphId);
-          const localRoster = await this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId);
+          const localRoster = await withRpcUsageSite(CG_AUTH_RPC_SITES.rosterRefresh, () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId));
           const chainRoster = await this.confirmPrivateRegistrationRoster(contextGraphId, expectedOnChainId, [...snapshot.participantAgents]);
           if (localRoster === null || chainRoster.kind !== 'private') {
             // TRANSIENT, and typed so it is classified as such. `null` here
@@ -3222,7 +3223,7 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
                 members = members.filter((member) => namedByOwnMeta.has(member.toLowerCase()));
               }
             } else {
-              members = await this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId);
+              members = await withRpcUsageSite(CG_AUTH_RPC_SITES.rosterRefresh, () => this.resolveRfc64VerifiedPrivateRosterV1(contextGraphId));
             }
           }
           if (accessPolicy === 'private' && members === null) {

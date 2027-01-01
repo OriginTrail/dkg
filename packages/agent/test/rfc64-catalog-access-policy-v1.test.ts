@@ -909,6 +909,27 @@ describe('RFC-64 D26 catalog access authorization', () => {
     });
   });
 
+  it.each([['fetch-inbound', 'rosterServe'], ['fetch-outbound', 'rosterAsk']] as const)(
+    'attributes the membership RPC for %s across the asynchronous resolver', async (operation, site) => {
+      const { RpcUsageTracker, withRpcUsageSite, withRpcUsageConsumer } = await import('@origintrail-official/dkg-chain');
+      const usage = new RpcUsageTracker(() => 'evm:31337');
+      const acceptedPolicy = policy(1, 1);
+      const policyDigest = digestFor(acceptedPolicy);
+      const subject = new Rfc64CatalogAccessPolicyRegistryV1({
+        resolveRemoteAgentAddress: async () => REMOTE,
+        resolveLocalAgentAddress: async () => {
+          await Promise.resolve();
+          withRpcUsageSite('cgAuth.rfc64Roster', () =>
+            withRpcUsageConsumer('cgStorage.getContextGraph', () => usage.record('eth_call')));
+          return LOCAL;
+        },
+      });
+      subject.accept({ policy: acceptedPolicy, policyDigest, roster: roster(policyDigest) });
+      expect(await subject.authorize(authInput(operation, policyDigest))).not.toBeNull();
+      expect(usage.drainWindow().ethCallByConsumer).toEqual({ [`cgStorage.getContextGraph:cgAuth.${site}`]: 1 });
+    },
+  );
+
   it('asks which of its own agents is a member only for a peer that is one', async () => {
     const acceptedPolicy = policy(1, 1);
     const policyDigest = digestFor(acceptedPolicy);

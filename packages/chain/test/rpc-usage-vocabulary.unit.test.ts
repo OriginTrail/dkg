@@ -10,12 +10,12 @@ import { describe, expect, it } from 'vitest';
 import * as rpcUsage from '../src/rpc-usage.js';
 
 describe('the RPC-usage consumer vocabulary', () => {
-  it('is version 8, serialized byte for byte as it was released', () => {
-    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(8);
-    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(234);
+  it('pins the version 9 labels and their serialization', () => {
+    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMER_VOCABULARY_VERSION).toBe(9);
+    expect(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS).toHaveLength(238);
     const serialized = JSON.stringify(rpcUsage.RPC_USAGE_SNAPSHOT_CONSUMERS);
     expect(createHash('sha256').update(serialized).digest('hex'))
-      .toBe('2733e465a5d4cdbcca0729186303a7fe304c38616996690c66fac1fff311791c');
+      .toBe('3762b73a4891092b9d58bc7f51c45d3bd5c7f527b388728bfe246d2219d27e47');
   });
 
   it('has every label that a read is counted under', () => {
