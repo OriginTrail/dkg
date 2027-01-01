@@ -9,7 +9,7 @@ import { assertSafeIri, compareCodePoint, contextGraphDataUri, isReadGraphPartit
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { memberGraphListingQuery } from './check.js';
+import { isBlazegraph, memberGraphListingQuery } from './check.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { matchesGraphNameTest, type GraphNameTest } from './membership.js';
 
@@ -67,7 +67,9 @@ export async function listReadGraphMemberGraphs(
       if (graph.startsWith(prefix) && !isReadGraphPartitionIri(graph) && matchesGraphNameTest(membership, graph)) listed.add(graph);
     }
   };
-  if (roots.prefixes.length > 0 && !store.readGraphInventory && !store.listGraphsByPrefix) {
+  // Blazegraph filters its streamed inventory client-side. Use the backend-scoped query here
+  // even through wrappers so unrelated contexts never consume this build's response budget.
+  if (roots.prefixes.length > 0 && (isBlazegraph(store) || (!store.readGraphInventory && !store.listGraphsByPrefix))) {
     // Without a prefix listing, one listing of the context graph's own graphs, as a full check lists them: the whole
     // store's list can exceed its internal limit, and must not stop a build of a small context graph.
     // Under the catalog's internal ceiling, as any complete list is read.

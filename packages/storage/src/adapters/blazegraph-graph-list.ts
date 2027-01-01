@@ -1,5 +1,6 @@
 import { assertMeasuredGraphCatalogWithinInternalLimit } from '../graph-catalog-internal-limit.js';
-import { boundGraphInventory, measureGraphInventory } from '../graph-inventory-materialization.js';
+import { graphCatalogEntryBytes, GraphCatalogSize } from '../graph-catalog-response-limit.js';
+import { boundGraphInventory } from '../graph-inventory-materialization.js';
 import type { QueryOptions } from '../triple-store.js';
 import type { AdmittedReadDeadline } from '../admitted-read-cancellation.js';
 import { decodeSparqlSelectResponse } from './sparql-query-response.js';
@@ -36,12 +37,16 @@ export async function blazegraphInventory(
   read: (visible: (graph: string) => boolean) => Promise<string[]>,
   visible: (graph: string) => boolean,
 ) {
-  let bytes = 2;
+  const complete = new GraphCatalogSize();
+  const kept = new GraphCatalogSize();
   const graphs = await read(graph => {
     if (!visible(graph)) return false;
-    bytes += (bytes === 2 ? 0 : 1) + Buffer.byteLength(JSON.stringify(graph));
-    return prefix === undefined || graph.startsWith(prefix);
+    const bytes = graphCatalogEntryBytes(graph);
+    complete.add(bytes);
+    if (prefix !== undefined && !graph.startsWith(prefix)) return false;
+    kept.add(bytes);
+    return true;
   });
-  assertMeasuredGraphCatalogWithinInternalLimit(bytes);
-  return boundGraphInventory(prefix === undefined ? { graphs, materializedBytes: bytes } : measureGraphInventory(graphs), options);
+  assertMeasuredGraphCatalogWithinInternalLimit(complete.bytes);
+  return boundGraphInventory({ graphs, materializedBytes: kept.bytes }, options);
 }

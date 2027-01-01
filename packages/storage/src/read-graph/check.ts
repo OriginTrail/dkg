@@ -451,7 +451,7 @@ function countOf(value: string | undefined): number {
   return Number(match[1]);
 }
 
-function isBlazegraph(target: TripleStore): boolean {
+export function isBlazegraph(target: TripleStore): boolean {
   return findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
 }
 

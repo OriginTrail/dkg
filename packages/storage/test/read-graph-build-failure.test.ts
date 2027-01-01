@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ReadGraphKey } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
@@ -13,6 +13,7 @@ import {
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph } from '../src/read-graph/check.js';
 import { readGraphMarkJournalPath, readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
+import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
@@ -336,6 +337,19 @@ describe('a read-graph build that fails says where', () => {
       step: 'copy of listed graphs', batch: { graphs: 1, send: [2, 2] }, request: QUERY,
       earlier: [{ step: 'copy of listed graphs', request: QUERY }], earlierCount: 1,
     });
+  });
+
+  it('uses one scoped Blazegraph query even when the full store inventory is too large', async () => {
+    const { fixture, vm, wholeVm } = await open();
+    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
+    const backend = new BlazegraphStore('http://blazegraph.invalid/sparql');
+    const inventory = vi.spyOn(backend, 'readGraphInventory').mockRejectedValue(new Error('too large'));
+    const query = vi.spyOn(backend, 'query').mockResolvedValue({ type: 'bindings', bindings: [] });
+    await listReadGraphMemberGraphs(backend, wholeVm, membership, {});
+    expect(inventory).not.toHaveBeenCalled();
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls[0]![0]).toContain('INCLUDE %names');
+    expect(query.mock.calls[0]![0]).toContain('STRSTARTS');
   });
 
   it('reports the smaller graph count when a second size probe times out', async () => {

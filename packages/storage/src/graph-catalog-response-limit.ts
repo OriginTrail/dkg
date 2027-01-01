@@ -7,18 +7,31 @@ export function assertGraphCatalogWithinResponseLimit(
 ): void {
   if (maxBytes === undefined) return;
   assertValidMaxResponseBytes(maxBytes);
-  let bytes = 2; // JSON array brackets, including for an empty catalog.
-  for (let index = 0; index < graphs.length; index += 1) {
-    bytes += (index === 0 ? 0 : 1) + Buffer.byteLength(JSON.stringify(graphs[index]), 'utf8');
-    if (bytes > maxBytes) throw new StoreResponseTooLargeError(maxBytes, bytes);
+  const size = new GraphCatalogSize();
+  for (const graph of graphs) {
+    size.add(graphCatalogEntryBytes(graph));
+    if (size.bytes > maxBytes) throw new StoreResponseTooLargeError(maxBytes, size.bytes);
   }
-  if (bytes > maxBytes) throw new StoreResponseTooLargeError(maxBytes, bytes);
+  if (size.bytes > maxBytes) throw new StoreResponseTooLargeError(maxBytes, size.bytes);
+}
+
+export function graphCatalogEntryBytes(graph: string): number {
+  return Buffer.byteLength(JSON.stringify(graph), 'utf8');
+}
+
+export class GraphCatalogSize {
+  private count = 0;
+  bytes = 2; // []
+  add(entryBytes: number): void {
+    this.bytes += entryBytes + (this.count++ === 0 ? 0 : 1);
+  }
 }
 
 /** One complete measurement for an immutable cached projection. */
 export function measureGraphCatalogBytes(graphs: readonly string[]): number {
-  return 2 + graphs.reduce((bytes, graph, index) => bytes + (index === 0 ? 0 : 1)
-    + Buffer.byteLength(JSON.stringify(graph), 'utf8'), 0);
+  const size = new GraphCatalogSize();
+  for (const graph of graphs) size.add(graphCatalogEntryBytes(graph));
+  return size.bytes;
 }
 
 export function assertMeasuredGraphCatalogWithinResponseLimit(bytes: number, maxBytes: number): void {

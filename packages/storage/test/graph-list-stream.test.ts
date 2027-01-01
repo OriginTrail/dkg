@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
-import { BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
+import { decodeSparqlTsvSelectResponse } from '../src/sparql-tsv-query-result.js';
+import { blazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
 import type * as TsvDecoding from '../src/sparql-tsv-query-result.js';
@@ -91,6 +92,28 @@ describe('BlazegraphStore.listGraphs', () => {
     vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
     serve(() => chunked(BODY));
     await expect(store.readGraphInventory('urn:other:')).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+  });
+
+  it('charges discarded rows even with no HTTP wire limit', async () => {
+    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
+    const names = ['urn:discarded:012345678901234567890', 'urn:keep'];
+    await expect(blazegraphInventory('urn:keep', {}, async retain => names.filter(retain), () => true))
+      .rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+  });
+
+  it('decides retention before the next chunk arrives', async () => {
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }));
+    const keepBinding = vi.fn((row: Record<string, string>) => row.g === 'urn:keep');
+    const read = decodeSparqlTsvSelectResponse(response, { keepBinding, yieldBetweenChunks: true });
+    stream.enqueue(encoder.encode('?g\n<urn:discard>\n'));
+    try {
+      await vi.waitFor(() => expect(keepBinding).toHaveBeenCalledWith({ g: 'urn:discard' }));
+    } finally {
+      stream.enqueue(encoder.encode('<urn:keep>\n'));
+      stream.close();
+    }
+    expect(await read).toMatchObject({ bindings: [{ g: 'urn:keep' }] });
   });
 
   it('reports the physical row number after discarded rows', async () => {
