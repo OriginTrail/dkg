@@ -88,6 +88,18 @@ const rootPayload = `?root ?p ?o ${publishedContentFilter('?p')}`;
 const privateCount = (subject: string) => `${subject} <${DKG}privateTripleCount> ?privateCount .
   FILTER(<http://www.w3.org/2001/XMLSchema#integer>(STR(?privateCount)) > 0)`;
 
+function decodeDiscovery(rows: readonly Record<string, string>[]) {
+  if (!rows.some(row => row.marked !== undefined)) return undefined;
+  const names = new Set(rows.flatMap(row => row.name === undefined ? [] : [row.name]));
+  const hasPrivate = rows.some(row => row.hasPrivate !== undefined);
+  const shared = rows.some(row => row.shared !== undefined);
+  const detail = rows.some(row => row.detail !== undefined);
+  const held = rows.some(row => row.held !== undefined);
+  const missing = rows.some(row => row.missing !== undefined);
+  const complete = held && !missing;
+  return { names, hasPrivate, shared, detail, complete, markerOnly: !detail && !hasPrivate && !held && !missing };
+}
+
 // Most older public assets link their subjects straight from the UAL.
 // Discover the marker, namespace and completeness in a single snapshot.
 // One missing subject wins over any number of intact subjects. Named
@@ -133,9 +145,9 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
     }` : ''}
   }`, { source: 'agent.finalization.legacyRoute' });
   if (discovery.type !== 'bindings') return { status: 'unknown', reason: 'unexpected marker result' };
-  const rows = discovery.bindings;
-  if (!rows.some(row => row.marked !== undefined)) return { status: 'unmarked' };
-  const names = new Set(rows.flatMap(row => row.name === undefined ? [] : [row.name]));
+  const facts = decodeDiscovery(discovery.bindings);
+  if (!facts) return { status: 'unmarked' };
+  const { names, hasPrivate, shared, detail, complete, markerOnly } = facts;
   // A persistent label conflict will not be fixed by re-reading the
   // same metadata. Ask for recovery without trusting either namespace.
   if (names.size > 1) return { status: 'missing', share: { mode: 'skip' } };
@@ -146,12 +158,6 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   // For a named payload, a competing link must be checked against
   // its own namespace before it can force an anchor read.
   const subGraphName = hint ?? inferred;
-  const hasPrivate = rows.some(row => row.hasPrivate !== undefined);
-  const shared = rows.some(row => row.shared !== undefined);
-  const detail = rows.some(row => row.detail !== undefined);
-  const held = rows.some(row => row.held !== undefined);
-  const missing = rows.some(row => row.missing !== undefined);
-  const complete = held && !missing;
   const marker = union(meta, direct.marker);
   const labels = union(meta, `<${ual}> <${DKG}subGraphName> ?name`);
   const namespaceGuard = hint !== undefined ? '' : inferred === undefined
@@ -161,7 +167,7 @@ async function legacyRoute(store: TripleStore, asset: Asset): Promise<Discovery>
   const route: Route = {
     marker, meta, namespaceGuard, subGraphName,
     data: inferred === undefined ? publishedGraphs.data : legacyPublishedGraphs({ ...asset, subGraphName: inferred }).data,
-    share: inferred === undefined || (!detail && !hasPrivate && !held && !missing) ? { mode: 'eligible', replicas: publishedGraphs.replicas } : { mode: 'skip' },
+    share: inferred === undefined || markerOnly ? { mode: 'eligible', replicas: publishedGraphs.replicas } : { mode: 'skip' },
   };
   // Counts may be split across partitions. Named collisions need the
   // other owner's namespace. Only an explicit name permits comparison.
@@ -190,16 +196,18 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
   const replica = (pattern: string) => data.map(graph =>
     `{ GRAPH <${assertSafeIri(graph)}> { ${pattern} } BIND(<${assertSafeIri(graph)}> AS ?copy) }`).join(' UNION ');
   const payload = replica(rootPayload);
+  const tokenEntity = (variable: '?root' | '?parent' | '?named' | '?paired') =>
+    `?entry ?entityPredicate ${variable} . ${entity}`;
   const memberLinks = (variable: '?root' | '?parent') => [
     union(meta, directLink(ual, variable)),
-    union(meta, `${direct.token} ; ?entityPredicate ${variable} . ${entity}`),
+    union(meta, `${direct.token} . ${tokenEntity(variable)}`),
   ].join(' UNION ');
   const links = memberLinks('?root');
   // Each token needs a complete pair in one accepted graph. A partial
   // duplicate elsewhere does not invalidate that pair.
   const metadata = graphs(meta);
   const orphaned = `{ ${union(meta, direct.token)} }
-    FILTER NOT EXISTS { ${union(meta, `${direct.token} ; ?pairPredicate ?named . ${isEntity('?pairPredicate')}`)} }`;
+    FILTER NOT EXISTS { ${union(meta, `${direct.token} . ${tokenEntity('?named')}`)} }`;
   // Bind each token before probing the owner's entity predicates. Keeping
   // these tests correlated avoids joining an entire token catalog on ?root.
   const existsMember = (condition: string) => `
@@ -208,7 +216,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
       ${meta.map(graph => `{ GRAPH <${assertSafeIri(graph)}> {
         ${direct.token}
         FILTER EXISTS {
-          ?entry ?entityPredicate ?root . ${entity}
+          ${tokenEntity('?root')}
           FILTER(${condition})
         }
       } }`).join(' UNION ')}
@@ -222,7 +230,7 @@ function memberReader(store: TripleStore, { meta, data, marker, namespaceGuard, 
   // A bound marker alone means the copy needs recovery.
   const commitments = [
     union(meta, direct.commitment),
-    union(meta, `${direct.token} ; <${DKG}privateMerkleRoot> ?hash ; ?entityPredicate ?paired . ${entity}`),
+    union(meta, `${direct.token} ; <${DKG}privateMerkleRoot> ?hash . ${tokenEntity('?paired')}`),
   ].join(' UNION ');
 
   // A token always forces the guarded read. Count and membership may
@@ -415,7 +423,9 @@ export async function readLegacyPublication(store: TripleStore, asset: Asset): P
   const reader = memberReader(store, next.route, asset.ual);
   const evidence = next.evidence ?? await reader.readPublic();
   if ('status' in evidence) return evidence;
-  if (!evidence.hasPrivate && !evidence.shared) {
+  // One statement per linked subject suffices only for local discovery.
+  // A supplied root can detect a missing second predicate or descendant.
+  if (!evidence.hasPrivate && !evidence.shared && (!asset.merkleRoot || !evidence.complete)) {
     return { status: evidence.complete ? 'present' : 'missing', share };
   }
   const { requireCommitment, includeNeighborAnchors }: MemberCheck = {

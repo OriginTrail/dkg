@@ -372,7 +372,8 @@ describe('a published asset held only as an old share', () => {
     await seedOldShare(ROWS, LOWER_CASE_SHARE);
     await expect(reconcile(target)).resolves.toBe('no-swm');
     expect(read.mock.calls.filter(([, opts]) => opts?.source?.startsWith('agent.finalization.legacy'))).toHaveLength(2);
-    expect(read.mock.calls.some(([, opts]) => opts?.source === 'agent.finalization.oldShare')).toBe(false);
+    expect(read.mock.calls.some(([, opts]) => opts?.source?.startsWith('agent.finalization.oldShare'))).toBe(false);
+    await expect(store.countQuads(LOWER_CASE_SHARE)).resolves.toBe(ROWS.length);
     await expect(store.countQuads(PUBLISHED)).resolves.toBe(0);
   });
 
@@ -387,7 +388,9 @@ describe('a published asset held only as an old share', () => {
     await seedOldShare(ROWS, contextGraphLayerUri(CG, MemoryLayer.SharedWorkingMemory, AUTHOR, NUMBER, name));
     const leafCount = vi.spyOn(chain, 'leafCount');
     const target = handler();
-    await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    // The inferred graph has a different value. Its payload fails the
+    // supplied root and the label cannot authorize a share promotion.
+    await expect(reconcile(target)).resolves.toBe('no-swm');
     await store.dropGraph(replica);
     await expect(reconcile(target)).resolves.toBe('no-swm');
     expect(leafCount).not.toHaveBeenCalled();

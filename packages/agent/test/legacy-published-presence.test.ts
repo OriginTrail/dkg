@@ -47,9 +47,16 @@ describe('legacy published presence', () => {
     const data = contextGraphDataUri(CG);
     await markPublished();
     const collections = process.env.DKG_LEGACY_STRESS === '1' ? 3000 : 30;
-    for (let first = 0; first < collections; first += 30) {
+    const sizes: number[] = [];
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      const result = await query(sparql, options);
+      if (result.type === 'bindings' && options?.source?.startsWith('agent.finalization.legacy')) sizes.push(result.bindings.length);
+      return result;
+    });
+    for (let first = 0; first < collections; first += first === 0 ? 1 : 30) {
       const rows: Quad[] = [];
-      for (let i = first; i < first + 30; i++) {
+      for (let i = first; i < Math.min(collections, first === 0 ? 1 : first + 30); i++) {
         const owner = i === 0 ? UAL : `urn:unrelated:${i}`;
         for (let j = 0; j < 20; j++) {
           const subject = `${owner}/${j}`;
@@ -60,13 +67,29 @@ describe('legacy published presence', () => {
         }
       }
       await store.insert(rows);
+      if (!first) await expect(legacyPublishedPresence(store, asset)).resolves.toMatchObject({ status: 'present' });
     }
     const start = performance.now();
     await expect(legacyPublishedPresence(store, asset)).resolves.toMatchObject({ status: 'present' });
+    expect(sizes).toHaveLength(4);
+    expect(sizes.slice(2)).toEqual(sizes.slice(0, 2));
     if (collections === 3000) console.info('Legacy token lookup (ms)', performance.now() - start);
     await store.delete([{ subject: 'urn:root:0:19', predicate: 'urn:p', object: '"value"', graph: data }]);
     await expect(legacyPublishedPresence(store, asset)).resolves.toMatchObject({ status: 'missing' });
   }, 120_000);
+
+  it('does not settle a public root after losing one of two predicates', async () => {
+    const graph = contextGraphDataUri(CG);
+    const row = ROWS[0]!;
+    const description = { ...row, predicate: 'urn:description', graph };
+    chain.root = computeFlatKCRootV10([row, description], []);
+    await markPublished();
+    await store.insert([{ subject: UAL, predicate: DKG + 'entity', object: row.subject, graph: contextGraphMetaUri(CG) }]);
+    await insert(graph, [row, description]);
+    await expect(reconcile(handler())).resolves.toBe('already-confirmed');
+    await store.delete([description]);
+    await expect(reconcile(handler())).resolves.toBe('no-swm');
+  });
 
   it('settles all direct public roots with just one read of marker, namespace and payload', async () => {
     const graph = contextGraphMetaUri(CG);
@@ -94,6 +117,7 @@ describe('legacy published presence', () => {
     const target = handler();
     await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     await expectLegacyCopy(target);
   });
 
@@ -110,6 +134,7 @@ describe('legacy published presence', () => {
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
     await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(1, 2));
+    chain.root = computeFlatKCRootV10(ROWS.slice(0, 2), []);
     await expectLegacyCopy(target);
   });
 
@@ -124,6 +149,7 @@ describe('legacy published presence', () => {
     ])]);
     await insert(contextGraphSubGraphUri(CG, 'one'), [row]);
     await insert(contextGraphSubGraphUri(CG, 'two'), [EXTRA]);
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     await expectLegacyCopy(handler(), 'one');
     await expectLegacyCopy(handler());
     const expectChainCheck = async () => {
@@ -154,6 +180,7 @@ describe('legacy published presence', () => {
       { ...link, graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
     ]);
     await insert(contextGraphDataUri(CG), [row]);
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     await expectLegacyCopy(handler());
   });
 
@@ -171,7 +198,10 @@ describe('legacy published presence', () => {
       ...Array.from({ length: count }, (_, i) => links(`urn:other:${i}`, 'two')).flat(),
     ]);
     await insert(contextGraphSubGraphUri(CG, 'one'), [EXTRA]);
-    if (count === 64) await expectLegacyCopy(handler(), 'one');
+    if (count === 64) {
+      await expect(classify(handler(), 'one')).resolves.toMatchObject({ kind: 'confirmed-vm' });
+      await expect(reconcile(handler(), 'one')).resolves.toBe('no-swm');
+    }
     else await expectChainMismatch(handler(), 'one');
   });
 
@@ -244,6 +274,7 @@ describe('legacy published presence', () => {
       { subject: subject + ':token', predicate: DKG + 'rootEntity', object: ROWS[i]!.subject, graph },
     ]));
     await insert(contextGraphDataUri(CG), [ROWS[own ? 0 : 1]!]);
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     if (own) await expectLegacyCopy(handler());
     else await expectMissing(handler());
   });
@@ -257,6 +288,7 @@ describe('legacy published presence', () => {
       entry, link, { ...entry, graph: contextGraphMetaUri(CG, ON_CHAIN_CG.toString()) },
     ]);
     await insert(contextGraphDataUri(CG), ROWS);
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     await expectLegacyCopy(handler());
     await store.delete([entry]); // The remaining link and partOf are in different graphs.
     await expectMissing(handler());
@@ -741,6 +773,7 @@ describe('legacy published presence', () => {
       { subject: UAL, predicate: DKG + 'privateTripleCount', object: '"0"', graph },
     ]);
     await insert(contextGraphDataUri(CG), [row]);
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     await expectLegacyCopy(handler());
   });
 
@@ -810,6 +843,7 @@ describe('legacy published presence', () => {
     const target = handler();
     await expectMissing(target);
     await insert(contextGraphDataUri(CG), ROWS.slice(0, 1));
+    chain.root = computeFlatKCRootV10([ROWS[0]!], []);
     await expectLegacyCopy(target);
   });
 
@@ -865,6 +899,7 @@ describe('legacy published presence', () => {
       GRAPH <${meta}> { <${UAL}> <${DKG}entity> <${row.subject}> }
       GRAPH <${data}> { <${row.subject}> <${row.predicate}> ${row.object} }`;
     await store.insert([{ subject: UAL, predicate: DKG + 'status', object: '"confirmed"', graph: meta }]);
+    chain.root = computeFlatKCRootV10([ROWS[1]!], []);
     await store.update(`INSERT DATA { ${copy(ROWS[0]!)} }`);
     const query = store.query.bind(store);
     let replaced = false;

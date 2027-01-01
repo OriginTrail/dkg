@@ -140,7 +140,18 @@ function* replicaCandidates({ quads, privateRoots, members, neighbors }: Private
     for (const rows of copies.values()) yield { rows };
   }
   // Older replicas may each hold just part of the collection.
-  if (combined.size) yield { rows: [...combined.values()] };
+  const all = [...combined.values()];
+  if (all.length) yield { rows: all };
+  // A context replica may still contain the prior value of a predicate.
+  // Try one extra value at a time only within the existing work budget.
+  // Every candidate must still reproduce the supplied root exactly.
+  if (!privateRoots.size && !neighbors.size && all.length > members.size &&
+      canCheckExclusions(all.length, all, members.size, 0)) {
+    const values = new Map<string, number>();
+    const key = (row: Quad) => JSON.stringify([row.subject, row.predicate]);
+    for (const row of all) values.set(key(row), (values.get(key(row)) ?? 0) + 1);
+    for (const row of all) if (values.get(key(row))! > 1) yield { rows: all.filter(other => other !== row) };
+  }
   // In a shared replica, independently anchored single-statement publications
   // can be separated in a linear pass. Never search arbitrary row subsets or
   // accept the remainder without checking the requested publication's root.
@@ -160,7 +171,6 @@ function* replicaCandidates({ quads, privateRoots, members, neighbors }: Private
     // independently identified neighbors, exclude one neighbor at a time,
     // keeping any other shared statements. Cap extra full-copy checks.
     if (shared.length > 1) {
-      const all = [...combined.values()];
       if (!canCheckExclusions(shared.length, all, members.size, privateRoots.size)) return;
       for (const neighbor of shared) {
         yield { rows: all.filter(row => row !== neighbor) };
