@@ -1,9 +1,12 @@
+import { createLiftJobFailureMetadata, type LiftJobAccepted } from '../src/lift-job.js';
+import { buildLiftJobAcceptedReset } from '../src/async-lift-publisher-utils.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OVERSIZED_RDF_LITERAL_ERROR_CODE } from '@origintrail-official/dkg-core';
 import { OxigraphStore, UnsupportedTripleStoreCapabilityError, controlStoreOptions, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
 import { persistLiftJobRecord } from '../src/job-record-atomic-write.js';
 import { TripleStoreAsyncLiftPublisher } from '../src/async-lift-publisher-impl.js';
 import {
+  CONTROL_CLAIM_TOKEN, CONTROL_STATUS, literal,
   DEFAULT_CONTROL_GRAPH_URI,
   DEFAULT_JOURNAL_GRAPH_URI,
   jobSubject,
@@ -110,6 +113,107 @@ async function graphRows(store: TripleStore, graph: string) {
 }
 
 describe('async-lift primary request/job persistence', () => {
+  it.each([true, false])('requires the same tokenless failure generation to reaccept a job (serial=%s)', async serialUpdates => {
+    const { publisher, inner } = fixture();
+    Object.defineProperty(inner, 'readGraphCapabilities', { value: { ...inner.readGraphCapabilities, serialUpdates } });
+    const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const accepted = await publisher.getStatus(id);
+    if (accepted?.status !== 'accepted') throw new Error('missing admission');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const now = accepted.timestamps.updatedAt;
+    const fail = (job: LiftJobAccepted, message: string) => ({
+      ...job, status: 'failed' as const, timestamps: { ...job.timestamps, failedAt: now },
+      failure: createLiftJobFailureMetadata({
+        failedFromState: 'accepted', code: 'workspace_slice_not_found', message, errorPayloadRef: 'urn:error:test',
+      }),
+    });
+    const first = fail(accepted, 'old');
+    await persistLiftJobRecord(inner, graph, first);
+    const reset = buildLiftJobAcceptedReset(first, {
+      now, recoveredFrom: undefined, txHashChecked: undefined, stampRetriedAt: true,
+    });
+    await persistLiftJobRecord(inner, graph, reset, { previous: first });
+    const second = fail(reset, 'new');
+    await persistLiftJobRecord(inner, graph, second);
+    const before = await subjectRows(inner, graph, jobSubject(id));
+    await expect(persistLiftJobRecord(inner, graph, reset, { previous: first })).rejects.toThrow('not written');
+    expect(await subjectRows(inner, graph, jobSubject(id))).toEqual(before);
+    await inner.insert([{ graph, subject: jobSubject(id), predicate: CONTROL_CLAIM_TOKEN, object: literal('new owner') }]);
+    await expect(persistLiftJobRecord(inner, graph, reset, { previous: second })).rejects.toThrow('not written');
+    await inner.deleteByPattern({ graph, subject: jobSubject(id), predicate: CONTROL_CLAIM_TOKEN });
+    await persistLiftJobRecord(inner, graph, reset, { previous: second });
+    expect((await publisher.getStatus(id))?.status).toBe('accepted');
+  });
+
+  it('rejects delayed claims across repeated recovery resets with a fixed clock', async () => {
+    const { publisher, inner } = fixture();
+    const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    let previous = await publisher.getStatus(id);
+    const claimed = await publisher.claimNext('wallet-1');
+    if (!claimed || previous?.status !== 'accepted') throw new Error('missing test job');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const now = previous.timestamps.updatedAt;
+    for (let i = 0; i < 2; i++) {
+      const attempt = { ...claimed, timestamps: { ...previous.timestamps, claimedAt: now } };
+      await persistLiftJobRecord(inner, graph, attempt);
+      const reset = buildLiftJobAcceptedReset(attempt, {
+        now, recoveredFrom: 'claimed', txHashChecked: undefined, stampRetriedAt: false,
+      });
+      await persistLiftJobRecord(inner, graph, reset, { previous: attempt });
+      const rows = await subjectRows(inner, graph, jobSubject(id));
+      await expect(persistLiftJobRecord(inner, graph, attempt, { previous })).rejects.toThrow('not written');
+      expect(await subjectRows(inner, graph, jobSubject(id))).toEqual(rows);
+      previous = reset;
+    }
+    await persistLiftJobRecord(inner, graph, claimed, { previous });
+    expect((await publisher.getStatus(id))?.claim?.claimToken).toBe(claimed.claim.claimToken);
+  });
+
+  it.each(['claimed', 'recover-reset', 'reaccept'])('a late %s write leaves the broadcast intact', async kind => {
+    const { publisher, inner } = fixture();
+    Object.defineProperty(inner, 'readGraphCapabilities', { value: { ...inner.readGraphCapabilities, serialUpdates: false } });
+    const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const accepted = await publisher.getStatus(jobId);
+    const claimed = await publisher.claimNext('wallet-1');
+    if (!claimed || accepted?.status !== 'accepted') throw new Error('missing test job');
+    await publisher.update(jobId, 'validated', { validation: KA_VM_VALIDATION });
+    const validated = await publisher.getStatus(jobId);
+    if (validated?.status !== 'validated') throw new Error('missing validation');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const subject = jobSubject(jobId);
+    await inner.deleteByPattern({ graph, subject, predicate: CONTROL_STATUS });
+    await inner.insert([{ graph, subject, predicate: CONTROL_STATUS, object: literal('broadcast') }]);
+    const before = await subjectRows(inner, graph, subject);
+    const previous = kind === 'claimed' ? accepted : kind === 'recover-reset' ? claimed : validated;
+    await expect(persistLiftJobRecord(inner, graph, kind === 'claimed' ? claimed : accepted, { previous }))
+      .rejects.toThrow('not written');
+    expect(await subjectRows(inner, graph, subject)).toEqual(before);
+  });
+
+  it('reasserts a missing request under the same guard and rejects a different update time or claim', async () => {
+    const { publisher, inner } = fixture();
+    const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    const previous = await publisher.getStatus(id);
+    const claimed = await publisher.claimNext('wallet-1');
+    if (!claimed?.claim || previous?.status !== 'accepted') throw new Error('missing claim');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    await persistLiftJobRecord(inner, graph, previous);
+    const changed = { ...previous, timestamps: { ...previous.timestamps, updatedAt: previous.timestamps.updatedAt + 1 } };
+    const subject = requestSubject(id);
+    const before = await subjectRows(inner, graph, subject);
+    expect(before.length).toBeGreaterThan(0);
+    await inner.deleteByPattern({ graph, subject });
+    await expect(persistLiftJobRecord(inner, graph, claimed, { previous: changed })).rejects.toThrow('not written');
+    expect(await subjectRows(inner, graph, subject)).toEqual([]);
+    const update = vi.spyOn(inner, 'update');
+    await persistLiftJobRecord(inner, graph, claimed, { previous });
+    expect(await subjectRows(inner, graph, subject)).toEqual(before);
+    const { jobQuads, requestQuads } = serializeJobRecord(claimed, graph);
+    expect(update.mock.calls[0]?.[1]?.change?.quads).toEqual([...jobQuads, ...requestQuads]);
+    const wrong = { ...claimed, claim: { ...claimed.claim, claimToken: 'different' } };
+    await expect(persistLiftJobRecord(inner, graph, previous, { previous: wrong })).rejects.toThrow('not written');
+  });
+
   it.each(['admission', 'claimed-to-validated'] as const)(
     'uses one receiver-bound compound primary call for %s, with no separate request insert',
     async (stage) => {

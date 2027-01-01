@@ -204,7 +204,7 @@ export class AsyncLiftClaimCoordinator {
         );
 
         this.dependencies.assertJobMatchesStatus(owned);
-        const committed = requireActiveLiftJobClaim(await this.dependencies.writeJob(section, owned, 'claimed'));
+        const committed = requireActiveLiftJobClaim(await this.dependencies.writeJob(section, owned, 'claimed', { previous: current }));
         await this.writeWalletLock({
           walletId,
           jobId: owned.jobId,
@@ -651,7 +651,7 @@ export class AsyncLiftClaimCoordinator {
       commitRecoveryReset: async (reset) => await close(async (before) => {
         this.assertLifecycleTransition(before, reset, 'accepted');
         // Reset must be claim-visible before the one-shot wallet-release notification fires.
-        const committed = await this.dependencies.writeJob(section, reset, 'recover-reset');
+        const committed = await this.dependencies.writeJob(section, reset, 'recover-reset', { previous: before });
         asyncAdmissionUsage.recordLiftReclaim();
         await this.releaseJobOwnership(before);
         return committed;
@@ -676,7 +676,7 @@ export class AsyncLiftClaimCoordinator {
       commitReaccept: async (accepted) => await close(async (before) => {
         this.assertLifecycleTransition(before, accepted, 'accepted');
         await this.releaseJobOwnership(before);
-        return await this.dependencies.writeJob(section, accepted, 'reaccept');
+        return await this.dependencies.writeJob(section, accepted, 'reaccept', { previous: before });
       }),
       commitRemoval: async () => await close(async (before) => {
         await this.releaseJobOwnership(before);

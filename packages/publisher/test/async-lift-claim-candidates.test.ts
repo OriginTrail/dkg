@@ -22,6 +22,34 @@ describe('combined retry and accepted claim candidates', () => {
     return { p, id };
   }
 
+  it.each(['claim', 'recover', 'retry'])('guards a delayed %s at the publisher boundary', async stage => {
+    const { p, id } = stage === 'retry' ? await failure() : await (async () => {
+      const p = h.createPublisher();
+      return { p, id: await p.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest()) };
+    })();
+    if (stage === 'recover') expect((await p.claimNext('wallet-a'))?.jobId).toBe(id);
+    h.advance(600_000);
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const subject = jobSubject(id);
+    const original = h.store.update.bind(h.store);
+    let intercepted = false;
+    const update = vi.spyOn(h.store, 'update').mockImplementation(async (...args) => {
+      if (!intercepted && args[0].includes(`<${subject}>`)) {
+        intercepted = true;
+        await h.store.deleteByPattern({ graph, subject, predicate: CONTROL_STATUS });
+        await h.store.insert([{ graph, subject, predicate: CONTROL_STATUS, object: literal('broadcast') }]);
+      }
+      return original(...args);
+    });
+    try {
+      const work = stage === 'recover' ? p.recover() : p.claimNext('wallet-b');
+      await expect(work).rejects.toThrow('not written');
+      expect(intercepted).toBe(true);
+      expect(await h.store.query(`ASK { GRAPH <${graph}> { <${subject}> <${CONTROL_STATUS}> "broadcast" } }`))
+        .toMatchObject({ type: 'boolean', value: true });
+    } finally { update.mockRestore(); }
+  });
+
   it('claims from a single combined snapshot when no retries are due', async () => {
     const p = h.createPublisher();
     const id = await p.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
@@ -102,9 +130,9 @@ describe('combined retry and accepted claim candidates', () => {
     const next = await p.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest({ name: 'later', shareOperationId: 'later' }));
     h.advance(20_000);
     const error = new Error('reaccept store failure');
-    const original = h.store.replaceSubjectAndInsert.bind(h.store);
-    const replace = vi.spyOn(h.store, 'replaceSubjectAndInsert').mockImplementation(async (...args) => {
-      if (args[1] === jobSubject(id)) throw error;
+    const original = h.store.update.bind(h.store);
+    const replace = vi.spyOn(h.store, 'update').mockImplementation(async (...args) => {
+      if (args[0].includes(`<${jobSubject(id)}>`)) throw error;
       return original(...args);
     });
     const query = vi.spyOn(h.store, 'query');

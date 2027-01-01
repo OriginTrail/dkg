@@ -351,7 +351,8 @@ export function buildLiftJobAcceptedReset(
     status: 'accepted',
     timestamps: {
       acceptedAt: job.timestamps.acceptedAt,
-      lastRecoveredAt: options.now,
+      // A reset distinguishes successive accepted records even if the clock stalls.
+      lastRecoveredAt: Math.max(options.now, (job.timestamps.lastRecoveredAt ?? -1) + 1),
       updatedAt: options.now,
       // #3639 — an interruption keeps the last retry's time: it is the job's place in the claim order.
       ...(options.stampRetriedAt ? { lastRetriedAt: options.now }
