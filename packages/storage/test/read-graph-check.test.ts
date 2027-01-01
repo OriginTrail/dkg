@@ -10,7 +10,7 @@ import { checkReadGraph, memberGraphListingQuery, readGraphCheckCounting } from 
 import { ReadGraphCheckSchedule, startReadGraphChecks } from '../src/read-graph/check-schedule.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/background-slot.js';
 import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
-import { parseReadGraphIri } from '@origintrail-official/dkg-core';
+import { contextGraphMetaUri, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import {
   readGraphEarlierHeldCount, readGraphFirstHolderCountQuery, readGraphHeldTripleCount,
@@ -368,6 +368,34 @@ describe('read-graph checks under concurrent writes', () => {
     observer.before(async event => { if (event.kind === 'probe' && !replace.mock.calls.length) replace(); });
     await expectSkipped();
     expect((await checkReadGraph(store, wholeVm, 'full')).outcome).toBe('consistent');
+  });
+
+  it.each([
+    ['full', 'a member probe'], ['full', 'the registry read'], ['sampled', 'the wait for the lock'],
+  ] as const)('keeps a %s check through a _meta write that changes no membership, during %s', async (mode, point) => {
+    const { fixture, layer, adapter, store, wholeVm } = await fullFixture();
+    const meta = contextGraphMetaUri(fixture.registry.contextGraphId);
+    const write = vi.fn(() => store.insert([q('urn:s:unrelated', '"label"', meta)]));
+    let outcome: string;
+    if (point === 'the wait for the lock') {
+      const release = deferred();
+      const holding = layer.runtime.locks.withLocks([wholeVm], () => release.promise);
+      const written = write();
+      const check = checkReadGraph(store, wholeVm, mode);
+      // The write queued for the lock first, so it installs the registry before the check probes.
+      await new Promise((done) => setTimeout(done, 50));
+      release.resolve();
+      await Promise.all([holding, written]);
+      outcome = (await check).outcome;
+    } else {
+      adapter.beforeQuery = async (sparql) => {
+        const here = point === 'a member probe' ? isMissingProbe(sparql) : sparql.startsWith('SELECT DISTINCT ?name ?child');
+        if (here && !write.mock.calls.length) await write();
+      };
+      outcome = (await checkReadGraph(store, wholeVm, mode)).outcome;
+    }
+    expect(write).toHaveBeenCalledOnce();
+    expect(outcome).toBe('consistent');
   });
 
   it.each([false, true])('restarts at the listing after a write during a recheck (counting %s)', async (counting) => {
