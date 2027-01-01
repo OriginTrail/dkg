@@ -47,7 +47,7 @@ import type {
   BrowserWalletRpcMethod,
 } from './chain-adapter.js';
 import { HubResolutionCache } from './hub-resolution-cache.js';
-import { SignerWriteBinding, type BoundSignerWrites } from './signer-write-state.js';
+import { SignerWriteRegistry, type SignerWriteBinding, type WalletWrites } from './signer-write-state.js';
 import { beforeReplacement, runBeforeBroadcast, type BeforeRegistrationBroadcast } from './context-graph-registration-transaction.js';
 import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-official/dkg-core';
 import { loadAbi } from './evm-adapter-abi.js';
@@ -177,7 +177,7 @@ export { CG_REGISTRY_MAX_SCAN_PAGES, RESOLVE_CONTRACT_ADDRESS_MEMO_TTL_MS } from
 
 type SerializedSignerWriteContext = {
   prepare: (contract: Contract, method: string, args: readonly unknown[], label: string, opts?: ContractWriteOptions) => Promise<PreparedTransaction>;
-  state: BoundSignerWrites;
+  state: WalletWrites;
   sendContractTransaction: ContractWriteSender;
   /** Refresh the lane-health clock after a meaningful write-stage boundary. */
   markProgress: () => void;
@@ -1226,11 +1226,11 @@ export class EVMChainAdapterBase {
     this.rpcUrls = resolveRpcUrls(config.rpcUrl, config.rpcUrls);
     this.receiptTimeoutMs = resolveReceiptTimeoutMs(config.receiptTimeoutMs);
     const network = configuredStaticChainId(config);
-    this.signerWrites = new SignerWriteBinding({
+    this.signerWrites = (config.signerWrites ?? new SignerWriteRegistry()).bind({
       observeAfterMs: TX_SERIALIZER_OBSERVE_AFTER_MS,
       observeIntervalMs: TX_SERIALIZER_OBSERVE_INTERVAL_MS,
       stallAfterMs: resolveTxSerializerStallAfterMs(this.receiptTimeoutMs),
-    }, config.signerWrites, network, () => this.getEvmChainId());
+    }, config.signerWrites ? network : 0n, () => this.getEvmChainId());
     this.finalityConfirmations = resolveFinalityConfirmations(config.finalityConfirmations);
     // Strict `=== true`: an operator who has not stated an opinion, or who
     // supplied a truthy-but-not-boolean value from a config file, gets the
@@ -1928,7 +1928,7 @@ export class EVMChainAdapterBase {
      * wallet that signed it, the nonce read at signing, and the lane-progress
      * callback a replacement refreshes. Without it the wait never replaces.
      * A registration also has the hook that keeps each replacement. */
-    speedUp?: { state: Pick<BoundSignerWrites, 'sent' | 'spends'>; signer: EvmSigner; nonce: number | undefined; markProgress?: () => void; beforeBroadcast?: BeforeRegistrationBroadcast },
+    speedUp?: { state: WalletWrites; signer: EvmSigner; nonce: number | undefined; markProgress?: () => void; beforeBroadcast?: BeforeRegistrationBroadcast },
   ): Promise<ethers.TransactionReceipt> {
     // Bounded set-retry, BROADCAST phase ONLY: after a full per-endpoint
     // broadcast pass exhausts with a retryable error (a brief all-endpoints-429),
@@ -1942,19 +1942,20 @@ export class EVMChainAdapterBase {
     // receipt wait's own, bounded step (stuck-transaction-recovery.ts).
     await this.broadcastSignedTransactionWithRetries(signedTx, txHash, label);
     if (speedUp) {
-      const { state, signer, nonce, beforeBroadcast } = speedUp;
-      if (beforeBroadcast) state.sent.acceptedRegistration(signer.address, nonce, ethers.Transaction.from(signedTx).data);
-      else state.sent.accepted(signer.address, nonce);
+      const { state, nonce, beforeBroadcast } = speedUp;
+      if (beforeBroadcast) state.acceptedRegistration(nonce, ethers.Transaction.from(signedTx).data);
+      else state.accepted(nonce);
     }
     const recovery = speedUp && this.createStuckTransactionRecovery({
       signer: speedUp.signer,
       signedTx,
       txHash,
-      nonce: speedUp.nonce, label, beforeBroadcast: beforeReplacement(speedUp.beforeBroadcast, speedUp.signer.address),
-      ...(speedUp.markProgress ? { onReplaced: speedUp.markProgress } : {}),
+      nonce: speedUp.nonce, label, beforeBroadcast: beforeReplacement(speedUp.beforeBroadcast, speedUp.state.address),
+      // The lane is held until the receipt, so no other write of this node can have the nonce.
+      ...(speedUp.markProgress ? { onReplaced: speedUp.markProgress, beforeSendingAgain: async () => {} } : {}),
     });
     const receipt = this.waitForReceiptWithFailover(txHash, label, recovery);
-    return (speedUp ? speedUp.state.spends.settledBy(speedUp.signer.address, speedUp.nonce, receipt) : receipt)
+    return (speedUp ? speedUp.state.settledBy(speedUp.nonce, receipt) : receipt)
       .catch(explainOutOfGasRevert(signedTx));
   }
 
@@ -2034,7 +2035,7 @@ export class EVMChainAdapterBase {
         preBroadcastTxHash,
         `V10 ${label}`,
       );
-      ctx.state.sent.accepted(signer.address, nonce);
+      ctx.state.accepted(nonce);
       ctx.markProgress();
       try {
         await onBroadcastAccepted?.({ txHash: preBroadcastTxHash, nonce });
@@ -2047,7 +2048,7 @@ export class EVMChainAdapterBase {
           `tx=${preBroadcastTxHash}: ${hookErr instanceof Error ? hookErr.message : String(hookErr)}`,
         );
       }
-      return { preBroadcastTxHash, signedTx, nonce, spends: ctx.state.spends };
+      return { preBroadcastTxHash, signedTx, nonce, settledBy: ctx.state.settledBy };
     }, label);
 
     // A replacement keeps the nonce, so the speed-up runs outside the lane:
@@ -2065,7 +2066,7 @@ export class EVMChainAdapterBase {
     // An approval keeps the regular interval: the transaction it is for is prepared right after it.
     const earlyLookupsMs = label === 'publish' || label === 'update'
       ? earlyReceiptLookupsMs(this.blockTimes.blockTimeMs()) : undefined;
-    const receipt = await prepared.spends.settledBy(signer.address, prepared.nonce,
+    const receipt = await prepared.settledBy(prepared.nonce,
       this.waitForReceiptWithFailover(prepared.preBroadcastTxHash, `V10 ${label}`, recovery, undefined, earlyLookupsMs));
     if (!receipt) onNullReceipt(prepared.preBroadcastTxHash);
     return receipt;
@@ -2078,12 +2079,12 @@ export class EVMChainAdapterBase {
    */
   private async prepareWithState(
     contract: Contract, method: string, args: readonly unknown[], signer: EvmSigner,
-    label: string, opts: ContractWriteOptions | undefined, { sent, spends }: BoundSignerWrites,
+    label: string, opts: ContractWriteOptions | undefined, wallet: WalletWrites,
   ): Promise<PreparedTransaction> {
-    const prepared = await sent.prepare(signer.address, label, (nonceWait) =>
+    const prepared = await wallet.prepare(label, (nonceWait) =>
       this.rpcFailover.prepareTransaction(contract, method, args, signer, label, opts, nonceWait))
       .catch((err: unknown) => { throw refusedBeforeSigning(err); });
-    spends.record(signer.address, prepared.transaction, opts?.spendsTrac);
+    wallet.record(prepared.transaction, opts?.spendsTrac);
     return prepared;
   }
 
@@ -2126,31 +2127,25 @@ export class EVMChainAdapterBase {
      */
     writeLabel: string,
   ): Promise<T> {
-    return this.signerWrites.run(signer.address, writeLabel, (state, markProgress) => fn({
-      state,
-      markProgress,
-      prepare: (contract, method, args, label, opts) =>
-        this.prepareWithState(contract, method, args, signer, label, opts, state),
-      sendContractTransaction: async (contract, method, args, innerSigner, label, opts) => {
-        if (ethers.getAddress(innerSigner.address) !== ethers.getAddress(signer.address)) {
-          throw new Error(
-            `chain: scoped signer write for ${signer.address} cannot send with ${innerSigner.address}`,
+    const address = signer.address;
+    return this.signerWrites.run(address, writeLabel, (state, markProgress) => {
+      const prepare: SerializedSignerWriteContext['prepare'] = (contract, method, args, label, opts) => {
+        if (ethers.getAddress(signer.address) !== ethers.getAddress(address)) throw new Error('signer changed during wallet write');
+        return this.prepareWithState(contract, method, args, signer, label, opts, state);
+      };
+      return fn({ state, markProgress, prepare,
+        sendContractTransaction: async (contract, method, args, innerSigner, label, opts) => {
+          if (ethers.getAddress(innerSigner.address) !== ethers.getAddress(address)) {
+            throw new Error(`chain: scoped signer write for ${address} cannot send with ${innerSigner.address}`);
+          }
+          const receipt = await this.sendContractTransactionUnlocked(
+            contract, method, args, innerSigner, label, opts, markProgress, state, prepare,
           );
-        }
-        const receipt = await this.sendContractTransactionUnlocked(
-          contract,
-          method,
-          args,
-          innerSigner,
-          label,
-          opts,
-          markProgress,
-          state,
-        );
-        markProgress();
-        return receipt;
-      },
-    })).catch((err: unknown) => { this.noteShortWallet(signer.address, err); throw err; });
+          markProgress();
+          return receipt;
+        },
+      });
+    }).catch((err: unknown) => { this.noteShortWallet(address, err); throw err; });
   }
 
   /** The wallet was refused for gas money: others go first for a while, and its balances are read anew. */
@@ -2181,7 +2176,7 @@ export class EVMChainAdapterBase {
     // The holding lane's progress callback: a stuck-transaction replacement
     // during the receipt wait is write-stage progress.
     markProgress: () => void,
-    state: BoundSignerWrites,
+    state: WalletWrites, prepare: SerializedSignerWriteContext['prepare'],
   ): Promise<ethers.TransactionReceipt> {
     // Parent span for the whole send. Broadcast + receipt-wait open their own
     // nested spans/metrics (chain.tx_submit / chain.tx_wait) inside
@@ -2193,7 +2188,7 @@ export class EVMChainAdapterBase {
         // Prepare with per-endpoint failover (shared with the V10 path), sign the
         // prepared tx once, then broadcast+confirm it. The V10 path signs the same
         // way and puts its `onBroadcast` WAL checkpoint between signing and broadcast.
-        const prepared = await this.prepareWithState(contract, method, args, signer, label, opts, state);
+        const prepared = await prepare(contract, method, args, label, opts);
         const { signedTx, txHash, nonce } = await this.signPreparedTransaction(prepared);
         span.setAttribute('dkg.tx_hash', txHash);
         await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce, signedTx });

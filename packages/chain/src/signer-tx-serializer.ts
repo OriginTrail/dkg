@@ -47,8 +47,6 @@ export class SignerTxLanes {
 }
 
 interface Lane {
-  timerPolicy?: Pick<SignerTxSerializerOptions, 'observeAfterMs' | 'observeIntervalMs'>;
-  lastObservationAt?: number;
   /** Authoritative FIFO tail for this lane. It never rejects. */
   tail: Promise<void>;
   /** Queued + running operations. */
@@ -59,9 +57,7 @@ interface Lane {
   };
   /** Insertion-ordered, so the first entry is the longest-waiting. */
   waiters: Set<Waiter>;
-  /** Exactly one observer lifecycle per wallet lane. */
-  firstTimer?: ReturnType<typeof setTimeout>;
-  repeatTimer?: ReturnType<typeof setInterval>;
+  observer: LaneObserver;
 }
 
 /**
@@ -91,7 +87,7 @@ export class SignerTxSerializer {
     key = signerWalletKey(key);
     let lane = this.lanes.get(key);
     if (!lane) {
-      lane = { tail: Promise.resolve(), depth: 0, waiters: new Set() };
+      lane = { tail: Promise.resolve(), depth: 0, waiters: new Set(), observer: new LaneObserver(this.now) };
       this.lanes.set(key, lane);
     }
     const currentLane = lane;
@@ -104,7 +100,7 @@ export class SignerTxSerializer {
       const startedAt = this.now();
       const holder = { label, startedAt, lastProgressAt: startedAt, policy: this.options, observe: this.onObserve };
       currentLane.holder = holder;
-      this.ensureObserver(displayKey, currentLane);
+      currentLane.observer.start(displayKey, currentLane);
       const markProgress = () => {
         // Ignore a late callback from a holder that has already released the
         // lane; it must never refresh the health of its successor.
@@ -132,7 +128,7 @@ export class SignerTxSerializer {
         && currentLane.depth === 0
         && this.lanes.get(key) === currentLane
       ) {
-        this.clearObserver(currentLane);
+        currentLane.observer.clear();
         this.lanes.delete(key);
       }
     });
@@ -159,42 +155,50 @@ export class SignerTxSerializer {
     return classifyLaneState(lane, this.now(), lane?.holder?.policy.stallAfterMs ?? this.options.stallAfterMs);
   }
 
-  private ensureObserver(key: string, lane: Lane): void {
+}
+
+class LaneObserver {
+  constructor(private readonly now: () => number) {}
+  private timerPolicy?: Pick<SignerTxSerializerOptions, 'observeAfterMs' | 'observeIntervalMs'>;
+  private lastObservationAt?: number;
+  private firstTimer?: ReturnType<typeof setTimeout>;
+  private repeatTimer?: ReturnType<typeof setInterval>;
+  start(key: string, lane: Lane): void {
     const policy = lane.holder?.policy;
     if (!policy) return;
-    const previous = lane.timerPolicy;
+    const previous = this.timerPolicy;
     if (previous?.observeAfterMs === policy.observeAfterMs && previous.observeIntervalMs === policy.observeIntervalMs) return;
-    this.clearObserver(lane);
-    lane.timerPolicy = { observeAfterMs: policy.observeAfterMs, observeIntervalMs: policy.observeIntervalMs };
+    this.clear();
+    this.timerPolicy = { observeAfterMs: policy.observeAfterMs, observeIntervalMs: policy.observeIntervalMs };
     // A succession of short holders must not restart the oldest waiter's
     // delay. Also respect the new observer's repeat interval across handoff.
     const oldest = lane.waiters.values().next().value as Waiter | undefined;
     const now = this.now();
     const due = oldest === undefined ? now + policy.observeAfterMs : Math.max(
       oldest.queuedAt + policy.observeAfterMs,
-      (lane.lastObservationAt ?? -Infinity) + policy.observeIntervalMs,
+      (this.lastObservationAt ?? -Infinity) + policy.observeIntervalMs,
     );
-    lane.firstTimer = setTimeout(() => {
-      lane.firstTimer = undefined;
+    this.firstTimer = setTimeout(() => {
+      this.firstTimer = undefined;
       this.emit(key, lane);
-      lane.repeatTimer = setInterval(
+      this.repeatTimer = setInterval(
         () => this.emit(key, lane),
         policy.observeIntervalMs,
       );
-      lane.repeatTimer.unref?.();
+      this.repeatTimer.unref?.();
     }, Math.max(0, due - now));
-    lane.firstTimer.unref?.();
+    this.firstTimer.unref?.();
   }
 
-  private clearObserver(lane: Lane): void {
-    lane.timerPolicy = undefined;
-    if (lane.firstTimer !== undefined) {
-      clearTimeout(lane.firstTimer);
-      lane.firstTimer = undefined;
+  clear(): void {
+    this.timerPolicy = undefined;
+    if (this.firstTimer !== undefined) {
+      clearTimeout(this.firstTimer);
+      this.firstTimer = undefined;
     }
-    if (lane.repeatTimer !== undefined) {
-      clearInterval(lane.repeatTimer);
-      lane.repeatTimer = undefined;
+    if (this.repeatTimer !== undefined) {
+      clearInterval(this.repeatTimer);
+      this.repeatTimer = undefined;
     }
   }
 
@@ -213,7 +217,7 @@ export class SignerTxSerializer {
       holdElapsedMs < holder.policy.observeAfterMs
       && (oldestWaiterMs ?? 0) < holder.policy.observeAfterMs
     ) return;
-    lane.lastObservationAt = now;
+    this.lastObservationAt = now;
     holder.observe({
       key,
       depth: lane.depth,

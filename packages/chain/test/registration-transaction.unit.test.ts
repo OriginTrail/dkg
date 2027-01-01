@@ -68,6 +68,8 @@ describe('the transaction of a registration, before it is sent', () => {
 describe('a registration that is sent again', () => {
   const GRAPH = { accessPolicy: 1, publishPolicy: 0, publishAuthorityAccountId: 5n, participantAgents: [WALLET], nameHash: NAME_HASH } as const;
   const current = async () => undefined;
+  /** The versions in the order of their first send: while the endpoint doesn't count one, it is sent again unchanged. */
+  const versionsOf = (sends: readonly ethers.Transaction[]) => [...new Set(sends.map(({ hash }) => hash))];
 
   /** The create got an accepted answer and was then lost. `held`: the endpoint still counts it. `keeps`: how many versions can be stored. */
   async function lost({ held = false, baseFeePerGas = 100n, keeps = Infinity } = {}) {
@@ -116,8 +118,8 @@ describe('a registration that is sent again', () => {
 
   it('keeps every version with higher fees before it is sent', async () => {
     const { kept, swallowed, sentUnkept, state, again } = await lost();
-    expect(swallowed.length).toBeGreaterThan(1);
-    expect(kept.map(({ txHash }) => txHash)).toEqual(swallowed.map(({ hash }) => hash));
+    expect(versionsOf(swallowed).length).toBeGreaterThan(1);
+    expect(kept.map(({ txHash }) => txHash)).toEqual(versionsOf(swallowed));
     expect(new Set(kept.map(({ nonce }) => nonce))).toEqual(new Set([13]));
 
     state.swallow = true;
@@ -131,12 +133,14 @@ describe('a registration that is sent again', () => {
   it('does not send a version with higher fees that could not be kept', async () => {
     const { kept, swallowed, sentUnkept, state, again } = await lost({ keeps: 1 });
     expect(kept).toHaveLength(1);
-    expect(swallowed.map(({ hash }) => hash)).toEqual([kept[0]!.txHash]);
+    expect(versionsOf(swallowed)).toEqual([kept[0]!.txHash]);
+    const sends = swallowed.length;
 
     // Sent again, it goes out as it was kept, and no other version does.
     state.swallow = true;
     expect((await again()).error.message).toContain('timed out');
-    expect(swallowed.map(({ hash }) => hash)).toEqual([kept[0]!.txHash, kept[0]!.txHash]);
+    expect(swallowed.length).toBeGreaterThan(sends);
+    expect(versionsOf(swallowed)).toEqual([kept[0]!.txHash]);
     expect(sentUnkept).toEqual([]);
   });
 
@@ -329,7 +333,18 @@ describe('a registration that is sent again', () => {
     wanted = true;
     state.baseFeePerGas = 100n;
     expect((await again(kept[0], changes, ask)).error.message).toContain('timed out');
-    expect(swallowed.slice(versions).map(({ hash }) => hash)).toEqual([kept[0]!.txHash]);
+    expect(versionsOf(swallowed.slice(versions))).toEqual([kept[0]!.txHash]);
+
+    // It changes before a check that would send the same version again.
+    const sends = swallowed.length;
+    wanted = true;
+    const { getTransactionCount } = provider;
+    provider.getTransactionCount = async (address: string, tag: string) => {
+      if (tag === 'pending') wanted = false;
+      return getTransactionCount(address, tag);
+    };
+    expect((await again(kept[0], keep, ask)).error.message).toContain('timed out');
+    expect(swallowed.slice(sends).map(({ hash }) => hash)).toEqual([kept[0]!.txHash]);
   });
 
   it('comes before a write that is asked for right after it, and leaves the next nonces as they are', async () => {
@@ -384,21 +399,25 @@ describe('a registration that is sent again', () => {
     expect(error.message).toContain('timed out');
     expect(tookMs).toBeGreaterThan(adapter.receiptTimeoutMs * 0.8);
     expect(tookMs).toBeLessThan(adapter.receiptTimeoutMs * 1.2);
-    expect(swallowed.length - before).toBe(3);
+    expect(versionsOf(swallowed.slice(before))).toHaveLength(3);
   });
 
   it('does not add up its fees over many tries', async () => {
     const { again, state, swallowed } = await lost();
     state.swallow = true;
     const first = swallowed[0]!;
-    for (let i = 0; i < 12; i += 1) await again();
+    let before = first;
+    for (let i = 0; i < 12; i += 1) {
+      before = swallowed.at(-1)!;
+      await again();
+    }
     const last = swallowed.at(-1)!;
     // Nothing has changed on the chain, so a new registration would offer what the first one did.
     for (const fee of ['maxFeePerGas', 'maxPriorityFeePerGas'] as const) {
       expect(last[fee]).toBeGreaterThanOrEqual(first[fee]! * 3n);
       expect(last[fee]).toBeLessThan(first[fee]! * 4n);
     }
-    expect(swallowed.at(-2)!.hash).toBe(last.hash);
+    expect(before.hash).toBe(last.hash);
     // The chain asks for more now.
     state.baseFeePerGas = 50_000_000_000n;
     state.swallow = false;

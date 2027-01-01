@@ -18,10 +18,19 @@
  *
  * | account nonce vs ours | before the deadline           | at the deadline                     |
  * |-----------------------|-------------------------------|-------------------------------------|
- * | equal: next to mine   | replace if priced below base  | replace and renew the deadline      |
+ * | equal: next to mine   | replace if priced below base, | replace and renew the deadline      |
+ * |                       | send again if forgotten       |                                     |
  * | lower: queued behind  | wait                          | renew the deadline (still ours)     |
  * | higher: slot consumed | wait (our receipt may follow) | look every hash up once more, then  |
  * |                       |                               | give up: the timeout surfaces       |
+ *
+ * An endpoint can accept a transaction and forget it. Nothing would mine it then until the deadline
+ * replaces it, and every later write of the wallet would wait for that. So a write that holds its
+ * wallet's lane is sent again as soon as a check finds that the endpoint doesn't count it (its
+ * pending count is not above our nonce). The same signed bytes go out: they have the same hash, and
+ * the chain takes them once, so sending them too often costs nothing. The lane itself is never given
+ * up earlier: the next write would get the number of a transaction that may still be mined. Outside
+ * the lane another write of the wallet may have that number by now, so nothing is sent again there.
  *
  * Replacing does not change the nonce, so it never races the wallet's nonce
  * lane: every later transaction already holds a higher one. A replacement that
@@ -84,6 +93,7 @@ export type StuckTransactionDecision =
   | { readonly action: 'give-up' }
   | { readonly action: 'final-lookup' }
   | { readonly action: 'renew-deadline' }
+  | { readonly action: 'send-again' }
   | { readonly action: 'replace'; readonly reason: 'underpriced' | 'unmined'; readonly renewDeadline: boolean };
 
 /** What one check does; see the table in the module comment. */
@@ -92,6 +102,8 @@ export function decideStuckTransaction(input: {
   readonly nonce: number;
   /** The account's mined nonce count at the chain head. */
   readonly latestNonce: number;
+  /** The same count with the endpoint's waiting transactions, where it was read and answered. */
+  readonly pendingNonce?: number;
   /** The latest block's base fee, or null when the chain reports none. */
   readonly baseFeePerGas: bigint | null;
   /** `maxFeePerGas` of the most recently signed of the transaction's hashes. */
@@ -114,9 +126,8 @@ export function decideStuckTransaction(input: {
       : { action: 'give-up' };
   }
   const underpriced = input.baseFeePerGas !== null && input.maxFeePerGas < input.baseFeePerGas;
-  return underpriced && input.replacementsLeft > 0
-    ? { action: 'replace', reason: 'underpriced', renewDeadline: false }
-    : { action: 'wait' };
+  if (underpriced && input.replacementsLeft > 0) return { action: 'replace', reason: 'underpriced', renewDeadline: false };
+  return input.pendingNonce !== undefined && input.pendingNonce <= input.nonce ? { action: 'send-again' } : { action: 'wait' };
 }
 
 /** One signed version of the transaction. */
@@ -128,8 +139,8 @@ export interface TrackedTransaction {
 
 /** What a recovery needs from the chain; every method may throw. */
 export interface StuckTransactionPort {
-  /** One endpoint's account nonce count at `latest` and that block's base fee. */
-  readChainHead(): Promise<{ latestNonce: number; baseFeePerGas: bigint | null }>;
+  /** One endpoint's account nonce count at `latest` and that block's base fee; `pendingNonce` only with `sendAgain`. */
+  readChainHead(): Promise<{ latestNonce: number; pendingNonce?: number; baseFeePerGas: bigint | null }>;
   /** Fees a transaction signed now would carry, given the latest base fee. */
   priceFees(baseFeePerGas: bigint): Promise<Eip1559Fees>;
   sign(request: ReturnType<typeof replacementTransactionRequest>): Promise<{ signedTx: string; txHash: string }>;
@@ -139,6 +150,8 @@ export interface StuckTransactionPort {
    */
   beforeBroadcast?: (signal: ReplacementBroadcastSignal, signedTx: string) => Promise<void> | void;
   broadcast(signedTx: string, txHash: string): Promise<void>;
+  /** Send a version that was sent before once more. Only for a write that holds its wallet's lane. */
+  sendAgain?: (signedTx: string, txHash: string) => Promise<void>;
   /** Called after a replacement was accepted by an endpoint. */
   onReplaced?: () => void;
 }
@@ -216,7 +229,7 @@ export class StuckTransactionRecovery {
     if (!context.deadlineReached && now < this.nextCheckAtMs) return { action: 'continue-polling' };
     this.nextCheckAtMs = now + this.options.checkIntervalMs;
 
-    let head: { latestNonce: number; baseFeePerGas: bigint | null };
+    let head: Awaited<ReturnType<StuckTransactionPort['readChainHead']>>;
     try {
       head = await this.options.port.readChainHead();
     } catch (err) {
@@ -227,6 +240,7 @@ export class StuckTransactionRecovery {
     const decision = decideStuckTransaction({
       nonce: this.options.nonce,
       latestNonce: head.latestNonce,
+      pendingNonce: this.options.port.sendAgain && head.pendingNonce,
       baseFeePerGas: head.baseFeePerGas,
       maxFeePerGas: newest.fees.maxFeePerGas,
       deadlineReached: context.deadlineReached,
@@ -247,6 +261,9 @@ export class StuckTransactionRecovery {
           `earlier nonce (account nonce ${head.latestNonce}, ours ${this.options.nonce}); waiting again`,
         );
         return { action: 'renew-deadline', pollForMs: this.options.receiptTimeoutMs };
+      case 'send-again':
+        await this.sendAgain();
+        return { action: 'continue-polling' };
       case 'replace': {
         const sent = await this.replace(newest, head.baseFeePerGas, decision.reason);
         if (!sent) return { action: context.deadlineReached ? 'stop' : 'continue-polling' };
@@ -256,6 +273,18 @@ export class StuckTransactionRecovery {
           pollForMs: decision.renewDeadline ? this.options.receiptTimeoutMs : this.options.checkIntervalMs,
         };
       }
+    }
+  }
+
+  /** The version an endpoint accepted last, byte for byte. A failure changes nothing: the wait goes on. */
+  private async sendAgain(): Promise<void> {
+    const { label, nonce, port } = this.options;
+    const { signedTx, txHash } = this.tracked.find((tx) => tx.txHash === this.acceptedTxHash)!;
+    try {
+      await port.sendAgain!(signedTx, txHash);
+      this.log(`[chain] ${label} tx ${txHash} at nonce ${nonce} was not counted by the endpoint any more; sent it again`);
+    } catch (err) {
+      this.log(`[chain] ${label} tx ${txHash} at nonce ${nonce} is not counted by the endpoint and could not be sent again: ${describeError(err)}`);
     }
   }
 
@@ -326,6 +355,12 @@ export interface StuckTransactionTarget {
   readonly label: string;
   readonly beforeBroadcast?: (signal: ReplacementBroadcastSignal, signedTx: string) => Promise<void> | void;
   readonly onReplaced?: () => void;
+  /**
+   * Only for a write that holds its wallet's lane until the receipt: lets the same signed
+   * transaction be sent again when the endpoint has forgotten it. Awaited before each such send; if
+   * it fails, that send doesn't happen.
+   */
+  readonly beforeSendingAgain?: () => Promise<void>;
   /** Default {@link MAX_STUCK_TRANSACTION_REPLACEMENTS}. */
   readonly maxReplacements?: number;
 }
@@ -353,7 +388,7 @@ export function stuckTransactionRecoveryFor(
   if (target.nonce === undefined) return undefined;
   const fees = signedEip1559Fees(target.signedTx);
   if (!fees) return undefined;
-  const { signer, label } = target;
+  const { signer, label, beforeSendingAgain } = target;
   return new StuckTransactionRecovery({
     original: { txHash: target.txHash, signedTx: target.signedTx, fees },
     nonce: target.nonce,
@@ -365,11 +400,13 @@ export function stuckTransactionRecoveryFor(
     port: {
       // One endpoint answers both, so the nonce and base fee describe one head.
       readChainHead: () => chain.readHead('stuck transaction check', async (provider) => {
-        const [latestNonce, block] = await Promise.all([
+        const [latestNonce, block, pendingNonce] = await Promise.all([
           provider.getTransactionCount(signer.address, 'latest'),
           provider.getBlock('latest'),
+          // An endpoint without a pending count must not cost the check its speed-up.
+          beforeSendingAgain && provider.getTransactionCount(signer.address, 'pending').catch(() => undefined),
         ]);
-        return { latestNonce, baseFeePerGas: block?.baseFeePerGas ?? null };
+        return { latestNonce, pendingNonce, baseFeePerGas: block?.baseFeePerGas ?? null };
       }, Date.now() + STUCK_TRANSACTION_READ_BUDGET_MS),
       priceFees: (baseFeePerGas) => chain.read('replacement fee pricing', async (provider) =>
         priceEip1559Fees({
@@ -383,6 +420,10 @@ export function stuckTransactionRecoveryFor(
       },
       ...(target.beforeBroadcast ? { beforeBroadcast: target.beforeBroadcast } : {}),
       broadcast: (signedTx, txHash) => chain.broadcast(signedTx, txHash, label),
+      ...(beforeSendingAgain ? { sendAgain: async (signedTx: string, txHash: string) => {
+        await beforeSendingAgain();
+        await chain.broadcast(signedTx, txHash, label);
+      } } : {}),
       ...(target.onReplaced ? { onReplaced: target.onReplaced } : {}),
     },
   });

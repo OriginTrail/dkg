@@ -68,6 +68,10 @@ function ledger(account?: bigint) {
     /** How long a transaction sent from now on takes to be mined; never before an earlier one. */
     blockMs: 0,
     revertNext: false,
+    /** How many of the next transactions are accepted and then forgotten. */
+    forgetNext: 0,
+    /** The bytes of every accepted send, forgotten or not. */
+    accepted: [] as string[],
     sent: [] as Array<{ nonce: number; method: string; hash: string }>,
     receipts: new Map<string, { status: number; minedAt: number }>(),
     depositReads: 0,
@@ -133,6 +137,11 @@ export function simulatedWalletChain(options: {
           );
         }
         if (tx.nonce > next) throw new Error(`gap: next nonce ${next}, tx nonce ${tx.nonce}`);
+        chain.accepted.push(signedTx);
+        if (chain.forgetNext > 0) {
+          chain.forgetNext -= 1;
+          return tx;
+        }
         const after = chain.revertNext ? undefined : execute(funds, tx.to!, tx.data);
         chain.revertNext = false;
         const minedAt = Math.max(before, Date.now() + chain.blockMs);

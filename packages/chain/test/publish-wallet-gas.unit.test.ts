@@ -1,3 +1,4 @@
+import type { BoundSignerWrites } from '../src/signer-write-state.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * A publish whose wallet turns out to be short of gas money, on a node with several wallets.
@@ -107,7 +108,7 @@ describe('a publish whose wallet cannot pay the gas', () => {
     const node = setup([SHORT, PLENTY]);
     node.allowAll();
     node.wallets[1]!.trac = 2n * TRAC - 1n;
-    node.adapter.signerWrites.bound.spends.record(node.wallets[1]!.address, { to: `0x${'aa'.repeat(20)}`, nonce: 6 }, TRAC);
+    (await node.adapter.signerWrites.withState((state: BoundSignerWrites) => state.spends)).record(node.wallets[1]!.address, { to: `0x${'aa'.repeat(20)}`, nonce: 6 }, TRAC);
     expect((await settled(node.publishSuggested())).error).toMatchObject({ code: 'INSUFFICIENT_FUNDS' });
     expect(node.chain.asked.sends).toBe(0);
   });
@@ -233,7 +234,7 @@ describe('a wallet that a publish left before the signature', () => {
     const node = setup([SHORT, PLENTY]);
     node.allowAll();
     expect((await settled(node.publishSuggested())).error).toBeUndefined();
-    expect(node.adapter.signerWrites.bound.spends.total(node.wallets[0]!.address, `0x${'aa'.repeat(20)}`)).toBe(0n);
+    expect((await node.adapter.signerWrites.withState((state: BoundSignerWrites) => state.spends)).total(node.wallets[0]!.address, `0x${'aa'.repeat(20)}`)).toBe(0n);
     node.wallets[0]!.native = PLENTY;
     expect((await settled(node.write(0))).error).toBeUndefined();
     expect(node.sent()).toEqual(['1 publish 7', '0 other 7']);
@@ -245,6 +246,7 @@ describe('a wallet that a publish left before the signature', () => {
     node.chain.blockMs = 5_000;
     const address = node.wallets[0]!.address;
     let behind: Promise<unknown> | undefined;
+    const serializer = await node.adapter.signerWrites.withState((state: BoundSignerWrites) => state.serializer);
     let inLane = 0;
     const prepare = node.adapter.prepareV10WithAllowanceRecovery.bind(node.adapter);
     node.adapter.prepareV10WithAllowanceRecovery = (...args: unknown[]) => {
@@ -252,7 +254,7 @@ describe('a wallet that a publish left before the signature', () => {
       if (!behind) {
         behind = node.write(0);
         behind.catch(() => {});
-        inLane = node.adapter.signerWrites.bound.serializer.depth(address);
+        inLane = serializer.depth(address);
       }
       return prepare(...args);
     };
@@ -374,27 +376,28 @@ describe('other writes of a wallet that is short', () => {
 
 describe('a proof after a publish was refused for gas money', () => {
   /** The first wallet is too short for a publish, and has plenty for a proof. */
-  function afterRefusedPublish(otherLane: 'idle' | 'busy' | 'stalled') {
+  async function afterRefusedPublish(otherLane: 'idle' | 'busy' | 'stalled') {
     const node = setup([SHORT, PLENTY]);
     const { adapter, wallets } = node;
     adapter.shortWallets.note(wallets[0]!.address, { balance: SHORT, cost: PUBLISH_COST, queued: 0n }, undefined);
-    adapter.signerWrites.bound.serializer.state = (address: string) => (address === wallets[1]!.address ? otherLane : 'idle');
+    const serializer = await adapter.signerWrites.withState((state: BoundSignerWrites) => state.serializer);
+    serializer.state = (address: string) => (address === wallets[1]!.address ? otherLane : 'idle');
     adapter.signerIndex = 0;
     return node;
   }
 
   it.each(['busy', 'stalled'] as const)('takes that wallet as before when the lane of the other is %s', async (lane) => {
-    const node = afterRefusedPublish(lane);
+    const node = await afterRefusedPublish(lane);
     expect((await settled(node.adapter.nextRandomSamplingSigner())).value).toMatchObject({ address: node.wallets[0]!.address });
   });
 
   it('takes the other wallet when both are idle', async () => {
-    const node = afterRefusedPublish('idle');
+    const node = await afterRefusedPublish('idle');
     expect((await settled(node.adapter.nextRandomSamplingSigner())).value).toMatchObject({ address: node.wallets[1]!.address });
   });
 
   it('takes them in turn, as before, when the node is set to ignore the lanes', async () => {
-    const node = afterRefusedPublish('stalled');
+    const node = await afterRefusedPublish('stalled');
     node.adapter.idleAwareSelectionDisabled = true;
     expect((await settled(node.adapter.nextRandomSamplingSigner())).value).toMatchObject({ address: node.wallets[0]!.address });
   });

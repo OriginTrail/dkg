@@ -15,13 +15,10 @@ export class WalletTestAdapter extends EVMChainAdapter {
 
 /** Control the test clock at lane creation, before any adapter acquires it. */
 export function walletRegistry(overrides: Partial<SignerTxSerializerOptions> = {}) {
-  const signerWrites = new SignerWriteRegistry();
-  const lanes = signerWrites.forChain(31337n).lanes;
-  const create = lanes.create.bind(lanes);
   let configured: SignerTxSerializerOptions | undefined;
-  lanes.create = options => {
+  const signerWrites = new SignerWriteRegistry(options => {
     configured = options;
-    return create({ ...options, ...overrides });
-  };
+    return { ...options, ...overrides };
+  });
   return { signerWrites, configured: () => configured };
 }
