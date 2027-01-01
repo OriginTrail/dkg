@@ -132,6 +132,8 @@ describe('async-lift primary request/job persistence', () => {
       expect(await subjectRows(inner, graph, jobSubject(id))).toEqual(rows);
       previous = reset;
     }
+    await persistLiftJobRecord(inner, graph, claimed, { previous });
+    expect((await publisher.getStatus(id))?.claim?.claimToken).toBe(claimed.claim.claimToken);
   });
 
   it.each(['claimed', 'recover-reset', 'reaccept'])('a late %s write leaves the broadcast intact', async kind => {
