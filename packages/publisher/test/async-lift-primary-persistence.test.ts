@@ -113,6 +113,7 @@ async function graphRows(store: TripleStore, graph: string) {
 describe('async-lift primary request/job persistence', () => {
   it.each(['claimed', 'recover-reset', 'reaccept'])('a late %s write leaves the broadcast intact', async kind => {
     const { publisher, inner } = fixture();
+    Object.defineProperty(inner, 'readGraphCapabilities', { value: { ...inner.readGraphCapabilities, serialUpdates: false } });
     const jobId = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
     const accepted = await publisher.getStatus(jobId);
     const claimed = await publisher.claimNext('wallet-1');
@@ -140,13 +141,17 @@ describe('async-lift primary request/job persistence', () => {
     const graph = DEFAULT_CONTROL_GRAPH_URI;
     await persistLiftJobRecord(inner, graph, previous);
     const changed = { ...previous, timestamps: { ...previous.timestamps, updatedAt: previous.timestamps.updatedAt + 1 } };
-    await expect(persistLiftJobRecord(inner, graph, claimed, { previous: changed })).rejects.toThrow('not written');
     const subject = requestSubject(id);
     const before = await subjectRows(inner, graph, subject);
     expect(before.length).toBeGreaterThan(0);
     await inner.deleteByPattern({ graph, subject });
+    await expect(persistLiftJobRecord(inner, graph, claimed, { previous: changed })).rejects.toThrow('not written');
+    expect(await subjectRows(inner, graph, subject)).toEqual([]);
+    const update = vi.spyOn(inner, 'update');
     await persistLiftJobRecord(inner, graph, claimed, { previous });
     expect(await subjectRows(inner, graph, subject)).toEqual(before);
+    const { jobQuads, requestQuads } = serializeJobRecord(claimed, graph);
+    expect(update.mock.calls[0]?.[1]?.change?.quads).toEqual([...jobQuads, ...requestQuads]);
     const wrong = { ...claimed, claim: { ...claimed.claim, claimToken: 'different' } };
     await expect(persistLiftJobRecord(inner, graph, previous, { previous: wrong })).rejects.toThrow('not written');
   });
