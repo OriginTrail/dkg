@@ -360,7 +360,7 @@ export interface StuckTransactionTarget {
    * transaction be sent again when the endpoint has forgotten it. Awaited before each such send; if
    * it fails, that send doesn't happen.
    */
-  readonly beforeSendingAgain?: () => Promise<void>;
+  readonly heldLane?: { readonly beforeSendingAgain?: () => Promise<void> };
   /** Default {@link MAX_STUCK_TRANSACTION_REPLACEMENTS}. */
   readonly maxReplacements?: number;
 }
@@ -388,7 +388,7 @@ export function stuckTransactionRecoveryFor(
   if (target.nonce === undefined) return undefined;
   const fees = signedEip1559Fees(target.signedTx);
   if (!fees) return undefined;
-  const { signer, label, beforeSendingAgain } = target;
+  const { signer, label, heldLane } = target;
   return new StuckTransactionRecovery({
     original: { txHash: target.txHash, signedTx: target.signedTx, fees },
     nonce: target.nonce,
@@ -399,15 +399,18 @@ export function stuckTransactionRecoveryFor(
     maxReplacements: target.maxReplacements,
     port: {
       // One endpoint answers both, so the nonce and base fee describe one head.
-      readChainHead: () => chain.readHead('stuck transaction check', async (provider) => {
-        const [latestNonce, block, pendingNonce] = await Promise.all([
-          provider.getTransactionCount(signer.address, 'latest'),
-          provider.getBlock('latest'),
-          // An endpoint without a pending count must not cost the check its speed-up.
-          beforeSendingAgain && provider.getTransactionCount(signer.address, 'pending').catch(() => undefined),
-        ]);
-        return { latestNonce, pendingNonce, baseFeePerGas: block?.baseFeePerGas ?? null };
-      }, Date.now() + STUCK_TRANSACTION_READ_BUDGET_MS),
+      readChainHead: () => {
+        const headDeadline = Date.now() + STUCK_TRANSACTION_READ_BUDGET_MS;
+        return chain.readHead('stuck transaction check', async (provider) => {
+          const [latestNonce, block, pendingNonce] = await Promise.all([
+            provider.getTransactionCount(signer.address, 'latest'),
+            provider.getBlock('latest'),
+            // An endpoint without a pending count must not cost the check its speed-up.
+            heldLane && pendingCount(provider, signer.address, headDeadline),
+          ]);
+          return { latestNonce, pendingNonce, baseFeePerGas: block?.baseFeePerGas ?? null };
+        }, headDeadline);
+      },
       priceFees: (baseFeePerGas) => chain.read('replacement fee pricing', async (provider) =>
         priceEip1559Fees({
           baseFeePerGas,
@@ -420,8 +423,8 @@ export function stuckTransactionRecoveryFor(
       },
       ...(target.beforeBroadcast ? { beforeBroadcast: target.beforeBroadcast } : {}),
       broadcast: (signedTx, txHash) => chain.broadcast(signedTx, txHash, label),
-      ...(beforeSendingAgain ? { sendAgain: async (signedTx: string, txHash: string) => {
-        await beforeSendingAgain();
+      ...(heldLane ? { sendAgain: async (signedTx: string, txHash: string) => {
+        await heldLane.beforeSendingAgain?.();
         await chain.broadcast(signedTx, txHash, label);
       } } : {}),
       ...(target.onReplaced ? { onReplaced: target.onReplaced } : {}),
@@ -455,4 +458,21 @@ export function waitForRecoverableTransactionReceipt(
 /** An error's text for a log line, without the request URL (it may carry an API key) and the transaction. */
 function describeError(err: unknown): string {
   return shortRpcText(errorMessage(err));
+}
+
+// Pending counts are optional. Reserve time for the mandatory head reads even on failover.
+async function pendingCount(provider: JsonRpcProvider, address: string, deadline: number): Promise<number | undefined> {
+  const ms = Math.min(1_000, Math.floor((deadline - Date.now()) / 2));
+  if (ms <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | number | undefined;
+  try {
+    return await Promise.race([
+      provider.getTransactionCount(address, 'pending'),
+      new Promise<undefined>(resolve => { timer = setTimeout(resolve, ms); }),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
 }

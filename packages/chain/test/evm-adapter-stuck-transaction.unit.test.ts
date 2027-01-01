@@ -418,17 +418,21 @@ describe('a write whose transaction the endpoint accepted and forgot', () => {
     const queue = simulatedWalletChain({ signerWrites, ledger: node.chain });
     node.chain.forgetNext = Infinity;
     let firstEnded = false;
-    const first = node.write().catch(() => {}).finally(() => { firstEnded = true; });
-    const second = queue.write().catch(() => {});
+    const abi = new ethers.Interface(['function other(uint256 id)']);
+    const first = node.write(11).catch(() => {}).finally(() => {
+      firstEnded = true;
+      node.chain.forgetNext = 0;
+    });
+    const second = queue.write(22);
 
     while (!firstEnded) {
       const calls = new Set(node.chain.accepted.map((signedTx) => ethers.Transaction.from(signedTx).data));
-      expect(calls.size).toBeLessThanOrEqual(1);
+      for (const data of calls) expect(data).toBe(abi.encodeFunctionData('other', [11]));
       await vi.advanceTimersByTimeAsync(1_000);
     }
     expect(node.chain.accepted.length).toBeGreaterThan(3);
-    node.chain.forgetNext = 0;
-    await settled(Promise.all([first, second]));
+    expect((await settled(Promise.all([first, second]))).error).toBeUndefined();
+    expect(ethers.Transaction.from(node.chain.accepted.at(-1)!).data).toBe(abi.encodeFunctionData('other', [22]));
   });
 
   it('is not sent again while the endpoint counts it', async () => {

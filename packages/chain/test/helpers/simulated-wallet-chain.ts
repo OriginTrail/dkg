@@ -218,7 +218,7 @@ export function simulatedWalletChain(options: {
     update: () => publish(undefined, 'update'),
     register: () => adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0 }),
     /** Any other contract write of the wallet. */
-    write: () => adapter.sendContractTransaction(ka, 'other', [id += 1], signer, 'other write'),
+    write: (value = ++id) => adapter.sendContractTransaction(ka, 'other', [value], signer, 'other write'),
     /** The last write didn't take its TRAC, for example because a Conviction Account paid. */
     leaveAllowance: () => { tip().allowance = { ...chain.states[1].allowance }; },
     sent: () => chain.sent.map((tx) => `${tx.nonce} ${tx.method}`),

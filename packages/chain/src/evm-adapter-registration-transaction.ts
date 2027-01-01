@@ -107,7 +107,7 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
       const recovery = this.createStuckTransactionRecovery({
         signer, signedTx, txHash, nonce, label: LABEL, maxReplacements,
         beforeBroadcast: beforeReplacement(async (signed) => { await keep(signed); await stillCurrent(); }, state.address), onReplaced: markProgress,
-        beforeSendingAgain: stillCurrent,
+        heldLane: { beforeSendingAgain: stillCurrent },
       }, waitMs);
       return state.settledBy(nonce, this.waitForReceiptWithFailover(txHash, LABEL, recovery, waitMs))
         .catch(explainOutOfGasRevert(signedTx));
