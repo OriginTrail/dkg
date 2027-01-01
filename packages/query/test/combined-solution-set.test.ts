@@ -198,6 +198,15 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
     expect(await rows(text)).toEqual([{ s: 'urn:item:b', size: '10' }]);
   });
 
+  it('binds the alias before a graph-local sort check and keeps its private variable local', async () => {
+    const text = `SELECT ?s ?size WHERE {
+      { SELECT (?subject AS ?s) WHERE { ?subject <${SIZE}> ?value }
+        ORDER BY DESC(EXISTS { ?s <${NOTE}> ?note }) ?s LIMIT 1 }
+      ?s <${SIZE}> ?size
+    }`;
+    expect(await rows(text)).toEqual([{ s: 'urn:item:b', size: '10' }]);
+  });
+
   it('correlates projected EXISTS with the subject inside a single graph', async () => {
     const text = `SELECT ?s ?hit ?miss ?side WHERE {
       { SELECT ?s (IF(EXISTS { ?s <${NOTE}> ?note }, "yes", "no") AS ?hit)
@@ -763,6 +772,10 @@ function nestedPages({ query, rows, names }: ReturnType<typeof suiteQueries>) {
 describe.each(endpoint ? ['Blazegraph'] : ['Oxigraph', 'Blazegraph query text'])('published and shared data together (%s)', (kind) => {
   const { query, rows, names } = suiteQueries(kind);
   nestedPages({ query, rows, names });
+  it('excludes matching subjects in an ordered flat MINUS', async () => {
+    expect(await rows(`SELECT ?s WHERE { ?s <${NAME}> ?n MINUS { ?s <${KIND}> ?value } } ORDER BY ?s LIMIT 20`)).toEqual([]);
+  });
+
   it('retains every left row for a flat MINUS with disjoint domains', async () => {
     const subjectRows = await rows(`SELECT ?s WHERE { ?s <${NAME}> ?n MINUS { ?other <${NAME}> ?value } } ORDER BY ?s LIMIT 20`, { contextGraphId: BUSY });
     expect(subjectRows).toHaveLength(13);

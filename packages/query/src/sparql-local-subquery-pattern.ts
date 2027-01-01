@@ -128,7 +128,7 @@ function replayOrder(entry: SolutionSelect, names: string[]): string {
 
 type OriginSort = { kind: 'visible' } | {
   kind: 'hidden'; start: number; from: number; to: number; descending: boolean;
-  inputs: string[]; checks: SourceSpan[];
+  inputs: string[]; checks: SourceSpan[]; aliases: (SourceSpan & { variable: string })[];
 };
 
 // Capture whole EXISTS operands, including NOT, without inspecting text
@@ -163,8 +163,24 @@ function originSort(scope: PreparedSparqlQuery, select: ResolvedSelect): OriginS
     if (hidden || !expression) return { kind: 'compound' };
     // Mixed expressions can depend on projection aliases. Carry the other
     // inputs through the projection before evaluating that sort key.
-    const inputs = hiddenNames.length === variables.length ? [] : [...new Set(hiddenNames)].map(name => '?' + name);
-    hidden = { kind: 'hidden', ...expression, inputs, checks };
+    const outside = checks.length ? scope.prepared.tokens.filter(t =>
+      t.start >= expression.from && t.end <= expression.to && !checks.some(c => t.start >= c.start && t.end <= c.end))
+      .flatMap(t => t.kind === 'variable' ? [t.logicalValue.slice(1)] : []) : variables;
+    const inputs = outside.some(name => visible.has(name))
+      ? [...new Set(outside.filter(name => !visible.has(name)))].map(name => '?' + name) : [];
+    const aliases: (SourceSpan & { variable: string })[] = [];
+    if (checks.length && select.where) {
+      for (let i = select.entry.projectionTokenIndex; i < select.where.openingTokenIndex; i++) {
+        const assignment = projectedAssignment(scope, select, i);
+        if (!assignment || assignment.bind) continue;
+        if (assignment.references.some(ref => checks.some(c => ref.start >= c.start && ref.end <= c.end))) {
+          if (existenceChecks(scope, i, assignment.closing).length) return { kind: 'compound' };
+          aliases.push({ ...assignment.span, variable: '?' + assignment.name });
+        }
+        i = assignment.closing;
+      }
+    }
+    hidden = { kind: 'hidden', ...expression, inputs, checks, aliases };
   }
   return hidden ?? { kind: 'visible' };
 }
@@ -425,7 +441,17 @@ function renderLocalSubqueries(
       }
       return result + original({ start: cursor, end: span.end });
     };
-    const prefix = checked(plan.prefix, plan.checks);
+    // ORDER BY can correlate through a projection alias. Compute it once
+    // before its graph-local check and project the resulting variable.
+    let prefix = '', position = plan.prefix.start;
+    let beforeChecks = '';
+    if (sort.kind === 'hidden') for (const alias of sort.aliases) {
+      prefix += checked({ start: position, end: alias.start }, plan.checks.filter(c => c.start >= position && c.end <= alias.start));
+      prefix += ` ${alias.variable} `;
+      beforeChecks += ` BIND${original(alias)} `;
+      position = alias.end;
+    }
+    prefix += checked({ start: position, end: plan.prefix.end }, plan.checks.filter(c => c.start >= position));
     const { bindings, aggregates, order } = renderOriginSort(source, plan.order, sort, allocate,
       (span, checks) => checked(span, checks, inputs.length > 0));
     // A trailing VALUES joins the completed WHERE mappings before projection.
@@ -434,7 +460,7 @@ function renderLocalSubqueries(
     const body = joinValues ? `{ ${original(plan.body)} } ${trailing}
 ` : original(plan.body);
     const after = joinValues ? '' : trailing;
-    const matches = prefix + ' ' + access.origins(body + predicates, origin) + ' ' + part(plan.closing);
+    const matches = prefix + ' ' + access.origins(body + beforeChecks + predicates, origin) + ' ' + part(plan.closing);
     const ranked = inputs.length
       ? `SELECT ${origin} ${outputs} ${bindings} WHERE {
           { ${head}${origin} ${inputs.join(' ')} ${projection}${matches} ${after}\n}
