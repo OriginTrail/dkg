@@ -9,6 +9,7 @@ import {
   type KnowledgeAssetVmPublishRequest,
 } from '@origintrail-official/dkg-publisher';
 import { GraphManager, OxigraphStore, type TripleStore } from '@origintrail-official/dkg-storage';
+import { isGraphScopedKnowledgeAssetVmPublishRequest, type GraphScopedKnowledgeAssetVmPublishRequest } from '../../src/internal/knowledge-asset-vm-publish-request.js';
 import { ethers } from 'ethers';
 
 export type StagedKnowledgeAssetScope = ReturnType<typeof createGraphKnowledgeAssetScope>;
@@ -91,11 +92,12 @@ export async function stageKnowledgeAssetInSharedMemory(input: {
 
 /** Stage the share that a queued publish was made from: the queue starts no job without it. */
 export async function stageShareOfQueuedPublish(
-  store: TripleStore, request: KnowledgeAssetVmPublishRequest, triples: readonly StagedKnowledgeAssetTriple[],
+  store: TripleStore, request: GraphScopedKnowledgeAssetVmPublishRequest, triples: readonly StagedKnowledgeAssetTriple[],
+  evidence?: { publisherPeerId: string; accessPolicy: NonNullable<StagedKnowledgeAssetSeal['accessPolicy']> },
 ): Promise<void> {
   const { contextGraphId, kaUal, assertionVersion, shareOperationId, subGraphName, privateMerkleRoot, privateTripleCount } = request;
   await stageKnowledgeAssetInSharedMemory({
-    store, contextGraphId, scope: createGraphKnowledgeAssetScope(kaUal!, assertionVersion!), triples, shareOperationId, subGraphName,
+    ...evidence, store, contextGraphId, scope: createGraphKnowledgeAssetScope(kaUal, assertionVersion), triples, shareOperationId, subGraphName,
     ...(privateMerkleRoot ? { privateMerkleRoot: ethers.getBytes(privateMerkleRoot), privateTripleCount } : {}),
   });
 }
@@ -107,6 +109,9 @@ export function answerWithShareOfQueuedPublish(
   const answer = host.store.query;
   host.store.query = async (text, options) => {
     if (options?.source !== 'publisher.workspaceHead.acquire') return answer(text, options);
+    if (!isGraphScopedKnowledgeAssetVmPublishRequest(request)) {
+      throw new Error('The queued share fixture needs a graph-scoped publish request');
+    }
     const store = new OxigraphStore();
     try {
       await stageShareOfQueuedPublish(store, request, triples);

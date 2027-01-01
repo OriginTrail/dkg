@@ -32,6 +32,8 @@ type KnowledgeAssetVmPublicationOperationPlan =
       readonly vmCurrentAssertion: string;
     };
 
+export type KnowledgeAssetVmPublicationKind = KnowledgeAssetVmPublicationOperationPlan['kind'];
+
 /** One operation discriminator shared by admission, sync, and queued execution. */
 export function planKnowledgeAssetVmPublication(input: {
   readonly vmCurrentAssertion?: string;
