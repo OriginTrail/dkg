@@ -117,3 +117,30 @@ for (const [name, answers] of [
     await assert.rejects(getAllJobPages(async () => ({ status: 200, value: pages.shift() }), '/api/publisher/jobs'), /the list is not complete/);
   });
 }
+
+test('rejects a non-adjacent cursor cycle even when pages are empty', async () => {
+  const cursors = ['a', 'b', 'a'];
+  await assert.rejects(getAllJobPages(async () => ({
+    status: 200, value: { jobs: [], complete: false, nextCursor: cursors.shift() },
+  }), '/jobs'), /not complete/);
+  assert.equal(cursors.length, 0);
+});
+
+test('rejects contradictory terminal metadata and oversized paged results', async () => {
+  for (const value of [{ jobs: [], complete: true, nextCursor: 'more' },
+    { jobs: [{}, {}], complete: true, nextCursor: null }]) {
+    await assert.rejects(getAllJobPages(async () => ({ status: 200, value }), '/jobs', 1), /not complete/);
+  }
+});
+
+test('never returns partial or late evidence when the whole walk times out', async () => {
+  const controller = new AbortController();
+  let pages = 0;
+  const get = async () => {
+    if (++pages === 2) controller.abort(new Error('poll expired'));
+    return { status: 200, value: { jobs: [{}], complete: pages === 2, nextCursor: pages === 2 ? null : 'b' } };
+  };
+  await assert.rejects(getAllJobPages(get, '/jobs', 1, controller.signal), /poll expired/);
+  await assert.rejects(getAllJobPages(get, '/jobs', 1, controller.signal), /poll expired/);
+  assert.equal(pages, 2);
+});
