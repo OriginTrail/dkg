@@ -11,6 +11,8 @@ export interface Rfc64CatalogConnectionReplayStatusV1 {
   readonly pendingScopes: number;
   readonly suppressed: number;
   readonly peers: readonly Readonly<{ peerIdSuffix: string; started: number; failed: number;
+    /** Last 60 second buckets for tracked peers. Triggers precede scope debounce and can fan out. */
+    triggersLastMinute: Readonly<{ connectionOpen: number; graphActivation: number }>;
     startedLastMinute: number; nextEligibleAt: number }>[];
 }
 export interface Rfc64CatalogRuntimeSelectionStatusV1 extends Rfc64CatalogSelectionV1 {

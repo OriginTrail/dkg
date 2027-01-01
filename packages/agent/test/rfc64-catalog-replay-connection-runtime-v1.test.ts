@@ -17,6 +17,31 @@ import {Rfc64BackgroundWorkDispatcherV1} from '../src/rfc64/background-work-disp
 import {makeRuntime, owners} from './_helpers/catalog-connection-runtime.js';
 
 describe('RFC-64 catalog replay connection debounce', () => {
+  it('counts each trigger separately and keeps recent starts across the old minute boundary', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(10_000);
+    const replay = vi.fn(async () => ({ failed: 0 }));
+    const runtime = makeRuntime({
+      selectContextGraphIds: () => ['cg'],
+      reserveDeferredFence: () => null, reserveFence: (_cg, peerId) => ({ peerId, generation: 1, handle: {}, isCurrent: () => true, admit: () => undefined, release: vi.fn() }),
+      reannounce: vi.fn(async () => ({ failed: 0 })), replay, warn: vi.fn(),
+    }, 100);
+    runtime.prepareConnectionOpen('peer')!.admit();
+    await vi.advanceTimersByTimeAsync(59_000);
+    runtime.prepareGraphActivation('peer', 'cg')!.admit();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(runtime.status().peers[0]).toMatchObject({
+      started: 2, startedLastMinute: 2, triggersLastMinute: { connectionOpen: 1, graphActivation: 1 },
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(runtime.status().peers[0]).toMatchObject({
+      started: 2, startedLastMinute: 1, triggersLastMinute: { connectionOpen: 0, graphActivation: 1 },
+    });
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(runtime.status().peers[0]).toMatchObject({
+      started: 2, startedLastMinute: 0, triggersLastMinute: { connectionOpen: 0, graphActivation: 0 },
+    });
+  });
+
   it('bounds a 59-graph reconnect burst to one stream per peer and two peers per node', async () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
@@ -27,12 +52,15 @@ describe('RFC-64 catalog replay connection debounce', () => {
       reannounce: vi.fn(async () => ({ failed: 0 })), replay, warn: vi.fn(),
     });
     try {
-      for (const peer of ['a', 'b', 'c']) runtime.prepareConnectionOpen(peer, 0)?.admit();
+      for (const peer of ['a', 'b', 'c']) runtime.prepareConnectionOpen(peer)?.admit();
       await vi.waitFor(() => expect(replay).toHaveBeenCalledTimes(2));
       expect(replay.mock.calls.map((call) => call[1].peerId)).toEqual(['a', 'b']);
+      const triggers = () => runtime.status().peers.find(p => p.peerIdSuffix === 'a')?.triggersLastMinute;
+      expect(triggers()).toEqual({ connectionOpen: 1, graphActivation: 0 });
       for (let i = 1; i <= 20; i++) {
-        expect(runtime.prepareConnectionOpen('a', i)).toBeNull();
+        expect(runtime.prepareConnectionOpen('a')).toBeNull();
       }
+      expect(triggers()).toEqual({ connectionOpen: 21, graphActivation: 0 });
       expect(replay).toHaveBeenCalledTimes(2);
     } finally {
       release();
@@ -299,6 +327,8 @@ describe('catalog reconnect work ownership', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(seen.size).toBe(257);
     expect(runtime.status().pendingScopes).toBe(0);
+    expect(runtime.status().peers.find(p => p.peerIdSuffix === 'peer')?.triggersLastMinute)
+      .toEqual({ connectionOpen: 1, graphActivation: 0 });
   });
 
   it('retains an exact activation while all 256 scope leases await network admission', async () => {
