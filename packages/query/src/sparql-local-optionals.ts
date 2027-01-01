@@ -7,7 +7,7 @@ import { afterValuesTable } from './sparql-graph-block.js';
 import { readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
 import { MAX_CALLER_GRAPH_BRANCHES } from './sparql-caller-graph-read.js';
-import { createGraphAccess, type GraphAccessMode } from './sparql-graph-access.js';
+import { constantGraphBranches, createGraphAccess, type GraphAccessMode } from './sparql-graph-access.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 
@@ -111,7 +111,7 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     const pattern = hidden.length ? `{ ${numbered!.pattern} }` : body;
     // Use the same constant-graph fallback as ordinary compound paths.
     const read = compound(inner) && unique.length && unique.length <= MAX_CALLER_GRAPH_BRANCHES
-      ? `{ ${unique.map(g => `{ GRAPH <${g}> { ${pattern} } }`).join(' UNION ')} }`
+      ? `{ ${constantGraphBranches(hidden.length ? transitionGraphScope(inner, `SELECT * WHERE { ${pattern} }`) : inner, unique)} }`
       : access.candidate(pattern, allocate('__dkgOptionalGraph'));
     // Keep a nested optional independent of outer key bindings until its own left join completes.
     const scopedRead = outer.some(v => local.has(v))
@@ -130,7 +130,7 @@ function optionalBody(scope: PreparedSparqlQuery, open: number, close: number) {
   const filters: string[] = [];
   const filterVars = new Set<string>();
   const variables = new Set<string>();
-  let start = tokens[open]!.end, body = '', depth = 0;
+  let start = tokens[open]!.end, body = '', depth = 0, previous = open;
   for (let i = open + 1; i < close; i++) {
     const token = tokens[i]!;
     if (isSparqlKeyword(tokens, i, 'SELECT')) {
@@ -144,7 +144,11 @@ function optionalBody(scope: PreparedSparqlQuery, open: number, close: number) {
       if (end <= i || end >= close || tokens.slice(i, end).some(t => isSymbol(t, '{'))) {
         throw new ScopedQueryViolationError('Blazegraph cannot scope a graph expression in an OPTIONAL filter.');
       }
-      body += scope.source.slice(start, token.start) + ' ';
+      // A FILTER may itself separate two triple patterns. Leave a
+      // separator after the preceding pattern, even for adjacent filters.
+      body += scope.source.slice(start, token.start);
+      if (previous > open && !isSymbol(tokens[previous], '.')) body += ' . ';
+      previous = open;
       filters.push(scope.source.slice(token.start, tokens[end]!.end));
       for (const term of tokens.slice(i, end)) {
         if (term.kind === 'variable') filterVars.add('?' + term.logicalValue.slice(1));
@@ -153,6 +157,13 @@ function optionalBody(scope: PreparedSparqlQuery, open: number, close: number) {
       else i = end;
       start = tokens[i]!.end;
       continue;
+    }
+    previous = i;
+    // A reference in a nested filter is not a binding produced by the
+    // graph. Leave that filter inside its group, out of the projection.
+    if (depth && isSparqlKeyword(tokens, i, 'FILTER')) {
+      const end = readFilterExpressionEnd(scope, i);
+      if (end > i && end < close) { i = end; continue; }
     }
     if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
   }

@@ -19,8 +19,8 @@ import { graphSubselectLimit } from './sparql-subselect-limit.js';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
 import { buildDeduplicatedGraphPattern, projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
 import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
-import { createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
-import { createBlankNodeRenamer, createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
+import { constantGraphBranches, createGraphAccess, type GraphAccess } from './sparql-graph-access.js';
+import { createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 export { transitionGraphScope } from './sparql-query-transition.js';
 
@@ -177,16 +177,10 @@ function wrapWithGraphUnion(
       `${before} GRAPH <${assertSafeIri(graphUris[0])}> { ${inner} } ${after}`,
     ));
   }
-  const branchSource = createBlankNodeRenamer(scope);
   const variables = scope.whereVariables.map(variable => variable.source).join(' ') || subselect?.empty?.variable;
-  const branches = graphUris
-    .map((graph) => {
-      const read = `GRAPH <${assertSafeIri(graph)}> { ${branchSource(openEnd, close)} }`;
-      return subselect
-        ? `{ SELECT ${variables} WHERE { ${read}${subselect.empty?.bind ?? ''} }${graphSubselectLimit(scope)} }`
-        : `{ ${read} }`;
-    })
-    .join(' UNION ');
+  const branches = constantGraphBranches(scope, graphUris, subselect
+    ? read => `SELECT ${variables} WHERE { ${read}${subselect.empty?.bind ?? ''} }${graphSubselectLimit(scope)}`
+    : undefined);
   return ready(transitionGraphScope(scope, `${before} ${branches} ${after}`));
 }
 

@@ -1,6 +1,7 @@
+import { optionalGraphScenarios } from './support/optional-graph-scenarios.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
-  BlazegraphStore, ChangelogStore, OxigraphStore, OxigraphWorkerStore, createManagedOxigraphRuntimeStoreConfigV1, createTripleStore,
+  ChangelogStore, OxigraphStore, OxigraphWorkerStore, createManagedOxigraphRuntimeStoreConfigV1, createTripleStore,
   sparqlEngineOf, type Quad, type TripleStore,
 } from '@origintrail-official/dkg-storage';
 import { TRUST_LEVEL_PREDICATE, TrustLevel } from '@origintrail-official/dkg-core';
@@ -338,93 +339,7 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
     expect(() => rewriteGraphSet(scope(query), ['urn:g', 'urn:h'], 'values-union', 'blazegraph')).toThrow(/explicit GRAPH/);
   });
 
-  it('keeps a repeated compound path inside a single optional graph', async () => {
-    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
-    const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
-    const g = 'urn:path:' + crypto.randomUUID();
-    const graphs = [g, g + ':2'];
-    const step = { subject: 'urn:b', predicate: 'urn:q', object: 'urn:c' };
-    const query = scope('SELECT ?y WHERE { VALUES ?x { <urn:a> } OPTIONAL { ?x (<urn:p>/<urn:q>)+ ?y } }');
-    const run = () => store.query(ready(rewriteGraphSet(query, graphs, 'values-union', 'blazegraph')));
-    try {
-      await store.insert([{ graph: g, subject: 'urn:a', predicate: 'urn:p', object: 'urn:b' }, { graph: g + ':2', ...step }]);
-      expect(await run()).toMatchObject({ bindings: [{}] });
-      await store.insert([{ graph: g, ...step }]);
-      expect(await run()).toMatchObject({ bindings: [{ y: 'urn:c' }] });
-    } finally { for (const graph of graphs) await store.dropGraph(graph); await store.close(); }
-  });
-
-  it('evaluates VALUES and an outer optional once over only the admitted dataset', async () => {
-    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
-    const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
-    const prefix = 'urn:test:' + crypto.randomUUID();
-    const allowed = [prefix + '1', prefix + '2', prefix + 'empty'];
-    try {
-      await store.insert([1, 2, 3].map(n => ({ subject: prefix + n, predicate: 'urn:p', object: '"v"', graph: prefix + n })));
-      const across = scope(`SELECT ?s ?y WHERE { VALUES ?s { <${prefix}1> <${prefix}2> } OPTIONAL { ?s <urn:p> ?v . ?s <urn:other> ?y } }`);
-      await store.insert([1, 2].map(n => ({ subject: prefix + n, predicate: 'urn:other', object: '"ok"', graph: prefix + '1' })));
-      const rows = await store.query(ready(rewriteGraphSet(across, allowed, 'values-union', 'blazegraph')));
-      if (rows.type !== 'bindings') throw new Error('expected rows');
-      expect(rows.bindings.sort((a, b) => a.s!.localeCompare(b.s!))).toEqual([{ s: prefix + '1', y: '"ok"' }, { s: prefix + '2' }]);
-      const run = (body: string) => store.query(ready(rewriteGraphSet(scope(body), allowed, 'values-union', 'blazegraph')));
-      const filter = await run(`SELECT ?key ?s WHERE { VALUES ?key { <${prefix}1> <${prefix}1> <${prefix}3> }
-        OPTIONAL { ?s <urn:p> ?v FILTER(?key = ?s) } } ORDER BY ?key`);
-      expect(filter).toMatchObject({ bindings: [{ key: prefix + '1', s: prefix + '1' }, { key: prefix + '1', s: prefix + '1' }, { key: prefix + '3' }] });
-      if (filter.type !== 'bindings') throw new Error('expected bindings');
-      expect(filter.bindings[2]!.s).toBeUndefined();
-      const nested = () => run(`SELECT ?key ?s WHERE { VALUES ?key { <urn:a> }
-        OPTIONAL { ?s <urn:p> ?v OPTIONAL { ?s <urn:key> ?key } FILTER(?key = <urn:a>) } } ORDER BY ?s`);
-      expect(await nested()).toMatchObject({ bindings: [{ s: prefix + '1' }, { s: prefix + '2' }] });
-      await store.insert([{ graph: prefix + '2', subject: prefix + '2', predicate: 'urn:key', object: 'urn:b' }]);
-      expect(await nested()).toMatchObject({ bindings: [{ s: prefix + '1' }] });
-      const common = { subject: prefix + 'shared', predicate: 'urn:common', object: '"v"' };
-      await store.insert([1, 2].map(n => ({ ...common, graph: prefix + n })));
-      const siblings = await run(`SELECT ?first ?second WHERE { VALUES ?key { 1 }
-        OPTIONAL { <${prefix}1> <urn:p> ?first } OPTIONAL { <${prefix}2> <urn:p> ?second } }`);
-      expect(siblings).toMatchObject({ bindings: [{ first: '"v"', second: '"v"' }] });
-      for (const policy of ['deduplicated-values-union', 'distinct-values-union', 'values-union'] as const) {
-        const all = scope(`SELECT * WHERE { VALUES ?k { <urn:key> } OPTIONAL { <${prefix}shared> <urn:common> "v" } }`);
-        const wildcard = await store.query(ready(rewriteGraphSet(all, allowed, policy, 'blazegraph')));
-        if (wildcard.type !== 'bindings') throw new Error('expected rows');
-        expect(wildcard.bindings).toEqual(Array(policy === 'values-union' ? 2 : 1).fill({ k: 'urn:key' }));
-        for (const n of [0, 1, 2]) {
-          const fixed = scope(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { <${prefix}shared> <urn:common> "v" } }`);
-          const graphs = [...allowed.slice(0, n), allowed[2]!];
-          const result = await store.query(ready(rewriteGraphSet(fixed, graphs, policy, 'blazegraph')));
-          if (result.type !== 'bindings') throw new Error('expected count');
-          expect(result.bindings[0]?.n).toMatch(policy === 'values-union' && n === 2 ? /^"?2(?:$|")/ : /^"?1(?:$|")/);
-        }
-        for (const body of ['VALUES ?x { 1 2 }', '{ ?s <urn:common> ?v } UNION { ?s <urn:common> ?v }']) {
-          const query = scope(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { ${body} } }`);
-          const output = await store.query(ready(rewriteGraphSet(query, allowed, policy, 'blazegraph')));
-          if (output.type !== 'bindings') throw new Error('expected count');
-          expect(output.bindings[0]?.n).toMatch(policy === 'values-union' && body.includes('UNION') ? /^"?4(?:$|")/ : /^"?2(?:$|")/);
-        }
-        const count = scope('SELECT (COUNT(*) AS ?n) WHERE { VALUES ?key { 1 1 } OPTIONAL { ?s <urn:common> ?v } }');
-        const result = await store.query(ready(rewriteGraphSet(count, allowed, policy, 'blazegraph')));
-        if (result.type !== 'bindings') throw new Error('expected count');
-        expect(result.bindings[0]?.n).toMatch(policy === 'values-union' ? /^"?4(?:$|")/ : /^"?2(?:$|")/);
-      }
-      const empty = await run(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { ?s <${prefix}absent> ?o } }`);
-      if (empty.type !== 'bindings') throw new Error('expected bindings');
-      expect(empty.bindings[0]?.n).toMatch(/^"?1(?:$|")/);
-      expect(() => run('SELECT ?n WHERE { OPTIONAL { { SELECT (COUNT(*) AS ?n) WHERE { ?s <urn:p> ?o } } } }'))
-        .toThrow(/SELECT inside this OPTIONAL/);
-      for (const pattern of ['VALUES ?s { <urn:a> <urn:b> }', 'OPTIONAL { ?s <urn:p> ?o }']) {
-        const source = scope(`SELECT ?s WHERE { ${pattern} }`);
-        const text = ready(rewriteGraphSet(source, allowed, 'values-union', 'blazegraph'));
-        if (pattern.startsWith('VALUES')) expect(text).not.toContain('GRAPH ?__dkg');
-        else expect(text).toMatch(/OPTIONAL.*GRAPH \?__dkgOptionalGraph/);
-        const result = await store.query(text);
-        if (result.type !== 'bindings') throw new Error('expected rows');
-        expect(result.bindings.map(row => row.s).sort()).toEqual(pattern.startsWith('VALUES')
-          ? ['urn:a', 'urn:b'] : allowed.slice(0, 2));
-      }
-    } finally {
-      for (const n of [1, 2, 3]) await store.dropGraph(prefix + n);
-      await store.close();
-    }
-  });
+  describe('graph-local OPTIONAL over admitted graphs', () => optionalGraphScenarios(scope, ready));
 
   it('bounds the total expansion across multiple GRAPH operands', () => {
     const source = scope('SELECT * WHERE { GRAPH ?g { ?s (<urn:a>|<urn:b>)+ ?o } GRAPH ?h { ?s (<urn:a>|<urn:b>)+ ?o } }');
