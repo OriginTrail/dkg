@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { canonicalizeObjectTermForHash } from '@origintrail-official/dkg-core';
+import { decodeRdfLiteralBody, parseRdfLiteralLexicalTerm } from '@origintrail-official/dkg-rdf-utils';
 import type { Quad } from '../triple-store.js';
 
 // Check the same decoded lexical value as the leaf computation. Do not
@@ -10,7 +11,11 @@ export function checkBlazegraphObjects(...groups: ReadonlyArray<readonly Quad[]>
     if (!object.startsWith('"') || !object.endsWith('>')) continue;
     const match = typed.exec(canonicalizeObjectTermForHash(object));
     if (!match) continue;
-    const value = match[1]!, kind = match[2]!;
+    const kind = match[2]!;
+    // Calendar normalization can cross midnight. Validate the source date.
+    const raw = kind === 'date' || kind === 'dateTime' ? parseRdfLiteralLexicalTerm(object) : null;
+    const value = raw ? decodeRdfLiteralBody(raw.body) : match[1]!;
+    if (value === null) continue;
     let reason: string | undefined;
     if (kind === 'gMonthDay' && value.startsWith('--02-29')) reason = 'February 29 is stored as March 1';
     if (kind === 'date' || kind === 'dateTime') {
@@ -19,7 +24,9 @@ export function checkBlazegraphObjects(...groups: ReadonlyArray<readonly Quad[]>
     }
     // The canonicalizer already removes padding in its numeric range.
     // Outside it, require the producer to supply an unpadded spelling.
-    if ((kind === 'integer' || kind === 'decimal') && /^(?:\+|-?0\d)/.test(value)) reason = 'remove the leading plus or redundant zeros';
+    const numeric = kind === 'integer' ? /^[+-]?\d+$/.test(value)
+      : kind === 'decimal' && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(value);
+    if (numeric && /^(?:\+|-?0\d)/.test(value)) reason = 'remove the leading plus or redundant zeros';
     if (reason) throw new RangeError(`Blazegraph cannot preserve xsd:${kind}: ${reason}`);
   }
 }

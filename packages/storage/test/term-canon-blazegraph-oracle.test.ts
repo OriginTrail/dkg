@@ -1,3 +1,4 @@
+import { checkBlazegraphObjects } from '../src/adapters/blazegraph-literal-fidelity.js';
 // CROSS-BACKEND CONSENSUS oracle for the V10 leaf canonicalization (#1386).
 //
 // `packages/publisher/test/term-canon-oracle.test.ts` proves the pure core
@@ -109,6 +110,7 @@ describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ 
   it.each([
     ['--02-29', 'gMonthDay'], ['0009223372036854775808', 'integer'],
     ['0170141183460469231732', 'decimal'], ['2026-06-29T12:00:00+05:60', 'dateTime'],
+    ['-0004-02-29T00:01:00+04:00', 'dateTime'], ['-0004-02-29+14:00', 'date'],
     ['-0004-02-29', 'date'], ['1234567890-01-01', 'date'],
   ])('refuses lossy %s before storing any part of the asset', async (v, dt) => {
     const graph = G + ':lossy:' + graphSeq++;
@@ -119,6 +121,15 @@ describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ 
       await expect(roundTrip(blaze, graph, [safe, object])).rejects.toThrow(/Blazegraph cannot preserve/);
       expect(await blaze.query(`ASK { GRAPH <${graph}> { ?s ?p ?o } }`)).toMatchObject({ value: false });
     } finally { await oxi.dropGraph(graph); await blaze.dropGraph(graph); }
+  });
+
+  it.each([
+    ['-0004-03-01T00:01:00+04:00', 'dateTime'], ['-0004-03-01+14:00', 'date'],
+    ['+oops', 'decimal'], ['00e3', 'integer'], ['+1.2e0', 'decimal'],
+  ])('does not reject preserved source spelling %s', (v, dt) => {
+    expect(() => checkBlazegraphObjects([{
+      graph: G, subject: 'urn:asset', predicate: 'urn:test', object: lit(v, dt),
+    }])).not.toThrow();
   });
 
   it('xsd:string elision', async () => {
