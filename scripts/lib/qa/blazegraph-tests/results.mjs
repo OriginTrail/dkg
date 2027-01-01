@@ -20,8 +20,8 @@ export const kindOf = (reason) => reason.replace(/^(?:(?:Assertion)?Error: )+/, 
   .replace(/\b0x[0-9a-f]+\b|\b[0-9a-f]{8,}\b|(?<!failed \(\d*)\d+(?:\.\d+)?/gi, '#').slice(0, 60).trim() || 'no text';
 
 /**
- * One try of one file, from what `report.mjs` wrote: how many cases ran, what is red with its reason and a digest of its
- * whole text, and which cases passed or were skipped. Nothing when the test process ended before the cases did.
+ * One try of one file, from what `report.mjs` wrote: how many cases ran, what is red with its reason and a digest of the
+ * whole text of all its errors, and which cases passed or were skipped. Nothing when the test process ended before the cases did.
  */
 export function readTry({ state: ended, cases, errors, groups, strays, seconds }) {
   if (['queued', 'pending'].includes(ended) || cases.some(({ state }) => state === 'pending')) return undefined;
@@ -34,8 +34,8 @@ export function readTry({ state: ended, cases, errors, groups, strays, seconds }
     if (state === 'failed') fails(own, message);
     else (state === 'skipped' ? skipped : passed).push(own);
   }
-  for (const { name, errors: own } of groups) fails(`${name}${GROUP}`, own[0]);
-  if (errors.length) fails(WHOLE_FILE, errors[0]);
+  for (const { name, errors: own } of groups) fails(`${name}${GROUP}`, own.join('\n'));
+  if (errors.length) fails(WHOLE_FILE, errors.join('\n'));
   return { cases: cases.length - skipped.length, red, texts, passed, skipped, seconds, ...(strays.length ? { strays: [...new Set(strays.map(reasonOf))].slice(0, 5) } : {}) };
 }
 

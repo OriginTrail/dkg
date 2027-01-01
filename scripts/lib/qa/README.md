@@ -336,11 +336,12 @@ gh workflow run blazegraph-tests.yml --ref main -f machines=1 -f files=packages/
   night to night. Most of them test something that only the built-in store has, or expect it to answer at once. Those
   under `fault` have an issue, and nobody has looked at those under `open` yet.
 - **What counts as new.** A red case that isn't on the list with this error, stays red when its file runs a second time
-  alone, and doesn't fail with the same text on the built-in store of the same machine. All of its text counts there, not
-  only the first line that the page shows. When there was no time for one of these tries, or the case didn't run in it,
-  the page says so beside the case, and likewise when it fails there with another text. The page also names the files that
-  didn't end, ran with neither store or skipped every case, and says when a night has far fewer files that open a store
-  than `withStore` on the list. An error that no case waited for is on the page, too, but doesn't count.
+  alone, and doesn't fail with the same text on the built-in store of the same machine. All of its errors count there
+  with their whole text, not only the first line that the page shows. When there was no time for one of these tries, or
+  the case didn't run in it, the page says so beside the case, and likewise when it fails there with another text. The
+  page also names the files that didn't end, ran with neither store or skipped every case, and says when a night has far
+  fewer files that open a store than `withStore` on the list. An error that no case waited for is on the page, too, but
+  doesn't count.
 - **After a night.** Correct the node or the test, or put the case on the list under its reason. The artifact `blazegraph-tests`
   holds a `known.json` in which the new cases stand under `open` and those that turned green are gone, a
   `seconds.json` with the times by which the files are shared out, and a `results.json` with every reason. Take over from

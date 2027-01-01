@@ -19,7 +19,7 @@ export default class Report {
       seconds: Math.round(module.diagnostic().duration / 100) / 10,
       cases: Array.from(module.children.allTests(), (test) => {
         const { state, errors } = test.result();
-        return { name: test.fullName, state, ...(errors?.length ? { message: said(errors[0]) } : {}) };
+        return { name: test.fullName, state, ...(errors?.length ? { message: errors.map(said).join('\n') } : {}) };
       }),
       errors: module.errors().map(said),
       groups: Array.from(module.children.allSuites(), (suite) => ({ name: suite.fullName, errors: suite.errors().map(said) })).filter(({ errors }) => errors.length),

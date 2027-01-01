@@ -171,13 +171,13 @@ test('the reporter notes every case with what it says, and what failed outside o
   const module = {
     moduleId: '/x/a.test.ts', state: () => 'failed', diagnostic: () => ({ duration: 2_460 }), errors: () => [{ message: 'cannot load' }],
     children: {
-      * allTests() { yield { fullName: 'group > a', result: () => ({ state: 'passed' }) }; yield { fullName: 'group > b', result: () => ({ state: 'failed', errors: [failed] }) }; },
+      * allTests() { yield { fullName: 'group > a', result: () => ({ state: 'passed' }) }; yield { fullName: 'group > b', result: () => ({ state: 'failed', errors: [failed, { message: 'nor after it' }] }) }; },
       * allSuites() { yield { fullName: 'group', errors: () => [] }; yield { fullName: 'other', errors: () => [failed] }; },
     },
   };
   new Report().onTestRunEnd([module], [{ name: 'Error', message: 'late', VITEST_TEST_PATH: '/x/a.test.ts' }, { message: 'nobody knows where' }]);
   assert.deepEqual(JSON.parse(fs.readFileSync(process.env.BLAZEGRAPH_TESTS_REPORT, 'utf8')), { '/x/a.test.ts': {
-    state: 'failed', seconds: 2.5, cases: [{ name: 'group > a', state: 'passed' }, { name: 'group > b', state: 'failed', message: 'AssertionError: no\nmore\n- 0 rows' }],
+    state: 'failed', seconds: 2.5, cases: [{ name: 'group > a', state: 'passed' }, { name: 'group > b', state: 'failed', message: 'AssertionError: no\nmore\n- 0 rows\nError: nor after it' }],
     errors: ['Error: cannot load'], groups: [{ name: 'other', errors: ['AssertionError: no\nmore\n- 0 rows'] }], strays: ['Error: late', 'Error: nobody knows where'],
   } });
   // An error without a file goes to the first of several.
@@ -217,6 +217,11 @@ test('one try is read from what the reporter noted', () => {
   assert.deepEqual([zero.red, two.red], [{ [WHOLE_FILE]: 'Error: two lists' }, zero.red]);
   assert.deepEqual([zero.texts[WHOLE_FILE] === again.texts[WHOLE_FILE], zero.texts[WHOLE_FILE] === two.texts[WHOLE_FILE]], [true, false]);
   assert.doesNotMatch(JSON.stringify(two), /2 rows/);
+  // So does a second error: of a case (the reporter puts all of them into one text), of a group and of the file.
+  for (const [name, withErrors] of [[WHOLE_FILE, (errors) => ({ errors })], [`g${GROUP}`, (errors) => ({ groups: [{ name: 'g', errors }] })]]) {
+    const [alone, second] = [['Error: no'], ['Error: no', 'Error: nor after it']].map((errors) => readTry({ ...report, cases: [], ...withErrors(errors) }));
+    assert.deepEqual([alone.red, second.red, alone.texts[name] === second.texts[name]], [{ [name]: 'Error: no' }, { [name]: 'Error: no' }, false]);
+  }
   assert.deepEqual(readTry({ ...report, cases: [], errors: ['Error: cannot load'] }).red, { [WHOLE_FILE]: 'Error: cannot load' });
   assert.deepEqual(readTry({ ...report, cases: [one('g > a', 'skipped')], groups: [{ name: 'g', errors: ['Error: no server'] }] }).red, { [`g${GROUP}`]: 'Error: no server' });
   assert.deepEqual(readTry({ ...report, strays: ['Error: late 1', 'Error: late 1'] }).strays, ['Error: late 1']);
