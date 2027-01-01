@@ -75,6 +75,7 @@ interface IndexedAuthorityHarness {
   replaceAuthorityFork(): void;
   holdBlockRead(tag: string | number): Readonly<{ entered: Promise<void>; release(): void }>;
   holdHeadRead(): Readonly<{ entered: Promise<void>; release(): void }>;
+  rotateStorage(movedTo: string): void;
   holdIndexPageRead(): Readonly<{ entered: Promise<void>; release(): void }>;
 }
 
@@ -310,6 +311,14 @@ function makeIndexedAuthorityAdapter(
     replaceAuthorityFork: scenario.replaceAuthorityFork,
     holdBlockRead: scenario.holdBlockRead,
     holdHeadRead: scenario.holdHeadRead,
+    rotateStorage: (movedTo) => {
+      const previous = adapter.contracts.contextGraphStorage;
+      adapter.contracts.contextGraphStorage = {
+        connect: () => ({ ...previous.connect(), getAddress: async () => movedTo }),
+        getAddress: async () => movedTo,
+      };
+      adapter.finalizeKnownHubRotation();
+    },
     holdIndexPageRead: () => {
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
@@ -429,8 +438,7 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
 
   it('discards a successful old-contract read when a rotation happens during the head lookup', async () => {
     const harness = makeIndexedAuthorityAdapter();
-    const adapter = harness.adapter as any;
-    const previous = adapter.contracts.contextGraphStorage;
+    const addresses: string[] = [];
     const movedTo = `0x${'99'.repeat(20)}`;
     const { getBlock, getLogs } = harness.provider;
     let rotated = false;
@@ -438,20 +446,20 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
       const block = await getBlock(tag);
       if (tag === 'latest' && !rotated) {
         rotated = true;
-        adapter.contracts.contextGraphStorage = {
-          connect: () => ({ ...previous.connect(), getAddress: async () => movedTo }),
-          getAddress: async () => movedTo,
-        };
-        adapter.finalizeKnownHubRotation();
+        harness.rotateStorage(movedTo);
       }
       return block;
     };
-    harness.provider.getLogs = filter => getLogs({ ...filter, address: GOVERNANCE });
+    harness.provider.getLogs = filter => {
+      addresses.push(filter.address);
+      return getLogs({ ...filter, address: GOVERNANCE });
+    };
     bindProductionRpcTipReader(harness);
     await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
       contextGraphId: '9', governanceContract: movedTo,
     });
     expect(rotated).toBe(true);
+    expect(addresses).toContain(movedTo);
   });
 
   it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
@@ -469,7 +477,6 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
   it.each([1, 3])('reads the new contract when the one that keeps the context graphs is replaced under a scan (%i reads)', async (reads) => {
     const harness = makeIndexedAuthorityAdapter();
     bindProductionRpcTipReader(harness);
-    const { contextGraphStorage } = (harness.adapter as any).contracts;
     const movedTo = `0x${'99'.repeat(20)}`;
     const { getLogs } = harness.provider;
     const addresses: string[] = [];
@@ -480,11 +487,7 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     const gate = harness.holdIndexPageRead();
     const pending = Promise.all(Array.from({ length: reads }, () => harness.adapter.getContextGraphAuthoritySnapshot(9n)));
     await gate.entered;
-    (harness.adapter as any).contracts.contextGraphStorage = {
-      connect: () => ({ ...contextGraphStorage.connect(), getAddress: async () => movedTo }),
-      getAddress: async () => movedTo,
-    };
-    (harness.adapter as any).finalizeKnownHubRotation();
+    harness.rotateStorage(movedTo);
     await expect(pending).resolves.toMatchObject(Array.from({ length: reads }, () => ({ contextGraphId: '9', governanceContract: movedTo })));
     expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
   });

@@ -531,7 +531,11 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
     assertOpen();
     projectionSignal.throwIfAborted();
     options.signal?.throwIfAborted();
+    const { resets } = dependencies.index;
     const base = dependencies.requireContextGraphStorage();
+    const assertBindingCurrent = () => {
+      if (dependencies.index.resets !== resets) throw new ContextGraphAuthorityIndexClearedError();
+    };
     return dependencies.readTipProvider(
       operationLabel,
       (provider) => retryCachedAuthorityIndexHeadV1(
@@ -540,6 +544,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         projectionSignal.throwIfAborted();
         const contract = base.connect(provider) as Contract;
         const contractAddress = (await contract.getAddress()).toLowerCase();
+        assertBindingCurrent();
         ownScope = contextGraphAuthorityIndexScope(dependencies.deploymentId, contractAddress);
         // One scan per scope and class (the caller's RPC class). Wait for it BEFORE
         // the head read, which would be stale by the time that scan lets this in.
@@ -550,6 +555,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         projectionSignal.throwIfAborted();
         options.signal?.throwIfAborted();
         const { lookup, coverageFrom } = await resolveDeployment(contractAddress, ownScope, operationLabel);
+        assertBindingCurrent();
         const readInput = {
           index: dependencies.index,
           deploymentId: dependencies.deploymentId,
@@ -677,6 +683,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
         // Contract, scope and deploy block are resolved ABOVE, before the log
         // fast path, because that path needs both the address it must match the
         // tick's binding against and the block coverage has to reach back to.
+        assertBindingCurrent();
         const headHash = head.hash;
         const indexed = await readEvmContextGraphAuthorityIndexProjectionV1(
           { ...readInput, finalized: { number: finalized.number, hash: finalized.hash } },
