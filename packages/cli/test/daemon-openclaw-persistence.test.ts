@@ -496,11 +496,26 @@ describe('persistOpenClawTurn', () => {
     await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
     await persistOpenClawTurn(manager, { ...payload, persistenceState: 'failed' }, undefined);
     expect(enrichCompletedReply).not.toHaveBeenCalled();
+    const first = await persistOpenClawTurn(manager, payload, undefined);
+    expect(first).toMatchObject({ statusCode: 200, body: { transitioned: true } });
+    expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
     const results = await Promise.all([1, 2].map(() => persistOpenClawTurn(manager, payload, undefined)));
     expect(results.map(r => r.statusCode)).toEqual([200, 200]);
     expect(manager.storeChatExchange).toHaveBeenCalledTimes(1);
     expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
     expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, payload.assistantReply);
+  });
+
+  it('enriches the winning reply when two distinct completions arrive together', async () => {
+    const enrichCompletedReply = vi.fn().mockResolvedValue(undefined);
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+    const results = await Promise.all(['first', 'second'].map(assistantReply =>
+      persistOpenClawTurn(manager, { ...payload, assistantReply }, undefined)));
+    expect(results[0].body).toMatchObject({ transitioned: true });
+    expect(results[1].body).toMatchObject({ duplicate: true });
+    expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, 'first');
   });
 
   it('persists the verified refs in place of the ones the payload carries', async () => {

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { completedTurnAssistant } from '../src/chat-turn-subject.js';
 import { ChatMemoryManager } from '../src/chat-memory.js';
 import { OxigraphStore } from '../../storage/src/adapters/oxigraph.js';
 
@@ -12,6 +13,23 @@ async function fixture() {
 }
 
 describe('chat turn subject ownership and precedence', () => {
+  it('selects the original assistant message only while it belongs to this session alone', async () => {
+    const { store, manager, insert } = await fixture();
+    try {
+      const { tools } = createChatTurnStoreFixture(store);
+      await manager.storeChatExchange('a', 'question', '', undefined, { turnId: '1', persistenceState: 'pending' });
+      const lookup = () => completedTurnAssistant('a', '1', async q => {
+        const result = await tools.query(q);
+        if (result.type !== 'bindings') throw new Error('expected SELECT results');
+        return result;
+      });
+      const message = await lookup();
+      expect(message).toMatch(/^urn:dkg:chat:msg:/);
+      await insert([message!, 'http://schema.org/isPartOf', `${CHAT}session:b`]);
+      expect(await lookup()).toBeUndefined();
+    } finally { await store.close(); }
+  });
+
   it('never projects an unattributable shared legacy completion into either session', async () => {
     const { manager, insert, seed } = await fixture();
     const legacy = `${CHAT}turn:1`;

@@ -74,6 +74,7 @@ async function persistDurableChatTurnUnlocked(args: {
   memoryManager: DurableChatTurnStore;
   payload: DurableChatTurnPayload;
   afterStored?: () => Promise<void>;
+  enrichStoredTransition?: (payload: DurableChatTurnPayload) => Promise<void>;
 }): Promise<DurableChatTurnOutcome> {
   const { memoryManager, payload } = args;
   let existingState: ChatTurnPersistenceState | null = null;
@@ -113,7 +114,13 @@ async function persistDurableChatTurnUnlocked(args: {
         attachmentRefs: payload.attachmentRefs,
       },
     );
-    if (payload.persistenceState === 'stored') await args.afterStored?.();
+    if (payload.persistenceState === 'stored') {
+      if (args.enrichStoredTransition) {
+        void Promise.resolve().then(() => args.enrichStoredTransition?.(payload))
+          .catch(() => { /* best effort after a durable write */ });
+      }
+      await args.afterStored?.();
+    }
     return {
       kind: 'transitioned',
       sessionId: payload.sessionId,
@@ -154,6 +161,7 @@ export async function persistDurableChatTurn(args: {
   memoryManager: DurableChatTurnStore;
   payload: DurableChatTurnPayload;
   afterStored?: () => Promise<void>;
+  enrichStoredTransition?: (payload: DurableChatTurnPayload) => Promise<void>;
 }): Promise<DurableChatTurnOutcome> {
   const key = persistenceKey(args.payload.sessionId, args.payload.turnId);
   let inflight = pendingByStore.get(args.memoryManager);
