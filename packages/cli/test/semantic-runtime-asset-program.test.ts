@@ -2,11 +2,11 @@ import { DKGAgent, KaNumberAllocator } from '@origintrail-official/dkg-agent';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { TypedEventBus, generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { DKGPublisher } from '@origintrail-official/dkg-publisher';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { BlazegraphStore, OxigraphStore } from '@origintrail-official/dkg-storage';
 import { ExecutionReceiptJournal, hashCanonicalPlan } from '@origintrail-official/dkg-semantic-runtime';
 import { ethers } from 'ethers';
 import { persistExecutionKnowledgeAsset } from '../src/semantic-runtime-execution-persistence.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,7 @@ import { SemanticRuntimeStore, type SemanticProgramBinding, type SemanticRuntime
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createSemanticQueryPin, queryOutputSchemaSha256 } from '../src/semantic-runtime-query-pins.js';
+import { exactStoredTripleKey } from '../src/semantic-runtime-rdf.js';
 import { createAssetCreationAdapter } from '../src/semantic-runtime-asset-adapter.js';
 import { invokeBoundSemanticProgram, startConfiguredSemanticRuntime, validateSemanticRuntimeConfig } from '../src/semantic-runtime.js';
 
@@ -31,9 +32,14 @@ const quads = [
   { subject: 'urn:kamstrup:assessment:W10', predicate: 'urn:dmaast:device', object: 'urn:kamstrup:device:W10' },
   { subject: 'urn:kamstrup:assessment:W10', predicate: 'urn:dmaast:status', object: '"inspection-requested"' },
 ];
-const source = `(strategy dmaast/record-w10 (version "1.0.0") (scope graph:dmaast-kamstrup) (goal record-assessment)
+const assetProgram = (quads: { subject: string; predicate: string; object: string }[]) => `(strategy dmaast/record-w10 (version "1.0.0") (scope graph:dmaast-kamstrup) (goal record-assessment)
   (supervise one-for-one (max-restarts 1) (window-ms 60000)
     (delegate recorder (grant dkg.asset.create) (call dkg/asset-create@1 ${JSON.stringify(JSON.stringify({ quads }))}))))`;
+async function storedTriples(store: OxigraphStore | BlazegraphStore, target: string) {
+  const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${target}> { ?s ?p ?o } }`);
+  if (result.type !== 'quads') throw new Error('Expected stored triples');
+  return result.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object }));
+}
 type Layer = 'wm' | 'swm' | 'vm';
 type Runtime = NonNullable<Awaited<ReturnType<typeof startConfiguredSemanticRuntime>>>;
 const runtimes: Runtime[] = [];
@@ -43,7 +49,8 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(layer: Layer = 'wm', storeReadback = false) {
+function fixture(layer: Layer = 'wm', storeReadback = false, input = quads) {
+  const source = assetProgram(input);
   const binding: SemanticProgramBinding = {
     operationIri: operation, contextGraphId: graph, enabled: true,
     allowedCallerAgentAddresses: [caller], executorAgentAddress: executor,
@@ -87,9 +94,7 @@ function fixture(layer: Layer = 'wm', storeReadback = false) {
         const store = new OxigraphStore();
         try {
           await store.insert(required(name).quads.map(q => ({ ...q, graph: 'urn:receipt-readback' })));
-          const result = await store.query('CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:receipt-readback> { ?s ?p ?o } }');
-          if (result.type !== 'quads') throw new Error('Expected receipt quads');
-          return result.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object }));
+          return await storedTriples(store, 'urn:receipt-readback');
         } finally { await store.close(); }
       }),
       create: vi.fn(async (_graph: string, name: string) => { if (assets.has(name)) throw new Error('duplicate create'); assets.set(name, { quads: [], memoryLayer: 'WM' }); return `urn:asset:${name}`; }),
@@ -378,6 +383,65 @@ describe('tenant-approved asset creation through real Wasm', () => {
     expect(f.agent.assertion.create).not.toHaveBeenCalled();
   });
 
+  it('compares dateTimeStamp offsets without reducing precision or changing datatype', () => {
+    const key = (time: string, type = 'dateTimeStamp') => exactStoredTripleKey({
+      ...quads[1], object: `"2026-11-03T${time}"^^<http://www.w3.org/2001/XMLSchema#${type}>`,
+    });
+    const exact = key('10:40:28.1200-02:00');
+    expect(exact).toEqual(key('12:40:28.12Z'));
+    expect(exact).not.toEqual(key('12:40:28.1201Z'));
+    expect(key('10:40:28.12010-02:00')).toEqual(key('12:40:28.1201Z'));
+    expect(exact).not.toEqual(key('12:40:28.12Z', 'dateTime'));
+  });
+
+  it('compares offset times across midnight without losing fractional seconds', () => {
+    const key = (time: string) => exactStoredTripleKey({ ...quads[0], object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#time>` });
+    expect(key('00:30:00.1200+02:00')).toEqual(key('22:30:00.12Z'));
+    expect(key('00:30:00.1201+02:00')).toEqual(key('22:30:00.12010Z'));
+    expect(key('00:30:00.1201+02:00')).not.toEqual(key('22:30:00.12Z'));
+    expect(key('24:00:00Z')).toEqual(key('00:00:00Z'));
+    expect(key('24:00:00.000+02:00')).toEqual(key('22:00:00Z'));
+    expect(key('24:00:00.01Z')).not.toEqual(key('00:00:00.01Z'));
+    expect(key('22:30:00.12')).not.toEqual(key('22:30:00.12Z'));
+  });
+
+  it('reconciles offset literals after a lost write response', async () => {
+    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+    const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
+    const target = `urn:test:offset:${randomUUID()}`;
+    const input = [
+      { ...quads[0], object: '"10:40:28.001+02:00"^^<http://www.w3.org/2001/XMLSchema#time>' },
+      // Oxigraph reads xsd:dateTimeStamp back as a different RDF datatype.
+      { ...quads[1], object: `"2026-11-03T10:40:28.120000-02:00"^^<http://www.w3.org/2001/XMLSchema#${endpoint ? 'dateTimeStamp' : 'dateTime'}>` },
+    ];
+    const f = fixture('wm', false, input);
+    Object.assign(f.agent.store, { sparqlEngine: endpoint ? 'blazegraph' : 'oxigraph' });
+    const query = f.agent.assertion.query.getMockImplementation()!;
+    f.agent.assertion.query.mockImplementation(async (cg, name) => {
+      if (!name.startsWith('program-asset-')) return query(cg, name);
+      return storedTriples(store, target);
+    });
+    const write = f.agent.assertion.write.getMockImplementation()!;
+    f.agent.assertion.write.mockImplementationOnce(async (cg, name, triples) => {
+      await store.insert(triples.map(q => ({ ...q, graph: target })));
+      await write(cg, name, triples);
+      throw new Error('lost response');
+    });
+    try {
+      const runtime = await f.start();
+      await expect(f.invoke(runtime)).rejects.toThrow();
+      expect(f.created()[0][1].quads).toHaveLength(2);
+      const stored = await storedTriples(store, target);
+      const changed = input.some(triple => {
+        const actual = stored.find(q => q.predicate === triple.predicate);
+        return actual && actual.object !== triple.object && exactStoredTripleKey(actual) === exactStoredTripleKey(triple);
+      });
+      expect(changed).toBe(true);
+      expect((await f.invoke(runtime)).outputs).toHaveLength(1);
+      expect(f.agent.assertion.write.mock.calls.filter(([, name]) => name.startsWith('program-asset-'))).toHaveLength(1);
+    } finally { await store.dropGraph(target); await store.close(); }
+  }, 30_000);
+
   it('recovers a lost write response after reopening the durable journal, without another asset or duplicate triples', async () => {
     const f = fixture();
     const dir = mkdtempSync(join(tmpdir(), 'program-asset-')); dirs.push(dir);
@@ -456,6 +520,33 @@ describe('tenant-approved asset creation through real Wasm', () => {
 });
 
 describe('asset input boundary', () => {
+  it.each([
+    ['time', '10:40:28.3001Z', false],
+    ['time', '10:40:28', false],
+    ['time', '10:40:28.300Z', true],
+    ['time', '10:40:28.123000+02:00', true],
+    ['dateTimeStamp', '2026-11-03T10:40:28.3001Z', false],
+    ['dateTimeStamp', '2026-11-03T10:40:28', false],
+    ['dateTimeStamp', '2026-11-03T10:40:28.001Z', true],
+    ['dateTimeStamp', '2026-11-03T10:40:28.120000-02:00', true],
+    ['dateTime', '2026-11-03T24:00:00Z', false],
+    ['dateTime', '2026-11-03T10:40:28.3001Z', false],
+    ['dateTime', '2026-11-03T10:40:28', false],
+    ['date', '2026-11-03+02:00', false],
+    ['date', '2026-11-03Z', false],
+    ['dateTime', '2026-11-03T10:40:28.3000Z', true],
+    ['dateTime', '2026-11-03T10:40:28.012-03:00', true],
+    ['date', '2026-11-03', true],
+    ['string', '2026-11-03T10:40:28', true],
+  ] as const)('checks the store before approving %s %s', (type, value, supported) => {
+    const input = { quads: [{ ...quads[1], object: `"${value}"^^<http://www.w3.org/2001/XMLSchema#${type}>` }] };
+    const validate = (sparqlEngine: string) => () => createAssetCreationAdapter({
+      store: { innerStore: { sparqlEngine } },
+    } as any, graph, 'wm', executor, undefined, async () => undefined).validateInput(input);
+    expect(validate('oxigraph')).not.toThrow();
+    if (supported) expect(validate('blazegraph')).not.toThrow();
+    else expect(validate('blazegraph')).toThrow(value);
+  });
   const adapter = () => createAssetCreationAdapter({} as any, graph, 'wm', executor, undefined, async () => undefined);
   it.each(['contextGraphId', 'layer', 'agentAddress', 'name', 'alsoPublishVm'])('rejects destination override %s', (field) => {
     expect(() => adapter().validateInput({ quads, [field]: 'other' })).toThrow('INVALID_ASSET_CONTENT');

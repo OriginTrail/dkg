@@ -6,7 +6,8 @@ import type { DKGAgent } from '@origintrail-official/dkg-agent';
 import { canonicalizeJson, sparqlIri, type CanonicalJsonValue } from '@origintrail-official/dkg-core';
 import type { RuntimeAdapterOperation, SemanticRuntimeStore } from '@origintrail-official/dkg-semantic-runtime';
 import { Parser } from 'n3';
-import { exactStoredTripleKey as tripleKey } from './semantic-runtime-rdf.js';
+import { sparqlEngineOf } from '@origintrail-official/dkg-storage';
+import { exactStoredTripleKey as tripleKey, XSD as xsd, hasXsdTimezone } from './semantic-runtime-rdf.js';
 
 export type AssetLayer = 'wm' | 'swm' | 'vm';
 interface Triple { subject: string; predicate: string; object: string }
@@ -20,7 +21,22 @@ const MAX_BYTES = 128 * 1024;
 const MAX_QUADS = 256;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const canonical = (value: unknown) => canonicalizeJson(value as CanonicalJsonValue, { maxBytes: MAX_BYTES });
-function normalizeTriple(q: Triple): Triple {
+function checkBlazegraphTemporal(value: string, datatype: string): void {
+  const zone = hasXsdTimezone(value);
+  if (datatype === xsd + 'date') {
+    if (zone) throw new Error(`UNSUPPORTED_BLAZEGRAPH_DATE: use a date without a time zone (${value})`);
+    return;
+  }
+  if (datatype !== xsd + 'dateTime' && datatype !== xsd + 'dateTimeStamp' && datatype !== xsd + 'time') return;
+  if (datatype !== xsd + 'time' && /T24:/.test(value)) {
+    throw new Error(`UNSUPPORTED_BLAZEGRAPH_TIME: spell midnight as 00:00 on the following day (${value})`);
+  }
+  if (!zone || /\.\d{3}\d*[1-9]/.test(value)) {
+    throw new Error(`UNSUPPORTED_BLAZEGRAPH_TIME: use a zone and millisecond precision (${value})`);
+  }
+}
+
+function normalizeTriple(q: Triple, validateTemporal?: typeof checkBlazegraphTemporal): Triple {
   const iri = (term: string) => {
     if (!/^[a-z][a-z0-9+.-]*:/i.test(term)) throw new Error('INVALID_ASSET_IRI');
     return sparqlIri(term);
@@ -29,6 +45,7 @@ function normalizeTriple(q: Triple): Triple {
   if (parsed.length !== 1 || parsed[0].subject.termType !== 'NamedNode'
     || !['NamedNode', 'Literal'].includes(parsed[0].object.termType)) throw new Error('INVALID_ASSET_TRIPLE');
   const term = parsed[0].object;
+  if (term.termType === 'Literal') validateTemporal?.(term.value, term.datatype.value);
   const object = term.termType === 'Literal'
     ? JSON.stringify(term.value) + (term.language ? `@${term.language.toLowerCase()}`
       : term.datatype.value === 'http://www.w3.org/2001/XMLSchema#string' ? '' : `^^${iri(term.datatype.value)}`)
@@ -166,10 +183,11 @@ export function createAssetCreationAdapter(
       if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some((key) => key !== 'quads')) throw new Error('INVALID_ASSET_CONTENT');
       const quads = (value as AssetInput).quads;
       if (!Array.isArray(quads) || !quads.length || quads.length > MAX_QUADS || Buffer.byteLength(canonical(value)) > MAX_BYTES) throw new Error('INVALID_ASSET_CONTENT');
+      const validateTemporal = sparqlEngineOf(agent.store) === 'blazegraph' ? checkBlazegraphTemporal : undefined;
       const normalized = quads.map((q) => {
         if (!q || Object.keys(q).sort().join(',') !== 'object,predicate,subject'
           || [q.subject, q.predicate, q.object].some((term) => typeof term !== 'string' || term.length > 16_384)) throw new Error('INVALID_ASSET_TRIPLE');
-        return normalizeTriple(q);
+        return normalizeTriple(q, validateTemporal);
       });
       return { quads: [...new Map(normalized.map((q) => [inputTripleKey(q), q])).values()].sort((a, b) => inputTripleKey(a).localeCompare(inputTripleKey(b))) };
     },

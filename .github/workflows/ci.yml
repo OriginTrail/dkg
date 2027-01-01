@@ -804,6 +804,7 @@ jobs:
         run: |
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg-epcis exec vitest run test/external-event-query.test.ts
           DKG_REQUIRE_BLAZEGRAPH=1 pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/epcis-event-graphs.test.ts
+          pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.unit.config.ts test/semantic-runtime-asset-program.test.ts -t 'reconciles offset literals'
           pnpm --filter @origintrail-official/dkg-agent exec vitest run --config vitest.blazegraph.config.ts
           pnpm --filter @origintrail-official/dkg exec vitest run --config vitest.native-bootstrap.config.ts
           DKG_RFC64_GATE1_STORE_BACKEND=blazegraph node --import tsx --test devnet/rfc64-gate1-public-open/rollout-store-fixture.test.ts devnet/rfc64-gate1-public-open/rollout-transition.test.ts

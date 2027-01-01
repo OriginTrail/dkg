@@ -1,5 +1,10 @@
 import { Parser } from 'n3';
-import { canonicalizeExactStoreDateTime, sparqlIri } from '@origintrail-official/dkg-core';
+import { canonicalizeStoreComparisonDateTime as exactUtc, sparqlIri } from '@origintrail-official/dkg-core';
+export const XSD = 'http://www.w3.org/2001/XMLSchema#';
+export function hasXsdTimezone(value: string): boolean {
+  return /(?:Z|[+-]\d\d:\d\d)$/.test(value);
+}
+
 type Triple = { subject: string; predicate: string; object: string };
 export function exactStoredTripleKey(q: Triple): string {
   const [parsed] = new Parser({ format: 'N-Triples' }).parse(
@@ -9,9 +14,17 @@ export function exactStoredTripleKey(q: Triple): string {
   // spell the same timezone differently. Compare exact values on BOTH sides so
   // old journals recover without rewriting them or reissuing guest effects.
   // The hash canonicalizer truncates submilliseconds and is unsafe here.
-  const value = term.termType === 'Literal' && term.datatype.value === 'http://www.w3.org/2001/XMLSchema#dateTime'
-    ? canonicalizeExactStoreDateTime(term.value) ?? term.value
-    : term.value;
+  let value = term.value;
+  if (term.termType === 'Literal') {
+    if (term.datatype.value === XSD + 'dateTime' || term.datatype.value === XSD + 'dateTimeStamp') {
+      value = exactUtc(value) ?? value;
+    } else if (term.datatype.value === XSD + 'time' && hasXsdTimezone(value)) {
+      // Normalize the offset exactly, discarding the anchor date on UTC rollover.
+      const midnight = value.replace(/^24:00:00(?=(?:\.0+)?(?:Z|[+-]\d\d:\d\d)$)/, '00:00:00');
+      const utc = exactUtc('2000-01-02T' + midnight);
+      if (utc) value = utc.slice(utc.indexOf('T') + 1);
+    }
+  }
   return JSON.stringify([parsed.subject.value, parsed.predicate.value, term.termType, value,
     term.termType === 'Literal' ? term.language.toLowerCase() : '', term.termType === 'Literal' ? term.datatype.value : '']);
 }
