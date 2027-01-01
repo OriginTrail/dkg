@@ -117,6 +117,7 @@ export function providerQuorumFixture(options: {
 export function fixture(
   initialHashes: ReadonlyArray<string | null> = [NAME_HASH],
   configOverrides: Partial<EVMAdapterConfig> = {},
+  realLogPage = false,
 ) {
   const adapter: any = new EVMChainAdapter({ ...minimalConfig(), ...configOverrides });
   adapter.initialized = true;
@@ -179,11 +180,10 @@ export function fixture(
   const resolveContractDeployBlock = vi.fn(async () => {
     throw new Error('historical deploy lookup must not run on the fast path');
   });
-  const queryEventLogsPage = vi.fn(async () => {
+  const queryEventLogsPage = realLogPage ? vi.fn() : vi.spyOn(adapter, 'queryEventLogsPage').mockImplementation(async () => {
     throw new Error('historical log query must not run on the fast path');
   });
   adapter.resolveContractDeployBlock = resolveContractDeployBlock;
-  adapter.queryEventLogsPage = queryEventLogsPage;
   const { resolver, fence } = resolverInternals(adapter);
 
   return {
@@ -218,8 +218,9 @@ export function unnamedCreations(highWater: bigint, named: readonly bigint[]) {
 export function historicalFixture(
   pages: ReadonlyArray<ReadonlyArray<bigint>> = [[42n]],
   scannedRegistryHighWater = CONTEXT_GRAPH_NAME_HASH_FAST_ENUMERATION_MAX_IDS + 1n,
+  realLogPage = false,
 ) {
-  const base = fixture([]);
+  const base = fixture([], {}, realLogPage);
   base.setLatestId(scannedRegistryHighWater);
   let headHash = `0x${'33'.repeat(32)}`;
   const provider = {

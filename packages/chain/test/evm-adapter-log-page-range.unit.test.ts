@@ -11,6 +11,7 @@ import { ethers } from 'ethers';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
+import { EvmLogRangeUnavailableError, historyUnavailable } from '../src/evm-log-range.js';
 import { loadAbi } from '../src/evm-adapter-abi.js';
 import { RPC_READ_STALL_TIMEOUT_MS } from '../src/evm-adapter-constants.js';
 import {
@@ -88,6 +89,53 @@ const ids = (logs: ReadonlyArray<ethers.EventLog | ethers.Log>) => (
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+});
+
+describe('queryEventLogsPage refusal classification', () => {
+  function read(...answers: Array<'depth' | 'span' | 'success'>) {
+    const endpoints = answers.map((answer, i) => fakeLogRpc({
+      url: `https://rpc${i}.example`,
+      head: () => HEAD,
+      logs: () => [createdLog(HEAD, 9n)],
+      refuse: () => answer === 'success' ? undefined :
+        answer === 'depth' ? DRPC_FREE_PLAN_REFUSAL : { rpcError: { code: -32000, message: 'block range too large' } },
+    }));
+    const adapter = makeAdapter(endpoints.map(e => e.provider));
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, endpoints[0].provider);
+    const page = adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), HEAD, HEAD,
+      endpoints.map(({ provider }) => ({ provider, backendHead: HEAD })), new Map(), 'test page',
+    );
+    return { endpoints, page };
+  }
+
+  it.each([['span', 'depth'], ['depth', 'span']] as const)(
+    'keeps the last cause without classifying mixed %s and %s as history loss', async (first, second) => {
+      const { endpoints, page } = read(first, second);
+      const error = await page.catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(EvmLogRangeUnavailableError);
+      expect(historyUnavailable(error)).toBe(false);
+      expect(error.cause).toMatchObject({ limit: { kind: second } });
+      for (const endpoint of endpoints) expect(endpoint.logRanges()).toEqual([[HEAD, HEAD]]);
+    },
+  );
+
+  it('retains a middle span refusal when the last provider lacks history', async () => {
+    const { endpoints, page } = read('depth', 'span', 'depth');
+    const error = await page.catch((e: unknown) => e);
+    expect(error.cause).toMatchObject({ limit: { kind: 'depth' } });
+    expect(historyUnavailable(error)).toBe(false);
+    for (const endpoint of endpoints) expect(endpoint.logRanges()).toEqual([[HEAD, HEAD]]);
+  });
+
+  it('returns the backup page when the first provider has no history', async () => {
+    const { endpoints, page } = read('depth', 'success');
+    const result = await page;
+    expect(result.provider).toBe(endpoints[1].provider);
+    expect(ids(result.logs)).toEqual([9n]);
+    expect(endpoints[0].logRanges()).toEqual([[HEAD, HEAD]]);
+  });
 });
 
 describe('queryEventLogsPage on the former default Base RPC set', () => {
@@ -229,6 +277,19 @@ describe('queryEventLogsPage on the former default Base RPC set', () => {
 
 describe('queryEventLogsPage on the last page of a scan', () => {
   const lo = HEAD - 18_000;
+
+  it('does not classify a page ahead of every backend as a history refusal', async () => {
+    const behind = fakeLogRpc({ url: 'https://behind.example', head: () => HEAD - 1 });
+    const adapter = makeAdapter([behind.provider]);
+    const storage = new ethers.Contract(CG_STORAGE, cgInterface, behind.provider);
+    const error = await adapter.queryEventLogsPage(
+      storage, storage.filters.ContextGraphCreated(), lo, HEAD,
+      [{ provider: behind.provider, backendHead: HEAD - 2 }], new Map(), 'test page',
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect(historyUnavailable(error)).toBe(false);
+    expect(behind.logRanges()).toEqual([]);
+  });
   const REFUSED = { httpStatus: 429, rpcError: { code: -32011, message: 'request limit reached' } } as const;
 
   /** The newest endpoint, and one that was two blocks short of the page when the scan read the heads. */
@@ -314,8 +375,10 @@ describe('queryEventLogsPage on the last page of a scan', () => {
       new Map(), 'test page',
     ).catch((e: unknown) => e);
     await vi.advanceTimersByTimeAsync(RPC_READ_STALL_TIMEOUT_MS + 1_000);
-    const { message } = await failed as Error;
-
+    const error = await failed as Error;
+    expect(historyUnavailable(error)).toBe(true);
+    expect(historyUnavailable(error.cause)).toBe(true);
+    const { message } = error;
     expect(message).toContain('is beyond the history, archive or plan limit at newest.example');
     expect(message).toContain('add one with the full log history to rpcUrls');
     expect(other.requests).toHaveLength(broken.delayHead === undefined ? 1 : 2);
@@ -328,12 +391,15 @@ describe('queryEventLogsPage on the last page of a scan', () => {
     const adapter = makeAdapter([newest.provider, other.provider]);
     const storage = new ethers.Contract(CG_STORAGE, cgInterface, newest.provider);
 
-    const { message } = await adapter.queryEventLogsPage(
+    const error = await adapter.queryEventLogsPage(
       storage, storage.filters.ContextGraphCreated(), lo, HEAD,
       [{ provider: newest.provider, backendHead: HEAD }, { provider: other.provider, backendHead: HEAD - 2 }],
       new Map(), 'test page',
     ).catch((e: unknown) => e) as Error;
 
+    // The last provider gives the diagnostic. The earlier 429 must still prevent slot fallback.
+    expect(historyUnavailable(error)).toBe(false);
+    const { message } = error;
     expect(message).toContain('is beyond the history, archive or plan limit at other.example');
     expect(message).toContain('add one with the full log history to rpcUrls');
     expect(newest.logRanges()).toEqual([[lo, HEAD]]);

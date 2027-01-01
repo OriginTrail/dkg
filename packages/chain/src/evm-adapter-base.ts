@@ -53,7 +53,7 @@ import { floorPublishTokenAmount, withSpan, getMetrics } from '@origintrail-offi
 import { loadAbi } from './evm-adapter-abi.js';
 import { errorCode, errorMessage, errorStatus, enrichEvmError, isCausedByRemoteSigner, isHubStaleError, isInsufficientFundsError, InsufficientPublisherFundsError, PcaFundingUnknownError, formatNoFundedPublisherWalletMessage, type PublishGasNeed, type PublisherWalletBalance } from './evm-adapter-errors.js';
 import { collectEvmErrorText } from './evm-error-text.js';
-import { readAdaptiveEvmLogRange } from './evm-log-range.js';
+import { EvmLogRangeUnavailableError, historyUnavailable, readAdaptiveEvmLogRange } from './evm-log-range.js';
 import {
   classifyRpcRetryDisposition,
   isRpcEndpointFailoverEligible,
@@ -3590,7 +3590,8 @@ export class EVMChainAdapterBase {
         // The others were short of this page when the scan read their heads, often by a
         // block or two on a fast chain. Once the eligible ones refuse, they may have it.
         const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
-        let pageError: unknown;
+        const eligibleErrors: unknown[] = [];
+        let firstIneligible: unknown;
         for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           let hasPage = backendHead >= hi;
           try {
@@ -3643,9 +3644,13 @@ export class EVMChainAdapterBase {
             if (classifyRpcRetryDisposition(err) === 'retry-later') throw err;
             // Fail over to the next backend. One that isn't known to have the page
             // never hides why one that has it refused.
-            if (hasPage || pageError === undefined) pageError = err;
+            // Keep the last eligible provider's diagnostics independent
+            // of the all-provider decision to allow a slot fallback.
+            if (hasPage) eligibleErrors.push(err);
+            else firstIneligible ??= err;
           }
         }
+        const pageError = eligibleErrors.length ? eligibleErrors.at(-1) : firstIneligible;
         // Every eligible backend failed for this page → one error/timeout outcome.
         const outcome = pageError ? this._rpcOutcomeForError(pageError) : 'error';
         metrics.chainRpcTotal.add(1, {
@@ -3654,13 +3659,14 @@ export class EVMChainAdapterBase {
         metrics.chainRpcDuration.record(Date.now() - startedAt, {
           rpc_method: 'eth_getLogs', chain_id: this.chainId,
         });
-        // Host-only: the last error can be ethers' own (the chainId preflight
-        // runs outside the range reader), which quotes the full request URL.
-        throw new Error(
-          `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
-            `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`,
-          pageError ? { cause: pageError } : undefined,
-        );
+        // Keep the selected cause but redact full endpoint URLs from the message.
+        const message = `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
+          `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`;
+        const options = pageError ? { cause: pageError } : undefined;
+        if (eligibleErrors.length > 0 && eligibleErrors.every(historyUnavailable)) {
+          throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
+        }
+        throw new Error(message, options);
       },
       {
         attributes: {

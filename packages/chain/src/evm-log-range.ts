@@ -397,3 +397,8 @@ export async function readAdaptiveEvmLogRange<T>(
   }
   return rows;
 }
+
+/** A history refusal is distinct from a page-span or transport error. */
+export function historyUnavailable(error: unknown): boolean {
+  return error instanceof EvmLogRangeUnavailableError && error.limit.kind === 'depth';
+}

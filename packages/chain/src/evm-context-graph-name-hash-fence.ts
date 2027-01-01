@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { historyUnavailable } from './evm-log-range.js';
 import type { RpcEndpoint } from './validated-rpc-endpoint.js';
 
 /**
@@ -719,12 +720,9 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
     if (!Number.isSafeInteger(pages) || pages > CG_REGISTRY_MAX_SCAN_PAGES) {
       // The scan was only a way around the endpoints that did not answer.
       if (missing !== undefined) throw missing;
-      throw new Error(
-        `resolveContextGraphIdByNameHash: historical ContextGraphCreated scan ` +
-        `would need ${pages} eth_getLogs calls over blocks ` +
-        `[${fromBlock}, ${head}] at a ${pageSize}-block window ` +
-        `(budget ${CG_REGISTRY_MAX_SCAN_PAGES} pages).`,
-      );
+      throw new Error(`resolveContextGraphIdByNameHash: historical ContextGraphCreated scan would need ` +
+        `${pages} eth_getLogs calls over blocks [${fromBlock}, ${head}] at a ${pageSize}-block window ` +
+        `(budget ${CG_REGISTRY_MAX_SCAN_PAGES} pages).`);
     }
 
     const anchoredScan = await scan.anchor();
@@ -744,33 +742,38 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       }
     };
 
-    const usedProviders = new Set<JsonRpcProvider>([
-      headAnchor.scanProviders[0]!.provider,
-    ]);
+    const usedProviders = new Set<JsonRpcProvider>([headAnchor.scanProviders[0]!.provider]);
     const assertScanCurrent = async (): Promise<void> => {
       activeRpcRequestAbortSignal()?.throwIfAborted();
       await this.assertScopeCurrent(scopeToken, 'historical scan');
       await this.assertHistoricalHeadCurrent(headAnchor, usedProviders);
     };
-
+    const assertScanAndRegistryCurrent = async () => {
+      await assertScanCurrent();
+      await assertHistoricalRegistryCurrent();
+      await assertScanCurrent();
+    };
     const idsByHash = new Map(normalizedNameHashes.map((name) => [name, new Set<bigint>()]));
     const created = new Set<bigint>();
     let preferred: JsonRpcProvider | undefined;
-    // Bulk reads one complete creation inventory. The page count is determined
-    // by registry history, not by the number of hypothetical KA-path owners.
-    // Single-name callers retain their existing exact-topic scan.
+    // Bulk uses a complete creation inventory, single-name callers an exact-topic scan.
     for (let lo = fromBlock; lo <= head; lo += pageSize) {
       activeRpcRequestAbortSignal()?.throwIfAborted();
       const hi = Math.min(lo + pageSize - 1, head);
-      const page = await anchoredScan.readContextGraphCreatedPage(nameHashFilter, lo, hi, preferred);
+      let page;
+      try {
+        page = await anchoredScan.readContextGraphCreatedPage(nameHashFilter, lo, hi, preferred);
+      } catch (error) {
+        if (!instead || !historyUnavailable(error)) throw error;
+        await assertScanAndRegistryCurrent();
+        return instead.readSlots();
+      }
       activeRpcRequestAbortSignal()?.throwIfAborted();
       preferred = page.provider;
       usedProviders.add(page.provider);
       for (const { id, nameHash } of page.bindings) {
         if (id <= 0n || id > scannedRegistryHighWater || (nameHashFilter !== null && nameHash !== nameHashFilter)) {
-          throw new Error(
-            `resolveContextGraphIdByNameHash: invalid Context Graph id or name binding ${id.toString()} for ${nameHash}`,
-          );
+          throw new Error(`resolveContextGraphIdByNameHash: invalid Context Graph id or name binding ${id.toString()} for ${nameHash}`);
         }
         created.add(id);
         idsByHash.get(nameHash)?.add(id);
@@ -801,9 +804,7 @@ export class EvmContextGraphNameHashFence implements EvmContextGraphNameHashSour
       }
     }
     await this.verifyCurrentBindings(bindings, verification);
-    await assertScanCurrent();
-    await assertHistoricalRegistryCurrent();
-    await assertScanCurrent();
+    await assertScanAndRegistryCurrent();
     return bindings;
   }
 
