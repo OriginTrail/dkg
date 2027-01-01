@@ -1,3 +1,4 @@
+import { applyMergedGraphDataset, assertDescriptionDatasetCompatible } from './sparql-graph-dataset.js';
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import { memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
 import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
@@ -96,7 +97,7 @@ import {
 import { callerAbortReason, raceAgainstCallerAbort } from './caller-abort.js';
 import {
   assertNoMergedSemanticsWithoutView, isViewDatasetPlanCurrent, mergedViewDatasetPlan, planViewDataset,
-  ViewNotReadyError, withMergedViewDataset, prepareMergedNamedGraphs, type MergedViewDatasetPlan, type ViewReadGraphs,
+  ViewNotReadyError, type MergedViewDatasetPlan, type ViewReadGraphs,
 } from './view-dataset-plan.js';
 import {
   VIEW_SEMANTICS_DELTA_SOURCE, type ViewSemanticsDeltaSampler, type ViewSemanticsDeltaSummary,
@@ -218,7 +219,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
     switch (plan.kind) {
-      case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
+      case 'scoped': return { ...await this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads)), semantics: 'per-asset' };
       case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
         const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
@@ -390,9 +391,11 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       await this.readGraphs?.refreshReadyState?.(plan.readGraph, { signal: options.signal, priority: options.priority });
       plan = planViewDataset(view, contextGraphId, options, this.readGraphs);
     }
-    const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads);
+    const mergedWorkingMemory = view === 'working-memory' && options.semantics !== 'per-asset'
+      && options.includeContextGraphPartitions === true && !scope.hasGraphClause;
+    const result = await this.queryWithView(scope, view, contextGraphId, options, reads, catalogReads, mergedWorkingMemory);
     this.offerViewSemanticsSample(scope, options);
-    return result;
+    return { ...result, semantics: mergedWorkingMemory ? 'merged' : plan.kind };
   }
 
   /** Offer an answered view query to the semantic-delta sampler, when it could be answered merged. */
@@ -439,20 +442,17 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     if (revision === undefined) return undefined;
     const current = async () => this.readGraphs && await mergedViewMemberRevision(plan, this.readGraphs, catalogReads) === revision;
     if (!scope.hasGraphClause) {
-      const result = await this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(scope, plan.readGraph, [])), reads);
+      const result = await this.execAndNormalize(reportGraphScopeRewrite(applyMergedGraphDataset(scope, plan.readGraph, [], this.sparqlEngine)), reads);
       return await current() ? result : undefined;
     }
-    // As on the per-asset route, a store other than Oxigraph cannot combine DESCRIBE with a GRAPH clause.
-    if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
-      throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
-    }
+    assertDescriptionDatasetCompatible(scope, this.sparqlEngine);
     const { authorized, held: graphs } = await this.resolveViewGraphSet(
       options.view, options.contextGraphId, options,
       reads.withGraphInventoryRevision({ key: plan.readGraph, revision: `${plan.generation}:${revision}` }),
       catalogReads, requiresHeldGraphDataset(scope));
     assertExplicitGraphIrisAllowed(scope, authorized);
-    const bound = prepareMergedNamedGraphs(scope, graphs, this.sparqlEngine);
-    const result = await this.execAndNormalize(reportGraphScopeRewrite(withMergedViewDataset(bound, plan.readGraph, graphs)), reads);
+    const result = await this.execAndNormalize(reportGraphScopeRewrite(
+      applyMergedGraphDataset(scope, plan.readGraph, graphs, this.sparqlEngine)), reads);
     return await current() ? result : undefined;
   }
 
@@ -591,6 +591,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     options: QueryOptions,
     reads: StoreReadLane,
     catalogReads: StoreReadLane,
+    mergedWorkingMemory = false,
   ): Promise<QueryResult> {
     const sparql = initialScope.source;
     const facts = await this.readViewRoutingFacts(view, contextGraphId, options, catalogReads);
@@ -663,20 +664,19 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
 
     if ('kind' in datasetGraphs) {
-      return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
+      // A presence check may find no held graphs even for a named draft.
+      // Preserve the matching policy and execute the empty dataset for VALUES and ASK.
+      return this.execAndNormalize(
+        reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads,
+      );
     }
 
     // A catalog can opt into a single WM dataset so joins may span KAs.
     // Resolution above still selects only this Context Graph and agent's WM.
     // Explicit GRAPH queries retain their existing allow-set enforcement.
-    if (
-      view === 'working-memory' &&
-      options.includeContextGraphPartitions === true &&
-      !effectiveScope.hasGraphClause
-    ) {
+    if (mergedWorkingMemory) {
       return this.execAndNormalize(
-        reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)),
-        reads,
+        reportGraphScopeRewrite(mergeDefaultGraphDataset(effectiveScope, datasetGraphs)), reads,
       );
     }
 

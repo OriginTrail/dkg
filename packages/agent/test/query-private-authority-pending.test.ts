@@ -239,7 +239,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(privatePrefix), {
       contextGraphId: PRIVATE_CG,
       callerAgentAddress: OUTSIDER,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(queryExecution).toHaveBeenCalledTimes(2);
 
     const ownerUnscoped = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OWNER });
@@ -257,7 +257,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(privatePrefix), {
       contextGraphId: PRIVATE_CG,
       callerAgentAddress,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     await expect(agent.query(markerQuery(privatePrefix), { callerAgentAddress }))
       .resolves.toEqual({ bindings: [], ...UNSCOPED_DENIAL });
     await expect(agent.query(reportedForms[2].sparql, { callerAgentAddress }))
@@ -363,7 +363,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(privatePrefix), {
       contextGraphId: PRIVATE_CG,
       callerAgentAddress: OUTSIDER,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(queryExecution).not.toHaveBeenCalled();
     const owner = await agent.query(markerQuery(privatePrefix), { callerAgentAddress: OWNER });
     expect(owner.bindings).toEqual([{ g: dataGraph, s: PRIVATE_MARKER }]);
@@ -642,7 +642,7 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     await expect(agent.query(markerQuery(rootPrefix), {
       contextGraphId: id,
       callerAgentAddress: OUTSIDER,
-    })).resolves.toEqual({ bindings: [] });
+    })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(queryExecution).not.toHaveBeenCalled();
     const owner = await agent.query(markerQuery(rootPrefix), { callerAgentAddress: OWNER });
     expect(owner.bindings).toEqual([{ g: dataGraph, s: PRIVATE_MARKER }]);
@@ -750,6 +750,15 @@ describe('unscoped queries while RFC-64 private authority is pending (#2564)', (
     expect(queryExecution).toHaveBeenCalledOnce();
   });
 
+  it('returns declared merged semantics for a registered public graph with no local data', async () => {
+    const { agent, registrations, queryExecution } = await fixture({ privateGraph: false, publicGraph: false });
+    const contextGraphId = `${OWNER}/unheld-public`;
+    registrations.set(contextGraphId, { onChainId: 8n, accessPolicy: 0, participantAgents: [] });
+    await expect(agent.query('SELECT ?s WHERE { ?s ?p ?o }', {
+      contextGraphId, callerAgentAddress: OUTSIDER, semantics: 'merged',
+    })).resolves.toEqual({ bindings: [], semantics: 'merged' });
+    expect(queryExecution).not.toHaveBeenCalled();
+  });
   /** What a chain event says about the public registration of the private graph. */
   const registeredBy = (agent: DKGAgent, owner: string) => agent.applyOnChainContextGraphObservation({
     contextGraphId: '7', owner, accessPolicy: 0, publishPolicy: 0, nameHash: agent.contextGraphNameCommitment(PRIVATE_CG), observedAtBlock: 1,

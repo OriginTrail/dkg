@@ -663,8 +663,8 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       tracker.complete(ctx, { tripleCount: resultCount });
       return jsonResponse(res, 200, {
         result: publicResult,
-        // A scoped answer says how it matched: merged when the engine marks it, otherwise as asked, or per asset.
-        semantics: result.semantics ?? (contextGraphId ? semantics ?? 'per-asset' : undefined),
+        // The execution or denial boundary carries the semantics of this answer.
+        semantics: result.semantics,
         denied: result.denied,
         phases: { execute: execDur, serverTotal: Date.now() - serverT0 },
       });

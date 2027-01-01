@@ -6,7 +6,7 @@ import { analyzeSparqlOperation, canonicalizeJson, sparqlIri, type CanonicalJson
 import { prepareSparql, prepareSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { RuntimeAdapterOperation, SemanticSparqlReadGrant } from '@origintrail-official/dkg-semantic-runtime';
 
-import { assertSemanticQueryOutput, queryOutputSchemaSha256 } from './semantic-runtime-query-pins.js';
+import { assertSemanticQueryOutput, queryOutputSchemaSha256, semanticQueryResultForSchema } from './semantic-runtime-query-pins.js';
 
 const MAX_QUERY_BYTES = 64 * 1024;
 const views = { wm: 'working-memory', swm: 'shared-working-memory', vm: 'verifiable-memory' } as const;
@@ -97,7 +97,7 @@ export function createSparqlReadAdapter(
         return await Promise.race([timeout, (async () => {
           await checkAccess();
           checkDeadline();
-          const result = await agent.query(input.sparql, {
+          const queried = await agent.query(input.sparql, {
             contextGraphId, view: views[grant.layer], callerAgentAddress: executorAgentAddress,
             ...(grant.layer === 'wm' ? { agentAddress: executorAgentAddress } : {}),
             source: 'semantic-runtime-sparql-read', signal: controller.signal,
@@ -105,6 +105,7 @@ export function createSparqlReadAdapter(
           checkDeadline();
           await checkAccess();
           checkDeadline();
+          const result = semanticQueryResultForSchema(queried, grant.outputSchema);
           assertResult(grant, result);
           const output = canonicalizeJson({
             kind: 'sparql-read', contextGraphId, layer: grant.layer,

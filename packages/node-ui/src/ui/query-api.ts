@@ -1,3 +1,4 @@
+import { isViewQuerySemantics } from '@origintrail-official/dkg-core/query-result';
 import type { GetView } from '@origintrail-official/dkg-core';
 import { classifySparqlOperation } from '@origintrail-official/dkg-core/dist/sparql-operation.js';
 import type { PublicQueryQuad, PublicQueryResponse, PublicQueryResult, ViewQuerySemantics } from '@origintrail-official/dkg-core/query-result';
@@ -21,7 +22,7 @@ export function normalizeQueryExecutionResponse(
     : {};
   const result = normalizeQueryExecutionResult(envelope, sparql);
   // How the daemon answered a query with a context graph.
-  const semantics = envelope.semantics === 'merged' || envelope.semantics === 'per-asset' ? envelope.semantics : undefined;
+  const semantics = isViewQuerySemantics(envelope.semantics) ? envelope.semantics : undefined;
   return semantics ? { result, semantics } : { result };
 }
 

@@ -94,7 +94,7 @@ describe('dormant identity is distinct from native admission', () => {
         });
         const exists = vi.spyOn(agent, 'contextGraphExists');
         const query = vi.spyOn(agent.queryEngine, 'query');
-        await expect(agent.query(SELECT, { contextGraphId: CG })).resolves.toEqual({ bindings: [] });
+        await expect(agent.query(SELECT, { contextGraphId: CG })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
         expect(exists).toHaveBeenCalledWith(CG, { signal: undefined });
         expect(query).not.toHaveBeenCalled();
       });
@@ -195,7 +195,7 @@ describe('local private working-memory ownership does not grant graph admission'
   it('keeps authenticated foreign-agent working-memory isolation', async () => {
     const { agent, wm } = await localWorkingMemoryFixture();
     const query = vi.spyOn(agent.queryEngine, 'query');
-    await expect(agent.query(SELECT, { ...wm, callerAgentAddress: FOREIGN })).resolves.toEqual({ bindings: [] });
+    await expect(agent.query(SELECT, { ...wm, callerAgentAddress: FOREIGN })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(query).not.toHaveBeenCalled();
   });
 
@@ -203,7 +203,7 @@ describe('local private working-memory ownership does not grant graph admission'
     const { agent } = await localWorkingMemoryFixture();
     const query = vi.spyOn(agent.queryEngine, 'query');
     for (const view of [undefined, 'shared-working-memory', 'verifiable-memory'] as const) {
-      await expect(agent.query(SELECT, { contextGraphId: CG, view })).resolves.toEqual({ bindings: [] });
+      await expect(agent.query(SELECT, { contextGraphId: CG, view })).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     }
     expect(query).not.toHaveBeenCalled();
   });
@@ -246,7 +246,7 @@ describe('local private working-memory ownership does not grant graph admission'
     await expect(replica.resolveContextGraphReadAuthority(CG)).resolves.toMatchObject({
       outcome: 'denied', source: 'legacy-local', reason: 'no-read-authority',
     });
-    await expect(replica.query(SELECT, wm)).resolves.toEqual({ bindings: [] });
+    await expect(replica.query(SELECT, wm)).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(query).not.toHaveBeenCalled();
   });
 
@@ -283,7 +283,7 @@ describe('local private working-memory ownership does not grant graph admission'
     } finally {
       release();
     }
-    await expect(result).resolves.toEqual({ bindings: [] });
+    await expect(result).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
     expect(query).not.toHaveBeenCalled();
   });
 
@@ -299,6 +299,6 @@ describe('local private working-memory ownership does not grant graph admission'
     await expect(gated.agent.resolveContextGraphReadAuthority(CG)).resolves.toMatchObject({
       outcome: 'denied', source: 'legacy-local', reason: 'local-agent-not-allowed',
     });
-    await expect(gated.agent.query(SELECT, gated.wm)).resolves.toEqual({ bindings: [] });
+    await expect(gated.agent.query(SELECT, gated.wm)).resolves.toEqual({ bindings: [], semantics: 'per-asset' });
   });
 });
