@@ -490,6 +490,19 @@ describe('persistOpenClawTurn', () => {
     persistenceState: 'stored' as const,
   };
 
+  it('enriches only the first stored transition even when completion is resent', async () => {
+    const enrichCompletedReply = vi.fn().mockRejectedValue(new Error('offline'));
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'failed' }, undefined);
+    expect(enrichCompletedReply).not.toHaveBeenCalled();
+    const results = await Promise.all([1, 2].map(() => persistOpenClawTurn(manager, payload, undefined)));
+    expect(results.map(r => r.statusCode)).toEqual([200, 200]);
+    expect(manager.storeChatExchange).toHaveBeenCalledTimes(1);
+    expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, payload.assistantReply);
+  });
+
   it('persists the verified refs in place of the ones the payload carries', async () => {
     const memoryManager = makeDurableChatTurnStore();
 

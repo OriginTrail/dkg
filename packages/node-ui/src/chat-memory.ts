@@ -1,4 +1,4 @@
-import { chatTurnSubjectPattern, scopedChatTurnUri, decodeExistingChatTurn, type ExistingChatTurn } from './chat-turn-subject.js';
+import { completedTurnAssistant, chatTurnSubjectPattern, scopedChatTurnUri, decodeExistingChatTurn, type ExistingChatTurn } from './chat-turn-subject.js';
 import { isSafeIri } from '@origintrail-official/dkg-core';
 import { LlmClient } from './llm/client.js';
 import type { LlmConfig } from './llm/types.js';
@@ -660,8 +660,14 @@ export class ChatMemoryManager {
     await this.writeChatTurns(quads);
   }
 
+  async enrichCompletedReply(session: string, turn: string, reply: string): Promise<void> {
+    if (!this.llmConfig?.apiKey || !reply.trim()) return;
+    const target = await completedTurnAssistant(session, turn, q => this.tools.query(q, this.wmReadOpts()));
+    if (target) await this.extractAndWriteMentions(undefined, '', target, reply);
+  }
+
   private async extractAndWriteMentions(
-    userMsgUri: string,
+    userMsgUri: string | undefined,
     userMessage: string,
     assistantMsgUri: string,
     assistantReply: string,
@@ -692,14 +698,14 @@ export class ChatMemoryManager {
       const assistantLower = assistantReply.toLowerCase();
       const nameLower = ent.name.toLowerCase();
 
-      if (userLower.includes(nameLower)) {
+      if (userMsgUri && userLower.includes(nameLower)) {
         quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: userMsgUri, graph: '' });
       }
       if (assistantLower.includes(nameLower)) {
         quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: assistantMsgUri, graph: '' });
       }
       if (!userLower.includes(nameLower) && !assistantLower.includes(nameLower)) {
-        quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: userMsgUri, graph: '' });
+        if (userMsgUri) quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: userMsgUri, graph: '' });
         quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: assistantMsgUri, graph: '' });
       }
     }

@@ -101,7 +101,9 @@ export function normalizeOpenClawPersistTurnPayload(
  * that was not provenance-verified can never reach the store.
  */
 export async function persistOpenClawTurn(
-  memoryManager: DurableChatTurnStore,
+  memoryManager: DurableChatTurnStore & {
+    enrichCompletedReply?(sessionId: string, turnId: string, reply: string): Promise<void>;
+  },
   payload: DurableChatTurnPayload,
   verifiedAttachmentRefs: OpenClawAttachmentRef[] | undefined,
 ): Promise<OpenClawPersistRouteResult> {
@@ -110,6 +112,13 @@ export async function persistOpenClawTurn(
       memoryManager,
       payload: { ...payload, attachmentRefs: verifiedAttachmentRefs },
     });
+    // Only the winning completion needs enrichment. A new exchange already
+    // runs it on write, and duplicate resends must not incur another LLM call.
+    if (outcome.kind === 'transitioned' && payload.persistenceState === 'stored') {
+      void Promise.resolve().then(() => memoryManager.enrichCompletedReply?.(
+        outcome.sessionId, outcome.turnId, payload.assistantReply,
+      )).catch(() => { /* best effort after a durable write */ });
+    }
     return { statusCode: 200, body: durableChatTurnResponseBody(outcome) };
   } catch (err) {
     return { statusCode: 500, body: { error: (err as Error).message } };

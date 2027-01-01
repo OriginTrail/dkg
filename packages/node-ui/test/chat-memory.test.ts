@@ -1007,6 +1007,19 @@ describe('ChatMemoryManager WM write discipline', () => {
     expect(call[3]).toEqual({ agentAddress: 'did:dkg:agent:test' });
   });
 
+  it('links final reply mentions only to an unambiguous existing assistant message', async () => {
+    const manager = createManager();
+    const extract = trackFn([{ name: 'Alice', type: 'Person' }]);
+    (manager as any).callMentionExtraction = extract;
+    const msg = '<urn:dkg:chat:msg:m1>';
+    mockQuery.returns.push({ bindings: [] }, { bindings: [{ msg }, { msg: 'urn:dkg:chat:msg:m2' }] }, { bindings: [{ msg }] });
+    for (let i = 0; i < 3; i++) await manager.enrichCompletedReply('s1', 't1', 'Alice answered');
+    expect(extract.calls).toHaveLength(1);
+    expect(mockWriteAssertion.calls).toHaveLength(1);
+    const quads = mockWriteAssertion.calls[0]![2] as Array<{ predicate: string; object: string }>;
+    expect(quads.filter(q => q.predicate.endsWith('mentionedIn')).map(q => q.object)).toEqual(['urn:dkg:chat:msg:m1']);
+  });
+
   it('mention-extraction writes to chat-turns with the manager agentAddress', async () => {
     const manager = createManager();
     (manager as any).callMentionExtraction = async () => [{ name: 'Alice', type: 'Person' }];
