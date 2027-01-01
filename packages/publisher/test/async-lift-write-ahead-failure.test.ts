@@ -302,6 +302,17 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       return async () => land!();
     }
 
+    it('reclaims a failed local pre-send read once the store responds, without advancing time', async () => {
+      const land = failFirstFailureRecord();
+      const { publisher, seen } = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
+      const jobId = await enqueue(publisher, 'create');
+      await expect(publisher.processNext('wallet-1')).rejects.toThrow(storeDeadline().message);
+      expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+      await land();
+      expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
+      expect(seen.sent).toEqual([attemptHash(2)]);
+    });
+
     // Each of these would replace or remove the hash of the transaction that the second attempt sent. The job would
     // then name another one, or look unsent and be sent again.
     it.each((['create', 'update'] as const).flatMap((kind) =>
@@ -324,8 +335,9 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
         const first = publisher.processNext('wallet-1');
         if (late === 'failure record') {
           await expect(first).rejects.toThrow();
-          h.advance(301_000); // nobody recorded a failure, so the claim has to run out
-          await publisher.recover();
+          // The original worker has unwound. Its next turn can recover
+          // exactly this local claim without a lease expiry or a sweep.
+          expect(await publisher.processNext('wallet-2')).toBeNull();
         } else {
           expectFailed(await first);
           h.advance(100);

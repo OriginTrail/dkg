@@ -25,7 +25,7 @@ import { StaleLiftJobClaimError } from './async-lift-publisher-types.js';
 import { assertLiftJobTransition } from './lift-job-states.js';
 import { withKeyedLocks } from './keyed-lock.js';
 import { requireActiveLiftJobClaim, type CommittedLiftJob } from './lift-job-committed.js';
-import type { ReplacedLiftJobRecord } from './job-record-atomic-write.js';
+import { canFenceLiftJobRecord, type ReplacedLiftJobRecord } from './job-record-atomic-write.js';
 import {
   CONTROL_CLAIM_TOKEN,
   CONTROL_LOCKED_JOB,
@@ -142,6 +142,8 @@ export class AsyncLiftClaimCoordinator {
 
   /** Latest in-process claim epoch for each job; stale epochs may overlap while unwinding. */
   private readonly activeProcessClaimTokens = new Map<string, string>();
+  // One local worker epoch per wallet. A restarted process has no such proof.
+  private readonly faultedWorkers = new Map<string, Pick<ActiveLiftJobClaim, 'jobId' | 'claim'>>();
   private readonly lockLeaseMs: number;
   private readonly walletLocks: AsyncLiftWalletPersistence;
 
@@ -179,6 +181,18 @@ export class AsyncLiftClaimCoordinator {
       await this.dependencies.ensureGraph();
       const idle = (result: 'paused' | 'wallet-active' | 'no-candidate' | 'wallet-unfunded' | 'stale-candidate'): null => { trace.emit('claim_outcome', { result }); return null; };
       if (this.dependencies.isPaused()) return idle('paused');
+      const stopped = this.faultedWorkers.get(walletId);
+      if (stopped) {
+        await this.withJobTransitionLock(stopped.jobId, async () => {
+          const current = await this.getStatus(stopped.jobId);
+          if (current && (current.status === 'claimed' || current.status === 'validated')
+              && this.claimFenceMatches(current, stopped) && !this.isProcessing(stopped.jobId)
+              && await this.isJobOwnershipActive(current)) {
+            await this.createTransitionScope(section, current).commitRecoveryReset(this.dependencies.resetInterruptedClaim(current));
+          }
+        });
+        if (this.faultedWorkers.get(walletId) === stopped) this.faultedWorkers.delete(walletId);
+      }
       if (await this.hasActiveWalletLock(walletId, trace)) return idle('wallet-active');
 
       const next = await this.dependencies.nextClaimCandidate(section, this.config.now());
@@ -243,6 +257,11 @@ export class AsyncLiftClaimCoordinator {
         cleanup = () => {
           if (this.activeProcessClaimTokens.get(claim.jobId) === claim.claim.claimToken) {
             this.activeProcessClaimTokens.delete(claim.jobId);
+            // Wait for both handler and journal settlement. An ambiguous write
+            // on an unordered store still needs normal lease/proof recovery.
+            if (release.kind === 'faulted' && canFenceLiftJobRecord(this.store)) {
+              this.faultedWorkers.set(walletId, { jobId: claim.jobId, claim: claim.claim });
+            }
           }
           try { onProcessingReleased?.(release); } catch { /* Scheduling cannot change cleanup or outcomes. */ }
         };
@@ -299,7 +318,7 @@ export class AsyncLiftClaimCoordinator {
     return this.activeProcessClaimTokens.has(jobId);
   }
 
-  private claimFenceMatches(job: PersistedLiftJob, expected: ActiveLiftJobClaim): boolean {
+  private claimFenceMatches(job: PersistedLiftJob, expected: Pick<ActiveLiftJobClaim, 'claim'>): boolean {
     return job.claim?.walletId === expected.claim.walletId
       && job.claim.claimToken === expected.claim.claimToken;
   }
