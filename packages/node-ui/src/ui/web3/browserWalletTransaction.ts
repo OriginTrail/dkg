@@ -162,18 +162,45 @@ export async function submitBrowserWalletTransaction<
     throw new WalletTxStepError(step, cause);
   }
   progress.submitted(hash);
+  let confirmedHash = hash;
   try {
-    let receipt: TransactionReceipt;
-    try {
-      receipt = await ctx.publicClient.waitForTransactionReceipt({ hash });
-    } catch (cause) {
-      throw new WalletReceiptWaitError(hash, cause, step);
-    }
-    if (receipt.status !== 'success') throw new WalletReceiptRevertedError(hash);
-    progress.confirmed(hash);
-    return { hash, receipt };
+    const result = await waitForOwnerReceipt(ctx.publicClient, hash, step);
+    confirmedHash = result.hash;
+    const { receipt } = result;
+    if (receipt.status !== 'success') throw new WalletReceiptRevertedError(confirmedHash);
+    progress.confirmed(confirmedHash);
+    return { hash: confirmedHash, receipt };
   } catch (cause) {
-    progress.failed(cause, hash);
+    progress.failed(cause, confirmedHash);
     throw cause;
   }
+}
+
+async function waitForOwnerReceipt(
+  client: BrowserWalletPublicClient, hash: Hex, step: 'approve' | 'action',
+): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
+  let confirmedHash = hash;
+  let receipt: TransactionReceipt;
+  let cancelled = false;
+  try {
+    receipt = await client.waitForTransactionReceipt({
+      hash,
+      onReplaced: ({ reason, transaction, replacedTransaction }) => {
+        // A successful receipt for a cancellation or a different call at
+        // the same nonce says nothing about the requested owner action.
+        if (reason === 'repriced' && transaction.to?.toLowerCase() === replacedTransaction.to?.toLowerCase()
+          && transaction.input === replacedTransaction.input && transaction.value === replacedTransaction.value) {
+          confirmedHash = transaction.hash;
+        } else {
+          cancelled = true;
+        }
+      },
+    });
+  } catch (cause) {
+    throw new WalletReceiptWaitError(hash, cause, step);
+  }
+  if (cancelled || (receipt.transactionHash && receipt.transactionHash.toLowerCase() !== confirmedHash.toLowerCase())) {
+    throw new WalletTxStepError(step, new Error('Wallet transaction cancelled or replaced by another action'));
+  }
+  return { hash: confirmedHash, receipt };
 }

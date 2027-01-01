@@ -1,5 +1,7 @@
+import { PCA_NFT_ABI } from '../src/ui/wallet/pcaWrites.js';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { pad, parseEther, type Address, type Hex, type TransactionReceipt } from 'viem';
+import { readFileSync } from 'node:fs';
+import { encodeFunctionData, pad, parseEther, type Address, type Hex, type TransactionReceipt } from 'viem';
 
 import type { PcaContracts } from '../src/ui/api.js';
 import { useWalletStore } from '../src/ui/stores/wallet.js';
@@ -343,6 +345,95 @@ describe('walletOwnerActionSubmitter action shapes', () => {
     expect(h.writeContract).not.toHaveBeenCalled();
   });
 
+  it.each(['cancelled', 'replaced', 'repriced'] as const)('checks the primary node receipt when %s', async reason => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const original = { to: NFT, input: '0xab', value: 0n, hash: ACTION_HASH };
+      const replacement = { ...original, hash: SECOND_ACTION_HASH, input: reason === 'repriced' ? '0xab' : '0xcd' };
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({ reason, transaction: replacement, replacedTransaction: original });
+      return receipt(SECOND_ACTION_HASH);
+    });
+    const change = h.submitter.setPrimaryNode('7', '42');
+    if (reason === 'repriced') {
+      await expect(change).resolves.toMatchObject({ txHash: SECOND_ACTION_HASH });
+    } else {
+      await expect(change).rejects.toBeInstanceOf(WalletTxStepError);
+      expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
+    }
+  });
+
+  it.each([
+    ['destination', { to: OWNER }, SECOND_ACTION_HASH],
+    ['calldata', { input: '0xcd' }, SECOND_ACTION_HASH],
+    ['value', { value: 1n }, SECOND_ACTION_HASH],
+    ['receipt hash', {}, ACTION_HASH],
+  ] as const)('rejects a claimed repricing with unexpected %s', async (_, patch, mined) => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const original = { to: NFT, input: '0xab', value: 0n, hash: ACTION_HASH };
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({
+        reason: 'repriced', replacedTransaction: original,
+        transaction: { ...original, hash: SECOND_ACTION_HASH, ...patch },
+      });
+      return receipt(mined);
+    });
+    await expect(h.submitter.setPrimaryNode('7', '42')).rejects.toBeInstanceOf(WalletTxStepError);
+    expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
+  });
+
+  it('refuses a different mined hash without a replacement notification', async () => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockResolvedValueOnce(receipt(SECOND_ACTION_HASH));
+    await expect(h.submitter.setPrimaryNode('7', '42')).rejects.toBeInstanceOf(WalletTxStepError);
+    expect(h.progress.some(event => event.state === 'confirmed')).toBe(false);
+  });
+
+  it('reports the mined replacement on a reverted speed-up', async () => {
+    const h = makeHarness();
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const original = { to: NFT, input: '0xab', value: 0n, hash: ACTION_HASH };
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({
+        reason: 'repriced', replacedTransaction: original,
+        transaction: { ...original, hash: SECOND_ACTION_HASH },
+      });
+      return receipt(SECOND_ACTION_HASH, 'reverted');
+    });
+    const change = h.submitter.setPrimaryNode('7', '42');
+    await expect(change).rejects.toBeInstanceOf(WalletReceiptRevertedError);
+    await expect(change).rejects.toMatchObject({ txHash: SECOND_ACTION_HASH });
+    expect(h.progress.at(-1)).toMatchObject({ state: 'failed', txHash: SECOND_ACTION_HASH });
+  });
+
+  it('changes the primary node with one wallet signature and no allowance request', async () => {
+    const h = makeHarness();
+    const node = (1n << 72n) - 1n;
+    const result = await h.submitter.setPrimaryNode('7', node.toString());
+    const abi = JSON.parse(readFileSync(new URL('../../chain/abi/DKGPublishingConvictionNFT.json', import.meta.url), 'utf8'));
+    const call = h.writeContract.mock.calls[0]![0];
+    expect(encodeFunctionData(call)).toBe(encodeFunctionData({ abi, functionName: 'setPrimaryNode', args: [7n, node] }));
+    expect(encodeFunctionData(call)).toBe(encodeFunctionData({ abi: PCA_NFT_ABI, functionName: 'setPrimaryNode', args: [7n, node] }));
+    expect(h.readContract).not.toHaveBeenCalled();
+    expect(h.writeContract).toHaveBeenCalledTimes(1);
+    expect(h.writeContract.mock.calls[0]![0]).toMatchObject({
+      account: OWNER, address: NFT, functionName: 'setPrimaryNode', args: [7n, node],
+    });
+    expect(result).toEqual({ accountId: '7', primaryNode: node.toString(), txHash: ACTION_HASH, blockNumber: 2 });
+    expect(h.progress).toEqual([
+      { step: 'action', state: 'active' },
+      { step: 'action', state: 'submitted', txHash: ACTION_HASH },
+      { step: 'action', state: 'confirmed', txHash: ACTION_HASH },
+    ]);
+  });
+
+  it('refuses a primary node outside uint72 before contacting the signing wallet', async () => {
+    const h = makeHarness();
+    await expect(h.submitter.setPrimaryNode('7', (1n << 72n).toString())).rejects.toThrow(/uint72/);
+    expect(h.writeContract).not.toHaveBeenCalled();
+  });
+
   it('registerAgent does not approve and returns the daemon-compatible shape', async () => {
     const h = makeHarness();
     const res = await h.submitter.registerAgent('7', OTHER);
@@ -387,6 +478,22 @@ describe('walletOwnerActionSubmitter action shapes', () => {
       txHash: ACTION_HASH,
       blockNumber: 2,
     });
+  });
+
+  it('never submits a top-up after a cancellation replaces the approval', async () => {
+    const h = makeHarness({ allowanceQueue: [0n, parseEther('10')] });
+    h.waitForTransactionReceipt.mockImplementationOnce(async request => {
+      const params = request as { onReplaced?: (details: unknown) => void };
+      params.onReplaced?.({
+        reason: 'cancelled',
+        replacedTransaction: { to: TOKEN, input: '0xab', value: 0n, hash: APPROVE_HASH },
+        transaction: { to: OWNER, input: '0x', value: 0n, hash: SECOND_ACTION_HASH },
+      });
+      return receipt(SECOND_ACTION_HASH);
+    });
+    await expect(h.submitter.topUp('7', '10')).rejects.toBeInstanceOf(WalletTxStepError);
+    expect(h.writeContract).toHaveBeenCalledTimes(1);
+    expect(h.writeContract.mock.calls[0]![0]).toMatchObject({ functionName: 'approve' });
   });
 
   it('topUp returns the top-up action hash, not the approve hash, and does not parse a mint', async () => {

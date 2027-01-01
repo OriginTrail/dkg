@@ -461,6 +461,12 @@ export const PATH_TRIGGERS = Object.freeze([
     evmScopes: [],
     reason: 'the CLI sync progress-log tests assert the fields that the operator guide describes',
   },
+  {
+    patterns: [/^packages\/chain\/abi\/DKGPublishingConvictionNFT\.json$/],
+    lanes: ['kosava_node_ui'],
+    evmScopes: [],
+    reason: 'the PCA wallet tests compare primary-node failures with the deployed contract ABI',
+  },
   // Files other packages load by relative path, outside their declared
   // dependencies.
   {

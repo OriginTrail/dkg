@@ -1,10 +1,8 @@
 import React from 'react';
+import { useDetailSigner } from '../../pca/useDetailSigner.js';
 import { useFetch } from '../../hooks.js';
 import { fetchPca, fetchWalletsBalances, type PcaSnapshot } from '../../api.js';
-import { usePinnedOwnerActionSubmitter } from '../../pca/ownerActions.js';
-import { useWalletTxProgress } from '../../pca/useWalletTxProgress.js';
 import { useWalletBootstrap } from '../../hooks/useWalletBootstrap.js';
-import { detailDeviceFlow, describeDetailWalletError, type DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import { useAgentsStore } from '../../stores/agents.js';
 import { useWalletStore } from '../../stores/wallet.js';
 import {
@@ -20,6 +18,7 @@ import {
 import { RetryButton } from '../../components/ds/RetryButton.js';
 import { healthForSnapshot } from '../../pca/health.js';
 import { StatStrip } from '../../components/ContextGraphPrimitives.js';
+import { PrimaryNodeSection } from './PrimaryNodeSection.js';
 import { FundingSection } from './FundingSection.js';
 import { PublishingWalletsSection } from './PublishingWalletsSection.js';
 import { LifecycleSection } from './LifecycleSection.js';
@@ -70,7 +69,7 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
   useWalletBootstrap();
 
   if (loading && !snapshot) return <Loading block label={`Loading PCA #${accountId}…`} />;
-  if (error || !snapshot) {
+  if (!snapshot) {
     return (
       <div className="v10-pca-detail">
         <div className="card ds-card">
@@ -95,12 +94,13 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
 
   return (
     <DetailBody
+      refreshFailed={!!error}
       accountId={accountId}
       snapshot={snapshot}
       wallets={wallets}
       ownerTrac={wb?.balances?.find((b) => eqAddress(b.address, snapshot.owner))?.trac}
       explorer={explorer}
-      access={access}
+      access={error ? { ...access, writesEnabled: false } : access}
       connectedWallet={connectedWallet}
       guidance={guidance}
       onRetryWallets={refreshWallets}
@@ -110,6 +110,7 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
 }
 
 function DetailBody({
+  refreshFailed,
   accountId,
   snapshot,
   wallets,
@@ -122,6 +123,7 @@ function DetailBody({
   refresh,
 }: {
   accountId: string;
+  refreshFailed: boolean;
   snapshot: PcaSnapshot;
   wallets: string[];
   ownerTrac?: string;
@@ -132,33 +134,21 @@ function DetailBody({
   onRetryWallets: () => void;
   refresh: () => void;
 }) {
-  const deviceProgress = useWalletTxProgress<DetailDeviceAction>({
-    labels: {
-      idle: 'Confirm on your device',
-      approveActive: 'Confirm on your device (1 of 2): approve TRAC',
-      approveReady: 'Allowance ready — continue to the owner action',
-      actionActive: (v) =>
-        v === 'remove' ? 'Confirm on your device: remove wallet' : 'Confirm on your device (2 of 2): top up',
-      submitted: 'Waiting for on-chain confirmation',
-      confirmed: 'Transaction confirmed on-chain',
-      failed: 'Wallet transaction failed',
-    },
-    flow: (v) => detailDeviceFlow(v ?? 'topup'),
-    describeActionError: (err, v) => describeDetailWalletError(err, v ?? 'topup'),
-  });
-  const owner = usePinnedOwnerActionSubmitter({
-    // Item 3 (#1375) — resolve the owner submitter ONCE from `access` for THIS account. daemon
-    // pins (server-side); a wallet-owned account re-verifies ownership per write (T1). Wallet
-    // device progress flows through onWalletProgress; the submitter liveness stays per-prompt.
-    access,
-    onWalletProgress: access.mode === 'wallet' ? deviceProgress.onProgress : undefined,
-  });
+  const primary = useDetailSigner(access, 'primary');
+  const funding = useDetailSigner(access, 'topup');
+  const removal = useDetailSigner(access, 'remove');
   const health = healthForSnapshot(snapshot);
   const ownerTitle = guidance.disabledReason;
 
   const pct = bpsToPercent(snapshot.discountBps);
   return (
     <div className="v10-pca-detail" data-testid="pca-detail">
+      {refreshFailed && (
+        <div role="alert" className="v10-modal-error ds-card-nested">
+          Couldn’t refresh this account. The last details are still shown.
+          <RetryButton onClick={refresh} />
+        </div>
+      )}
       <div className="ds-crumbs-bar">
         <Breadcrumbs items={[{ label: 'Publisher Conviction', onClick: () => openTab({ id: 'conviction', label: 'Publisher Conviction', closable: true }) }, { label: `PCA #${accountId}` }]} />
       </div>
@@ -180,13 +170,14 @@ function DetailBody({
         {connectedWallet ? <WalletPill /> : <WalletConnectControl testId="pca-wallet-connect" />}
       </div>
 
-      {deviceProgress.steps.length > 0 && (
+      {[primary, funding, removal].map(({ deviceProgress }, index) => deviceProgress.steps.length > 0 && (
         <DeviceConfirmProgress
+          key={index}
           steps={deviceProgress.steps}
           currentLabel={deviceProgress.currentLabel}
           blockExplorerUrl={explorer}
         />
-      )}
+      ))}
 
       {/* Loading: a neutral tip, no Retry (the balances are auto-fetching). Otherwise a
           warning, with Retry when the wallets couldn't be read. */}
@@ -241,6 +232,8 @@ function DetailBody({
         />
       </div>
 
+      <PrimaryNodeSection key={accountId} accountId={accountId} current={snapshot.primaryNode} access={access}
+        submit={primary.submit} resetProgress={primary.reset} refresh={refresh} explorer={explorer} ownerTitle={ownerTitle} />
       <FundingSection
         accountId={accountId}
         snapshot={snapshot}
@@ -248,8 +241,7 @@ function DetailBody({
         explorer={explorer}
         access={access}
         ownerTitle={ownerTitle}
-        owner={owner}
-        deviceProgress={deviceProgress}
+        submit={funding.submit}
         refresh={refresh}
       />
       <PublishingWalletsSection
@@ -259,8 +251,7 @@ function DetailBody({
         explorer={explorer}
         access={access}
         ownerTitle={ownerTitle}
-        owner={owner}
-        deviceProgress={deviceProgress}
+        submit={removal.submit}
         refresh={refresh}
       />
       <LifecycleSection

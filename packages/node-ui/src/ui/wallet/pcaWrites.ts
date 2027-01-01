@@ -1,3 +1,4 @@
+import { pcaWriteAbi } from '../pca/writeAbi.js';
 import { erc20Abi, parseEventLogs, type Account, type Address, type Chain, type PublicClient, type WalletClient } from 'viem';
 
 /**
@@ -17,11 +18,7 @@ import { erc20Abi, parseEventLogs, type Account, type Address, type Chain, type 
 // UI calls, plus the AccountCreated event (emitted by the PublishingConviction
 // logic contract — parsed across all receipt logs, not by emitter address).
 export const PCA_NFT_ABI = [
-  { type: 'function', name: 'createAccount', stateMutability: 'nonpayable', inputs: [{ name: 'committedTRAC', type: 'uint96' }, { name: 'primaryNode', type: 'uint72' }], outputs: [{ name: 'accountId', type: 'uint256' }] },
-  { type: 'function', name: 'topUp', stateMutability: 'nonpayable', inputs: [{ name: 'accountId', type: 'uint256' }, { name: 'amount', type: 'uint96' }], outputs: [] },
-  { type: 'function', name: 'registerAgent', stateMutability: 'nonpayable', inputs: [{ name: 'accountId', type: 'uint256' }, { name: 'agent', type: 'address' }], outputs: [] },
-  { type: 'function', name: 'deregisterAgent', stateMutability: 'nonpayable', inputs: [{ name: 'accountId', type: 'uint256' }, { name: 'agent', type: 'address' }], outputs: [] },
-  { type: 'function', name: 'setPrimaryNode', stateMutability: 'nonpayable', inputs: [{ name: 'accountId', type: 'uint256' }, { name: 'newNode', type: 'uint72' }], outputs: [] },
+  ...pcaWriteAbi,
   { type: 'event', name: 'AccountCreated', inputs: [{ name: 'accountId', type: 'uint256', indexed: true }, { name: 'owner', type: 'address', indexed: true }, { name: 'committedTRAC', type: 'uint96', indexed: false }, { name: 'discountBps', type: 'uint16', indexed: false }, { name: 'createdAtEpoch', type: 'uint40', indexed: false }, { name: 'expiresAtEpoch', type: 'uint40', indexed: false }] },
 ] as const;
 

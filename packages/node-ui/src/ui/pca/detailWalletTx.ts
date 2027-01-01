@@ -1,27 +1,35 @@
 import { describeWalletTxError } from '../web3/walletTxError.js';
 import type { WalletTxFlow } from './useWalletTxProgress.js';
 
-/** The two device-signed owner actions in the PCA detail view. */
-export type DetailDeviceAction = 'topup' | 'remove';
+export const detailActions = {
+  primary: {
+    method: 'setPrimaryNode', prompt: 'Confirm the primary node change on your device',
+    flow: { requiresApproval: false, actionLabel: 'Sign primary node change' },
+    rejected: 'You rejected the primary node change in your wallet.',
+  },
+  topup: {
+    method: 'topUp', prompt: 'Confirm on your device (2 of 2): top up',
+    flow: { requiresApproval: true, actionLabel: 'Sign top-up' },
+    rejected: undefined,
+  },
+  remove: {
+    method: 'deregisterAgent', prompt: 'Confirm on your device: remove wallet',
+    flow: { requiresApproval: false, actionLabel: 'Sign remove wallet' },
+    rejected: 'You rejected the remove-wallet transaction. No wallet was removed.',
+  },
+} as const;
 
-/**
- * Device-confirm flow for the detail-view owner actions. Top-up is the
- * allowance-then-action flow (approve -> action -> confirm); remove is a
- * single-signature flow (action -> confirm, no approve step). The shared
- * `Approve exact TRAC allowance` / `Confirm on-chain receipt` labels come from
- * `useWalletTxProgress` defaults.
- */
+export type DetailDeviceAction = keyof typeof detailActions;
+
 export function detailDeviceFlow(action: DetailDeviceAction): WalletTxFlow {
-  return action === 'topup'
-    ? { requiresApproval: true, actionLabel: 'Sign top-up' }
-    : { requiresApproval: false, actionLabel: 'Sign remove wallet' };
+  return detailActions[action].flow;
 }
 
-/** Action-step failure copy; a rejected remove gets a "no wallet was removed" message. */
 export function describeDetailWalletError(err: unknown, action: DetailDeviceAction): string {
   const info = describeWalletTxError(err, 'action');
-  if (action === 'remove' && info.kind === 'rejected') {
-    return 'You rejected the remove-wallet transaction. No wallet was removed.';
+  if (action === 'primary' && info.revertName === 'PrimaryNodeChangeRateLimited') {
+    return 'The primary node already changed this epoch. Try again next epoch.';
   }
+  if (info.kind === 'rejected') return detailActions[action].rejected ?? info.message;
   return info.message;
 }

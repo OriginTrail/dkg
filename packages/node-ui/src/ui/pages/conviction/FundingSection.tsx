@@ -8,13 +8,11 @@ import {
   WalletTxStepError,
 } from '../../web3/walletTxError.js';
 import { formatPcaTrac } from '../../components/Pca/index.js';
-import { usePcaAction, type ActionState } from '../../pca/pcaAction.js';
+import { usePcaAction } from '../../pca/pcaAction.js';
 import { usePendingTopUpReconciliation } from '../../pca/usePendingTopUpReconciliation.js';
 import type { OwnerActionSubmitter } from '../../pca/ownerActions.js';
-import type { WalletTxProgress } from '../../pca/useWalletTxProgress.js';
-import type { DetailDeviceAction } from '../../pca/detailWalletTx.js';
 import type { PcaOwnerAccess } from '../../pca/ownerAccess.js';
-import { ExternalMark } from '../../components/ds/ExternalMark.js';
+import { ActionFeedback } from './ActionFeedback.js';
 
 /** Funding — top-up + the W2 ambiguous-broadcast / pending-receipt honesty. */
 export function FundingSection({
@@ -24,8 +22,7 @@ export function FundingSection({
   explorer,
   access,
   ownerTitle,
-  owner,
-  deviceProgress,
+  submit,
   refresh,
 }: {
   accountId: string;
@@ -34,8 +31,7 @@ export function FundingSection({
   explorer: string | null;
   access: PcaOwnerAccess;
   ownerTitle?: string;
-  owner: OwnerActionSubmitter;
-  deviceProgress: WalletTxProgress<DetailDeviceAction>;
+  submit: OwnerActionSubmitter['topUp'];
   refresh: () => void;
 }) {
   const topUpPending = usePcaStore((s) => s.topUpPending[accountId] ?? null);
@@ -49,14 +45,9 @@ export function FundingSection({
   usePendingTopUpReconciliation({ accountId, setFund, refresh });
 
   const runFund = async () => {
-    if (access.mode === 'wallet') {
-      deviceProgress.begin('topup');
-    } else {
-      deviceProgress.reset();
-    }
     setFund({ busy: true, error: null, result: null, warning: null });
     try {
-      const res = await owner.topUp(accountId, topUp.trim());
+      const res = await submit(accountId, topUp.trim());
       clearTopUpPending(accountId);
       setFund({ busy: false, error: null, result: { txHash: res.txHash, message: `Added ${formatPcaTrac(res.addedTokens)} TRAC.` } });
       setTopUp('');
@@ -168,44 +159,5 @@ export function FundingSection({
         </p>
       )}
     </section>
-  );
-}
-
-function ActionFeedback({
-  state,
-  explorer,
-  onRecheck,
-}: {
-  state: ActionState;
-  explorer: string | null;
-  onRecheck?: () => void;
-}) {
-  if (state.warning) {
-    // W2 — ambiguous broadcast: role=alert, tx + recheck, NOT a benign "try again".
-    const txUrl = explorer && state.warning.txHash ? `${explorer}/tx/${state.warning.txHash}` : undefined;
-    return (
-      <p className="v10-pca-create-warn ds-card-nested" data-testid="pca-action-warning" role="alert">
-        {state.warning.message}{' '}
-        {state.warning.txHash &&
-          (txUrl ? (
-            <a href={txUrl} target="_blank" rel="noreferrer">{state.warning.txHash} <ExternalMark /></a>
-          ) : (
-            <code>{state.warning.txHash}</code>
-          ))}{' '}
-        {onRecheck && (
-          <button type="button" className="v10-pca-card-btn ds-btn" onClick={onRecheck}>Recheck</button>
-        )}
-      </p>
-    );
-  }
-  if (state.error) return <p className="v10-modal-error ds-card-nested" role="alert">{state.error}</p>;
-  if (!state.result) return null;
-  const txUrl = explorer && state.result.txHash ? `${explorer}/tx/${state.result.txHash}` : undefined;
-  return (
-    <p className="v10-pca-detail-result" data-testid="pca-action-result" role="status">
-      {state.result.message}{' '}
-      {txUrl && <a href={txUrl} target="_blank" rel="noreferrer">tx <ExternalMark /></a>}{' '}
-      Still pending? You can close this and verify here.
-    </p>
   );
 }

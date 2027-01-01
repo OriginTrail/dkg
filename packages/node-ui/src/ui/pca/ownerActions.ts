@@ -4,6 +4,7 @@ import {
   fetchWalletsBalances,
   pcaAddAgent,
   pcaRemoveAgent,
+  pcaSetPrimaryNode,
   pcaTopUp,
   pcaSettle,
 } from '../api.js';
@@ -26,6 +27,7 @@ export interface OwnerActionSubmitter {
   create: typeof createPca;
   registerAgent: typeof pcaAddAgent;
   deregisterAgent: typeof pcaRemoveAgent;
+  setPrimaryNode: typeof pcaSetPrimaryNode;
   topUp: typeof pcaTopUp;
   settle: typeof pcaSettle;
 }
@@ -38,6 +40,7 @@ export const daemonOwnerActionSubmitter: OwnerActionSubmitter = {
   create: createPca,
   registerAgent: pcaAddAgent,
   deregisterAgent: pcaRemoveAgent,
+  setPrimaryNode: pcaSetPrimaryNode,
   topUp: pcaTopUp,
   settle: pcaSettle,
 };
@@ -69,6 +72,7 @@ function unavailableSubmitter(message: string, cause?: unknown): OwnerActionSubm
     create: fail,
     registerAgent: fail,
     deregisterAgent: fail,
+    setPrimaryNode: fail,
     topUp: fail,
     settle: daemonOwnerActionSubmitter.settle,
   };
@@ -83,6 +87,7 @@ export const readOnlyOwnerActionSubmitter: OwnerActionSubmitter = {
   create: readOnlyWrite,
   registerAgent: readOnlyWrite,
   deregisterAgent: readOnlyWrite,
+  setPrimaryNode: readOnlyWrite,
   topUp: readOnlyWrite,
   settle: daemonOwnerActionSubmitter.settle,
 };
@@ -215,7 +220,7 @@ export function ownerActionSubmitterForKind(
 
 export async function resolveOwnerActionSubmitterForAccount(
   accountId: string,
-  walletDeps: WalletOwnerActionSubmitterDeps = {},
+  { allowedSigner = 'any', ...walletDeps }: WalletOwnerActionSubmitterDeps & { allowedSigner?: 'wallet' | 'any' } = {},
 ): Promise<OwnerActionSubmitter> {
   let snapshot;
   try {
@@ -241,6 +246,7 @@ export async function resolveOwnerActionSubmitterForAccount(
   // This async face has no display gate in front of it (e.g. renew's cross-account
   // deregisterFrom), so it KEEPS the pre-flight walletUnavailableReason for the wallet
   // branch — unchanged from before. The submitter's per-prompt liveness guards still run.
+  if (allowedSigner === 'wallet' && kind !== 'wallet') return readOnlyOwnerActionSubmitter;
   if (kind === 'wallet') {
     const reason = walletUnavailableReason();
     if (reason) return unavailableSubmitter(reason);
@@ -264,18 +270,17 @@ function resolvingCreate(args: ResolvingOwnerActionSubmitterArgs): OwnerActionSu
 
 // Internal (NOT a hook) — the per-call resolving submitter. Exposed to components via
 // `useResolvingOwnerActionSubmitter`, and reused by the pinned submitter's fallback branches.
-function resolvingOwnerActionSubmitter(args: ResolvingOwnerActionSubmitterArgs = {}): OwnerActionSubmitter {
+function resolvingOwnerActionSubmitter(args: ResolvingOwnerActionSubmitterArgs = {}, allowedSigner: 'wallet' | 'any' = 'any'): OwnerActionSubmitter {
+  const write = async <T>(accountId: string, submit: (owner: OwnerActionSubmitter) => Promise<T>) => {
+    const owner = await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress, allowedSigner });
+    return submit(owner);
+  };
   return {
     create: resolvingCreate(args),
-    async registerAgent(accountId, address) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).registerAgent(accountId, address);
-    },
-    async deregisterAgent(accountId, address) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).deregisterAgent(accountId, address);
-    },
-    async topUp(accountId, tokens) {
-      return (await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress })).topUp(accountId, tokens);
-    },
+    registerAgent: (id, address) => write(id, owner => owner.registerAgent(id, address)),
+    deregisterAgent: (id, address) => write(id, owner => owner.deregisterAgent(id, address)),
+    setPrimaryNode: (id, node) => write(id, owner => owner.setPrimaryNode(id, node)),
+    topUp: (id, tokens) => write(id, owner => owner.topUp(id, tokens)),
     settle: daemonOwnerActionSubmitter.settle,
   };
 }
@@ -295,7 +300,7 @@ function pinnedOwnerActionSubmitter(
   //    revert NotAccountOwner on a stale owner/connected wallet; the resolving path re-fetches the
   //    owner (origin) and returns read-only FIRST when it no longer matches — no approve, no spend.
   if (access.mode === 'unknown' || submitterKindForOwnerMode(access.mode) === 'wallet') {
-    return resolvingOwnerActionSubmitter({ onWalletProgress });
+    return resolvingOwnerActionSubmitter({ onWalletProgress }, access.mode === 'wallet' ? 'wallet' : 'any');
   }
   // daemon (server-side, no browser approve) + read-only (never writes) pin ONCE — the resolve-
   // once win. create stays on the ownerKey path; settle stays daemon.
@@ -304,6 +309,7 @@ function pinnedOwnerActionSubmitter(
     create: resolvingCreate({ onWalletProgress }),
     registerAgent: resolved.registerAgent,
     deregisterAgent: resolved.deregisterAgent,
+    setPrimaryNode: resolved.setPrimaryNode,
     topUp: resolved.topUp,
     settle: daemonOwnerActionSubmitter.settle,
   };

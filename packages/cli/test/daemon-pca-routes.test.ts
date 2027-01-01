@@ -1,6 +1,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
-import { NoChainAdapter, ChainRpcTransportError } from '@origintrail-official/dkg-chain';
+import { DKGAgent } from '@origintrail-official/dkg-agent';
+import { MockChainAdapter, NoChainAdapter, ChainRpcTransportError } from '@origintrail-official/dkg-chain';
 import { handlePcaRoutes } from '../src/daemon/routes/pca.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
 import { requestAuthentication } from './_helpers/request-authentication.js';
@@ -1763,5 +1764,62 @@ describe('daemon /api/pca/:id — owned flag is primary-signer-scoped (#1370 HIG
     if (route === 'mine') expect(body).toEqual({ accounts: [] });
     else if (route === 'designatable-nodes') expect(body).toEqual({ nodes: [], total: 0 });
     else expect(body.rpcUrls).toEqual(['/api/pca/rpc']);
+  });
+});
+
+describe('changing a PCA primary node', () => {
+  it.each([{}, { node: null }, { node: 0 }, { node: -1 }, { node: 1.5 }, { node: Number.MAX_SAFE_INTEGER + 1 },
+    { node: 'invalid' }, { node: (1n << 72n).toString() }])('rejects invalid input %j before submitting', async body => {
+    const setPublishingConvictionPrimaryNode = vi.fn();
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', { setPublishingConvictionPrimaryNode }, body);
+    await done;
+    expect(res.statusCode).toBe(400);
+    expect(setPublishingConvictionPrimaryNode).not.toHaveBeenCalled();
+  });
+  it('returns the node written through the agent in the next extended account read', async () => {
+    const chainAdapter = new MockChainAdapter('mock:31337', ethers.Wallet.createRandom().address);
+    const agent = await DKGAgent.create({
+      name: 'PcaRoute', listenHost: '127.0.0.1', listenPort: 0, chainAdapter, nodeRole: 'core',
+    });
+    try {
+      const created = await agent.createPublishingConvictionAccount(1_000n, 42n);
+      const path = `/api/pca/${created!.accountId}`;
+      const node = ((1n << 72n) - 1n).toString();
+      const limited = runCtx('POST', `${path}/primary-node`, agent, { node });
+      await limited.done;
+      expect(limited.res.statusCode).toBe(409);
+      expect(await chainAdapter.getConvictionPrimaryNode(created!.accountId)).toBe(42n);
+      chainAdapter.__advanceEpoch();
+      const write = runCtx('POST', `${path}/primary-node`, agent, { node });
+      await write.done;
+      expect(write.res.statusCode).toBe(200);
+      const read = runCtx('GET', `${path}?extended=1`, agent);
+      await read.done;
+      expect(read.res.statusCode).toBe(200);
+      expect(JSON.parse(read.res.body).primaryNode).toBe(node);
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it('retains all 72 bits and returns the receipt', async () => {
+    const node = ((1n << 72n) - 1n).toString();
+    const setPublishingConvictionPrimaryNode = vi.fn().mockResolvedValue({ hash: '0xabc', blockNumber: 3 });
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', { setPublishingConvictionPrimaryNode }, { node });
+    await done;
+    expect(res.statusCode).toBe(200);
+    expect(setPublishingConvictionPrimaryNode).toHaveBeenCalledExactlyOnceWith(7n, BigInt(node));
+    expect(JSON.parse(res.body)).toEqual({ accountId: '7', primaryNode: node, txHash: '0xabc', blockNumber: 3 });
+  });
+  it.each([
+    ['NotAccountOwner', 403], ['PrimaryNodeUnchanged', 409], ['PrimaryNodeChangeRateLimited', 409],
+    ['PrimaryNodeNotInShardingTable', 400], ['ZeroPrimaryNode', 400],
+  ] as const)('maps %s to %i', async (reason, status) => {
+    const { res, done } = runCtx('POST', '/api/pca/7/primary-node', {
+      async setPublishingConvictionPrimaryNode() { throw new Error(reason); },
+    }, { node: '42' });
+    await done;
+    expect(res.statusCode).toBe(status);
+    expect(JSON.parse(res.body).error).toContain(reason);
   });
 });

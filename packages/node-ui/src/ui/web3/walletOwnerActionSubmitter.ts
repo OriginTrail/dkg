@@ -37,7 +37,7 @@ import { WalletReceiptWaitError } from './walletTxError.js';
 import type { OwnerActionSubmitter } from '../pca/ownerActions.js';
 import { useWalletStore } from '../stores/wallet.js';
 
-const MAX_UINT72 = (1n << 72n) - 1n;
+import { positiveNodeId } from '../pca/positiveNodeId.js';
 const MAX_UINT96 = (1n << 96n) - 1n;
 
 export type MinimalPublicClient = BrowserWalletPublicClient;
@@ -121,20 +121,17 @@ function parsePositivePrimaryNode(raw: unknown): bigint {
   if (typeof raw !== 'string' && typeof raw !== 'number') {
     throw new WalletOwnerActionSubmitterError('primaryNode must be a positive integer node identityId.');
   }
-  const s = String(raw).trim();
-  if (!/^\d+$/.test(s)) {
-    throw new WalletOwnerActionSubmitterError('primaryNode must be a positive integer node identityId.');
+  const parsed = positiveNodeId(String(raw));
+  if (parsed.ok) return parsed.value;
+  if (parsed.reason === 'range') {
+    throw new WalletOwnerActionSubmitterError('primaryNode exceeds the uint72 node identityId range.');
   }
-  const primaryNode = BigInt(s);
-  if (primaryNode <= 0n) {
+  if (parsed.reason === 'zero') {
     throw new WalletOwnerActionSubmitterError(
       'primaryNode must be > 0 before signing; choose an active Core Node for this PCA.',
     );
   }
-  if (primaryNode > MAX_UINT72) {
-    throw new WalletOwnerActionSubmitterError('primaryNode exceeds the uint72 node identityId range.');
-  }
-  return primaryNode;
+  throw new WalletOwnerActionSubmitterError('primaryNode must be a positive integer node identityId.');
 }
 
 function formatTracAmount(amount: bigint): string {
@@ -234,8 +231,7 @@ async function writePcaContract(
   ctx: WalletTxContext,
   deps: WalletOwnerActionSubmitterDeps,
   request:
-    | { functionName: 'createAccount'; args: readonly [bigint, bigint] }
-    | { functionName: 'topUp'; args: readonly [bigint, bigint] }
+    | { functionName: 'createAccount' | 'topUp' | 'setPrimaryNode'; args: readonly [bigint, bigint] }
     | { functionName: 'registerAgent'; args: readonly [bigint, Address] }
     | { functionName: 'deregisterAgent'; args: readonly [bigint, Address] },
 ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
@@ -243,13 +239,14 @@ async function writePcaContract(
     ctx,
     ctx.runtimeDeps,
     connectionPolicy,
-    walletClient => walletClient.writeContract({
-      account: ctx.account,
-      chain: ctx.chain,
-      address: ctx.nft,
-      abi: publishingConvictionNftAbi,
-      ...request,
-    }),
+    wallet => {
+      const contract = { account: ctx.account, chain: ctx.chain, address: ctx.nft, abi: publishingConvictionNftAbi };
+      // viem infers the argument tuple separately for address and numeric calls.
+      if (request.functionName === 'registerAgent' || request.functionName === 'deregisterAgent') {
+        return wallet.writeContract({ ...contract, ...request });
+      }
+      return wallet.writeContract({ ...contract, ...request });
+    },
     'action',
     {
       signing: () => deps.onProgress?.({ step: 'action', state: 'active' }),
@@ -328,6 +325,15 @@ export function walletOwnerActionSubmitter(
         txHash: receipt.transactionHash ?? hash,
         blockNumber: blockNumberOf(receipt),
       };
+    },
+
+    async setPrimaryNode(accountId, node) {
+      const id = parseAccountId(accountId);
+      const primaryNode = parsePositivePrimaryNode(node);
+      const { hash, receipt } = await writePcaContract(loadContext(deps), deps, {
+        functionName: 'setPrimaryNode', args: [id, primaryNode],
+      });
+      return { accountId, primaryNode: primaryNode.toString(), txHash: receipt.transactionHash ?? hash, blockNumber: blockNumberOf(receipt) };
     },
 
     async topUp(accountId, tokens): Promise<PcaTopUpResult> {
