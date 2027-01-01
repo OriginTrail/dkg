@@ -476,8 +476,8 @@ export class ContextGraphMetaProjection {
     return [...ids].sort();
   }
 
-  private async listGraphsByPrefix(prefix: string, options: QueryOptions): Promise<string[]> {
-    return [...(await readGraphInventoryByPrefix(this.store, prefix, options)).graphs];
+  private async listGraphsByPrefix(prefix: string, options: QueryOptions): Promise<readonly string[]> {
+    return (await readGraphInventoryByPrefix(this.store, prefix, options)).graphs;
   }
 
   /**

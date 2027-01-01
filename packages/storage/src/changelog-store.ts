@@ -1,5 +1,5 @@
 import { acquireSortedGraphInventory } from './sorted-graph-inventory.js';
-import { acquireGraphInventory, measureGraphInventory, filterGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { acquireGraphInventory, filterGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { composeGraphEnumerationVisibility } from './graph-enumeration-visibility.js';
 import { parseIntTerm, stripIri, stripLiteral } from "./changelog-terms.js";
 import type { AtomicAssetReplacement } from './atomic-asset-group.js';
@@ -601,7 +601,7 @@ export class ChangelogStore implements TripleStoreDecorator, ChangelogReader, So
   }
 
   async acquireSortedGraphInventory(options?: QueryOptions): Promise<MeasuredGraphInventory<SortedGraphCatalog>> {
-    return measureGraphInventory(this.visibleSortedGraphs.project((await acquireSortedGraphInventory(this.inner, options)).graphs));
+    return this.visibleSortedGraphs.project((await acquireSortedGraphInventory(this.inner, options)).graphs);
   }
 
   async listGraphsByPrefix(prefix: string, options?: QueryOptions): Promise<string[]> {

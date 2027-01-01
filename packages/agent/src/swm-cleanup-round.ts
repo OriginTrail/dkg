@@ -224,9 +224,6 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   }
 }
 
-async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return [...(await readGraphInventoryByPrefix(store, prefix)).graphs];
-}
 
 /**
  * Enumerate every SWM meta graph of one context graph: the root
@@ -242,7 +239,7 @@ async function listSharedMemoryMetaGraphs(store: TripleStore, contextGraphId: st
   const cgPrefix = `did:dkg:context-graph:${contextGraphId}/`;
   const metaSuffix = '/_shared_memory_meta';
   const metaGraphs = [rootMetaGraph];
-  for (const graph of await listGraphsByPrefix(store, cgPrefix)) {
+  for (const graph of (await readGraphInventoryByPrefix(store, cgPrefix)).graphs) {
     if (graph === rootMetaGraph || !graph.endsWith(metaSuffix)) continue;
     const subGraphName = graph.slice(cgPrefix.length, graph.length - metaSuffix.length);
     if (!validateSubGraphName(subGraphName).valid) continue;

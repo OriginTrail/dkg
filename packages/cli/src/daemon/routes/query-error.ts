@@ -152,7 +152,11 @@ function viewSemanticsFailure(err: unknown): { code: string; message: string; hi
  *   a 500. The sentence is the one the agent throws.
  */
 export function respondToQueryFailure(res: ServerResponse, err: unknown): boolean {
-  if (respondIfStoreUnavailable(res, err) !== null) return true;
+  return respondIfStoreUnavailable(res, err) !== null || respondToQuerySpecificFailure(res, err);
+}
+
+/** The tracked query route has already handled store outcomes before reaching this point. */
+export function respondToQuerySpecificFailure(res: ServerResponse, err: unknown): boolean {
   if (isQueryResultTooLargeError(err)) {
     jsonResponse(res, 413, { error: err.message, code: err.code,
       limitBytes: err.maxBytes, actualBytes: err.actualBytes });

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { authenticatedAgentAddress } from '../../auth.js';
 import {
   jsonResponse, readBody, safeParseJson, SMALL_BODY_BYTES,
-  validateRequiredContextGraphId, respondIfStoreUnavailable,
+  validateRequiredContextGraphId,
   respondIfContextGraphReadAuthorityUnavailable, sendSerializedJsonResponse,
 } from '../http-utils.js';
 import { createStoreQueryRequestLifecycle, isApiQueryCallerDisconnected } from '../store-query-lifecycle.js';
@@ -100,7 +100,6 @@ export async function handleBoundedQueryRoutes(ctx: RequestContext): Promise<voi
       jsonResponse(res, 403, { code: QUERY_ACCESS_DENIED_CODE, error: QUERY_ACCESS_DENIED_MESSAGE });
       return;
     }
-    if (respondIfStoreUnavailable(res, error) !== null) return;
     if (respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
     if (respondToQueryFailure(res, error)) return;
     logNoResult('QUERY_UNAVAILABLE', parsed.contextGraphId, startedAt);

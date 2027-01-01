@@ -19,7 +19,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from "node:http";
-import { respondToQueryFailure } from "./query-error.js";
+import { respondToQuerySpecificFailure } from "./query-error.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFile,
@@ -702,7 +702,7 @@ export async function handleQueryRoutes(ctx: RequestContext): Promise<void> {
       // #1758 — one policy module answers a failed query: a rejection of the
       // caller's own SPARQL is a 400, a withheld unscoped result a retryable
       // 503. See ./query-error.ts.
-      if (respondToQueryFailure(res, err)) return;
+      if (respondToQuerySpecificFailure(res, err)) return;
       throw err;
     }
   }

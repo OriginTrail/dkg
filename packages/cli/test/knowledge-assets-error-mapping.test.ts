@@ -1,9 +1,11 @@
+import * as synchronousShare from '../src/daemon/routes/durable-synchronous-share.js';
+import { DurableShareFailure } from '../src/daemon/routes/durable-share-failure.js';
 import { missingRecipient, recipient } from './_helpers/missing-share-recipient.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PROMOTE_RECOVERY_REASONS, WorkspaceAgentEncryptionKeyMissingError, createPromoteRetryableFailure } from '@origintrail-official/dkg-publisher';
 import { USER_AUTHORED_TRUST_LEVEL_CODE, UserAuthoredTrustLevelError } from '@origintrail-official/dkg-core';
 import { tagPromoteError } from '@origintrail-official/dkg-publisher';
-import { StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
+import { StoreInternalLimitError, StoreSchedulerBusyError } from '@origintrail-official/dkg-storage';
 import { handleKnowledgeAssetsRoutes } from '../src/daemon/routes/knowledge-assets.js';
 import { respondAssertionCodeError, respondAssertionError } from '../src/daemon/routes/knowledge-assets-error-mapping.js';
 import type { RequestContext } from '../src/daemon/routes/context.js';
@@ -82,10 +84,7 @@ describe('knowledge-assets mutation error mapping', () => {
     expect(error.message).toBe(originalMessage);
   });
 
-  it('preserves one sanitized stage in a terminal one-shot HTTP 207 response', async () => {
-    const error = new Error('Scoped assertion read failed at https://rpc.example/private-token');
-    const originalMessage = error.message;
-    tagPromoteError('assertionScopedQuads', error);
+  async function createAndShare(error: Error) {
     const promote = vi.fn(async () => { throw error; });
     const agent = withDurableShareOwner({
       probeContextGraphWritePreflight: async () => ({ storeAvailable: true, exists: true,
@@ -104,6 +103,31 @@ describe('knowledge-assets mutation error mapping', () => {
         quads: [{ subject: 'urn:s', predicate: 'urn:p', object: '"value"' }],
       })) }, authentication: requestAuthentication({ kind: 'anonymous' }),
     } as unknown as RequestContext);
+    return { record, promote };
+  }
+
+  it('preserves the sealed asset and pending recovery when the share exceeds a store limit', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const cause = new StoreInternalLimitError('STORE_GRAPH_CATALOG_MAX_BYTES', 10, 20);
+    const share = vi.spyOn(synchronousShare, 'durableSynchronousShare')
+      .mockRejectedValueOnce(new DurableShareFailure(cause, { state: 'pending', jobId: 'pending-share' }));
+    const { record } = await createAndShare(cause);
+    expect(share).toHaveBeenCalledOnce();
+    expect(record.status, record.body).toBe(503);
+    expect(record.headers['Retry-After']).toBe('1');
+    expect(JSON.parse(record.body)).toMatchObject({
+      code: 'STORE_INTERNAL_LIMIT', created: true, sealed: true, partial: true, retryable: true,
+      retryKnowledgeAssetName: 'one-shot', failedPhase: 'swm-share', recoveryState: 'pending',
+      recoveryJobId: 'pending-share', recoveryStatusUrl: '/api/knowledge-assets/swm/share-jobs/pending-share',
+    });
+    expect(stderr.mock.calls.filter(([line]) => String(line).includes('STORE_INTERNAL_LIMIT'))).toHaveLength(1);
+  });
+
+  it('preserves one sanitized stage in a terminal one-shot HTTP 207 response', async () => {
+    const error = new Error('Scoped assertion read failed at https://rpc.example/private-token');
+    const originalMessage = error.message;
+    tagPromoteError('assertionScopedQuads', error);
+    const { record, promote } = await createAndShare(error);
     expect(promote).toHaveBeenCalledOnce();
     expect(record.status, record.body).toBe(207);
     expect(JSON.parse(record.body)).toMatchObject({ status: 'wm-sealed', sealed: true, publishReady: false,

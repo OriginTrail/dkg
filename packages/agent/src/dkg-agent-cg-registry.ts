@@ -2355,7 +2355,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     for (const suffix of ['assertion', ...[MemoryLayer.WorkingMemory, MemoryLayer.SharedWorkingMemory,
       MemoryLayer.VerifiableMemory].map(memoryLayerSlug)]) {
       const prefix = `${sgBase}/${suffix}/`;
-      for (const graph of await listGraphsByPrefix(this.store, prefix)) {
+      for (const graph of (await readGraphInventoryByPrefix(this.store, prefix)).graphs) {
         if (graph.startsWith(prefix)) await this.store.dropGraph(graph);
       }
     }
@@ -2569,8 +2569,4 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
 
   // ENDORSE
 
-}
-
-async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return [...(await readGraphInventoryByPrefix(store, prefix)).graphs];
 }

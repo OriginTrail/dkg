@@ -4,7 +4,7 @@ import { parseEntityOperation } from '../../entity-search/requests.js';
 import type { EntityOperation } from '../../entity-search/types.js';
 import { EntitySearchError, checkDeadline } from '../../entity-search/types.js';
 import { jsonResponse, readBody, safeParseJson, SMALL_BODY_BYTES, validateRequiredContextGraphId,
-  respondIfStoreUnavailable, respondIfContextGraphReadAuthorityUnavailable } from '../http-utils.js';
+  respondIfContextGraphReadAuthorityUnavailable } from '../http-utils.js';
 import { createStoreQueryRequestLifecycle, isApiQueryCallerDisconnected } from '../store-query-lifecycle.js';
 import { respondToQueryFailure } from './query-error.js';
 import type { RequestContext } from './context.js';
@@ -45,7 +45,7 @@ export async function handleEntityRoutes(ctx: RequestContext): Promise<void> {
     if (signal.aborted || performance.now() >= deadline) { jsonResponse(res, 503, { code: 'QUERY_DEADLINE_EXCEEDED' }); return; }
     if (error instanceof EntitySearchError) { jsonResponse(res, error.status, { code: error.code }); return; }
     if ((error as { code?: string })?.code === 'QUERY_ACCESS_DENIED') { jsonResponse(res, 403, { code: 'QUERY_ACCESS_DENIED' }); return; }
-    if (respondIfStoreUnavailable(res, error) !== null || respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
+    if (respondIfContextGraphReadAuthorityUnavailable(res, error)) return;
     if (respondToQueryFailure(res, error)) return;
     jsonResponse(res, 503, { code: 'ENTITY_SEARCH_UNAVAILABLE' });
   } finally { lifecycle.dispose(); }
