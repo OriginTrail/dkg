@@ -172,10 +172,11 @@ export class PendingPublishRegistry {
   *[Symbol.iterator](): IterableIterator<[string, PendingPublish]> {
     for (const [ual, record] of this.entries) yield [ual, record.pending];
   }
-  confirm(ual: string, promote: () => Promise<boolean>): Promise<boolean> {
+  confirm(ual: string, promote: (pending: PendingPublish) => Promise<boolean>): Promise<boolean> {
     return withKeyedLocks(this.admissionLocks, [ual], async () => {
-      if (this.get(ual)?.cleanupStarted) return false;
-      return promote();
+      const pending = this.get(ual);
+      if (!pending || pending.cleanupStarted) return false;
+      return promote(pending);
     });
   }
   /** Serialize the entire storage admission against expiry for this UAL. */

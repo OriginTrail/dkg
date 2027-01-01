@@ -246,13 +246,11 @@ export class PublishHandler {
     },
     ctx?: OperationContext,
   ): Promise<boolean> {
-    return this.pendingPublishes.confirm(ual, () => this.promotePending(ual, onChainData, ctx));
+    return this.pendingPublishes.confirm(ual, pending => this.promotePending(pending, ual, onChainData, ctx));
   }
 
-  private async promotePending(...[ual, onChainData, ctx]: Parameters<PublishHandler['confirmPublish']>): Promise<boolean> {
+  private async promotePending(pending: PendingPublish, ...[ual, onChainData, ctx]: Parameters<PublishHandler['confirmPublish']>): Promise<boolean> {
     const opCtx = ctx ?? createOperationContext('publish');
-    const pending = this.pendingPublishes.get(ual);
-    if (!pending) return false;
 
     // Dedup guard: if already confirmed (e.g. by FinalizationHandler), skip
     if (await this.isPublishConfirmed(ual, pending.contextGraphId)) {
@@ -355,6 +353,7 @@ export class PublishHandler {
       const request = decodePublishRequest(data);
       return await this.pendingPublishes.admit(request.ual, async accept => {
         const pending = this.pendingPublishes.get(request.ual);
+        if (pending?.cleanupStarted) return this.rejectAck(`UAL ${request.ual} is expiring. Retry after cleanup.`);
         if (pending && (pending.contextGraphId !== request.contextGraphId || !pending.graphScoped
           || request.contentScopeVersion !== GRAPH_KA_CONTENT_SCOPE_VERSION)) {
           return this.rejectAck(`UAL ${request.ual} already has a pending publish`);

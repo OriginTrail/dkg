@@ -151,6 +151,35 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it('does not start deleting until the cleanup marker has been saved', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const blocked = gate();
+    let fail = true;
+    let saved = false;
+    const journal = memoryPublishJournal({ save: async next => {
+      if (!next[0]?.cleanupStarted) return;
+      if (fail) { await blocked.promise; throw new Error('disk busy'); }
+      saved = true;
+    } });
+    const handler = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    try {
+      const remove = vi.spyOn(store, 'delete');
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(remove).not.toHaveBeenCalled();
+      blocked.release();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(remove).not.toHaveBeenCalled();
+      expect(handler.hasPendingPublishes).toBe(true);
+      fail = false;
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(saved).toBe(true);
+      expect(remove).toHaveBeenCalled();
+      expect(handler.hasPendingPublishes).toBe(false);
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('cannot promote partially deleted data, even after restart', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -164,6 +193,7 @@ describe('default pending publish recovery and expiry', () => {
       vi.spyOn(store, 'delete').mockImplementationOnce(remove).mockRejectedValueOnce(new Error('partial'));
       await vi.advanceTimersByTimeAsync(3_600_001);
       expect(rows[0]?.cleanupStarted).toBe(true);
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('again'))).rejectionReason).toMatch(/expiring/);
       expect(await handler.confirmPublish(ual)).toBe(false);
       await handler.pausePendingExpiry();
       const reopened = create();
