@@ -55,7 +55,6 @@ import { ethers } from 'ethers';
 import { MockMarketplaceMethods } from './mock-adapter-marketplace.js';
 import { ChainWriteAheadHookError } from './write-ahead-hook-error.js';
 import { isNonexistentContextGraphStorageRevert, readContextGraphStorageRangeV1 } from './evm-context-graph-storage-enumeration.js';
-
 export const MOCK_DEFAULT_SIGNER = '0x' + '1'.repeat(40);
 /** Fixed ContextGraphStorage address the mock reports for its enumeration. */
 export const MOCK_CONTEXT_GRAPH_STORAGE_ADDRESS = '0x' + 'c6'.repeat(20);

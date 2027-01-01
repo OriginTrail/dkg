@@ -221,6 +221,7 @@ export function ownerActionSubmitterForKind(
 export async function resolveOwnerActionSubmitterForAccount(
   accountId: string,
   walletDeps: WalletOwnerActionSubmitterDeps = {},
+  walletOnly = false,
 ): Promise<OwnerActionSubmitter> {
   let snapshot;
   try {
@@ -246,6 +247,7 @@ export async function resolveOwnerActionSubmitterForAccount(
   // This async face has no display gate in front of it (e.g. renew's cross-account
   // deregisterFrom), so it KEEPS the pre-flight walletUnavailableReason for the wallet
   // branch — unchanged from before. The submitter's per-prompt liveness guards still run.
+  if (walletOnly && kind !== 'wallet') return readOnlyOwnerActionSubmitter;
   if (kind === 'wallet') {
     const reason = walletUnavailableReason();
     if (reason) return unavailableSubmitter(reason);
@@ -269,9 +271,9 @@ function resolvingCreate(args: ResolvingOwnerActionSubmitterArgs): OwnerActionSu
 
 // Internal (NOT a hook) — the per-call resolving submitter. Exposed to components via
 // `useResolvingOwnerActionSubmitter`, and reused by the pinned submitter's fallback branches.
-function resolvingOwnerActionSubmitter(args: ResolvingOwnerActionSubmitterArgs = {}): OwnerActionSubmitter {
+function resolvingOwnerActionSubmitter(args: ResolvingOwnerActionSubmitterArgs = {}, walletOnly = false): OwnerActionSubmitter {
   const write = async <T>(accountId: string, submit: (owner: OwnerActionSubmitter) => Promise<T>) => {
-    const owner = await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress });
+    const owner = await resolveOwnerActionSubmitterForAccount(accountId, { onProgress: args.onWalletProgress }, walletOnly);
     return submit(owner);
   };
   return {
@@ -299,7 +301,7 @@ function pinnedOwnerActionSubmitter(
   //    revert NotAccountOwner on a stale owner/connected wallet; the resolving path re-fetches the
   //    owner (origin) and returns read-only FIRST when it no longer matches — no approve, no spend.
   if (access.mode === 'unknown' || submitterKindForOwnerMode(access.mode) === 'wallet') {
-    return resolvingOwnerActionSubmitter({ onWalletProgress });
+    return resolvingOwnerActionSubmitter({ onWalletProgress }, access.mode === 'wallet');
   }
   // daemon (server-side, no browser approve) + read-only (never writes) pin ONCE — the resolve-
   // once win. create stays on the ownerKey path; settle stays daemon.

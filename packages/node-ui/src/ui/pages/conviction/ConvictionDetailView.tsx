@@ -71,7 +71,7 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
   useWalletBootstrap();
 
   if (loading && !snapshot) return <Loading block label={`Loading PCA #${accountId}…`} />;
-  if (error || !snapshot) {
+  if (!snapshot) {
     return (
       <div className="v10-pca-detail">
         <div className="card ds-card">
@@ -96,12 +96,13 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
 
   return (
     <DetailBody
+      refreshFailed={!!error}
       accountId={accountId}
       snapshot={snapshot}
       wallets={wallets}
       ownerTrac={wb?.balances?.find((b) => eqAddress(b.address, snapshot.owner))?.trac}
       explorer={explorer}
-      access={access}
+      access={error ? { ...access, writesEnabled: false } : access}
       connectedWallet={connectedWallet}
       guidance={guidance}
       onRetryWallets={refreshWallets}
@@ -137,6 +138,7 @@ function useDetailSigner<M extends (typeof detailActions)[DetailDeviceAction]['m
 }
 
 function DetailBody({
+  refreshFailed,
   accountId,
   snapshot,
   wallets,
@@ -149,6 +151,7 @@ function DetailBody({
   refresh,
 }: {
   accountId: string;
+  refreshFailed: boolean;
   snapshot: PcaSnapshot;
   wallets: string[];
   ownerTrac?: string;
@@ -168,6 +171,12 @@ function DetailBody({
   const pct = bpsToPercent(snapshot.discountBps);
   return (
     <div className="v10-pca-detail" data-testid="pca-detail">
+      {refreshFailed && (
+        <div role="alert" className="v10-modal-error ds-card-nested">
+          Couldn’t refresh this account. The last details are still shown.
+          <RetryButton onClick={refresh} />
+        </div>
+      )}
       <div className="ds-crumbs-bar">
         <Breadcrumbs items={[{ label: 'Publisher Conviction', onClick: () => openTab({ id: 'conviction', label: 'Publisher Conviction', closable: true }) }, { label: `PCA #${accountId}` }]} />
       </div>
