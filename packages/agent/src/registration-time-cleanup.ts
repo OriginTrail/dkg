@@ -14,7 +14,7 @@ type Cursor = { phase: 'scan'; after?: string; anchor?: Quad } | Probe | { phase
 
 type Page =
   | { kind: 'complete'; groups: Map<string, Quad[]>; next: Cursor }
-  | { kind: 'oversized'; subject: string; rows: Quad[] };
+  | { kind: 'oversized'; groups: Map<string, Quad[]> };
 
 function classifyPage(bindings: readonly { s?: string; o?: string }[]): Page {
   const boundary = bindings[PAGE]?.s;
@@ -31,7 +31,7 @@ function classifyPage(bindings: readonly { s?: string; o?: string }[]): Page {
     rows.push(quad);
     groups.set(subject, rows);
   }
-  if (oversized && groups.size) return { kind: 'oversized', subject: boundary, rows: groups.get(boundary)! };
+  if (oversized && groups.size) return { kind: 'oversized', groups };
   const next: Cursor = boundary === undefined ? { phase: 'finished' } : { phase: 'scan', after: last };
   return { kind: 'complete', groups, next };
 }
@@ -99,26 +99,18 @@ export class RegistrationTimeCleanup {
       const page = classifyPage(answer.bindings);
       const insert: Quad[] = [];
       const remove: Quad[] = [];
-      let next: Cursor;
-      if (page.kind === 'oversized') {
-        const { subject, rows } = page;
-        const previous = cursor.anchor?.subject === subject ? [cursor.anchor] : [];
+      let next: Cursor = page.kind === 'complete' ? page.next : cursor;
+      for (const [subject, rows] of page.groups) {
+        const previous = page.kind === 'oversized' && cursor.anchor?.subject === subject ? [cursor.anchor] : [];
         const plan = planRegistrationWrites(subject, rows, previous, now);
         if (!plan) {
+          if (page.kind !== 'oversized') continue;
           this.cursor = { phase: 'probe', subject, previous: cursor.after };
           return 0;
         }
         if (plan.needsInsert) insert.push(plan.kept);
         remove.push(...plan.remove);
-        next = { phase: 'scan', after: cursor.after, anchor: plan.kept };
-      } else {
-        for (const [subject, rows] of page.groups) {
-          const plan = planRegistrationWrites(subject, rows, [], now);
-          if (!plan) continue;
-          if (plan.needsInsert) insert.push(plan.kept);
-          remove.push(...plan.remove);
-        }
-        next = page.next;
+        if (page.kind === 'oversized') next = { phase: 'scan', after: cursor.after, anchor: plan.kept };
       }
       // Insert the canonical survivor first. Exact deletes can then be
       // retried after any partial failure without losing the earliest value.

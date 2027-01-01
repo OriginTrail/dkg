@@ -37,13 +37,13 @@ it('shrinks an oversized registration before advancing and leaves other activity
   expect(query).not.toHaveBeenCalled();
 });
 
-it('keeps the canonical survivor before a failed delete and retries safely after a restart', async () => {
+it.each([false, true])('retains the survivor and retries failed deletion (restart %s)', async restart => {
   await store.insert([{ ...time(0), object: '"2026-10-01T10:00:00+02:00"' }, time(1)]);
   vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('busy'));
   const cleanup = new RegistrationTimeCleanup();
   await expect(cleanup.step(store, now)).rejects.toThrow('busy');
   expect(await store.countQuads()).toBe(3);
-  const restarted = new RegistrationTimeCleanup();
+  const restarted = restart ? new RegistrationTimeCleanup() : cleanup;
   expect(await restarted.step(store, now)).toBe(2);
   expect(await restarted.step(store, now)).toBe(0);
   expect(await store.countQuads()).toBe(1);
@@ -73,6 +73,23 @@ it('seeks past complete subjects without skipping the split one', async () => {
   expect(await cleanup.step(store, now)).toBe(1023);
   expect(await cleanup.step(store, now)).toBe(1);
   expect(await store.countQuads()).toBe(2);
+});
+
+it('replaces a survivor with an earlier time from the next split page', async () => {
+  const page = (start: number) => Array.from({ length: 1025 }, (_, i) => time(start + i));
+  const later = page(1025), earlier = page(0);
+  await store.insert([...later, ...earlier]);
+  const bindings = (rows: typeof later) => rows.map(({ subject: s, object: o }) => ({ s, o }));
+  vi.spyOn(store, 'query')
+    .mockResolvedValueOnce({ type: 'bindings', bindings: bindings(later) })
+    .mockResolvedValueOnce({ type: 'bindings', bindings: bindings(earlier) });
+  const cleanup = new RegistrationTimeCleanup();
+  await cleanup.step(store, now);
+  await cleanup.step(store, now);
+  await cleanup.step(store, now);
+  expect(await store.countQuads()).toBe(1);
+  await store.delete([time(0)]);
+  expect(await store.countQuads()).toBe(0);
 });
 
 it('carries a stored survivor through a split page containing only unusable times', async () => {
