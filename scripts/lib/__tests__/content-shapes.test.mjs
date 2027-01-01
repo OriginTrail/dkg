@@ -69,7 +69,7 @@ test('a literal cell is decoded from the term or from a SPARQL results object', 
   assert.deepEqual(literalOf(`"q${BS}"q${BS}${BS}"`), { value: `q"q${BS}`, datatype: null });
   assert.deepEqual(literalOf(typedAs('5.0', 'float')), { value: '5.0', datatype: `${XSD}float` });
   assert.deepEqual(literalOf(typedAs('x', 'string')), { value: 'x', datatype: null });
-  assert.deepEqual(literalOf('"hi"@en'), { value: 'hi', datatype: null });
+  assert.deepEqual(literalOf('"hi"@en'), { value: 'hi', language: 'en', datatype: null });
   assert.deepEqual(literalOf({ type: 'literal', value: `a${TAB}b` }), { value: `a${TAB}b`, datatype: null });
   assert.deepEqual(literalOf({ type: 'typed-literal', value: '100.0', datatype: `${XSD}double` }), { value: '100.0', datatype: `${XSD}double` });
   for (const notALiteral of ['urn:x', '<urn:x>', '"open', `"bad${BS}q"`, `"x"^^urn:y`, { type: 'uri', value: 'urn:x' }, null]) {
@@ -165,3 +165,95 @@ test('the command line answers with the exit codes the shell script reads', () =
   assert.equal(run(['check', 'no-such-shape', ROOT], '[]').status, 2);
   assert.equal(run(['body', 'plain']).status, 2);
 });
+
+test('store cells keep raw controls, surrogate pairs, and text datatype semantics', () => {
+  for (const value of [SOH, TAB, TAB + SOH, 'Ž']) {
+    assert.deepEqual(literalOf(`"${value}"`), { value, datatype: null });
+  }
+  assert.deepEqual(literalOf(`"${BS}uD83D${BS}uDE00"`), { value: String.fromCodePoint(0x1f600), datatype: null });
+  for (const code of ['uD83D', 'uDE00']) assert.equal(literalOf(`"${BS}${code}"`), null);
+  assert.equal(literalOf(`"${BS}U00110000"`), null);
+  const value = 'first plain asset';
+  const check = o => checkRows('plain', rowsOf('plain', ROOT).map(row => ({ ...row, o })), ROOT).verdict;
+  for (const cell of [`"${value}"@en`, { value, 'xml:lang': 'en' }, { value, lang: 'en' }]) {
+    assert.equal(check(cell), 'different');
+  }
+  assert.equal(check({ value, datatype: XSD + 'string' }), check(`"${value}"`));
+});
+
+test('store cells reject bare datatypes and raw line breaks', () => {
+  for (const cell of ['"raw\nbreak"', '"raw\rbreak"', '"x"^^http://example.org/t']) {
+    assert.equal(literalOf(cell), null);
+  }
+});
+
+function runWorkflow(failure, admissions = ['200:accepted:job'], receiver = ['changed'], sub = '') {
+  const graph = `did:dkg:context-graph:cg/${sub ? sub + '/' : ''}_shared_memory`;
+  const here = fileURLToPath(new URL('./fixtures', import.meta.url));
+  const right = rowsOf('plain', graph);
+  const responses = { ready: right, missing: [], changed: right.map(row => ({ ...row, o: '"changed"' })) };
+  return spawnSync('bash', [`${here}/content-shapes-workflow.bash`], { encoding: 'utf8', env: {
+    ...process.env, SUB: sub, ADMISSIONS: admissions.join('\n'), HERE: here, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
+    RIGHT: JSON.stringify(right), RECEIVER: receiver.map(key => JSON.stringify(responses[key])).join('\n'),
+  } });
+}
+
+test('the creation, share and query use the same sub-graph and asset', () => {
+  const result = runWorkflow(false, undefined, ['ready'], 'shapes');
+  assert.equal(result.status, 0, result.stderr);
+  const [asset, share] = result.stderr.split('\n').filter(line => line.startsWith('body ')).map(line => JSON.parse(line.slice(5)));
+  assert.equal(asset.subGraphName, 'shapes');
+  assert.ok(asset.name);
+  assert.ok(result.stderr.split('\n').includes(`share path /api/knowledge-assets/${asset.name}/swm/share-async`));
+  assert.deepEqual(share, { contextGraphId: 'cg', subGraphName: 'shapes', entities: 'all' });
+  assert.ok(result.stderr.includes(`<${asset.quads[0].subject}>`));
+  assert.match(result.stderr, /query .*"contextGraphId":"cg","includeContextGraphPartitions":true/);
+  assert.doesNotMatch(result.stdout, /BAD/);
+});
+
+test('retries only the missing receiver and reports success after arrival', () => {
+  const result = runWorkflow(false, undefined, ['missing', 'ready']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stderr.trim().split('\n'), [
+    'share POST', 'poll /api/knowledge-assets/swm/share-jobs/job',
+    'observed http://127.0.0.1:1', 'observed http://127.0.0.1:2', 'retry', 'observed http://127.0.0.1:2',
+  ]);
+  assert.match(result.stdout, /^OK .*in shared memory on every node/);
+  assert.doesNotMatch(result.stdout, /BAD/);
+});
+
+test('reports a changed receiver value without retrying it as missing', () => {
+  const result = runWorkflow(false);
+  assert.deepEqual(result.stderr.match(/observed [^\n]+/g), ['observed http://127.0.0.1:1', 'observed http://127.0.0.1:2']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Another value on node2: .*changed/);
+  assert.doesNotMatch(result.stdout, /NOT in shared memory/);
+});
+
+test('reports a failed share job before observing the receiving nodes', () => {
+  const result = runWorkflow(true);
+  assert.doesNotMatch(result.stderr, /observed /);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /share job ended 'failed'.*rejected/);
+  assert.doesNotMatch(result.stdout, /Another value|NOT in shared memory/);
+});
+
+for (const [description, script, job, count] of [
+  ['accepted', ['200:accepted:new'], 'new', 1],
+  ['already queued', ['409:conflict::existing'], 'existing', 1],
+  ['indeterminate', ['503:indeterminate:maybe'], 'maybe', 1],
+  ['indeterminate without a job', ['503:indeterminate:'], null, 1],
+  ['refused', ['403:denied:'], null, 1],
+  ['not admitted then accepted', ['503:not_admitted:', '200:accepted:second'], 'second', 2],
+]) {
+  test(`share admission: ${description}`, () => {
+    const result = runWorkflow(true, script);
+    assert.equal(result.status, 0, result.stderr);
+    const trace = result.stderr.split('\n');
+    assert.equal(trace.filter(line => line === 'share POST').length, count);
+    assert.equal(trace.filter(line => line === 'retry').length, count - 1);
+    assert.deepEqual(trace.filter(line => line.startsWith('poll ')),
+      job ? [`poll /api/knowledge-assets/swm/share-jobs/${job}`] : []);
+    assert.match(result.stdout, job ? /share job ended 'failed'/ : /share was not accepted/);
+  });
+}

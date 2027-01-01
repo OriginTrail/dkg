@@ -343,6 +343,13 @@ export interface ParseRdfLiteralTermOptions {
   combineSurrogatePairs?: boolean;
 }
 
+/** A store cell may contain control characters but always brackets a datatype IRI. */
+export function parseStoreLiteralTerm(
+  term: string, options: ParseRdfLiteralTermOptions = {},
+): RdfLiteralTerm | null {
+  return parseRdfLiteralTermWith(term, { ...WRITABLE_RDF_LITERAL_GRAMMAR, bareDatatype: false }, options);
+}
+
 /** Parse the N-Triples-style literal term emitted by {@link formatCanonicalRdfLiteralTerm}. */
 export function parseRdfLiteralTerm(
   term: string,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRdfLiteralTerm, parseWritableRdfTerm } from '../src/index.js';
+import { parseStoreLiteralTerm, parseRdfLiteralTerm, parseWritableRdfTerm } from '../src/index.js';
 
 const XSD_INTEGER = 'http://www.w3.org/2001/XMLSchema#integer';
 const kindOf = (term: string) => parseWritableRdfTerm(term)?.kind ?? null;
@@ -115,6 +115,11 @@ describe('parseWritableRdfTerm literals', () => {
     '"42"^^<https://example.org/%zz>',
   ])('rejects %j', (term) => {
     expect(kindOf(term)).toBeNull();
+  });
+
+  it('reads store controls and language tags but rejects an unbracketed datatype', () => {
+    expect(parseStoreLiteralTerm('"a\tb"@sl')).toEqual({ kind: 'language', value: 'a\tb', language: 'sl' });
+    expect(parseStoreLiteralTerm(`"42"^^${XSD_INTEGER}`)).toBeNull();
   });
 
   it('leaves parseRdfLiteralTerm on the canonical grammar', () => {
