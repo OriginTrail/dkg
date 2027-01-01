@@ -55,6 +55,10 @@ export function quadWriteScope(quads: readonly Quad[]): GraphWriteScope {
   return { kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] };
 }
 
+export function patternWriteScope({ graph }: { readonly graph?: string }): GraphWriteScope {
+  return graph ? { kind: 'graphs', graphs: [graph] } : { kind: 'all' };
+}
+
 export type GraphWriteScope =
   | Readonly<{ kind: 'all' }>
   | Readonly<{ kind: 'graphs'; graphs: readonly string[] }>;

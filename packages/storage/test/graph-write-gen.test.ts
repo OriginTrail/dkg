@@ -8,6 +8,7 @@
  * unrelated graphs must NOT perturb it (else the memo never holds and #1609's
  * O(#ops)-per-sweep rescan storm returns).
  */
+import { patternWriteScope } from '../src/graph-write-gen.js';
 import { describe, it, expect } from 'vitest';
 import {
   GraphWriteGenTracker,
@@ -248,4 +249,10 @@ describe('OxigraphStore write-generation capability', () => {
 
     expect(store.getWriteGen(CG_PREFIX)).toBe(before);
   });
+});
+
+it('tracks unconstrained and empty pattern deletes across every graph', () => {
+  expect(patternWriteScope({})).toEqual({ kind: 'all' });
+  expect(patternWriteScope({ graph: '' })).toEqual({ kind: 'all' });
+  expect(patternWriteScope({ graph: 'urn:g' })).toEqual({ kind: 'graphs', graphs: ['urn:g'] });
 });

@@ -26,7 +26,7 @@ import {
   parseRdfLiteralTerm,
 } from '@origintrail-official/dkg-rdf-utils';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { GraphWriteGenTracker, quadWriteScope, type GraphWriteScope } from '../graph-write-gen.js';
+import { GraphWriteGenTracker, patternWriteScope, quadWriteScope, type GraphWriteScope } from '../graph-write-gen.js';
 import { buildAtomicSubjectAndInsertUpdate } from '../atomic-subject-insert.js';
 import {
   buildAtomicGraphAndSubjectReplaceUpdate,
@@ -250,7 +250,7 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     ] as const;
     const matches = this.store.match(...terms);
     const changed = deleteMatching(() => this.writable, terms, matches, options);
-    this.completeWrite(pattern.graph ? { kind: 'graphs', graphs: [pattern.graph] } : { kind: 'all' }, options, changed);
+    this.completeWrite(patternWriteScope(pattern), options, changed);
     return matches.length;
   }
 

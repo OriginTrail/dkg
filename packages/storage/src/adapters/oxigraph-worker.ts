@@ -9,7 +9,7 @@ import { sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { TripleStore, Quad, TripleStoreQueryOptions, QueryResult, UpdateOptions } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { GraphWriteGenTracker, quadWriteScope, type GraphWriteLifecycle, type GraphWriteScope } from '../graph-write-gen.js';
+import { GraphWriteGenTracker, patternWriteScope, quadWriteScope, type GraphWriteLifecycle, type GraphWriteScope } from '../graph-write-gen.js';
 import {
   RFC64_EXACT_BINDINGS_RESULT_ERROR_CODE_V1,
   Rfc64ExactBindingsReadResultErrorV1,
@@ -744,7 +744,7 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
     await this.runPlannedWrite(quadWriteScope(quads), options, 'delete', quads);
   }
   async deleteByPattern(pattern: Partial<Quad>, options?: TripleStoreQueryOptions): Promise<number> {
-    return this.runPlannedWrite<number>(pattern.graph ? { kind: 'graphs', graphs: [pattern.graph] } : { kind: 'all' },
+    return this.runPlannedWrite<number>(patternWriteScope(pattern),
       options, 'deleteByPattern', pattern);
   }
   async deleteByPatternWithoutCount(pattern: Partial<Quad>, options?: TripleStoreQueryOptions): Promise<void> {
