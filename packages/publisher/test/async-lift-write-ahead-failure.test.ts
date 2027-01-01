@@ -316,17 +316,21 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       await land();
     });
 
-    it('leaves a newer claim to its owner after a local fault', async () => {
+    it.each(['wallet-1', 'wallet-2'])('leaves a newer claim to %s after a local fault', async wallet => {
       const land = failFirstFailureRecord();
       const first = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
       const second = publisherOf('create');
       const id = await enqueue(first.publisher, 'create');
       await expect(first.publisher.processNext('wallet-1')).rejects.toThrow();
+      const previous = await first.publisher.getStatus(id);
+      expect(previous?.claim).toBeDefined();
       h.advance(600_000);
       await second.publisher.recover();
-      const fresh = await second.publisher.claimNext('wallet-2');
+      const fresh = await second.publisher.claimNext(wallet);
+      expect(fresh?.claim.claimToken).not.toEqual(previous?.claim?.claimToken);
       expect(fresh?.jobId).toBe(id);
       expect(await first.publisher.processNext('wallet-1')).toBeNull();
+      expect((await first.publisher.getStatus(id))?.claim).toEqual(fresh?.claim);
       await land();
       expect((await first.publisher.getStatus(id))?.claim).toEqual(fresh?.claim);
       expect(first.seen.sent).toEqual([]);
