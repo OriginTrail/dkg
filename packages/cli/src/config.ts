@@ -840,7 +840,7 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    * last; an explicit entry here (including 0) overrides that default.
    */
   syncContextGraphPriorities?: SyncContextGraphPriorityConfig;
-  /** StorageACK handler deadline override in milliseconds. Env DKG_STORAGE_ACK_HANDLER_DEADLINE_MS wins. */
+  /** @deprecated Has no effect, like the variable DKG_STORAGE_ACK_HANDLER_DEADLINE_MS: only `storageAck.handlerDeadlineMs` counts. */
   storageAckHandlerDeadlineMs?: number;
   /**
    * STRICT curator-ack gate (OT-RFC-49 curator-leader), default OFF. When true,
@@ -1061,11 +1061,11 @@ export interface DkgConfig extends Pick<DKGAgentConfig, 'syncResponderSnapshotLi
    */
   maxConnections?: number;
   /**
-   * C1: StorageACK timing tunables. Resolved by `resolveStorageAckTiming()` so
-   * defaults, partial overrides, and the handler-vs-send safety margin are
-   * enforced at the CLI config boundary before daemon/agent wiring consumes it.
+   * C1: StorageACK timing tunables, resolved and checked by `resolveStorageAckTiming()`
+   * at the CLI config boundary before daemon/agent wiring consumes it.
    */
   storageAck?: {
+    /** Default 15000, 0 = no limit. Publishers with default settings wait 20 s, so a later answer misses them. */
     handlerDeadlineMs?: number;
     sendTimeoutMs?: number;
     /** Maximum publisher-side StorageACK collection rounds in flight. Default 1. */

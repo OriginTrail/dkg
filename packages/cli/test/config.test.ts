@@ -43,7 +43,6 @@ import {
   resolveRfc64CatalogActivations,
   resolveRfc64PublicCatalogActivation,
   resolveRfc64PublicCatalogActivationChainIdentityV1,
-  resolveStorageAckTiming,
 } from '../src/config.js';
 import { daemonState } from '../src/daemon/state.js';
 import { resolveDaemonUpdateMode } from '../src/daemon/auto-update-polling.js';
@@ -346,61 +345,6 @@ describe('sharedHomeInitGate (dkg init shared ~/.dkg opt-in — issue #960 round
 
   it('non-interactive, no --yes → refuse (cannot ask; must not silently overwrite)', () => {
     expect(sharedHomeInitGate({ yes: false, isTty: false })).toBe('refuse');
-  });
-});
-
-describe('resolveStorageAckTiming', () => {
-  it('returns the stock 15s handler deadline and 20s send timeout when unset', () => {
-    expect(resolveStorageAckTiming()).toEqual({
-      handlerDeadlineMs: 15_000,
-      sendTimeoutMs: 20_000,
-      maxConcurrentCollections: 1,
-    });
-  });
-
-  it('normalizes a raised handler-only deadline by preserving the 5s send margin', () => {
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 55_000 })).toEqual({
-      handlerDeadlineMs: 55_000,
-      sendTimeoutMs: 60_000,
-      maxConcurrentCollections: 1,
-    });
-  });
-
-  it('allows handlerDeadlineMs: 0 to disable the handler deadline', () => {
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0 })).toEqual({
-      handlerDeadlineMs: 0,
-      sendTimeoutMs: 20_000,
-      maxConcurrentCollections: 1,
-    });
-    expect(resolveStorageAckTiming({ handlerDeadlineMs: 0, sendTimeoutMs: 10_000 })).toEqual({
-      handlerDeadlineMs: 0,
-      sendTimeoutMs: 10_000,
-      maxConcurrentCollections: 1,
-    });
-  });
-
-  it('defaults ACK collection concurrency to one and accepts an explicit positive limit', () => {
-    expect(resolveStorageAckTiming({ maxConcurrentCollections: 4 }).maxConcurrentCollections).toBe(4);
-    expect(() => resolveStorageAckTiming({ maxConcurrentCollections: 0 })).toThrow(
-      /storageAck\.maxConcurrentCollections must be a positive safe integer/,
-    );
-  });
-
-  it('rejects explicitly misaligned handler/send pairs', () => {
-    expect(() => resolveStorageAckTiming({
-      handlerDeadlineMs: 60_000,
-      sendTimeoutMs: 30_000,
-    })).toThrow(/storageAck\.sendTimeoutMs must be at least 5000ms greater/);
-  });
-
-  it('rejects negative handler deadline disables', () => {
-    expect(() => resolveStorageAckTiming({
-      handlerDeadlineMs: -1,
-    })).toThrow(/storageAck\.handlerDeadlineMs must be a non-negative safe integer/);
-  });
-
-  it('rejects malformed storageAck blocks instead of silently defaulting', () => {
-    expect(() => resolveStorageAckTiming('60000' as any)).toThrow(/storageAck must be an object/);
   });
 });
 

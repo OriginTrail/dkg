@@ -59,7 +59,7 @@ import type {
   PublicationPricingPolicy,
   PhaseCallback,
   SharedMemoryPublicSnapshotStorageConfig,
-  StorageAckTiming,
+  ResolvedStorageAckTiming,
   StorageAckTimingInput,
   WorkspacePublicSnapshotStore,
   CursorPersistence as ChainEventCursorPersistence,
@@ -1503,7 +1503,7 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    * last; an explicit entry here (including 0) overrides that default.
    */
   syncContextGraphPriorities?: SyncContextGraphPriorityConfig;
-  /** StorageACK handler deadline override in milliseconds. Env DKG_STORAGE_ACK_HANDLER_DEADLINE_MS wins. */
+  /** @deprecated Ignored. Use storageAckTiming.handlerDeadlineMs. */
   storageAckHandlerDeadlineMs?: number;
   /**
    * When false, durable sync skips the large system `agents/_meta` graph while
@@ -1615,11 +1615,11 @@ export interface DKGAgentConfig extends NodeHeldAuthorConfig, Pick<EVMAdapterCon
    */
   storageAckRegistrationRetryMs?: number;
   /**
-   * Resolved StorageACK timing policy. Prefer this single object over the
+   * Raw options or the daemon’s resolved StorageACK timing. Prefer this over the
    * legacy loose aliases below so the handler deadline and publisher send
    * timeout are treated as one invariant.
    */
-  storageAckTiming?: StorageAckTimingInput;
+  storageAckTiming?: StorageAckTimingInput | ResolvedStorageAckTiming;
   /**
    * @deprecated Use `storageAckTiming.handlerDeadlineMs`. Kept as a
    * compatibility alias and normalized by `DKGAgent.create`.
@@ -1895,7 +1895,7 @@ export type ResolvedDKGAgentConfig =
     DKGAgentConfig,
     | 'DKG_Core_chain_cache' | 'coreChainCacheNetworks'
     | 'storageAckTiming'
-    | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs' | 'syncContextGraphs'
+    | 'storageAckHandlerDeadlineMs' | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs' | 'syncContextGraphs'
     | 'syncReconcilerIntervalMs'
     | 'syncStalenessThresholdMs'
     | 'syncBackoffBaseMs'
@@ -1913,7 +1913,7 @@ export type ResolvedDKGAgentConfig =
     /** What the node syncs now. Only the agent's `configOwner` changes it. */
     readonly syncContextGraphs?: readonly string[];
     contextGraphSubscriptionRehydrationEnabled: boolean;
-    storageAckTiming: StorageAckTiming;
+    storageAckTiming: ResolvedStorageAckTiming;
     syncReconcilerTiming: SyncReconcilerTiming;
     /** Resolved once per boot from `chainConfig` and the environment overrides. */
     chainAuthorityReadBudgets: ChainAuthorityReadBudgets;

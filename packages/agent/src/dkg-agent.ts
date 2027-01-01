@@ -704,50 +704,44 @@ function throwStorageAckTimingConflict(): never {
 
 type StorageAckNormalizedDKGAgentConfig = Omit<
   DKGAgentConfig,
-  'storageAckTiming' | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs'
+  'storageAckTiming' | 'storageAckHandlerDeadlineMs' | 'ackHandlerDeadlineMs' | 'ackSendTimeoutMs'
 > & Pick<ResolvedDKGAgentConfig, 'storageAckTiming'>;
 
 function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalizedDKGAgentConfig {
-  const hasStorageAckTiming = config.storageAckTiming !== undefined && config.storageAckTiming !== null;
-  const hasLegacyTiming =
-    config.ackHandlerDeadlineMs !== undefined ||
-    config.ackSendTimeoutMs !== undefined;
-
-  const timing = resolveStorageAckTiming(
-    hasStorageAckTiming
-      ? config.storageAckTiming
-      : hasLegacyTiming
-        ? {
-            handlerDeadlineMs: config.ackHandlerDeadlineMs,
-            sendTimeoutMs: config.ackSendTimeoutMs,
-          }
-        : undefined,
-    'DKGAgentConfig.storageAckTiming',
-  );
-
-  if (hasStorageAckTiming && config.ackHandlerDeadlineMs !== undefined) {
+  if (config.ackHandlerDeadlineMs !== undefined) {
     assertLegacyStorageAckAlias(
       config.ackHandlerDeadlineMs,
       'DKGAgentConfig.ackHandlerDeadlineMs',
       { allowZero: true },
     );
-    if (config.ackHandlerDeadlineMs !== timing.handlerDeadlineMs) {
+    // Compare the two explicit settings before applying any environment
+    // override. A fallback is never an explicit alias.
+    const nested = config.storageAckTiming?.handlerDeadlineMs;
+    if (nested !== undefined && config.ackHandlerDeadlineMs !== nested) {
       throwStorageAckTimingConflict();
     }
   }
-  if (hasStorageAckTiming && config.ackSendTimeoutMs !== undefined) {
+
+  if (config.ackSendTimeoutMs !== undefined) {
     assertLegacyStorageAckAlias(
       config.ackSendTimeoutMs,
       'DKGAgentConfig.ackSendTimeoutMs',
       { allowZero: false },
     );
-    if (config.ackSendTimeoutMs !== timing.sendTimeoutMs) {
+    const nested = config.storageAckTiming?.sendTimeoutMs;
+    if (nested !== undefined && config.ackSendTimeoutMs !== nested) {
       throwStorageAckTimingConflict();
     }
   }
 
+  // Validate a daemon handoff intact. Only raw configuration accepts fallback aliases.
+  const timing = resolveStorageAckTiming(config.storageAckTiming, 'DKGAgentConfig.storageAckTiming', {
+    fallbackHandlerDeadlineMs: config.ackHandlerDeadlineMs,
+    fallbackSendTimeoutMs: config.ackSendTimeoutMs,
+  });
+
   const {
-    storageAckTiming: _storageAckTiming,
+    storageAckTiming: _storageAckTiming, storageAckHandlerDeadlineMs: _storageAckHandlerDeadlineMs,
     ackHandlerDeadlineMs: _ackHandlerDeadlineMs,
     ackSendTimeoutMs: _ackSendTimeoutMs,
     ...rest

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import {
@@ -100,6 +100,7 @@ import {
 describe('runDaemonInner StorageACK timing wiring', () => {
   const fixture = installDaemonLifecycleWiringFixture();
   const { captureCreateArg } = fixture;
+  afterEach(() => { vi.unstubAllEnvs(); });
 
   it('re-tags managed store ownership after an incomplete wipe requests it', async () => {
     mocks.chainResetWipe.mockResolvedValueOnce({
@@ -255,7 +256,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
   it('passes resolved default StorageACK timing into DKGAgent.create when config is unset', async () => {
     const createArg = await captureCreateArg();
 
-    expect(createArg.storageAckTiming).toEqual({
+    expect(createArg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 15_000,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
@@ -512,7 +513,7 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       storageAck: { handlerDeadlineMs: 55_000, sendTimeoutMs: 60_000 },
     });
 
-    expect(createArg.storageAckTiming).toEqual({
+    expect(createArg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 55_000,
       sendTimeoutMs: 60_000,
       maxConcurrentCollections: 1,
@@ -524,11 +525,32 @@ describe('runDaemonInner StorageACK timing wiring', () => {
       storageAck: { handlerDeadlineMs: 0, sendTimeoutMs: 20_000 },
     });
 
-    expect(createArg.storageAckTiming).toEqual({
+    expect(createArg.storageAckTiming).toMatchObject({
       handlerDeadlineMs: 0,
       sendTimeoutMs: 20_000,
       maxConcurrentCollections: 1,
     });
+  });
+
+  it.each([
+    { storageAck: undefined, handlerDeadlineMs: 15_000, sendTimeoutMs: 20_000 },
+    { storageAck: { handlerDeadlineMs: 45_000, sendTimeoutMs: 50_000 }, handlerDeadlineMs: 45_000, sendTimeoutMs: 50_000 },
+  ])('starts with its own $handlerDeadlineMs ms and says once that the variable has no effect', async (
+    { storageAck, handlerDeadlineMs, sendTimeoutMs },
+  ) => {
+    vi.stubEnv('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS', '60000');
+    const createArg = await captureCreateArg({ storageAck, storageAckHandlerDeadlineMs: 60_000 });
+
+    expect(createArg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
+    const { resolveStorageAckTiming } = await vi.importActual<typeof import('@origintrail-official/dkg-publisher')>(
+      '@origintrail-official/dkg-publisher',
+    );
+    expect(resolveStorageAckTiming(createArg.storageAckTiming, 'agent timing', { environmentDeadline: '0' }))
+      .toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
+    const lines = fixture.stdoutLines.join('').split('\n').filter(line => line.includes('[storage-ack]'));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS and storageAckHandlerDeadlineMs have no effect');
+    expect(lines[0]).toContain(`Only storageAck.handlerDeadlineMs in the config counts (in use: ${handlerDeadlineMs} ms)`);
   });
 
   it('validates malformed StorageACK timing before chain-reset wipe can run', async () => {
