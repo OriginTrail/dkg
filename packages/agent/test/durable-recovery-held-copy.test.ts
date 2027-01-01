@@ -459,17 +459,19 @@ describe('recovering a graph-scoped copy this node already holds', () => {
   });
 });
 
+function recoveryConsumer(materialize: Parameters<typeof materializedAssetConsumer>[0]['materialize']) {
+  const accumulator = createDurableSyncAccumulator();
+  const committed: string[] = [];
+  const consume = materializedAssetConsumer({
+    context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
+    materialize, accumulator, committedExactAssetUals: committed,
+  });
+  return { accumulator, committed, consume };
+}
+
 describe('counting an unchanged recovery write', () => {
   it('counts it as a held asset and as committed for an exact request, not as inserted data', async () => {
-    const accumulator = createDurableSyncAccumulator();
-    const committed: string[] = [];
-    const consume = materializedAssetConsumer({
-      context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
-      materialize: async () => 'unchanged',
-      accumulator,
-      committedExactAssetUals: committed,
-    });
-
+    const { committed, accumulator, consume } = recoveryConsumer(async () => 'unchanged');
     await consume(asset(), Date.now() + 1_000);
 
     expect(committed).toEqual([ual]);
@@ -563,6 +565,32 @@ describe('counting an unchanged recovery write', () => {
     expect(lines).toEqual([1, 0, 0]);
     expect(writes).toHaveBeenCalledTimes(3);
   });
+
+  it('counts a recovered page once across replay and again only after a row is lost', async () => {
+    const store = new OxigraphStore();
+    const recovered = { ...asset(), dataQuads: dataQuads(1, 65_536) };
+    const { run } = storeStep(recovered, store);
+    syncProgressUsage.reset();
+    try {
+      const checkRecovery = async (status: 'stored' | 'held') => {
+        const expected = status === 'stored' ? 1 : 0;
+        const { accumulator, committed, consume } = recoveryConsumer(run);
+        await consume(recovered, Date.now() + 60_000);
+        expect(committed).toEqual([ual]);
+        expect(syncProgressUsage.take()).toMatchObject({ assetsStored: expected, storedGraphs: expected });
+        expect(accumulator.diagnosticsSnapshot()).toMatchObject({
+          verifiedHeldAssets: expected ? 0 : 1, insertedDataTriples: expected ? recovered.dataQuads.length : 0,
+        });
+      };
+      await checkRecovery('stored');
+      await checkRecovery('held');
+      await store.delete([recovered.dataQuads.at(-1)!]);
+      await checkRecovery('stored');
+    } finally {
+      await store.close();
+      syncProgressUsage.reset();
+    }
+  }, 120_000);
 
   it('counts an asset that lacked a row or had a wrong value, and none that is older than the stored one', async () => {
     const store = new OxigraphStore();
