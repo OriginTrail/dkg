@@ -325,7 +325,6 @@ export class DurableRecoveryRunner {
     let lastPeerId: string | undefined;
     let lastDiagnostics = recoveryActionDiagnostics(createIncompleteDurableSyncResult());
     let safeOffset = 0;
-    const counts: Counts = { attempts: 0 };
     const peerExecutions = new Map<string, MutablePeerExecution>();
     const metaContinuations = new Map<string, DurableMetaContinuation>();
 
@@ -335,7 +334,6 @@ export class DurableRecoveryRunner {
         execution = { diagnostics, progressTotals: createProgressTotals(), counts: { attempts: 0 } };
         peerExecutions.set(peerId, execution);
       }
-      addAttempts(counts, diagnostics);
       addAttempts(execution.counts, diagnostics);
       execution.diagnostics = diagnostics;
       accumulateProgress(execution.progressTotals, diagnostics);
@@ -375,9 +373,12 @@ export class DurableRecoveryRunner {
         // a slice. Preserve that signal without inventing another fetch.
         const last = peerExecutions.get(lastPeerId ?? '');
         if (last && !last.diagnostics.deferredBackpressure) {
-          for (const row of [counts, last.counts]) row.deferredBackpressure = (row.deferredBackpressure ?? 0) + 1;
+          last.counts.deferredBackpressure = (last.counts.deferredBackpressure ?? 0) + 1;
         }
       }
+      // The combined answer is always the sum of the final per-peer counters.
+      const counts: Counts = { attempts: 0 };
+      for (const peer of peers) addAttempts(counts, peer.counts, peer.counts.attempts);
       return {
         outcome,
         // An ineligible continuation cannot erase evidence from slices that ran.

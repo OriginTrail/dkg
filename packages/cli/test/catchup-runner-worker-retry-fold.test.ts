@@ -30,40 +30,34 @@ const singlePeer = {
   connectedPeers: 1,
 };
 
+const deferred = {
+  insertedTriples: 0, fetchedDataTriples: 0, insertedDataTriples: 0, bytesReceived: 0,
+  completedPhases: 0, deferredBackpressure: 1,
+};
+
+async function singlePeerRun(contextGraphId: string, durable: ReturnType<typeof durableResult>[],
+  shared: ReturnType<typeof sharedResult>[] = [], graphOwnedDurableRecovery = false) {
+  const result = await runWorkerCatchup(
+    { contextGraphId, includeSharedMemory: shared.length > 0, graphOwnedDurableRecovery },
+    async method => {
+      if (method === 'prepareCatchup') return singlePeer;
+      if (method === 'waitForSyncProtocol') return true;
+      if (method === 'finalizeCatchup') return null;
+      if (method === (graphOwnedDurableRecovery ? 'syncDurableRecovery' : 'syncDurable') && durable.length) return durable.shift()!;
+      if (method === 'syncSharedMemory' && shared.length) return shared.shift()!;
+      throw new Error(`unexpected invoke: ${method}`);
+    },
+  );
+  expect(durable).toHaveLength(0);
+  expect(shared).toHaveLength(0);
+  return result;
+}
+
 describe('worker catch-up retry folding', () => {
   it('counts every deferral when a plane is admitted on the third attempt', async () => {
-    let durableCalls = 0;
-
-    const result = await runWorkerCatchup(
-      { contextGraphId: 'cg-thrice-deferred', includeSharedMemory: false },
-      async (method) => {
-        switch (method) {
-          case 'prepareCatchup':
-            return singlePeer;
-          case 'waitForSyncProtocol':
-            return true;
-          case 'syncDurable':
-            durableCalls += 1;
-            return durableCalls < 3
-              ? {
-                  ...durableResult(),
-                  insertedTriples: 0,
-                  fetchedDataTriples: 0,
-                  insertedDataTriples: 0,
-                  bytesReceived: 0,
-                  completedPhases: 0,
-                  deferredBackpressure: 1,
-                }
-              : durableResult();
-          case 'finalizeCatchup':
-            return null;
-          default:
-            throw new Error(`unexpected invoke: ${method}`);
-        }
-      },
-    );
-
-    expect(durableCalls).toBe(3);
+    const result = await singlePeerRun('cg-thrice-deferred', [
+      { ...durableResult(), ...deferred }, { ...durableResult(), ...deferred }, durableResult(),
+    ]);
     expect(result.diagnostics?.attemptTotals?.durable.attempts).toBe(3);
     expect(result.diagnostics?.durable.deferredBackpressure).toBe(0);
     // Two refusals happened, so two must be reported.
@@ -74,32 +68,9 @@ describe('worker catch-up retry folding', () => {
   });
 
   it('keeps a peer clean when the deferred attempt failed a phase and the retry did not', async () => {
-    let sharedCalls = 0;
-
-    const result = await runWorkerCatchup(
-      { contextGraphId: 'cg-deferred-with-phase-failure', includeSharedMemory: true },
-      async (method) => {
-        switch (method) {
-          case 'prepareCatchup':
-            return singlePeer;
-          case 'waitForSyncProtocol':
-            return true;
-          case 'syncDurable':
-            return durableResult();
-          case 'syncSharedMemory':
-            sharedCalls += 1;
-            return sharedCalls === 1
-              ? { ...sharedResult(), failedPhases: 1, deferredBackpressure: 1 }
-              : sharedResult();
-          case 'finalizeCatchup':
-            return null;
-          default:
-            throw new Error(`unexpected invoke: ${method}`);
-        }
-      },
-    );
-
-    expect(sharedCalls).toBe(2);
+    const result = await singlePeerRun('cg-deferred-with-phase-failure', [durableResult()], [
+      { ...sharedResult(), failedPhases: 1, deferredBackpressure: 1 }, sharedResult(),
+    ]);
     expect(result.peersSucceeded).toBe(1);
     expect(result.deferredBackpressure).toBe(0);
     expect(result.diagnostics?.sharedMemory.deferredBackpressure).toBe(0);
@@ -117,49 +88,24 @@ describe('worker catch-up retry folding', () => {
     // `terminalBoundaryRequired` in the retry fold fell back to
     // `classifyDurableProgress` for exactly this peer — making the verdict
     // depend on whether local admission happened to defer the plane once.
-    let sharedCalls = 0;
-
-    const result = await runWorkerCatchup(
-      { contextGraphId: 'cg-resolved-yield-after-retry', includeSharedMemory: true },
-      async (method) => {
-        switch (method) {
-          case 'prepareCatchup':
-            return singlePeer;
-          case 'waitForSyncProtocol':
-            return true;
-          case 'syncDurable':
-            return durableResult();
-          case 'syncSharedMemory':
-            sharedCalls += 1;
-            return sharedCalls === 1
-              ? {
-                  ...sharedResult(),
-                  insertedTriples: 0,
-                  fetchedDataTriples: 0,
-                  insertedDataTriples: 0,
-                  bytesReceived: 0,
-                  completedPhases: 0,
-                  deferredBackpressure: 1,
-                }
-              : {
-                  ...sharedResult(),
-                  failedPhases: 1,
-                  snapshotPlaneIncomplete: 1,
-                  resolvedSnapshotPlaneIncomplete: 1,
-                };
-          case 'finalizeCatchup':
-            return null;
-          default:
-            throw new Error(`unexpected invoke: ${method}`);
-        }
-      },
-    );
-
-    expect(sharedCalls).toBe(2);
+    const result = await singlePeerRun('cg-resolved-yield-after-retry', [durableResult()], [
+      { ...sharedResult(), ...deferred },
+      { ...sharedResult(), failedPhases: 1, snapshotPlaneIncomplete: 1, resolvedSnapshotPlaneIncomplete: 1 },
+    ]);
     // The voluntary yield was resolved by the continuation, so the plane is
     // clean — as it is when the very same response arrives without a retry.
     expect(result.peersSucceeded).toBe(1);
     expect(result.deferredBackpressure).toBe(0);
     expect(result.diagnostics?.attemptTotals?.sharedMemory.failedPhases).toBe(1);
+  });
+
+  it.each([0, 1])('reports combined graph-owned slices only after admission pressure (%i)', async deferredBackpressure => {
+    const recoveryAttempts = { attempts: 3, insertedDataTriples: 30, bytesReceived: 300, deferredBackpressure };
+    const answer = { ...durableResult(), recoveryAttempts };
+    const result = await singlePeerRun('cg-recovery-in-parts', [answer], [], true);
+    expect(result.peersSucceeded).toBe(1);
+    expect(result.deferredBackpressure).toBe(0);
+    if (deferredBackpressure) expect(result.diagnostics?.attemptTotals?.durable).toMatchObject(recoveryAttempts);
+    else expect(result.diagnostics?.attemptTotals).toBeUndefined();
   });
 });

@@ -101,13 +101,16 @@ describe('durable recovery fetches the assets a held generation lacks', () => {
     expect(execution.slices).toBe(4);
     // The worker gets one combined result. The direct path sees one
     // result per peer. Both must account for all four slices once.
+    const totals = [];
     for (const answers of [[execution.result], execution.peerResults.map(row => row.result)]) {
       const diagnostics = {};
       const collect = collectCatchupAttempts(diagnostics);
       for (const answer of answers) collect('durable', answer);
       collect('sharedMemory', { deferredBackpressure: 1 });
       expect(diagnostics).toMatchObject({ attemptTotals: { durable: { attempts: 4, insertedDataTriples: 14 } } });
+      totals.push(diagnostics);
     }
+    expect(totals[0]).toEqual(totals[1]);
     expect(execution.result.insertedDataTriples).toBe(14);
   });
 

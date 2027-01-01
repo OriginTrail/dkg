@@ -893,6 +893,7 @@ describe('durable recovery under local backpressure', () => {
     expect(execution.outcome).toBe('deferred');
     expect(execution.result.deferredBackpressure).toBe(1);
     expect(execution.peerResults.find(({ peerId }) => peerId === PEERS[1])?.result.deferredBackpressure).toBe(1);
+    const totals = [];
     for (const answers of [[execution.result], execution.peerResults.map(row => row.result)]) {
       const diagnostics = {};
       const record = collectCatchupAttempts(diagnostics);
@@ -902,7 +903,9 @@ describe('durable recovery under local backpressure', () => {
       expect(diagnostics).toMatchObject({ attemptTotals: {
         durable: { attempts: 2, deferredBackpressure: 2 }, sharedMemory: { attempts: 0 },
       } });
+      totals.push(diagnostics);
     }
+    expect(totals[0]).toEqual(totals[1]);
   });
 
   it('treats a slice that leaves missing assets as an ordinary one when the owner has no exact request', async () => {
