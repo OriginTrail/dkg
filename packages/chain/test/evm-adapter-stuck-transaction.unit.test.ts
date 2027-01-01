@@ -454,7 +454,13 @@ describe('a write whose transaction the endpoint accepted and forgot', () => {
     await vi.advanceTimersByTimeAsync(15_000);
     expect(methods.filter(method => method === 'publish')).toHaveLength(1);
     expect(node.chain.sent.some(tx => tx.method === 'other')).toBe(true);
-    await settled(Promise.all([pending, sibling]));
+    const outcome = await settled(Promise.all([pending, sibling]));
+    expect(outcome.error).toBeUndefined();
+    const [publisher, receipt] = outcome.value!;
+    expect(receipt).toBeDefined();
+    expect(publisher).toBeInstanceOf(Error);
+    expect(publisher.message).toMatch(/timed out/);
+    expect(methods.filter(method => method === 'publish')).toHaveLength(1);
   });
 
   it('is not sent again while the endpoint counts it', async () => {

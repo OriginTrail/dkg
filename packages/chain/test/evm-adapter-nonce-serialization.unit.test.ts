@@ -521,7 +521,7 @@ describe('sendContractTransaction — universal per-wallet serialization (Phase 
     expect(unlockedSend.calls[0].slice(1, 5)).toEqual([
       'approve',
       [V10_KA_ADDRESS, 1n],
-      signer,
+      expect.objectContaining({ signer, prepare: expect.any(Function) }),
       'approve V10 publish TRAC',
     ]);
   });

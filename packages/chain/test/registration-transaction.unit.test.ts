@@ -314,7 +314,7 @@ describe('a registration that is sent again', () => {
     state.swallow = true;
     const versions = swallowed.length;
     let wanted = true;
-    const ask = async () => { if (!wanted) throw new Error('the graph has changed'); };
+    const ask = vi.fn(async () => { if (!wanted) throw new Error('the graph has changed'); });
 
     // It changes while the fees are read.
     const provider = adapter.providers[0];
@@ -337,6 +337,7 @@ describe('a registration that is sent again', () => {
 
     // It changes before a check that would send the same version again.
     const sends = swallowed.length;
+    ask.mockClear();
     wanted = true;
     const { getTransactionCount } = provider;
     provider.getTransactionCount = async (address: string, tag: string) => {
@@ -345,6 +346,13 @@ describe('a registration that is sent again', () => {
     };
     expect((await again(kept[0], keep, ask)).error.message).toContain('timed out');
     expect(swallowed.slice(sends).map(({ hash }) => hash)).toEqual([kept[0]!.txHash]);
+    expect(ask.mock.calls.length).toBeGreaterThan(1);
+    await expect(ask.mock.results.at(-1)?.value).rejects.toThrow('the graph has changed');
+    wanted = true;
+    provider.getTransactionCount = getTransactionCount;
+    const beforeAllowed = swallowed.length;
+    expect((await again(kept[0], keep, ask)).error.message).toContain('timed out');
+    expect(swallowed.slice(beforeAllowed, beforeAllowed + 2).map(({ hash }) => hash)).toEqual([kept[0]!.txHash, kept[0]!.txHash]);
   });
 
   it('comes before a write that is asked for right after it, and leaves the next nonces as they are', async () => {

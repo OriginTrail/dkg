@@ -106,7 +106,7 @@ export function decideStuckTransaction(input: {
   readonly pendingNonce?: number;
   /** The latest block's base fee, or null when the chain reports none. */
   readonly baseFeePerGas: bigint | null;
-  /** Fee cap of the latest accepted version, the one eligible for an identical resend. */
+  /** Fee cap of the version being evaluated for recovery. */
   readonly maxFeePerGas: bigint;
   readonly deadlineReached: boolean;
   readonly replacementsLeft: number;
@@ -187,12 +187,12 @@ export class StuckTransactionRecovery {
   private replacements = 0;
   private renewals = 0;
   /** The latest hash an endpoint accepted; the original until a replacement is. */
-  private acceptedTxHash: string;
+  private accepted: TrackedTransaction;
   private nextCheckAtMs: number;
 
   constructor(private readonly options: StuckTransactionRecoveryOptions) {
     this.tracked = [options.original];
-    this.acceptedTxHash = options.original.txHash;
+    this.accepted = options.original;
     this.now = options.now ?? Date.now;
     this.log = options.log ?? ((message) => console.warn(message));
     this.maxReplacements = options.maxReplacements ?? MAX_STUCK_TRANSACTION_REPLACEMENTS;
@@ -207,7 +207,7 @@ export class StuckTransactionRecovery {
 
   /** The latest hash an endpoint accepted: the one most likely to be mined. */
   latestTxHash(): string {
-    return this.acceptedTxHash;
+    return this.accepted.txHash;
   }
 
   /**
@@ -216,7 +216,7 @@ export class StuckTransactionRecovery {
    */
   describeTimeout(): string {
     const parts: string[] = [];
-    const others = this.txHashes().filter((txHash) => txHash !== this.acceptedTxHash);
+    const others = this.txHashes().filter((txHash) => txHash !== this.accepted.txHash);
     if (others.length > 0) parts.push(`also sent as ${others.join(', ')}`);
     if (this.renewals > 0) parts.push(`deadline renewed ${this.renewals}x`);
     return parts.length === 0 ? '' : ` (nonce ${this.options.nonce}; ${parts.join('; ')})`;
@@ -244,7 +244,7 @@ export class StuckTransactionRecovery {
       latestNonce: head.latestNonce,
       pendingNonce: this.options.port.sendAgain && head.pendingNonce,
       baseFeePerGas: head.baseFeePerGas,
-      maxFeePerGas: this.accepted().fees.maxFeePerGas,
+      maxFeePerGas: (this.options.port.sendAgain ? this.accepted : newest).fees.maxFeePerGas,
       deadlineReached: context.deadlineReached,
       replacementsLeft: this.maxReplacements - this.replacements,
       renewalsLeft: this.maxDeadlineRenewals - this.renewals,
@@ -278,14 +278,10 @@ export class StuckTransactionRecovery {
     }
   }
 
-  private accepted() {
-    return this.tracked.find(tx => tx.txHash === this.acceptedTxHash)!;
-  }
-
   /** The version an endpoint accepted last, byte for byte. A failure changes nothing: the wait goes on. */
   private async sendAgain(): Promise<void> {
     const { label, nonce, port } = this.options;
-    const { signedTx, txHash } = this.accepted();
+    const { signedTx, txHash } = this.accepted;
     try {
       await port.sendAgain!(signedTx, txHash);
       this.log(`[chain] ${label} tx ${txHash} at nonce ${nonce} was not counted by the endpoint any more; sent it again`);
@@ -329,7 +325,8 @@ export class StuckTransactionRecovery {
       this.log(`[chain] ${label} tx ${previous.txHash} at nonce ${nonce} is stuck (${why}); replacement failed: ${describeError(err)}`);
       return false;
     }
-    this.tracked.push({ txHash: signed.txHash, signedTx: signed.signedTx, fees });
+    const replacement = { txHash: signed.txHash, signedTx: signed.signedTx, fees };
+    this.tracked.push(replacement);
     this.replacements += 1;
     try {
       await port.broadcast(signed.signedTx, signed.txHash);
@@ -340,7 +337,7 @@ export class StuckTransactionRecovery {
       );
       return true;
     }
-    this.acceptedTxHash = signed.txHash;
+    this.accepted = replacement;
     port.onReplaced?.();
     this.log(
       `[chain] ${label} tx ${previous.txHash} at nonce ${nonce} is stuck (${why}); replaced it with ` +
