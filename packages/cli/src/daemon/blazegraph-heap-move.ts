@@ -42,7 +42,7 @@
  * which reads an index rather than the statements.
  */
 import {
-  blazegraphInspectedSettings, sameSetting,
+  blazegraphInspectedSettings, managedHealthcheck, sameSetting,
   containerSettings,
   describePlannedDifference,
   describeSettingDifference,
@@ -234,7 +234,7 @@ async function planFor(
   // Keep legacy containers unchanged. A custom probe still fails the full
   // comparison below, just like any other setting outside the managed spec.
   const managed = createBlazegraphContainerSpec(name, store.namespace);
-  const probe = blazegraphInspectedSettings(managed.settings(store.port, '')).config.Healthcheck;
+  const probe = managedHealthcheck(managed.settings(store.port, ''));
   const spec = sameSetting('Config', 'Healthcheck', record(container.info.Config).Healthcheck, probe)
     ? managed : createBlazegraphContainerSpec(name);
   if (!spec.inspectPolicy(container.info).durableStorage) {

@@ -54,6 +54,12 @@ export function blazegraphRunArgs(settings: BlazegraphContainerSettings): string
   ];
 }
 
+export function managedHealthcheck(settings: BlazegraphContainerSettings) {
+  return settings.healthCommand
+    ? { Test: ['CMD-SHELL', settings.healthCommand], StartPeriod: 120_000_000_000 }
+    : undefined;
+}
+
 /**
  * The fields `docker container inspect` shows these settings in. Every other field of a container created with
  * blazegraphRunArgs has what the image or Docker gives it.
@@ -66,9 +72,7 @@ export function blazegraphInspectedSettings(settings: BlazegraphContainerSetting
   return {
     config: {
       Image: settings.image,
-      ...(settings.healthCommand ? { Healthcheck: {
-        Test: ['CMD-SHELL', settings.healthCommand], StartPeriod: 120_000_000_000,
-      } } : {}),
+      ...(settings.healthCommand ? { Healthcheck: managedHealthcheck(settings) } : {}),
       Env: Object.entries(settings.env).map(([key, value]) => `${key}=${value}`),
     },
     hostConfig: {

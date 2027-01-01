@@ -23,6 +23,7 @@ import { BlazegraphNamespaceManager, blazegraphNamespaceApiUrlFromBaseUrl } from
 import { runBlazegraphHeapCommand, type BlazegraphHeapCommandIo } from '../src/commands/blazegraph-heap.js';
 import {
   BLAZEGRAPH_IMAGE,
+  createBlazegraphContainerSpec,
   BLAZEGRAPH_LOG_MAX_FILE,
   BLAZEGRAPH_LOG_MAX_SIZE,
   defaultDockerRunner,
@@ -212,6 +213,32 @@ afterAll(() => {
   spawnSync('docker', ['volume', 'rm', '-f', volumeName], { timeout: 60_000 });
   spawnSync('docker', ['network', 'rm', networkName], { timeout: 60_000 });
 });
+
+it('reports a healthy empty namespace using the managed Docker probe', async () => {
+  const ns = `ci-probe-${run}`;
+  const name = `dkg-blazegraph-${ns}`;
+  const port = PORT + 2;
+  const base = `http://127.0.0.1:${port}`;
+  const spec = createBlazegraphContainerSpec(name, ns);
+  try {
+    docker(spec.dockerRunArgs(port, '-Xmx384m -XX:+ExitOnOutOfMemoryError'));
+    await waitFor('the managed container to answer', 180_000, async () =>
+      (await fetch(`${base}/bigdata/status`, { signal: AbortSignal.timeout(5000) })).ok ? true : undefined);
+    const { sparqlUrl } = await new BlazegraphNamespaceManager({
+      namespaceApiUrl: blazegraphNamespaceApiUrlFromBaseUrl(base),
+    }).ensure(ns);
+    const health = () => JSON.parse(docker(['inspect', '--format', '{{json .State.Health}}', name]));
+    try {
+      await waitFor('a healthy namespace probe', 100_000, async () => health()?.Status === 'healthy' ? true : undefined);
+      expect(await statementCount(sparqlUrl)).toBe(0);
+    } catch (error) {
+      throw new Error(`${error}; health log: ${JSON.stringify(health()?.Log)}`);
+    }
+  } finally {
+    spawnSync('docker', ['rm', '-f', name], { timeout: 60_000 });
+    spawnSync('docker', ['volume', 'rm', name + '-data'], { timeout: 60_000 });
+  }
+}, 360_000);
 
 it('puts the old container back when a check fails, then moves it onto the bounded heap with its statements and settings', async () => {
   // The run arguments the provisioner used before 10.2.2: no TOMCAT_JAVA_OPTS.
