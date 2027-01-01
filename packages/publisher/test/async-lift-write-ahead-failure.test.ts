@@ -302,6 +302,36 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       return async () => land!();
     }
 
+    it('leaves the lease intact when the store runs updates side by side', async () => {
+      runUpdatesSideBySide();
+      const land = failFirstFailureRecord();
+      const { publisher, seen } = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
+      const id = await enqueue(publisher, 'create');
+      await expect(publisher.processNext('wallet-1')).rejects.toThrow();
+      const previous = await publisher.getStatus(id);
+      expect(previous?.claim).toBeDefined();
+      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(await publisher.getStatus(id)).toEqual(previous);
+      expect(seen).toEqual({ attempts: 1, sent: [] });
+      await land();
+    });
+
+    it('leaves a newer claim to its owner after a local fault', async () => {
+      const land = failFirstFailureRecord();
+      const first = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
+      const second = publisherOf('create');
+      const id = await enqueue(first.publisher, 'create');
+      await expect(first.publisher.processNext('wallet-1')).rejects.toThrow();
+      h.advance(600_000);
+      await second.publisher.recover();
+      const fresh = await second.publisher.claimNext('wallet-2');
+      expect(fresh?.jobId).toBe(id);
+      expect(await first.publisher.processNext('wallet-1')).toBeNull();
+      await land();
+      expect((await first.publisher.getStatus(id))?.claim).toEqual(fresh?.claim);
+      expect(first.seen.sent).toEqual([]);
+    });
+
     it('reclaims a failed local pre-send read once the store responds, without advancing time', async () => {
       const land = failFirstFailureRecord();
       const { publisher, seen } = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });

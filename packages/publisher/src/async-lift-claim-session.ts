@@ -183,14 +183,7 @@ export class AsyncLiftClaimCoordinator {
       if (this.dependencies.isPaused()) return idle('paused');
       const stopped = this.faultedWorkers.get(walletId);
       if (stopped) {
-        await this.withJobTransitionLock(stopped.jobId, async () => {
-          const current = await this.getStatus(stopped.jobId);
-          if (current && (current.status === 'claimed' || current.status === 'validated')
-              && this.claimFenceMatches(current, stopped) && !this.isProcessing(stopped.jobId)
-              && await this.isJobOwnershipActive(current)) {
-            await this.createTransitionScope(section, current).commitRecoveryReset(this.dependencies.resetInterruptedClaim(current));
-          }
-        });
+        await this.recoverMatchingClaim(section, stopped, 'local');
         if (this.faultedWorkers.get(walletId) === stopped) this.faultedWorkers.delete(walletId);
       }
       if (await this.hasActiveWalletLock(walletId, trace)) return idle('wallet-active');
@@ -325,16 +318,21 @@ export class AsyncLiftClaimCoordinator {
 
   private async recoverUnreplacedExpiredClaim(owner: JournalOperation, claim: ActiveLiftJobClaim): Promise<PersistedLiftJob | null> {
     await this.dependencies.ensureGraph();
-    return await owner.runCanonical((section) => this.withClaimLock(() => this.withJobTransitionLock(claim.jobId, async () => {
-      const current = await this.getStatus(claim.jobId);
-      if (!current) return null;
-      if (!this.claimFenceMatches(current, claim)) return current;
-      if (current.status !== 'claimed' && current.status !== 'validated') return current;
-      if (await this.isJobOwnershipActive(current)) return current;
+    return await owner.runCanonical(section => this.withClaimLock(
+      () => this.recoverMatchingClaim(section, claim, 'expired'), 'recovery', claim.claim.walletId));
+  }
 
+  private recoverMatchingClaim(section: JournalSection, claim: Pick<ActiveLiftJobClaim, 'jobId' | 'claim'>,
+    mode: 'local' | 'expired'): Promise<PersistedLiftJob | null> {
+    return this.withJobTransitionLock(claim.jobId, async () => {
+      const current = await this.getStatus(claim.jobId);
+      if (!current || !this.claimFenceMatches(current, claim)) return current;
+      if (current.status !== 'claimed' && current.status !== 'validated') return current;
+      if (mode === 'local' && this.isProcessing(claim.jobId)) return current;
+      if (await this.isJobOwnershipActive(current) !== (mode === 'local')) return current;
       const reset = this.dependencies.resetInterruptedClaim(current);
-      return await this.createTransitionScope(section, current).commitRecoveryReset(reset);
-    }), 'recovery', claim.claim.walletId));
+      return this.createTransitionScope(section, current).commitRecoveryReset(reset);
+    });
   }
 
   /**
