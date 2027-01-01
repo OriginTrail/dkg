@@ -128,10 +128,11 @@ describe('the member list before a share', () => {
     'keeps a wallet-only graph using %s free of peer restrictions', async predicate => {
       const rows = ownerRows([OWNER, FIRST, LATE]).map(row =>
         row.predicate === DKG_ONTOLOGY.DKG_ALLOWED_AGENT ? { ...row, predicate } : row);
-      await expect(afterPeerInvitations(rows, FIRST_PEER)).rejects.toMatchObject({
+      const { invite, projection } = await invitationFixture(rows);
+      await expect(invite(FIRST_PEER)).rejects.toMatchObject({
         code: 'CONTEXT_GRAPH_WALLET_MEMBERSHIP',
       });
-      const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+      const persisted = await projection.get(GRAPH);
       expect(persisted.allowedPeers).toEqual([]);
       expect([...persisted.allowedAgents, ...persisted.participantAgents]).toHaveLength(3);
     },
@@ -140,19 +141,27 @@ describe('the member list before a share', () => {
   it('still invites a peer to a public graph with wallet members', async () => {
     const rows = ownerRows([OWNER, FIRST]).map(row =>
       row.predicate === DKG_ONTOLOGY.DKG_ACCESS_POLICY ? { ...row, object: '"public"' } : row);
-    await afterPeerInvitations(rows, FIRST_PEER);
-    const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+    const { invite, projection } = await invitationFixture(rows);
+    await invite(FIRST_PEER);
+    const persisted = await projection.get(GRAPH);
     expect(persisted.allowedPeers).toContain(FIRST_PEER);
   });
 
   it('keeps the curator when a private graph without wallet members gets its first peer', async () => {
-    await afterPeerInvitations(ownerRows([]), FIRST_PEER);
-    const persisted = await new ContextGraphMetaProjection(stores.at(-1)!).get(GRAPH);
+    const { invite, projection } = await invitationFixture(ownerRows([]));
+    await invite(FIRST_PEER);
+    const persisted = await projection.get(GRAPH);
     expect([...persisted.allowedPeers].sort()).toEqual([OWNER_PEER, FIRST_PEER].sort());
   });
 
   /** The owner's rows after the owner invited these peers, one after the other, the way its node writes them. */
   async function afterPeerInvitations(rows: readonly Quad[], ...peers: readonly string[]): Promise<Quad[]> {
+    const { store, invite } = await invitationFixture(rows);
+    for (const peer of peers) await invite(peer);
+    return readOwnerRows(store);
+  }
+
+  async function invitationFixture(rows: readonly Quad[]) {
     const store = new OxigraphStore();
     stores.push(store);
     await store.insert([...rows]);
@@ -169,9 +178,14 @@ describe('the member list before a share', () => {
       warnIfAllowlistWriteOnPublicCg: async () => undefined,
       upsertContextGraphMember: () => undefined,
     };
-    for (const peer of peers) {
-      await ContextGraphMethods.prototype.inviteToContextGraph.call(ownersNode as never, GRAPH, peer);
-    }
+    return {
+      store,
+      projection: new ContextGraphMetaProjection(store),
+      invite: (peer: string) => ContextGraphMethods.prototype.inviteToContextGraph.call(ownersNode as never, GRAPH, peer),
+    };
+  }
+
+  async function readOwnerRows(store: OxigraphStore): Promise<Quad[]> {
     const written = await store.query(`SELECT ?s ?p ?o WHERE { GRAPH <${META}> { ?s ?p ?o } }`);
     if (written.type !== 'bindings') throw new Error('expected the rows of the owner');
     return written.bindings.map((row) => ({ subject: row['s']!, predicate: row['p']!, object: row['o']!, graph: META }));
