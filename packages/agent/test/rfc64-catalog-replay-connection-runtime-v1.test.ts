@@ -17,6 +17,29 @@ import {Rfc64BackgroundWorkDispatcherV1} from '../src/rfc64/background-work-disp
 import {makeRuntime, owners} from './_helpers/catalog-connection-runtime.js';
 
 describe('RFC-64 catalog replay connection debounce', () => {
+  it('counts each trigger separately and keeps recent starts across the old minute boundary', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(10_000);
+    const owner = new Rfc64BackgroundWorkDispatcherV1(); owners.push(owner);
+    const replay = vi.fn(async () => ({ failed: 0 }));
+    const runtime = makeRuntime({
+      selectContextGraphIds: () => ['cg'],
+      reserveDeferredFence: () => null, reserveFence: (_cg, peerId) => ({ peerId, generation: 1, handle: {}, isCurrent: () => true, admit: () => undefined, release: vi.fn() }),
+      reannounce: vi.fn(async () => ({ failed: 0 })), replay, warn: vi.fn(),
+      schedule: (slot, work) => owner.scheduleKeyed(`replay:${slot}`, work),
+    }, 100);
+    runtime.prepareConnectionOpen('peer')!.admit();
+    await vi.advanceTimersByTimeAsync(59_000);
+    runtime.prepareGraphActivation('peer', 'cg')!.admit();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(runtime.status().peers[0]).toMatchObject({
+      started: 2, startedLastMinute: 1, triggersLastMinute: { connectionOpen: 0, graphActivation: 1 },
+    });
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(runtime.status().peers[0]).toMatchObject({
+      started: 2, startedLastMinute: 0, triggersLastMinute: { connectionOpen: 0, graphActivation: 0 },
+    });
+  });
+
   it('bounds a 59-graph reconnect burst to one stream per peer and two peers per node', async () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });

@@ -25,6 +25,36 @@ export interface Rfc64CatalogReplayConnectionReservationV1 {
 
 type ScopeV1 = Rfc64CatalogReplayScopeLifecycleV1;
 
+type Counts = { started: number; connectionOpen: number; graphActivation: number };
+
+/** Trailing minute, at one-second resolution. Never retain individual replay or peer events. */
+class ReplayMinute {
+  readonly #seconds = new Map<number, Counts & { second: number }>();
+
+  add(event: keyof Counts, now: number): void {
+    const second = Math.floor(now / 1000);
+    const slot = ((second % 60) + 60) % 60;
+    let counts = this.#seconds.get(slot);
+    if (counts?.second !== second) {
+      counts = { second, started: 0, connectionOpen: 0, graphActivation: 0 };
+      this.#seconds.set(slot, counts);
+    }
+    counts[event]++;
+  }
+
+  read(now: number) {
+    const second = Math.floor(now / 1000);
+    let started = 0, connectionOpen = 0, graphActivation = 0;
+    for (const counts of this.#seconds.values()) {
+      if (counts.second > second || second - counts.second >= 60) continue;
+      started += counts.started;
+      connectionOpen += counts.connectionOpen;
+      graphActivation += counts.graphActivation;
+    }
+    return { startedLastMinute: started, triggersLastMinute: Object.freeze({ connectionOpen, graphActivation }) };
+  }
+}
+
 interface PeerV1 {
   readonly peerId: string;
   readonly scopes: Map<string, ScopeV1>;
@@ -32,8 +62,7 @@ interface PeerV1 {
   lastUsedAt: number;
   started: number;
   failed: number;
-  windowStartedAt: number;
-  windowStarted: number;
+  readonly minute: ReplayMinute;
   connected: boolean;
   connectionGeneration: number;
 }
@@ -128,7 +157,7 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
       suppressed: this.#suppressed,
       peers: Object.freeze([...this.#byPeer.values()].map(peer => Object.freeze({
         peerIdSuffix: peer.peerId.slice(-8), started: peer.started, failed: peer.failed,
-        startedLastMinute: now - peer.windowStartedAt < 60_000 ? peer.windowStarted : 0,
+        ...peer.minute.read(now),
         nextEligibleAt: Math.min(...[...peer.scopes.values()].map(scope => scope.eligibleAt)),
       }))),
     });
@@ -152,6 +181,9 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
       : active.includes(event.contextGraphId) ? [event.contextGraphId] : [];
     if (selected.length === 0) return null;
     const reservations = this.#reserveSelected(peerId, selected, event.kind === 'connection-open', nowMs);
+    // One trigger per selected event, including debounce. Deferred overflow
+    // sweeps are internal retries, not new connection or activation events.
+    this.#byPeer.get(peerId)?.minute.add(event.kind === 'connection-open' ? 'connectionOpen' : 'graphActivation', nowMs);
     if (reservations === null) {
       this.#suppressed++;
       const key = event.kind === 'connection-open' ? null : event.contextGraphId;
@@ -195,7 +227,7 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
         this.#byPeer.delete(idle.peerId);
       }
       peer = { peerId, scopes: new Map(), active: false, lastUsedAt: nowMs,
-        started: 0, failed: 0, windowStartedAt: nowMs, windowStarted: 0,
+        started: 0, failed: 0, minute: new ReplayMinute(),
         connected: true, connectionGeneration: 1 };
       this.#byPeer.set(peerId, peer);
     }
@@ -358,12 +390,7 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
         if (execution === null) continue;
         let failed = false;
         peer.started++;
-        const now = Date.now();
-        if (now - peer.windowStartedAt >= 60_000) {
-          peer.windowStartedAt = now;
-          peer.windowStarted = 0;
-        }
-        peer.windowStarted++;
+        peer.minute.add('started', Date.now());
         try {
           const renew = () => scope.refreshExecution(execution,
             () => this.#ports.reserveFence(scope.contextGraphId, peer.peerId),
