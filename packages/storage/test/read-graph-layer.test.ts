@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { MemoryLayer, readGraphIri, readScope } from '@origintrail-official/dkg-core';
 import {
   InMemoryReadGraphStateMirror,
@@ -11,6 +11,7 @@ import {
   readGraphBackendIdentity,
   readGraphBackendRuntime,
   readGraphLayerOf,
+  readGraphMaintenanceInventory,
   readGraphRuntimeOf,
   wrapReadGraphLayer,
   type Quad,
@@ -175,6 +176,30 @@ describe('read-graph backend runtime', () => {
     noteStoreMayHoldReadGraphPartitions(bare);
     expect(storeMayHoldReadGraphPartitions(bare)).toBe(true);
     expect(storeMayHoldReadGraphPartitions(new OxigraphStore())).toBe(false);
+  });
+
+  it('samples live state after the inventory query and retains disk-only dirty rows', async () => {
+    const store = guardReadGraphPartition(wrapReadGraphLayer(new OxigraphStore(), { backend: 'oxigraph' }));
+    const below = readGraphPartitionMaintenanceStore(store);
+    const { ruleVersion, builderVersion } = CURRENT_READ_GRAPH_VERSIONS;
+    for (const readGraph of [R2, R1]) {
+      await below.update!(readGraphStateCompareAndSet(undefined, { readGraph, state: 'dirty', generation: 3, ruleVersion, builderVersion }));
+    }
+    const inventory = await readGraphMaintenanceInventory(store, {});
+    const live = { readGraph: R1, state: 'ready' as const, generation: 4, ruleVersion, builderVersion };
+    readGraphLayerOf(store)!.runtime.mirror.set(live);
+    expect(inventory.rows()).toMatchObject([live, { readGraph: R2, state: 'dirty', generation: 3 }]);
+    expect(inventory.rows([])[0]).toMatchObject({ readGraph: R1, generation: 3 });
+  });
+
+  it('rejects a non-binding inventory response instead of reporting no graphs', async () => {
+    const store = guardReadGraphPartition(wrapReadGraphLayer(new OxigraphStore(), { backend: 'oxigraph' }));
+    const query = vi.spyOn(readGraphPartitionMaintenanceStore(store), 'query').mockResolvedValueOnce({ type: 'boolean', value: false });
+    try {
+      await expect(readGraphMaintenanceInventory(store, {})).rejects.toThrow('Expected read-graph inventory bindings');
+    } finally {
+      query.mockRestore();
+    }
   });
 
   it('records partitions that start-up finds below the layer for every store object over the backend', async () => {

@@ -587,3 +587,4 @@ export { quadToBlazegraphNQuad } from './adapters/blazegraph-nquads.js';
 export { ShareStoreHold, withoutShareStoreHold } from './share-store-timing.js';
 
 export { readStoredReadGraphSnapshot } from './read-graph/stored-snapshot.js';
+export { readGraphMaintenanceInventory, type ReadGraphInventoryRow } from './read-graph/inventory.js';
