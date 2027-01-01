@@ -1,3 +1,4 @@
+import { WalletMembershipConflictError } from '@origintrail-official/dkg-agent';
 // SPDX-License-Identifier: Apache-2.0
 //
 // The rows of the route table that let an agent in: for each, what keeps one
@@ -81,6 +82,15 @@ const OWNER_ACTIONS: ReadonlyArray<readonly [route: string, target: string, act:
 ];
 
 describe('what the owner of a graph decides', () => {
+  it('returns an actionable conflict for a wallet-only graph', async () => {
+    const { agent } = ownersAgent();
+    const code = 'CONTEXT_GRAPH_WALLET_MEMBERSHIP';
+    agent.inviteToContextGraph = async () => { throw new WalletMembershipConflictError(GRAPH); };
+    const result = await call(as(OWNER), 'POST', '/api/context-graph/invite', { agent }, { contextGraphId: GRAPH, peerId: '12D3KooWpeer' });
+    expect(result.status).toBe(409);
+    expect(JSON.parse(result.text)).toMatchObject({ code, error: expect.stringContaining('dkg context-graph add-agent') });
+  });
+
   it.each(OWNER_ACTIONS)('%s is refused to another agent and done for the owner', async (_route, target, act, body) => {
     const method = _route.slice(0, _route.indexOf(' '));
     const { agent, asked } = ownersAgent();

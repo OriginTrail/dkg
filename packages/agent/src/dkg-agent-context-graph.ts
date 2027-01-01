@@ -1,3 +1,4 @@
+import { WalletMembershipConflictError } from './wallet-membership-conflict.js';
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Context-graph lifecycle methods (create / register / invite / remove /
@@ -1459,12 +1460,18 @@ export class ContextGraphMethods extends DKGAgentBase {
     const contextGraphUri = `did:dkg:context-graph:${contextGraphId}`;
     const escapedPeerId = escapeSparqlLiteral(peerId);
 
-    const existingAllowlist = await this.getContextGraphAllowedPeers(contextGraphId);
+    // An allowed-peer row restricts every wallet member, including wallets
+    // whose nodes are still unknown. Only extend a pre-existing peer list
+    // on a wallet-managed private graph. Read both lists in one snapshot.
+    const { hasPeerGate, hasAgentGate, accessPolicy, allowedPeers } = await this.getCgMeta(contextGraphId);
+    if (!hasPeerGate && accessPolicy !== 'public' && hasAgentGate) {
+      throw new WalletMembershipConflictError(contextGraphId);
+    }
     const quadsToInsert: Quad[] = [];
 
     // If this is the first allowlist entry (CG was open), also add our own
     // peer ID so the curator doesn't lock themselves out.
-    if (existingAllowlist === null || existingAllowlist.length === 0) {
+    if (!hasPeerGate) {
       const curatorPeerId = escapeSparqlLiteral(this.peerId);
       quadsToInsert.push({
         subject: contextGraphUri,
@@ -1481,7 +1488,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // ran first and logged "writing allowlist quad" even on
     // re-invites that didn't insert anything, so operators got
     // misleading audit trails for no-op calls.
-    if (existingAllowlist?.includes(peerId)) {
+    if (allowedPeers.includes(peerId)) {
       this.upsertContextGraphMember({
         contextGraphId,
         principalType: 'node',
@@ -1521,7 +1528,7 @@ export class ContextGraphMethods extends DKGAgentBase {
     // record of persisted state.
     await this.warnIfAllowlistWriteOnPublicCg(contextGraphId, ctx, 'inviteToContextGraph (peer)');
 
-    if (existingAllowlist === null || existingAllowlist.length === 0) {
+    if (!hasPeerGate) {
       this.upsertContextGraphMember({
         contextGraphId,
         principalType: 'node',
