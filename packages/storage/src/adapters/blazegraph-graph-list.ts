@@ -1,3 +1,6 @@
+import { assertMeasuredGraphCatalogWithinInternalLimit } from '../graph-catalog-internal-limit.js';
+import { boundGraphInventory, measureGraphInventory } from '../graph-inventory-materialization.js';
+import type { QueryOptions } from '../triple-store.js';
 import type { AdmittedReadDeadline } from '../admitted-read-cancellation.js';
 import { decodeSparqlSelectResponse } from './sparql-query-response.js';
 
@@ -21,6 +24,24 @@ export async function decodeBlazegraphGraphList(
 ): Promise<string[]> {
   const result = await deadline.waitFor(decodeSparqlSelectResponse(response, {
     fallback: 'json', managedOxigraph: false, operation: 'listGraphs', maxResponseBytes,
+    keepBinding: row => visible(row.g),
   }));
-  return result.type === 'bindings' ? result.bindings.map((binding) => binding.g).filter(visible) : [];
+  return result.type === 'bindings' ? result.bindings.map((binding) => binding.g) : [];
+}
+
+/** Keep the fast DISTINCT query and fresh external visibility, but release nonmatching TSV rows immediately. */
+export async function blazegraphInventory(
+  prefix: string | undefined,
+  options: QueryOptions | undefined,
+  read: (visible: (graph: string) => boolean) => Promise<string[]>,
+  visible: (graph: string) => boolean,
+) {
+  let bytes = 2;
+  const graphs = await read(graph => {
+    if (!visible(graph)) return false;
+    bytes += (bytes === 2 ? 0 : 1) + Buffer.byteLength(JSON.stringify(graph));
+    return prefix === undefined || graph.startsWith(prefix);
+  });
+  assertMeasuredGraphCatalogWithinInternalLimit(bytes);
+  return boundGraphInventory(prefix === undefined ? { graphs, materializedBytes: bytes } : measureGraphInventory(graphs), options);
 }

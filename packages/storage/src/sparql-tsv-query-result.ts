@@ -29,6 +29,8 @@ export class SparqlTsvResultsShapeError extends SparqlResultsShapeError {
 }
 
 export interface SparqlTsvResponseOptions {
+  /** Decide retention only after validating the whole binding. Wire limits apply to all rows. */
+  keepBinding?: (binding: Readonly<Record<string, string>>) => boolean;
   maxResponseBytes?: number;
   /**
    * Let the rest of the process run after each chunk of the body, so that a
@@ -57,7 +59,7 @@ export async function decodeSparqlTsvSelectResponse(
   options: SparqlTsvResponseOptions = {},
   inspectLine?: (line: string) => void,
 ): Promise<SelectResult> {
-  const parser = new SparqlTsvSelectParser();
+  const parser = new SparqlTsvSelectParser(options.keepBinding);
   const lines = new SparqlTsvLineFramer((line) => {
     inspectLine?.(line);
     parser.consumeLine(line);
@@ -133,6 +135,8 @@ class SparqlTsvLineFramer {
 }
 
 class SparqlTsvSelectParser {
+  private rowIndex = 0;
+  constructor(private readonly keep?: SparqlTsvResponseOptions['keepBinding']) {}
   private variables: string[] | undefined;
   private readonly bindings: Array<Record<string, string>> = [];
   private normalizer: TsvResultNormalizer | undefined;
@@ -154,7 +158,7 @@ class SparqlTsvSelectParser {
       this.consumeHeader(line);
       return;
     }
-    const rowIndex = this.bindings.length;
+    const rowIndex = this.rowIndex++;
     const variableCount = this.variables.length;
     // Check arity before term validation, preserving shape-error precedence.
     // No array of cells or diagnostic strings is retained on the valid path.
@@ -180,7 +184,7 @@ class SparqlTsvSelectParser {
         throw error;
       }
     }
-    this.bindings.push(binding);
+    if (!this.keep || this.keep(binding)) this.bindings.push(binding);
   }
 
   private consumeHeader(line: string): void {

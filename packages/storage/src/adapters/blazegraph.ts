@@ -54,7 +54,7 @@ import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
-import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
+import { blazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
@@ -775,9 +775,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return { type: 'quads', quads };
   }
 
-  // -------------------------------------------------------------------
   // Graph management
-  // -------------------------------------------------------------------
 
   async hasGraph(graphUri: string, options?: QueryOptions): Promise<boolean> {
     const r = await this.runQueryPlan(statements.hasGraph(graphUri), options);
@@ -792,17 +790,21 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     await this.runUpdatePlan(statements.dropGraph(graphUri), options);
   }
 
-  async listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
-    // The complete list is node state: the internal catalog ceiling bounds the read, not a caller's limit.
-    // It is read one graph per line and decoded as a stream (blazegraph-graph-list.ts).
-    return readCompleteGraphCatalog(options, internal => classifyStoreReadTransport(this.runStoreWork('listGraphs', internal,
-      async (deadline) => decodeBlazegraphGraphList(await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT,
-        deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, this.graphEnumerationVisibility))));
+  readGraphInventory(prefix: string | undefined, options?: TripleStoreQueryOptions) {
+    return blazegraphInventory(prefix, options, visible => this.listGraphsMatching(options, visible), this.graphEnumerationVisibility);
   }
 
-  // -------------------------------------------------------------------
+  listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
+    return this.listGraphsMatching(options, this.graphEnumerationVisibility);
+  }
+
+  private listGraphsMatching(options: TripleStoreQueryOptions | undefined, visible: (graph: string) => boolean) {
+    return readCompleteGraphCatalog(options, internal => classifyStoreReadTransport(this.runStoreWork('listGraphs', internal,
+      async (deadline) => decodeBlazegraphGraphList(await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT,
+        deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, visible))));
+  }
+
   // Counts
-  // -------------------------------------------------------------------
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
     const r = await this.runQueryPlan(statements.countQuads(graphUri), options);
@@ -814,9 +816,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return 0;
   }
 
-  // -------------------------------------------------------------------
   // Lifecycle
-  // -------------------------------------------------------------------
 
   async close(): Promise<void> {
     // Blazegraph is an external service — nothing to close.

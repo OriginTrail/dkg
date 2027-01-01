@@ -71,6 +71,33 @@ function withContentType(response: Response, contentType: string | null): Respon
 }
 
 describe('BlazegraphStore.listGraphs', () => {
+  it('filters normalized graph names while streaming and retains fresh visibility across prefix reads', async () => {
+    let calls = 0;
+    const requests = serve(() => ++calls === 1 ? chunked(BODY) : chunked(['?g\n<urn:graph-list:new>\n']));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    const graphs = [LISTED[0]!, LISTED[2]!];
+    const bytes = Buffer.byteLength(JSON.stringify(graphs));
+    expect(await store.readGraphInventory('urn:graph-list:', { maxResponseBytes: bytes }))
+      .toEqual({ graphs, materializedBytes: bytes });
+    expect((await store.readGraphInventory('urn:graph-list:')).graphs).toEqual(['urn:graph-list:new']);
+    expect(requests.map(r => r.body)).toEqual([BLAZEGRAPH_GRAPH_LIST_QUERY, BLAZEGRAPH_GRAPH_LIST_QUERY]);
+  });
+
+  it('preserves complete and caller budgets and JSON fallback when the prefix discards rows', async () => {
+    serve(() => new Response(JSON_BODY));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    expect(await store.readGraphInventory('urn:other:', { maxResponseBytes: 2 })).toEqual({ graphs: [], materializedBytes: 2 });
+    await expect(store.readGraphInventory('urn:', { maxResponseBytes: 2 })).rejects.toMatchObject({ maxBytes: 2 });
+    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
+    serve(() => chunked(BODY));
+    await expect(store.readGraphInventory('urn:other:')).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+  });
+
+  it('reports the physical row number after discarded rows', async () => {
+    serve(() => chunked(['?g\n<urn:other>\n<urn:another>\n<urn:malformed>\t<urn:extra>\n']));
+    await expect(new BlazegraphStore(BLAZEGRAPH).readGraphInventory('urn:kept:')).rejects.toThrow(/row 2/);
+  });
+
   it('asks for the list one graph per line, decodes it as a stream with its escapes, and drops hidden graphs', async () => {
     const requests = serve(() => chunked(BODY));
     expect(await new BlazegraphStore(BLAZEGRAPH).listGraphs()).toEqual(LISTED);
