@@ -154,7 +154,7 @@ import {
 import {
   chooseFanOutTier,
   executeSubstrateFanOut,
-  classifySendResult,
+  sendFanOutPeer,
   FANOUT_RESPONSE_REJECTED,
   FANOUT_RESPONSE_RETRYABLE,
   type FanOutBookkeeper,
@@ -166,8 +166,8 @@ import {
   type SwmAckQuorum,
 } from './swm/ack-quorum.js';
 import {
-  classifySwmFanoutPeerOutcome,
   createSwmFanoutPeerSelector,
+  type SwmDeliveryAttempt,
   type SelectSwmFanoutPeersInput,
   type SelectSwmFanoutPeersResult,
   type SwmFanoutPeerOutcome,
@@ -1092,7 +1092,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     return this.swmFanoutPeerSelector;
   }
 
-  selectSwmFanoutPeersForActiveShare(this: DKGAgent, input: SelectSwmFanoutPeersInput): SelectSwmFanoutPeersResult {
+  selectSwmFanoutPeersForActiveShare(this: DKGAgent, input: SelectSwmFanoutPeersInput & { carriedByCatalog: boolean }): SelectSwmFanoutPeersResult {
     return this.getOrCreateSwmFanoutPeerSelector().select(input);
   }
 
@@ -1105,12 +1105,8 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     this.getOrCreateSwmFanoutPeerSelector().record(contextGraphId, peerId, outcome);
   }
 
-  recordSwmFanoutPeerRecord(this: DKGAgent, contextGraphId: string, record: FanOutPeerRecord): void {
-    this.recordSwmFanoutPeerOutcome(
-      contextGraphId,
-      record.peerId,
-      classifySwmFanoutPeerOutcome(record),
-    );
+  recordSwmFanoutPeerRecord(this: DKGAgent, contextGraphId: string, record: FanOutPeerRecord, attempt: SwmDeliveryAttempt): void {
+    this.getOrCreateSwmFanoutPeerSelector().recordDelivery(contextGraphId, record, attempt);
   }
 
   getSwmFanoutPeerOutcomeForTests(this: DKGAgent, contextGraphId: string, peerId: string, now?: number): SwmFanoutPeerOutcome | undefined {
@@ -1682,6 +1678,7 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     if (quorumRecord?.enumerationSource === 'topic-subscribers') {
       const selection = this.selectSwmFanoutPeersForActiveShare({
         contextGraphId: cgId,
+        carriedByCatalog: quorumRecord.carriedByCatalog,
         candidatePeers: dialableMissingPeers.filter((peerId) => !direct.has(peerId)),
         enumerationSource: 'topic-subscribers',
       });
@@ -1745,40 +1742,32 @@ export class SwmSubstrateMethods extends DKGAgentBase {
     //     publisher) would tighten this further; out of scope for this PR — see PR #582 comments / follow-up issue.
     let rearmCount = 0;
     await Promise.allSettled(topUpPeers.map(async (peerId: string) => {
-      try {
-        const sendResult = await this.messenger.sendReliable(peerId, PROTOCOL_SWM_UPDATE, payload, {
-          messageId: this.swmAckQuorum?.topUpMessageId(shareOperationId, peerId),
+      const classified = await sendFanOutPeer(
+        peerId,
+        destination => this.messenger.sendReliable(destination, PROTOCOL_SWM_UPDATE, payload, {
+          messageId: this.swmAckQuorum?.topUpMessageId(shareOperationId, destination),
           timeoutMs: DKGAgentBase.SWM_SUBSTRATE_FANOUT_TIMEOUT_MS,
-        });
-        const classified = classifySendResult(peerId, sendResult);
-        // A sooner try that is not answered for good leaves the peer to the next tries: the record would keep it out for 2 minutes.
-        if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)
-          && !(sooner && classifySwmFanoutPeerOutcome(classified) === 'nonTerminal')) {
-          this.recordSwmFanoutPeerRecord(cgId, classified);
-        }
-        switch (classified.outcome) {
-          case 'delivered':
-            this.swmAckQuorum?.onAck(shareOperationId, peerId);
-            break;
-          case 'rejected':
-          case 'failed':
-            if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
-            this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
-            break;
-          case 'retryable':
-          case 'queued':
-          case 'inFlight':
-            if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
-            rearmCount += 1;
-            break;
-        }
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
-          this.recordSwmFanoutPeerOutcome(cgId, peerId, 'failed');
-        }
-        this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
-        this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`);
+        }),
+        reason => this.log.warn(ctx, `SWM top-up to ${peerId} failed: ${reason}`),
+      );
+      if (quorumRecord?.enumerationSource === 'topic-subscribers' && !direct.has(peerId)) {
+        this.recordSwmFanoutPeerRecord(cgId, classified, { stage: sooner ? 'early' : 'watchdog', carriedByCatalog: quorumRecord.carriedByCatalog });
+      }
+      switch (classified.outcome) {
+        case 'delivered':
+          this.swmAckQuorum?.onAck(shareOperationId, peerId);
+          break;
+        case 'rejected':
+        case 'failed':
+          if (classified.outcome === 'rejected') this.swmAckQuorum?.noteRefused(shareOperationId, peerId);
+          this.swmAckQuorum?.dropPeer(shareOperationId, peerId);
+          break;
+        case 'retryable':
+        case 'queued':
+        case 'inFlight':
+          if (classified.outcome === 'retryable') noteDeclinedForNow?.(peerId);
+          rearmCount += 1;
+          break;
       }
     }));
     if (rearmCount > 0 && !sooner) {

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { OxigraphStore } from '@origintrail-official/dkg-storage';
 import { PROTOCOL_SWM_UPDATE, type OperationContext } from '@origintrail-official/dkg-core';
 import { SwmSubstrateMethods } from '../src/dkg-agent-swm-substrate.js';
@@ -578,6 +578,54 @@ describe('a share into a public graph that has followers', () => {
   });
 
   describe('into the root', () => {
+    it.each(['initial', 'watchdog'] as const)('does not penalize a catalog refusal during %s delivery', async stage => {
+      const answer = vi.fn(() => REFUSED);
+      if (stage === 'watchdog') answer.mockReturnValueOnce(RETRY_LATER);
+      const { host, agent, share } = await agentWith({
+        subscribers: [PEER_A], followers: [], answer,
+      });
+      host.rfc64LegacySwmApplyAllowedForScope = () => false;
+      expect(await share(null)).toEqual([PEER_A]);
+      expect(answer).toHaveBeenCalledOnce();
+      if (stage === 'watchdog') {
+        expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toMatchObject({ carriedByCatalog: true });
+        await agent.invokeSwmSubstrateTopUpForTests({
+          shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: [PEER_A],
+        });
+      }
+      expect(answer).toHaveBeenCalledTimes(stage === 'watchdog' ? 2 : 1);
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toBeUndefined();
+      expect(agent.getOrCreateSwmAckQuorum().stats()).toMatchObject({ completed: 0, deadlineExpired: 0 });
+      expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBeUndefined();
+      expect(await share(null)).toEqual([]);
+      expect(await share('reports')).toEqual([PEER_A]);
+      expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
+    });
+
+    it('drops an unreachable subscriber and suppresses both routes after a thrown top-up', async () => {
+      const answer = vi.fn((): typeof RETRY_LATER => { throw new Error('transport unavailable'); }).mockReturnValueOnce(RETRY_LATER);
+      const { host, agent, share } = await agentWith({ subscribers: [PEER_A], followers: [], answer });
+      host.rfc64LegacySwmApplyAllowedForScope = () => false;
+      expect(await share(null)).toEqual([PEER_A]);
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toMatchObject({ expectedMembers: [PEER_A] });
+      await agent.invokeSwmSubstrateTopUpForTests({
+        shareOperationId: 'share-1', cgId: GRAPH, payload: new Uint8Array([1, 2, 3, 1]), missingPeers: [PEER_A],
+      });
+      expect(agent.getSwmAckQuorumRecordSnapshotForTests('share-1')).toBeUndefined();
+      expect(agent.getOrCreateSwmAckQuorum().stats()).toMatchObject({ completed: 0, deadlineExpired: 1 });
+      expect(agent.getSwmFanoutPeerOutcomeForTests(GRAPH, PEER_A)).toBe('failed');
+      expect(await share(null)).toEqual([]);
+      expect(await share('reports')).toEqual([]);
+      expect(answer).toHaveBeenCalledTimes(2);
+    });
+
+    it('still remembers a refusal on the direct root lane', async () => {
+      const { host, share } = await agentWith({ subscribers: [PEER_A], followers: [], answer: () => REFUSED });
+      host.rfc64LegacySwmApplyAllowedForScope = () => true;
+      expect(await share(null)).toEqual([PEER_A]);
+      expect(await share('reports')).toEqual([]);
+    });
+
     it('does not go to the follower when the catalog owns the root, and the next sub-graph share does', async () => {
       const { host, share } = await agentWith({ subscribers: [PEER_A], followers: [PEER_B] });
       const asked: Array<string | null> = [];

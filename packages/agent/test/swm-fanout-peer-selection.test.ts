@@ -14,6 +14,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a', 'peer-b', 'peer-c', 'peer-d'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -32,6 +33,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-non-terminal', 'peer-failed', 'peer-unsupported', 'peer-unknown'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -47,6 +49,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -56,12 +59,44 @@ describe('active SWM fanout peer selection', () => {
     expect(result.skippedRecentPeers).toEqual(['peer-a']);
   });
 
+  it('applies a catalog transport failure to every route until the negative TTL expires', () => {
+    for (const carriedByCatalog of [true, false]) {
+      const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+      selector.recordDelivery('cg', { peerId: 'a', outcome: 'failed' }, { stage: 'initial', carriedByCatalog: true }, 0);
+      const input = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const, carriedByCatalog };
+      expect(selector.select({ ...input, now: 99 }).skippedRecentPeers).toEqual(['a']);
+      expect(selector.select({ ...input, now: 100 }).selectedPeers).toEqual(['a']);
+    }
+  });
+
+  it('expires the catalog-only refusal without forgetting a healthy subgraph route', () => {
+    const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+    const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
+    selector.record('cg', 'a', 'good', 0);
+    selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 1);
+    expect(selector.select({ ...base, now: 99 }).knownGoodPeers).toEqual(['a']);
+    expect(selector.select({ ...base, now: 99 })).toEqual(selector.select({ ...base, carriedByCatalog: false, now: 99 }));
+    expect(selector.select({ ...base, now: 100, carriedByCatalog: true }).selectedPeers).toEqual([]);
+    expect(selector.select({ ...base, now: 101, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
+  });
+
+  it('keeps the original catalog deadline across a successful subgraph delivery', () => {
+    const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+    const base = { contextGraphId: 'cg', candidatePeers: ['a'], enumerationSource: 'topic-subscribers' as const };
+    selector.recordDelivery('cg', { peerId: 'a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 1);
+    selector.recordDelivery('cg', { peerId: 'a', outcome: 'delivered' }, { stage: 'initial', carriedByCatalog: false }, 75);
+    expect(selector.select({ ...base, now: 100 }).knownGoodPeers).toEqual(['a']);
+    expect(selector.select({ ...base, now: 100, carriedByCatalog: true }).selectedPeers).toEqual([]);
+    expect(selector.select({ ...base, now: 101, carriedByCatalog: true }).selectedPeers).toEqual(['a']);
+  });
+
   it('retries a skipped public peer after the negative TTL expires', () => {
     const selector = createSwmFanoutPeerSelector();
     selector.record('cg', 'peer-a', 'failed', 100);
 
     expect(selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -69,6 +104,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 100 + SWM_FANOUT_PEER_NEGATIVE_TTL_MS + 1,
@@ -81,6 +117,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg-b',
+      carriedByCatalog: false,
       candidatePeers: ['peer-a'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -88,6 +125,7 @@ describe('active SWM fanout peer selection', () => {
 
     expect(selector.select({
       contextGraphId: 'cg-a',
+      carriedByCatalog: false,
       candidatePeers: ['peer-b'],
       enumerationSource: 'topic-subscribers',
       now: 101,
@@ -100,6 +138,7 @@ describe('active SWM fanout peer selection', () => {
 
     const result = selector.select({
       contextGraphId: 'curated-cg',
+      carriedByCatalog: false,
       candidatePeers: ['offline-allowlist-peer', 'online-allowlist-peer'],
       enumerationSource: 'allowlist',
       now: 101,
@@ -146,8 +185,54 @@ describe('active SWM fanout peer selection', () => {
     expect(recordSwmFanoutPeerRecord).toHaveBeenCalledWith('cg', expect.objectContaining({
       peerId: 'peer-a',
       outcome: 'queued',
-    }));
+    }), { stage: 'watchdog', carriedByCatalog: false });
     expect(rearmWatchdog).toHaveBeenCalledWith('op');
+    expect(selector.select({
+      contextGraphId: 'cg', candidatePeers: ['peer-a'], carriedByCatalog: false, enumerationSource: 'topic-subscribers',
+    }).skippedRecentPeers).toEqual(['peer-a']);
+  });
+
+  it('reserves the negative TTL for queued watchdog attempts', () => {
+    const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+    const queued = { peerId: 'a', outcome: 'queued' as const };
+    selector.recordDelivery('cg', queued, { stage: 'initial', carriedByCatalog: false }, 0);
+    expect(selector.get('cg', 'a', 1)).toBeUndefined();
+    selector.recordDelivery('cg', queued, { stage: 'early', carriedByCatalog: false }, 1);
+    expect(selector.get('cg', 'a', 2)).toBeUndefined();
+    selector.recordDelivery('cg', queued, { stage: 'watchdog', carriedByCatalog: false }, 2);
+    expect(selector.get('cg', 'a', 3)).toBe('nonTerminal');
+    expect(selector.get('cg', 'a', 102)).toBeUndefined();
+  });
+
+  it('keeps a queued early attempt eligible for delivery on the regular watchdog', async () => {
+    const selector = createSwmFanoutPeerSelector();
+    const sendReliable = vi.fn()
+      .mockResolvedValueOnce({ delivered: false, queued: true, attempts: 1, messageId: 'early', error: 'queued' })
+      .mockResolvedValueOnce({ delivered: true, queued: false, attempts: 1, messageId: 'regular' });
+    const record = vi.fn();
+    const sender = fakeTopUpAgent({ selector, now: 5, sendReliable, recordSwmFanoutPeerRecord: record });
+    const input = { shareOperationId: 'op', cgId: 'cg', payload: new Uint8Array([1]), missingPeers: ['peer-a'] };
+    await SwmSubstrateMethods.prototype.swmSubstrateTopUp.call(sender, { ...input, sooner: true });
+    expect(record.mock.calls[0]?.[2].stage).toBe('early');
+    expect(selector.get('cg', 'peer-a', 5)).toBeUndefined();
+    await SwmSubstrateMethods.prototype.swmSubstrateTopUp.call(sender, input);
+    expect(sendReliable).toHaveBeenCalledTimes(2);
+    expect(record.mock.calls[1]?.[2].stage).toBe('watchdog');
+    expect(selector.get('cg', 'peer-a', 5)).toBe('good');
+  });
+
+  it('skips a catalog refusal on watchdog retries only until cooldown expires', async () => {
+    const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
+    selector.recordDelivery('cg', { peerId: 'peer-a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 0);
+    const sendReliable = vi.fn(async () => ({ delivered: true, queued: false, attempts: 1, messageId: 'm' }));
+    const retry = (now: number) => SwmSubstrateMethods.prototype.swmSubstrateTopUp.call(
+      fakeTopUpAgent({ selector, now, sendReliable, carriedByCatalog: true }),
+      { shareOperationId: 'op', cgId: 'cg', payload: new Uint8Array([1]), missingPeers: ['peer-a'] },
+    );
+    await retry(99);
+    expect(sendReliable).not.toHaveBeenCalled();
+    await retry(100);
+    expect(sendReliable).toHaveBeenCalledOnce();
   });
 
   it('watchdog top-up skips a recent non-terminal peer inside TTL', async () => {
@@ -174,9 +259,9 @@ describe('active SWM fanout peer selection', () => {
 function fakeTopUpAgent(input: {
   selector: ReturnType<typeof createSwmFanoutPeerSelector>;
   now?: number;
+  carriedByCatalog?: boolean;
   sendReliable: ReturnType<typeof vi.fn>;
   recordSwmFanoutPeerRecord?: ReturnType<typeof vi.fn>;
-  recordSwmFanoutPeerOutcome?: ReturnType<typeof vi.fn>;
   rearmWatchdog?: ReturnType<typeof vi.fn>;
 }) {
   return {
@@ -201,6 +286,7 @@ function fakeTopUpAgent(input: {
         watchdogMs: 30_000,
         deadlineHardMs: 300_000,
         enumerationSource: 'topic-subscribers',
+        carriedByCatalog: input.carriedByCatalog === true,
       })),
       onAck: vi.fn(),
       dropPeer: vi.fn(),
@@ -211,7 +297,11 @@ function fakeTopUpAgent(input: {
     selectSwmFanoutPeersForActiveShare: (selectionInput: SelectSwmFanoutPeersInput) => (
       input.selector.select({ ...selectionInput, now: input.now })
     ),
-    recordSwmFanoutPeerRecord: input.recordSwmFanoutPeerRecord ?? vi.fn(),
-    recordSwmFanoutPeerOutcome: input.recordSwmFanoutPeerOutcome ?? vi.fn(),
+    recordSwmFanoutPeerRecord: (...args: Parameters<typeof input.selector.recordDelivery>) => {
+      input.recordSwmFanoutPeerRecord?.(...args);
+      input.selector.recordDelivery(args[0], args[1], args[2], input.now);
+    },
+    recordSwmFanoutPeerOutcome: (graph: string, peer: string, outcome: Parameters<typeof input.selector.record>[2]) =>
+      input.selector.record(graph, peer, outcome, input.now),
   };
 }
