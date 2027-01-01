@@ -1531,7 +1531,8 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this: DKGAgent,
     contextGraphId: string,
   ): Promise<boolean> {
-    return await this.resolveRfc64CatalogLocalAgentAddressV1(contextGraphId) !== null;
+    const membership = await this.readRfc64VerifiedPrivateMembershipV1(contextGraphId);
+    return membership.kind === 'answered' && membership.value;
   }
 
   async readRfc64VerifiedPrivateMembershipV1(this: DKGAgent, contextGraphId: string): Promise<AuthorityReadResult<boolean>> {

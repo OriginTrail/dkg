@@ -1,4 +1,4 @@
-import { BackgroundRpcQueue } from './background-rpc-queue.js';
+import { BackgroundRpcQueue, RpcFifoLanes } from './background-rpc-queue.js';
 // SPDX-License-Identifier: Apache-2.0
 
 import { ChainRpcTransportError } from './chain-rpc-transport-error.js';
@@ -310,7 +310,7 @@ export class RpcRequestGovernor {
   readonly #backgroundBurst: number;
   readonly #backgroundQueueLimit: number;
   readonly #backgroundNotBeforeMs: number;
-  readonly #foregroundQueue: RpcRequestWaiter[] = [];
+  readonly #foregroundQueue = new RpcFifoLanes<RpcRequestWaiter>();
   readonly #backgroundQueue: BackgroundRpcQueue<RpcRequestWaiter>;
   #availableTokens: number;
   #backgroundAvailableTokens: number;
@@ -469,11 +469,7 @@ export class RpcRequestGovernor {
       if (waiter.onAbort) signal!.addEventListener('abort', waiter.onAbort, { once: true });
       if (authorityReserveSlot) this.#authorityReserveSlotsInUse += 1;
       if (requestClass === 'background') this.#backgroundQueue.enqueue(waiter);
-      else if (authorityPriority) {
-        const firstOrdinary = this.#foregroundQueue.findIndex(queued => queued.admissionPriority !== 'authority');
-        if (firstOrdinary < 0) this.#foregroundQueue.push(waiter);
-        else this.#foregroundQueue.splice(firstOrdinary, 0, waiter);
-      } else this.#foregroundQueue.push(waiter);
+      else this.#foregroundQueue.enqueue(waiter);
       // A wake-up set for ordinary background work can be as far away as the
       // start-up delay; an authority waiter is not bound by that.
       if (requestClass === 'foreground' || authorityPriority || awaited) this.#cancelScheduledWakeup();
@@ -565,8 +561,8 @@ export class RpcRequestGovernor {
   #nextTurn(): { readonly turn: RpcRequestTurn; readonly waiter: RpcRequestWaiter } | null {
     const background = this.#backgroundQueue.next(this.#clock.now());
     const waiting: Record<RpcRequestTurn, RpcRequestWaiter | undefined> = {
-      authority: this.#foregroundQueue[0]?.admissionPriority === 'authority' ? this.#foregroundQueue[0] : undefined,
-      ordinary: this.#foregroundQueue.find(queued => queued.admissionPriority !== 'authority'),
+      authority: this.#foregroundQueue.firstAuthority,
+      ordinary: this.#foregroundQueue.firstOrdinary,
       background: background !== undefined
         && this.#backgroundAvailableTokens >= 1
         && (this.#foregroundQueue.length === 0 || this.#backgroundQueue.hasAged(this.#clock.now()))
@@ -604,13 +600,8 @@ export class RpcRequestGovernor {
 
   /** Remove one waiter and release its cancellation listener and reserve slot. */
   #removeWaiter(waiter: RpcRequestWaiter): boolean {
-    if (waiter.requestClass === 'background') {
-      if (!this.#backgroundQueue.remove(waiter)) return false;
-    } else {
-      const index = this.#foregroundQueue.indexOf(waiter);
-      if (index < 0) return false;
-      this.#foregroundQueue.splice(index, 1);
-    }
+    const queue = waiter.requestClass === 'background' ? this.#backgroundQueue : this.#foregroundQueue;
+    if (!queue.remove(waiter)) return false;
     waiter.signal?.removeEventListener('abort', waiter.onAbort!);
     if (waiter.authorityReserveSlot) this.#authorityReserveSlotsInUse -= 1;
     return true;

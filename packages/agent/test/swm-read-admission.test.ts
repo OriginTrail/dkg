@@ -75,6 +75,8 @@ const admissionVariants: SwmReadAdmission[] = [
   { outcome: 'unavailable', source: 'legacy-membership', error: new Error('legacy outage') },
   { outcome: 'unavailable', source: 'confirmed-metadata', confirmation: { outcome: 'unavailable', source: 'chain-proof', proof: { state: 'unknown', reason: 'rpc-failure' } } },
   { outcome: 'unavailable', source: 'read-authority', decision: { outcome: 'unavailable', source: 'registered-chain', reason: 'fixture', dependency: 'chain', metadataBootstrap: 'eligible' } },
+  { outcome: 'unavailable', source: 'read-authority', decision: { outcome: 'unavailable', source: 'registered-chain', reason: 'chain-access-policy-timeout', dependency: 'chain', metadataBootstrap: 'eligible' } },
+  { outcome: 'unavailable', source: 'read-authority', decision: { outcome: 'unavailable', source: 'registered-chain', reason: 'chain-access-policy-timeout', dependency: 'store', metadataBootstrap: 'eligible' } },
 ];
 it.each(admissionVariants)('gossip and lifecycle share the boolean policy for %j', async admission => {
   const agent = Object.create(DKGAgent.prototype) as DKGAgent;
@@ -86,7 +88,10 @@ it.each(admissionVariants)('gossip and lifecycle share the boolean policy for %j
       session, ctx: createOperationContext('system'), log: { info() {}, debug() {} },
       isRegistered: false, askAgain() {},
     });
-    expect(decision === 'allow').toBe(expected);
+    const deferred = admission.outcome === 'unavailable' && admission.source === 'read-authority'
+      && admission.decision.dependency === 'chain' && admission.decision.reason === 'chain-access-policy-timeout';
+    expect(decision).toBe(expected ? 'allow' : deferred ? 'defer' : 'deny');
+    expect(session.authorityRecheck.size).toBe(deferred ? 1 : 0);
   } finally {
     session.authorityRecheck.close();
   }
@@ -100,4 +105,17 @@ it('keeps caller-supplied unavailable authority strict', async () => {
   if (admission.outcome !== 'unavailable' || admission.source !== 'read-authority') throw new Error('fixture');
   expect(() => sharedMemoryAdmissionAllowed('fixture', admission, { callerSuppliedReadAuthority: true })).toThrow();
   await expect(agent.canUseSharedMemoryForContextGraph('fixture', { readAuthority: admission.decision })).rejects.toThrow();
+});
+
+it.each([0, 1, 2, null])('projects private membership consistently for %s local matches', async count => {
+  const agent = Object.create(DKGAgent.prototype) as DKGAgent;
+  const roster = count === null ? { kind: 'unavailable', reason: 'chain-access-policy-timeout', dependency: 'chain' }
+    : { kind: 'answered', value: ['roster'] };
+  Object.defineProperties(agent, {
+    readRfc64VerifiedPrivateRosterV1: { value: async () => roster },
+    findRfc64CatalogLocalAgentsV1: { value: () => ['one', 'two'].slice(0, count ?? 0) },
+  });
+  await expect(agent.readRfc64VerifiedPrivateMembershipV1('cg')).resolves.toEqual(
+    count === null ? roster : { kind: 'answered', value: count === 1 });
+  await expect(agent.hasRfc64VerifiedPrivateMembershipV1('cg')).resolves.toBe(count === 1);
 });
