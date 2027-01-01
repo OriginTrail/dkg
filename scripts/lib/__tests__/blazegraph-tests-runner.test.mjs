@@ -23,7 +23,10 @@ for (const file of files) {
   const own = tries[Math.min(calls.filter((call) => call.endsWith(' on ' + store) && call.split(' on ')[0].split(' + ').includes(file)).length, tries.length - 1)];
   if (!own) process.exit(1);
   const { namespaces = 2, ...cases } = own;
-  results[join(process.cwd(), file)] = { state: 'passed', seconds: 1, errors: [], groups: [], strays: [], cases: Object.entries(cases).map(([name, message]) => ({ name, ...(message ? { state: 'failed', message } : { state: 'passed' }) })) };
+  const failed = Object.values(cases).some(Boolean);
+  // As Vitest does, which reports all the same.
+  if (failed) process.exitCode = 1;
+  results[join(process.cwd(), file)] = { state: failed ? 'failed' : 'passed', seconds: 1, errors: [], groups: [], strays: [], cases: Object.entries(cases).map(([name, message]) => ({ name, ...(message ? { state: 'failed', message } : { state: 'passed' }) })) };
   if (!control) appendFileSync(use, JSON.stringify({ file: join(process.cwd(), file), namespaces, makeMs: 5 }) + '\\n');
 }
 writeFileSync(report, JSON.stringify(results));
@@ -90,6 +93,17 @@ test('what a try shows is kept before the next one starts', async (t) => {
   // Nothing at first, then both together, each one alone, and the new failure twice more.
   assert.deepEqual(kept.map(({ files }) => Object.values(files).map((record) => ['first', 'second', 'oxigraph'].filter((one) => record[one]).join(' + ') || 'nothing')),
     [[], ['nothing', 'nothing'], ['first', 'nothing'], ['first', 'nothing'], ['first + second', 'nothing'], ['first + second + oxigraph', 'nothing']]);
+});
+
+test('when the time is over, nothing new starts, and what there is stays', async (t) => {
+  const { calls, run } = checkout(t, { 'new on blazegraph': [{ x: 'Error: no' }], 'good on blazegraph': [{ x: '' }] });
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  // The five minutes are over as soon as the first results are there, so the new failure gets no second try.
+  const kept = [];
+  kept.push = (one) => { if (one.files['packages/query/new']?.first) t.mock.timers.tick(300_000); return Array.prototype.push.call(kept, one); };
+  const { files } = await run(['new', 'good'], undefined, kept);
+  assert.deepEqual(Object.values(files).map(({ first, second }) => [first.red, second]), [[{ x: 'Error: no' }, undefined], [{}, undefined]]);
+  assert.deepEqual(calls(), [...CONTROLS, 'new + good on blazegraph']);
 });
 
 test('no file starts when the control does not behave on one of the stores, and no result of an earlier run in the same folder counts', async (t) => {

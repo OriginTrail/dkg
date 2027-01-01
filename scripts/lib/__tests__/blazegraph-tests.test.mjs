@@ -263,6 +263,11 @@ test('a red case is new when it is not on the list for that reason, stays red, a
   for (const other of [tried({}, [], ['a']), tried()]) {
     assert.deepEqual([names({ first: tried({ a: 'one' }), second: other }), without({ first: tried({ a: 'one' }), second: other, oxigraph: other })], [['a'], ['a second try and a try on Oxigraph']]);
   }
+  // Not even when Oxigraph shows the same as the first try.
+  for (const second of [undefined, tried({ [WHOLE_FILE]: 'no' }), tried({}, [], ['a']), tried()]) {
+    const { fresh, everywhere } = judge(A, { first: tried({ a: 'one' }), second, oxigraph: tried({ a: 'one' }) }, list());
+    assert.deepEqual([fresh, everywhere], [[{ name: 'a', reason: 'one', without: 'a second try' }], []]);
+  }
   // It was skipped first, or not there under its name, so that try doesn't say that it is green.
   for (const skipped of [['a'], []]) {
     const unseen = { first: tried({ b: 'two' }, [], skipped), second: tried({ a: 'one' }, ['b']) };

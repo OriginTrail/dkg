@@ -83,8 +83,8 @@ export function needsAnotherTry(first, known, file) {
 
 /**
  * Judges one file. A red case counts as new when it isn't on the list with that reason, has passed in neither of the two
- * tries, the second of which runs alone, and isn't red on Oxigraph on the same machine with the very same text, also behind
- * its first line: 0 rows here and 2 there are two faults. A try in which it did not get to run excuses nothing.
+ * tries, the second of which runs alone, and isn't red on Oxigraph on the same machine with the very same text as in both of
+ * them, also behind its first line: 0 rows here and 2 there are two faults. A try in which it did not get to run excuses nothing.
  */
 export function judge(file, { first, second, oxigraph }, known) {
   const names = listed(known, file);
@@ -97,16 +97,17 @@ export function judge(file, { first, second, oxigraph }, known) {
     const usual = reasons.find((reason) => asListed(entry, reason));
     const others = reasons.filter((reason) => !asListed(entry, reason));
     const there = oxigraph?.red[name];
-    const asThere = ({ red, texts }) => !(name in red) || (red[name] === there && texts?.[name] === oxigraph.texts?.[name]);
+    const asThere = (one) => one?.red[name] === there && one.texts?.[name] === oxigraph.texts?.[name];
     if (usual !== undefined) {
       found.known.push({ name, why: entry.why, reason: usual });
       if (others.length) found.once.push({ name, reason: others[0], listed: entry.kinds[0] });
     } else if (tries.some((one) => stateIn(one, name) === 'passed')) found.once.push({ name, reason: others[0] });
-    else if (there !== undefined && tries.every(asThere)) found.everywhere.push({ name, reason: others[0] });
+    else if (there !== undefined && [first, second].every(asThere)) found.everywhere.push({ name, reason: others[0] });
     else {
       const shows = (one) => one && ['red', 'passed'].includes(stateIn(one, name));
+      const differs = there !== undefined && tries.some((one) => name in one.red && !asThere(one));
       const without = [...(shows(first) && shows(second) ? [] : ['a second try']), ...(shows(oxigraph) ? [] : ['a try on Oxigraph'])].join(' and ');
-      found.fresh.push({ name, reason: reasons.findLast((reason) => reason !== there) ?? there, ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}), ...(there === undefined ? {} : { there }) });
+      found.fresh.push({ name, reason: reasons.findLast((reason) => reason !== there) ?? there, ...(entry ? { listed: entry.kinds[0] } : {}), ...(without ? { without } : {}), ...(differs ? { there } : {}) });
     }
   }
   for (const [name, { why }] of names) if (tries.every((one) => ['passed', 'gone'].includes(stateIn(one, name)))) found.green.push({ name, why });
