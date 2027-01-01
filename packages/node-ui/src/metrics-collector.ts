@@ -37,8 +37,8 @@ export interface MetricsSource {
   getRelayedPeerCount(): number;
   getMeshPeerCount(): number;
   getContextGraphCount(): Promise<number>;
-  /** One coherent, exact snapshot of the five store-wide counters. */
-  getStoreCountSnapshot(): Promise<StoreCountSnapshot>;
+  /** A coherent snapshot, or null when the backend cannot provide one. */
+  getStoreCountSnapshot(): Promise<StoreCountSnapshot | null>;
   // External SPARQL backends (Blazegraph, sparql-http) own no local
   // file, so `null` is the correct signal: collector writes a NULL into
   // the `store_bytes` SQLite column (already nullable). Quad count for

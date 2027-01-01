@@ -21,7 +21,7 @@ import {
   contextGraphIdsFromLocalRootMetaGraphs,
   contextGraphIdsFromMetricSubscriptionCandidates,
   countContextGraphsFromGraphUris,
-  createStoreCountMetrics,
+  storeCountMetricsForBackend,
   shadowContextGraphIdsFromMetricSubscriptionCandidates,
 } from "./metrics-queries.js";
 import { createMetricsPresence } from "./metrics-presence.js";
@@ -2773,7 +2773,7 @@ async function runDaemonInnerWithStartupOwnership(
     // that are backed by local subscription/declaration state.
     // Unscoped reads: after a core-cache snapshot job they count the content
     // outside the core-cache-marked graphs.
-    ...createStoreCountMetrics((sparql, options) => agent.query(sparql, options)),
+    ...storeCountMetricsForBackend(runtimeStore?.backend, (sparql, options) => agent.query(sparql, options)),
     getStoreBytes: async () => {
       // External SPARQL backends own no local file; `null` is the
       // correct signal here (returning 0 misleads operators into

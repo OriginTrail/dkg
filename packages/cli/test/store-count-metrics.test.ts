@@ -4,7 +4,21 @@ import {
   type MetricSnapshotRow,
   type MetricsSource,
 } from '@origintrail-official/dkg-node-ui';
-import { createStoreCountMetrics } from '../src/daemon/metrics-queries.js';
+import { createStoreCountMetrics, storeCountMetricsForBackend } from '../src/daemon/metrics-queries.js';
+
+it.each(['blazegraph', 'sparql-http'])('omits unavailable counts without probing %s', async backend => {
+  const query = vi.fn();
+  const metrics = storeCountMetricsForBackend(backend, query);
+  expect(await metrics.getStoreCountSnapshot()).toBeNull();
+  expect(await metrics.getStoreCountSnapshot()).toBeNull();
+  expect(query).not.toHaveBeenCalled();
+});
+
+it.each([undefined, 'oxigraph-worker'])('keeps the exact local snapshot on %s', async backend => {
+  const query = vi.fn(async () => countRow('7'));
+  expect(await storeCountMetricsForBackend(backend, query).getStoreCountSnapshot()).toMatchObject({ totalTriples: 7 });
+  expect(query).toHaveBeenCalledOnce();
+});
 
 const COLLECTOR_CACHE_TTL_MS = 30_000;
 const countRow = (value: string) => ({ bindings: [{

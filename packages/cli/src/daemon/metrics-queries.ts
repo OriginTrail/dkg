@@ -1,4 +1,5 @@
 import { DKG_ONTOLOGY, sparqlIri, SYSTEM_CONTEXT_GRAPHS } from '@origintrail-official/dkg-core';
+import { isExternalBackend } from '@origintrail-official/dkg-storage';
 import type { StoreCountSnapshot } from '@origintrail-official/dkg-node-ui';
 
 // Canonical SPARQL + result parsing for the daemon's metrics reads.
@@ -95,6 +96,13 @@ type MetricsCountQuery = (
 /** The normalized result contract returned by `DKGAgent.query()`. */
 interface MetricsAgentQueryResult {
   readonly bindings: ReadonlyArray<Readonly<Record<string, string>>>;
+}
+
+/** Managed Oxigraph is already mapped to its runtime sparql-http backend here.
+ * External stores cannot provide an unscoped snapshot with write detection. */
+export function storeCountMetricsForBackend(backend: string | undefined, query: MetricsCountQuery) {
+  if (isExternalBackend(backend)) return { getStoreCountSnapshot: async () => null };
+  return createStoreCountMetrics(query);
 }
 
 interface ReconciledStoreCountSnapshot {
