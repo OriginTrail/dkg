@@ -81,7 +81,7 @@ export async function markPending(handler: PublishHandler, restoredFromJournal: 
     confirmationBound: confirmationBlockLowerBound === undefined ? undefined
       : fixtureReceiptBound(confirmationBlockLowerBound),
   };
-  await registry.admit(ual, async accept => { accept(pending, async () => {}); });
+  await registry.admit(ual, async accept => { accept(pending, async () => {}); }, pending);
   pendingFixtureHandlers.add(handler);
 }
 

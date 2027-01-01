@@ -189,8 +189,8 @@ export class PendingPublishRegistry {
     });
   }
   /** Serialize the entire storage admission against expiry for this UAL. */
-  admit<T>(ual: string, store: (accept: AcceptPendingPublish) => Promise<T>, scope?: { contextGraphId: string; rootEntities: string[] }): Promise<T> {
-    const roots = scope ? this.rootKeys(scope.contextGraphId, scope.rootEntities) : [];
+  admit<T>(ual: string, store: (accept: AcceptPendingPublish) => Promise<T>, scope: Pick<PendingPublish, 'contextGraphId' | 'rootEntities'>): Promise<T> {
+    const roots = this.rootKeys(scope.contextGraphId, scope.rootEntities);
     return withKeyedLocks(this.admissionLocks, [ual, ...roots], () => store((pending, cleanup) => {
       if (pending.ual !== ual) throw new Error('Pending publish does not match its admission UAL');
       this.register(pending, cleanup);

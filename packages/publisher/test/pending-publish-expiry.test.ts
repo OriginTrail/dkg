@@ -442,6 +442,42 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it.each([false, true])('keeps the later root match available after cleanup starts (restart=%s)', async restart => {
+    vi.useFakeTimers();
+    const blocked = gate(), writing = gate();
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = [];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => {
+      if (next[0]?.cleanupStarted) { writing.release(); await blocked.promise; }
+      rows = next;
+    } });
+    const open = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    let handler = open();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('partial cleanup'));
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      await writing.promise;
+      const request = decodePublishRequest(publish);
+      const second = `did:dkg:mock:0/${author}/2`;
+      const next = encodePublishRequest({ ...request, ual: second, contextGraphId: 'other',
+        startKAId: 2n, endKAId: 2n, kas: [{ ...request.kas[0], tokenId: 2 }] });
+      expect(decodePublishAck(await handler.handler(next, publishPeer('second'))).accepted).toBe(true);
+      const confirm = () => handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' });
+      const waiting = restart ? undefined : confirm();
+      blocked.release();
+      if (restart) {
+        await handler.pausePendingExpiry();
+        expect(rows[0]?.cleanupStarted).toBe(true);
+        handler = open();
+        expect(await handler.restorePendingPublishes()).toBe(2);
+      }
+      expect(await (waiting ?? confirm())).toBe(true);
+      expect(pendingRegistry(handler).get(ual)?.cleanupStarted).toBe(true);
+      expect(pendingRegistry(handler).get(second)).toBeUndefined();
+    } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it('does not persist a rejected marker through another UAL’s waiting save', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();

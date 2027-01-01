@@ -227,12 +227,10 @@ export class PublishHandler {
     const merkleHex = ethers.hexlify(merkleRoot);
     for (const [ual, pending] of this.pendingPublishes) {
       if (!pending.cleanupStarted && ethers.hexlify(pending.expectedMerkleRoot) === merkleHex) {
-        return this.confirmPublish(ual, {
-          publisherAddress: onChainData.publisherAddress,
-          merkleRoot,
-          startKAId: onChainData.startKAId,
-          endKAId: onChainData.endKAId,
-        }, ctx);
+        const confirmed = await this.confirmPublish(ual, { ...onChainData, merkleRoot }, ctx);
+        // The candidate may have expired while we waited for its UAL.
+        // A live candidate's failed verification is still definitive.
+        if (confirmed || (this.pendingPublishes.get(ual) === pending && !pending.cleanupStarted)) return confirmed;
       }
     }
     return false;
