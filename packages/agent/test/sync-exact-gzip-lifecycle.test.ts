@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createOperationContext } from '@origintrail-official/dkg-core';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
 import { DKGAgent } from '../src/index.js';
@@ -47,14 +47,16 @@ describe('production lifecycle exact gzip profile', () => {
       request: { responseEncoding: EXACT_SYNC_GZIP_ENCODING, assetUals: [UAL], phase: 'data' },
     });
     const agent = await agentWithResponse(frame);
+    const decode = vi.spyOn(TextDecoder.prototype, 'decode');
     try {
       const result = await fetch(agent);
+      expect(decode.mock.calls.some(([bytes]) => bytes === frame)).toBe(false);
       expect(result.completed).toBe(true);
       expect(result.quads).toHaveLength(rows);
       expect(result.decodedBytesReceived).toBe(raw.byteLength);
       expect(result.bytesReceived).toBe(frame.byteLength);
       expect(result.quads[rows - 1].subject).toBe(`urn:row:${rows - 1}`);
-    } finally { await agent.stop(); }
+    } finally { decode.mockRestore(); await agent.stop(); }
   });
 
   it('preserves a smaller caller heap budget after negotiating compression', async () => {
