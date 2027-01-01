@@ -2519,7 +2519,9 @@ describe('DKGAgent sync fetch coalescing', () => {
       expect(durableCalls).toEqual([PEER_A]);
       expect(sharedCalls).toEqual([PEER_A, PEER_A, PEER_A]);
       expect(result.deferredBackpressure).toBe(0);
-      expect(result.diagnostics.attemptTotals?.sharedMemory.deferredBackpressure).toBe(1);
+      expect(result.diagnostics.attemptTotals?.sharedMemory).toMatchObject({
+        attempts: 3, deferredBackpressure: 1, failedPhases: 1,
+      });
       expect(result.diagnostics.sharedMemory.swmCoverage).toEqual(coverage(3));
       expect(result.diagnostics.sharedMemory.continuationPasses).toBe(1);
       expect(result.diagnostics.sharedMemory.continuationStopReason).toBe('no-capable-peers');

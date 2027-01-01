@@ -37,17 +37,20 @@ const deferred = {
 
 async function singlePeerRun(contextGraphId: string, durable: ReturnType<typeof durableResult>[],
   shared: ReturnType<typeof sharedResult>[] = [], graphOwnedDurableRecovery = false) {
+  const unexpected: string[] = [];
   const result = await runWorkerCatchup(
     { contextGraphId, includeSharedMemory: shared.length > 0, graphOwnedDurableRecovery },
     async method => {
       if (method === 'prepareCatchup') return singlePeer;
       if (method === 'waitForSyncProtocol') return true;
-      if (method === 'finalizeCatchup') return null;
+      if (method === 'finalizeCatchup' || method === 'logCatchupPass') return null;
       if (method === (graphOwnedDurableRecovery ? 'syncDurableRecovery' : 'syncDurable') && durable.length) return durable.shift()!;
       if (method === 'syncSharedMemory' && shared.length) return shared.shift()!;
+      unexpected.push(method);
       throw new Error(`unexpected invoke: ${method}`);
     },
   );
+  expect(unexpected).toEqual([]);
   expect(durable).toHaveLength(0);
   expect(shared).toHaveLength(0);
   return result;

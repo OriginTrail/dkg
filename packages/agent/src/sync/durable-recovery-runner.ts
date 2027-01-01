@@ -183,7 +183,8 @@ async function graphStop(contextGraphId: string, deps: DurableRecoveryRunnerDepe
  * reads results per peer finds the deferral on the first peer it offered.
  */
 function deferredExecution(options: DurableRecoveryRunOptions | undefined): DurableRecoveryExecution {
-  const result = { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 };
+  const result = { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1,
+    recoveryAttempts: { attempts: 0, deferredBackpressure: 1 } };
   const peerId = options?.candidatePeerIds?.[0];
   return { outcome: 'deferred', result, peerResults: peerId === undefined ? [] : [{ peerId, result }], slices: 0, safeOffset: 0 };
 }

@@ -657,6 +657,9 @@ describe('durable recovery under local backpressure', () => {
     const again = await node.run('g', [PEERS[1]]);
     expect(again).toMatchObject({ outcome: 'deferred', slices: 0, result: { deferredBackpressure: 1 } });
     expect(again.peerResults.map(({ peerId }) => peerId)).toEqual([PEERS[1]]);
+    const expected = { recoveryAttempts: { attempts: 0, deferredBackpressure: 1 } };
+    expect(again.result).toMatchObject(expected);
+    expect(again.peerResults[0]?.result).toMatchObject(expected);
     expect(node.attempts).toHaveLength(1);
 
     // While the slot stays taken the runner only asks the admission, after 1 s, 2 s and 4 s.
