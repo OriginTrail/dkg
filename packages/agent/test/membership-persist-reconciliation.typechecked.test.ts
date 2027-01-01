@@ -1,7 +1,7 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it, vi } from 'vitest';
 import { DKGAgent } from '../src/dkg-agent.js';
-import { ContextGraphMembershipPersistScheduler } from '../src/context-graph-membership-persist-scheduler.js';
 import type { ContextGraphMembershipRecord } from '../src/dkg-agent-types.js';
 
 function gate() {
@@ -19,12 +19,12 @@ describe('the stored copy of a subscription', () => {
     { stored, subscribed, reason, decisions, looks },
   ) => {
     const store = stored ? { upsert: vi.fn(async () => undefined), delete: vi.fn(async () => undefined) } : undefined;
-    const scheduler = new ContextGraphMembershipPersistScheduler();
+    const scheduler = new ContextGraphPersistenceCoordinator(() => false);
     const reconcile = vi.fn();
     const requestAuthorityRefresh = vi.fn();
     const agent = Object.assign(Object.create(DKGAgent.prototype) as DKGAgent, {
       config: { contextGraphMembershipStore: store },
-      contextGraphMembershipPersistence: scheduler,
+      contextGraphPersistence: scheduler,
       subscribedContextGraphs: new Map([['cg', { subscribed, synced: false }]]),
       readRfc64CatalogResponsibilityV1: () => ({ responsible: reason !== null, responsibilityReason: reason }),
       scheduleRfc64CatalogResponsibilityReconciliationV1: reconcile,
@@ -33,7 +33,7 @@ describe('the stored copy of a subscription', () => {
     });
     Object.defineProperty(agent, 'peerId', { value: 'peer' });
     agent.persistLocalNodeMembership('cg');
-    await scheduler.closeAndDrain();
+    await scheduler.closeMembershipAndDrain();
     if (store) expect(store.upsert).toHaveBeenCalledTimes(1);
     expect(reconcile).toHaveBeenCalledTimes(decisions);
     expect(requestAuthorityRefresh).toHaveBeenCalledTimes(looks);
@@ -47,7 +47,7 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       const replacement = gate();
       const entered = gate();
       const order: string[] = [];
-      const scheduler = new ContextGraphMembershipPersistScheduler();
+      const persistence = new ContextGraphPersistenceCoordinator(() => false);
       const storeWrite = async () => {
         order.push('write:start');
         entered.open();
@@ -60,14 +60,14 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       // only storage and the downstream reconciliation trigger are controlled.
       const agent = Object.assign(Object.create(DKGAgent.prototype) as DKGAgent, {
         config: { contextGraphMembershipStore: store },
-        contextGraphMembershipPersistence: scheduler,
+        contextGraphPersistence: persistence,
         scheduleRfc64CatalogResponsibilityReconciliationV1: reconcile,
         log: { warn: vi.fn() },
       });
       const member: ContextGraphMembershipRecord = {
         contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active',
       };
-      const held = scheduler.enqueue('cg\0node\0peer', () => active.promise);
+      const held = persistence.enqueueMembership({ contextGraphId: 'cg', principalType: 'node', principalId: 'peer' }, () => active.promise);
       const upsert = () => agent.upsertContextGraphMember(member);
       const remove = () => agent.deleteContextGraphMember('cg', 'node', 'peer');
       const displaced = superseded === 'upsert' ? upsert() : remove();
@@ -83,7 +83,7 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       expect(reconcile).not.toHaveBeenCalled();
       expect(order).toEqual(['write:start']);
       replacement.open();
-      await Promise.all([held, latest, scheduler.closeAndDrain()]);
+      await Promise.all([held, latest, persistence.closeMembershipAndDrain()]);
       expect(order).toEqual(['write:start', 'write:done', 'reconcile']);
       expect(reconcile).toHaveBeenCalledExactlyOnceWith('cg');
       expect(superseded === 'upsert' ? store.upsert : store.delete).not.toHaveBeenCalled();

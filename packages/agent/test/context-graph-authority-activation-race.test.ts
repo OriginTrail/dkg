@@ -63,7 +63,7 @@ it.each([
         agent!.subscribeToContextGraph(id, { onChainId: '8', syncMode: 'always-on' });
       }
       agent!.recordDiscoveredContextGraph(id, { name, onChainId: '7' });
-      await agent!.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
+      await agent!.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
       discoveryObservation = {
         sameRow: agent!.getSubscribedContextGraphs().get(id) === provisional,
         stillDormant: agent!.getContextGraphSubscriptionRehydrationStatus()?.dormantReasons.authorityUnavailable.includes(id) === true,
@@ -87,7 +87,7 @@ it.each([
   available = true;
   try { await agent.retryUnavailableContextGraphSubscriptionAuthorities(signal); }
   finally { internal.started = false; }
-  await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
+  await agent.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
   if (action === 'unsubscribe') {
     expect(activations).toEqual([]);
     expect(agent.getSubscribedContextGraphs().get(id)?.subscribed).not.toBe(true);
@@ -110,6 +110,6 @@ it.each([
   expect(agent.getSubscribedContextGraphs().get(id)?.subscribed).toBe(true);
   expect(agent.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({ activated: 1, dormant: 0 });
   agent.recordDiscoveredContextGraph(id, { name: 'enrichment after commit', onChainId: '7' });
-  await agent.enqueueContextGraphSubscriptionPersistWrite(id, async () => undefined);
+  await agent.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
   expect(rows.get(id)).toMatchObject({ name: 'enrichment after commit', subscribed: true });
 });

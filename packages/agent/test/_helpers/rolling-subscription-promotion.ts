@@ -63,6 +63,7 @@ export function createRollingPromotionFixture(
     contextGraphSubscriptionRehydrationSlotIds: new Set<string>(),
     contextGraphSubscriptionDormancyById: new Map<string, ContextGraphDormancyReason>(rows.map(row => [row.id, 'activationCap'])),
     contextGraphSubscriptionPersistRevisions: new Map<string, number>(),
+    revision: (id: string): number | undefined => host.contextGraphSubscriptionPersistRevisions.get(id),
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     started: true,
     log: { warn: vi.fn<RollingSubscriptionPromotionPorts['log']['warn']>(), info: vi.fn<RollingSubscriptionPromotionPorts['log']['info']>(), debug: vi.fn<RollingSubscriptionPromotionPorts['log']['debug']>() },

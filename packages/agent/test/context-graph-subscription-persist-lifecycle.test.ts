@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { ethers } from 'ethers';
 import { createTestSubscriptionActivations } from './_helpers/subscription-activation-owner.js';
 import { AgentWorkLifetime } from '../src/agent-work-lifetime.js';
@@ -15,10 +16,8 @@ import { FinalizationRuntime } from '../src/finalization-runtime.js';
 import { SelectedSwmBootstrapAdmission } from '../src/sync/selected-swm-bootstrap-admission.js';
 import { Rfc64BackgroundWorkDispatcherV1 } from '../src/rfc64/background-work-dispatcher-v1.js';
 import { ContextGraphBindingState } from '../src/context-graph-binding-state.js';
-import { ContextGraphMembershipPersistScheduler } from '../src/context-graph-membership-persist-scheduler.js';
 import {
   ContextGraphSubscriptionPersistQueueClosedError,
-  ContextGraphSubscriptionPersistScheduler,
   ContextGraphSubscriptionPersistShutdownTimeoutError,
 } from '../src/context-graph-subscription-persist-scheduler.js';
 import type {
@@ -73,12 +72,11 @@ function persistenceAgent(config: Record<string, unknown> = {}): any {
     config,
     contextGraphBindingState: new ContextGraphBindingState(),
     contextGraphSubscriptionDormancyById: new Map(),
-    contextGraphSubscriptionPersistence: new ContextGraphSubscriptionPersistScheduler(),
-    contextGraphMembershipPersistence: new ContextGraphMembershipPersistScheduler(),
-    contextGraphSubscriptionPersistRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistAppliedRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistCanceledRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistPendingRevisions: new Map<string, Set<number>>(),
+    contextGraphPersistence: new ContextGraphPersistenceCoordinator(id => {
+      const row = agent.subscribedContextGraphs.get(id);
+      return row?.subscribed === true || row?.coreHosted === true
+        || agent.contextGraphSubscriptionRehydrationAccountedIds.has(id);
+    }),
     contextGraphSubscriptionRehydrationAccountedIds: new Set<string>(),
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     log: { warn: vi.fn(), info: vi.fn() },
@@ -90,26 +88,21 @@ function persistenceAgent(config: Record<string, unknown> = {}): any {
 }
 
 function revisionStateIds(agent: any): string[] {
-  return [
-    agent.contextGraphSubscriptionPersistRevisions,
-    agent.contextGraphSubscriptionPersistAppliedRevisions,
-    agent.contextGraphSubscriptionPersistCanceledRevisions,
-    agent.contextGraphSubscriptionPersistPendingRevisions,
-  ].flatMap((map: Map<string, unknown>) => [...map.keys()]);
+  return [...agent.contextGraphPersistence.revisionIds()];
 }
 
-describe('enqueueContextGraphSubscriptionPersistWrite', () => {
+describe('contextGraphPersistence.enqueueSubscription', () => {
   it('serializes writes to one context graph in order and overlaps different ones', async () => {
     const agent = persistenceAgent();
     const held = gate();
     const order: string[] = [];
-    const first = agent.enqueueContextGraphSubscriptionPersistWrite('cg-a', async () => {
+    const first = agent.contextGraphPersistence.enqueueSubscription('cg-a', async () => {
       order.push('a1:start');
       await held.promise;
       order.push('a1:end');
     });
-    const second = agent.enqueueContextGraphSubscriptionPersistWrite('cg-a', async () => { order.push('a2'); });
-    const other = agent.enqueueContextGraphSubscriptionPersistWrite('cg-b', async () => { order.push('b'); });
+    const second = agent.contextGraphPersistence.enqueueSubscription('cg-a', async () => { order.push('a2'); });
+    const other = agent.contextGraphPersistence.enqueueSubscription('cg-b', async () => { order.push('b'); });
     await other;
     await flush();
     expect(order).toEqual(['a1:start', 'b']);
@@ -123,7 +116,7 @@ describe('enqueueContextGraphSubscriptionPersistWrite', () => {
     const held = gate();
     const saved: number[] = [];
     const writes = Array.from({ length: 40 }, (_, index) =>
-      agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => {
+      agent.contextGraphPersistence.enqueueSubscription('cg', async () => {
         if (index === 0) await held.promise;
         saved.push(index);
       }));
@@ -135,11 +128,11 @@ describe('enqueueContextGraphSubscriptionPersistWrite', () => {
   it('rejects the failing caller but does not stall or poison the next write', async () => {
     const agent = persistenceAgent();
     const boom = new Error('store down');
-    const failed = agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => { throw boom; });
-    const next = agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => undefined);
+    const failed = agent.contextGraphPersistence.enqueueSubscription('cg', async () => { throw boom; });
+    const next = agent.contextGraphPersistence.enqueueSubscription('cg', async () => undefined);
     await expect(failed).rejects.toBe(boom);
     await expect(next).resolves.toBeUndefined();
-    await agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => undefined);
+    await agent.contextGraphPersistence.enqueueSubscription('cg', async () => undefined);
   });
 
   it('does not raise an unhandled rejection when a caller drops a failing write', async () => {
@@ -147,7 +140,7 @@ describe('enqueueContextGraphSubscriptionPersistWrite', () => {
     const unhandled = vi.fn();
     process.on('unhandledRejection', unhandled);
     try {
-      void agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => { throw new Error('dropped'); });
+      void agent.contextGraphPersistence.enqueueSubscription('cg', async () => { throw new Error('dropped'); });
       await flush();
       expect(unhandled).not.toHaveBeenCalled();
     } finally {
@@ -158,7 +151,7 @@ describe('enqueueContextGraphSubscriptionPersistWrite', () => {
   it('starts a write after the caller finishes its synchronous section', async () => {
     const agent = persistenceAgent();
     const events: string[] = [];
-    const write = agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => { events.push('write'); });
+    const write = agent.contextGraphPersistence.enqueueSubscription('cg', async () => { events.push('write'); });
     events.push('caller-sync-done');
     await write;
     expect(events).toEqual(['caller-sync-done', 'write']);
@@ -166,10 +159,10 @@ describe('enqueueContextGraphSubscriptionPersistWrite', () => {
 
   it('clears revision bookkeeping once a failed write leaves the context graph idle', async () => {
     const agent = persistenceAgent();
-    const revision = agent.nextContextGraphSubscriptionPersistRevision('cg');
-    agent.claimContextGraphSubscriptionPersistRevision('cg', revision);
+    const revision = agent.contextGraphPersistence.nextRevision('cg');
+    agent.contextGraphPersistence.claimRevision('cg', revision);
     expect(revisionStateIds(agent)).toContain('cg');
-    await expect(agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => {
+    await expect(agent.contextGraphPersistence.enqueueSubscription('cg', async () => {
       throw new Error('store down');
     })).rejects.toThrow('store down');
     await flush();
@@ -178,23 +171,23 @@ describe('enqueueContextGraphSubscriptionPersistWrite', () => {
 
   it('keeps revision bookkeeping while a later write is still queued', async () => {
     const agent = persistenceAgent();
-    agent.nextContextGraphSubscriptionPersistRevision('cg');
+    agent.contextGraphPersistence.nextRevision('cg');
     const held = gate();
-    const first = agent.enqueueContextGraphSubscriptionPersistWrite('cg', () => held.promise);
-    const second = agent.enqueueContextGraphSubscriptionPersistWrite('cg', () => held.promise);
+    const first = agent.contextGraphPersistence.enqueueSubscription('cg', () => held.promise);
+    const second = agent.contextGraphPersistence.enqueueSubscription('cg', () => held.promise);
     held.open();
     await first;
     // The first write left the lane busy, so idle cleanup must not run yet.
-    expect(agent.contextGraphSubscriptionPersistRevisions.has('cg')).toBe(true);
+    expect(agent.contextGraphPersistence.hasRevisionState('cg')).toBe(true);
     await second;
     await flush();
-    expect(agent.contextGraphSubscriptionPersistRevisions.has('cg')).toBe(false);
+    expect(agent.contextGraphPersistence.hasRevisionState('cg')).toBe(false);
   });
 
   it('rejects with the closed error after the subscription queue is closed', async () => {
     const agent = persistenceAgent();
-    await agent.contextGraphSubscriptionPersistence.closeAndDrain();
-    await expect(agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => undefined))
+    await agent.contextGraphPersistence.closeSubscriptionsAndDrain();
+    await expect(agent.contextGraphPersistence.enqueueSubscription('cg', async () => undefined))
       .rejects.toBeInstanceOf(ContextGraphSubscriptionPersistQueueClosedError);
   });
 });
@@ -230,7 +223,7 @@ describe('persistContextGraphSubscription revision semantics', () => {
 
   it('a cancel that lands before a write settles drops its callback but not the durable write', async () => {
     const { agent, saves, held } = withStore();
-    const revision = agent.nextContextGraphSubscriptionPersistRevision('cg');
+    const revision = agent.contextGraphPersistence.nextRevision('cg');
     const write = agent.persistContextGraphSubscription('cg', { revision, updateRehydrationStatus: true });
     agent.cancelContextGraphSubscriptionPersistRevisions('cg');
     held.open();
@@ -241,7 +234,7 @@ describe('persistContextGraphSubscription revision semantics', () => {
 
   it('a superseded row is cleared from revision state after its last write and pending revision', async () => {
     const { agent, held } = withStore();
-    const revision = agent.nextContextGraphSubscriptionPersistRevision('cg');
+    const revision = agent.contextGraphPersistence.nextRevision('cg');
     const write = agent.persistContextGraphSubscription('cg', { revision, updateRehydrationStatus: true });
     // The node stops caring about the context graph before the write settles.
     agent.subscribedContextGraphs.delete('cg');
@@ -298,8 +291,8 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     );
     expect(membershipSaves).toHaveLength(1);
     expect(subscriptionSaves).toEqual([expect.objectContaining({ id: 'join-cg', subscribed: true })]);
-    expect(agent.contextGraphMembershipPersistence.status()).toMatchObject({ lanes: 0 });
-    expect(agent.contextGraphSubscriptionPersistence.status()).toMatchObject({ lanes: 0 });
+    expect(agent.contextGraphPersistence.membershipStatus()).toMatchObject({ lanes: 0 });
+    expect(agent.contextGraphPersistence.subscriptionStatus()).toMatchObject({ lanes: 0 });
   });
 
   type Chosen = Parameters<typeof approvedJoinSubscription>[2];
@@ -314,7 +307,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     let live: ReturnType<Chosen> = { subscribed: true, syncMode: 'always-on' };
     const chosen = approvalFor(() => live);
     const held = gate();
-    const earlier = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', () => held.promise);
+    const earlier = agent.contextGraphPersistence.enqueueSubscription('join-cg', () => held.promise);
     const join = agent.persistJoinApprovalStateStrict(
       'join-cg', membership, sub({ name: 'join-cg', syncMode: chosen.syncMode }), chosen.assertKept,
     );
@@ -400,7 +393,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     const later = vi.fn(async () => {
       expect(subscriptionSaves).toHaveLength(1);
     });
-    const write = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', later);
+    const write = agent.contextGraphPersistence.enqueueSubscription('join-cg', later);
     await flush();
     expect(later).not.toHaveBeenCalled();
     held.open();
@@ -408,11 +401,98 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     expect(later).toHaveBeenCalledOnce();
   });
 
+  it('holds same-graph writes behind an approval while another graph progresses', async () => {
+    const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
+    const held = gate();
+    const entered = gate();
+    const upsert = agent.config.contextGraphMembershipStore.upsert;
+    agent.config.contextGraphMembershipStore.upsert = async (record: ContextGraphMembershipRecord) => {
+      if (record.contextGraphId === 'join-cg') { entered.open(); await held.promise; }
+      await upsert(record);
+    };
+    const join = agent.persistJoinApprovalStateStrict('join-cg', membership, sub());
+    await entered.promise;
+    const later = vi.fn(async () => {});
+    const sameGraph = agent.contextGraphPersistence.enqueueSubscription('join-cg', later);
+    await agent.persistJoinApprovalStateStrict('other-cg', { ...membership, contextGraphId: 'other-cg' }, sub());
+    expect(later).not.toHaveBeenCalled();
+    expect(membershipSaves).toHaveLength(1);
+    expect(subscriptionSaves).toEqual([expect.objectContaining({ id: 'other-cg' })]);
+    held.open();
+    await Promise.all([join, sameGraph]);
+    expect(later).toHaveBeenCalledOnce();
+    expect(membershipSaves).toHaveLength(2);
+    expect(subscriptionSaves.map(row => row.id)).toEqual(['other-cg', 'join-cg']);
+  });
+
+  it('compensates a failed approval before a queued removal of that same member', async () => {
+    const { agent, membership } = joinAgent();
+    const held = gate(), entered = gate();
+    const order: string[] = [];
+    let present = true;
+    const store = agent.config.contextGraphMembershipStore;
+    const prior = { ...membership, displayName: 'prior member', role: 'reader' };
+    const writes: ContextGraphMembershipRecord[] = [];
+    store.loadAll = async () => [prior];
+    store.upsert = async (row: ContextGraphMembershipRecord) => {
+      writes.push({ ...row });
+      order.push('upsert');
+      present = true;
+    };
+    store.delete = async () => { order.push('remove'); present = false; };
+    agent.scheduleRfc64CatalogResponsibilityReconciliationV1 = vi.fn();
+    agent.config.contextGraphSubscriptionStore.save = async () => {
+      entered.open();
+      await held.promise;
+      throw new Error('subscription failed');
+    };
+    const join = agent.persistJoinApprovalStateStrict('join-cg', membership, sub());
+    await entered.promise;
+    agent.deleteContextGraphMember('join-cg', 'node', 'peer-1');
+    await flush();
+    expect(order).toEqual(['upsert']);
+    held.open();
+    await expect(join).rejects.toThrow(/subscription failed/);
+    await agent.contextGraphPersistence.closeMembershipAndDrain();
+    expect(order).toEqual(['upsert', 'upsert', 'remove']);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject(membership);
+    expect(writes[0]?.displayName).not.toBe(prior.displayName);
+    expect(writes[1]).toMatchObject(prior);
+    expect(present).toBe(false);
+  });
+
+  it('does not coalesce a waiting approval into a background update for the same peer', async () => {
+    const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
+    const held = gate(), entered = gate();
+    const blocker = agent.contextGraphPersistence.enqueueMembership({ contextGraphId: 'join-cg', principalType: 'node', principalId: 'peer-1' }, async () => {
+      entered.open();
+      await held.promise;
+    }, { strict: true });
+    await entered.promise;
+    const join = agent.persistJoinApprovalStateStrict('join-cg', membership, sub());
+    const update = agent.upsertContextGraphMember(membership, { reconcile: false });
+    await flush();
+    expect(membershipSaves).toHaveLength(0);
+    const counts: number[] = [];
+    const store = agent.config.contextGraphMembershipStore;
+    const save = store.upsert;
+    store.upsert = async (record: ContextGraphMembershipRecord) => {
+      counts.push(subscriptionSaves.length);
+      await save(record);
+    };
+    held.open();
+    await Promise.all([blocker, join, update]);
+    expect(counts).toEqual([0, 1]);
+    expect(membershipSaves).toHaveLength(2);
+    expect(subscriptionSaves).toHaveLength(1);
+  });
+
   it('queues the nested subscription write behind an earlier subscription write for that graph', async () => {
     const { agent, membership, subscriptionSaves } = joinAgent();
     const held = gate();
     const order: string[] = [];
-    const earlier = agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', async () => {
+    const earlier = agent.contextGraphPersistence.enqueueSubscription('join-cg', async () => {
       order.push('earlier:start');
       await held.promise;
       order.push('earlier:end');
@@ -443,12 +523,11 @@ function shutdownAgent(overrides: Record<string, unknown> = {}): any {
     started: true,
     config: { coreChainCacheNetworks: [] },
     chainPoller: null,
-    contextGraphSubscriptionPersistence: new ContextGraphSubscriptionPersistScheduler(),
-    contextGraphMembershipPersistence: new ContextGraphMembershipPersistScheduler(),
-    contextGraphSubscriptionPersistRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistAppliedRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistCanceledRevisions: new Map<string, number>(),
-    contextGraphSubscriptionPersistPendingRevisions: new Map<string, Set<number>>(),
+    contextGraphPersistence: new ContextGraphPersistenceCoordinator(id => {
+      const row = agent.subscribedContextGraphs.get(id);
+      return row?.subscribed === true || row?.coreHosted === true
+        || agent.contextGraphSubscriptionRehydrationAccountedIds.has(id);
+    }),
     contextGraphSubscriptionRehydrationAccountedIds: new Set<string>(),
     subscribedContextGraphs: new Map<string, ContextGraphSub>(),
     coreHostRecordingsClosed: false,
@@ -473,7 +552,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     const agent = shutdownAgent();
     const held = gate();
     let written = false;
-    const write = agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => {
+    const write = agent.contextGraphPersistence.enqueueSubscription('cg', async () => {
       await held.promise;
       written = true;
     });
@@ -488,7 +567,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     expect(written).toBe(true);
     expect(agent.node.stop).toHaveBeenCalledOnce();
     expect(agent.store.close).toHaveBeenCalledOnce();
-    expect(agent.contextGraphSubscriptionPersistence.status()).toEqual({
+    expect(agent.contextGraphPersistence.subscriptionStatus()).toEqual({
       closed: true, lanes: 0, active: 0, pending: 0,
     });
   });
@@ -497,11 +576,11 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     const agent = shutdownAgent();
     const held = gate();
     const saved: string[] = [];
-    const active = agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => {
+    const active = agent.contextGraphPersistence.enqueueSubscription('cg', async () => {
       await held.promise;
       saved.push('active');
     });
-    const queued = agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => { saved.push('queued'); });
+    const queued = agent.contextGraphPersistence.enqueueSubscription('cg', async () => { saved.push('queued'); });
 
     const stopping = agent.stop();
     await flush();
@@ -514,7 +593,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
   it('rejects a subscription write enqueued after stop() closed admission', async () => {
     const agent = shutdownAgent();
     await agent.stop();
-    await expect(agent.enqueueContextGraphSubscriptionPersistWrite('late', async () => undefined))
+    await expect(agent.contextGraphPersistence.enqueueSubscription('late', async () => undefined))
       .rejects.toBeInstanceOf(ContextGraphSubscriptionPersistQueueClosedError);
   });
 
@@ -524,14 +603,14 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     const saved: string[] = [];
     // A membership write is active and a second, join-approval-shaped one is
     // queued behind it, not yet running, when stop() is called.
-    const activeMembership = agent.enqueueContextGraphMembershipPersistWrite(
-      'join-cg\0node\0peer',
+    const activeMembership = agent.contextGraphPersistence.enqueueMembership(
+      { contextGraphId: 'join-cg', principalType: 'node', principalId: 'peer' },
       () => heldMembership.promise,
       { strict: true },
     );
-    const queuedJoin = agent.enqueueContextGraphMembershipPersistWrite(
-      'join-cg\0node\0peer',
-      () => agent.enqueueContextGraphSubscriptionPersistWrite('join-cg', async () => { saved.push('subscription'); }),
+    const queuedJoin = agent.contextGraphPersistence.enqueueMembership(
+      { contextGraphId: 'join-cg', principalType: 'node', principalId: 'peer' },
+      () => agent.contextGraphPersistence.enqueueSubscription('join-cg', async () => { saved.push('subscription'); }),
       { strict: true },
     );
 
@@ -553,7 +632,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     // its cursor through the subscription queue after stop() has started.
     const run = (async () => {
       await runGate.promise;
-      await agent.enqueueContextGraphSubscriptionPersistWrite('cg', async () => { saved.push('cursor'); });
+      await agent.contextGraphPersistence.enqueueSubscription('cg', async () => { saved.push('cursor'); });
     })().then(() => { runOutcome = 'written'; }, (error: unknown) => { runOutcome = error; });
     agent.workLifetime.track(run);
 
@@ -566,7 +645,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     expect(runOutcome).toBe('written');
     expect(saved).toEqual(['cursor']);
     expect(agent.node.stop).toHaveBeenCalledOnce();
-    expect(agent.contextGraphSubscriptionPersistence.status().closed).toBe(true);
+    expect(agent.contextGraphPersistence.subscriptionStatus().closed).toBe(true);
   });
 
   it('quarantines start and store teardown when subscription persistence does not drain in time', async () => {
@@ -577,7 +656,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     });
     const agent = shutdownAgent();
     const held = gate();
-    const stuck = agent.enqueueContextGraphSubscriptionPersistWrite('stuck', () => held.promise);
+    const stuck = agent.contextGraphPersistence.enqueueSubscription('stuck', () => held.promise);
 
     try {
       const timeout = await agent.stop().catch((error: unknown) => error);
@@ -615,10 +694,10 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
       drainCoreHostRecordings: vi.fn(async () => {
         seenAtDrain.push({
           fenced: agent.coreHostRecordingsClosed,
-          subscriptionClosed: agent.contextGraphSubscriptionPersistence.status().closed,
+          subscriptionClosed: agent.contextGraphPersistence.subscriptionStatus().closed,
         });
         // The strict persist of a recording that was paused when stop() began.
-        await agent.enqueueContextGraphSubscriptionPersistWrite('hosted', async () => { saved.push('host-row'); });
+        await agent.contextGraphPersistence.enqueueSubscription('hosted', async () => { saved.push('host-row'); });
       }),
     });
 
@@ -626,7 +705,7 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
 
     expect(seenAtDrain).toEqual([{ fenced: true, subscriptionClosed: false }]);
     expect(saved).toEqual(['host-row']);
-    expect(agent.contextGraphSubscriptionPersistence.status().closed).toBe(true);
+    expect(agent.contextGraphPersistence.subscriptionStatus().closed).toBe(true);
     expect(agent.node.stop).toHaveBeenCalledOnce();
   });
 
@@ -636,18 +715,18 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     const agent: any = shutdownAgent();
     agent.vmPromotionAuditInFlight = (async () => {
       await auditGate.promise;
-      await agent.enqueueContextGraphSubscriptionPersistWrite('audited', async () => { saved.push('audit-row'); });
+      await agent.contextGraphPersistence.enqueueSubscription('audited', async () => { saved.push('audit-row'); });
     })();
 
     const stopping = agent.stop();
     await flush();
     expect(agent.node.stop).not.toHaveBeenCalled();
-    expect(agent.contextGraphSubscriptionPersistence.status().closed).toBe(false);
+    expect(agent.contextGraphPersistence.subscriptionStatus().closed).toBe(false);
     auditGate.open();
     await stopping;
 
     expect(saved).toEqual(['audit-row']);
-    expect(agent.contextGraphSubscriptionPersistence.status().closed).toBe(true);
+    expect(agent.contextGraphPersistence.subscriptionStatus().closed).toBe(true);
   });
 });
 
@@ -668,8 +747,8 @@ describe('DKGAgent restart', () => {
       save: async () => undefined,
       delete: async () => undefined,
     });
-    expect((agent as any).contextGraphSubscriptionPersistence).toBeInstanceOf(ContextGraphSubscriptionPersistScheduler);
-    expect((agent as any).contextGraphSubscriptionPersistence.status()).toEqual({
+    expect((agent as any).contextGraphPersistence).toBeInstanceOf(ContextGraphPersistenceCoordinator);
+    expect((agent as any).contextGraphPersistence.subscriptionStatus()).toEqual({
       closed: false, lanes: 0, active: 0, pending: 0,
     });
   });
@@ -683,14 +762,14 @@ describe('DKGAgent restart', () => {
     });
     try {
       await agent.start();
-      expect((agent as any).contextGraphSubscriptionPersistence.status().closed).toBe(false);
+      expect((agent as any).contextGraphPersistence.subscriptionStatus().closed).toBe(false);
       await agent.stop();
-      expect((agent as any).contextGraphSubscriptionPersistence.status()).toEqual({
+      expect((agent as any).contextGraphPersistence.subscriptionStatus()).toEqual({
         closed: true, lanes: 0, active: 0, pending: 0,
       });
 
       await agent.start();
-      expect((agent as any).contextGraphSubscriptionPersistence.status().closed).toBe(false);
+      expect((agent as any).contextGraphPersistence.subscriptionStatus().closed).toBe(false);
       const before = saved.size;
       agent.setContextGraphSubscription('restart-cg', {
         name: 'restart-cg',
@@ -721,11 +800,11 @@ describe('DKGAgent restart', () => {
       (agent as any).subscribedContextGraphs.set('pre-start-cg', sub({ name: 'pre-start-cg' }));
       const pending = agent.persistContextGraphSubscription('pre-start-cg', { revision: 1 });
       await flush();
-      expect((agent as any).contextGraphSubscriptionPersistence.hasLane('pre-start-cg')).toBe(true);
+      expect((agent as any).contextGraphPersistence.hasSubscriptionLane('pre-start-cg')).toBe(true);
       // reopen() refuses while a lane exists, so start() must not call it on a
       // scheduler that was never closed.
       await withinMs(agent.start(), 20_000, 'start() with a write in flight');
-      expect((agent as any).contextGraphSubscriptionPersistence.status().closed).toBe(false);
+      expect((agent as any).contextGraphPersistence.subscriptionStatus().closed).toBe(false);
       held.open();
       await pending;
       expect(saved.get('pre-start-cg')).toMatchObject({ id: 'pre-start-cg', subscribed: true });
@@ -793,7 +872,7 @@ describe('DKGAgent.stop() core-host recording drain (real agent)', () => {
         coreHosted: true,
         onChainId: ON_CHAIN_ID,
       });
-      expect(internals.contextGraphSubscriptionPersistence.status()).toEqual({
+      expect(internals.contextGraphPersistence.subscriptionStatus()).toEqual({
         closed: true, lanes: 0, active: 0, pending: 0,
       });
     } finally {
@@ -811,7 +890,7 @@ describe('DKGAgent.stop() core-host recording drain (real agent)', () => {
 
       // stop() is parked on the tracked recording, which still owes a write.
       expect(internals.coreHostRecordings.size).toBe(1);
-      expect(internals.contextGraphSubscriptionPersistence.status().closed).toBe(false);
+      expect(internals.contextGraphPersistence.subscriptionStatus().closed).toBe(false);
       await expect(internals.recordCoreHostedPublicCg('49', 'refused-cg', { durable: true, nudge: false }))
         .resolves.toBe('closed');
       expect(internals.coreHostRecordings.size).toBe(1);
@@ -838,7 +917,7 @@ describe('DKGAgent.stop() core-host recording drain (real agent)', () => {
       paused = await pausedRecording();
       const { agent, internals, saved, policy, recording } = paused;
       await withinMs(agent.stop(), 20_000, 'stop() with a recording that never finishes');
-      expect(internals.contextGraphSubscriptionPersistence.status()).toEqual({
+      expect(internals.contextGraphPersistence.subscriptionStatus()).toEqual({
         closed: true, lanes: 0, active: 0, pending: 0,
       });
 

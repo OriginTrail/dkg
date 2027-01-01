@@ -118,8 +118,7 @@ export async function retireCommittedContextGraphNamePredecessors(
     membershipStore?: ContextGraphMembershipStore;
     principalId: string;
     destinationCurrent(): boolean;
-    queueSubscription(id: string, write: () => Promise<void>): Promise<void>;
-    queueMembership(key: string, write: () => Promise<void>): Promise<void>;
+    queueMemberSubscription(identity: import('./context-graph-persistence-coordinator.js').MembershipIdentity, write: () => Promise<void>): Promise<void>;
     captureSource(row: PersistedNameBinding): { current(): boolean; complete(): void } | null;
   },
 ): Promise<void> {
@@ -143,8 +142,8 @@ export async function retireCommittedContextGraphNamePredecessors(
     const source = ports.captureSource(predecessor);
     if (!source) return;
     const current = () => ports.destinationCurrent() && source.current();
-    const key = `${predecessor.id}\0node\0${ports.principalId}`;
-    await ports.queueMembership(key, () => ports.queueSubscription(predecessor.id, async () => {
+    const identity = { contextGraphId: predecessor.id, principalType: 'node', principalId: ports.principalId };
+    await ports.queueMemberSubscription(identity, async () => {
       if (!current()) return;
       // Legacy stores cannot prove membership ownership; retire only the saved row.
       if (ports.membershipStore?.loadAll) {
@@ -169,7 +168,7 @@ export async function retireCommittedContextGraphNamePredecessors(
         if (!current()) return;
       }
       source.complete();
-    }));
+    });
   }
 }
 

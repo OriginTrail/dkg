@@ -17,7 +17,7 @@ export class SubscriptionRecoveryMethods extends DKGAgentBase {
     return {
       isCurrent,
       dormancy: id => this.contextGraphSubscriptionDormancyById.get(id),
-      revision: id => this.contextGraphSubscriptionPersistRevisions.get(id) ?? 0,
+      revision: id => this.contextGraphPersistence.revision(id) ?? 0,
       subscription: id => this.subscribedContextGraphs.get(id),
       load: id => store.load ? store.load(id) : store.loadAll().then(rows => rows.find(row => row.id === id) ?? null),
       resolveAuthority: (row, signal) => this.resolveContextGraphSubscriptionBootstrapAuthority(row.id, {
@@ -46,7 +46,7 @@ export class SubscriptionRecoveryMethods extends DKGAgentBase {
       isOwnerCurrent()
       && this.subscribedContextGraphs.get(row.id) === subscription
       && this.contextGraphSubscriptionDormancyById.get(row.id) === 'authorityUnavailable'
-      && (this.contextGraphSubscriptionPersistRevisions.get(row.id) ?? 0) === revision
+      && (this.contextGraphPersistence.revision(row.id) ?? 0) === revision
     );
     await this.activatePersistedContextGraphSubscriptionRecord(row, {
       onChainId, respectActivationCap: true,

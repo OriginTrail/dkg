@@ -863,7 +863,7 @@ describe('Phase D — recordCoreHostedPublicCg', () => {
 
     expect(internals.subscribedContextGraphs.get('raced-first-ack')?.coreHosted).toBe(true);
     expect(commitContextGraphSubscription.calls).toHaveLength(1);
-    await (internals as any).enqueueContextGraphSubscriptionPersistWrite('raced-first-ack', async () => undefined);
+    await (internals as any).contextGraphPersistence.enqueueSubscription('raced-first-ack', async () => undefined);
     expect(saved.filter(row => row.id === 'raced-first-ack')).toEqual([
       expect.objectContaining({ onChainId: '12', coreHosted: true, subscribed: false }),
     ]);

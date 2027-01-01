@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { MockChainAdapter } from '@origintrail-official/dkg-chain';
@@ -22,6 +23,7 @@ const sources = ['event', 'storage', 'checkpoint'] as const;
 type ObservationSource = typeof sources[number];
 
 interface BindingInternals {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   setContextGraphSubscription(
     id: string,
     next: ContextGraphSubInput,
@@ -29,7 +31,6 @@ interface BindingInternals {
   ): ContextGraphSub;
   bindSubscriptionOnChainId(id: string, sub: ContextGraphSub, newId: string): void;
   persistContextGraphSubscription(id: string): Promise<void>;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
   scheduleRfc64CatalogResponsibilityReconciliationV1(id: string): boolean;
   reconcileSwmHostModeSubscription(...args: unknown[]): Promise<void>;
   ensureStorageAckVmPromotion(request: { contextGraphId: string; swmGraphId: string; operation: 'publish' }): Promise<{ ok: boolean }>;
@@ -107,7 +108,7 @@ async function fixture(hostOnly = false) {
   const persist = vi.spyOn(internals, 'persistContextGraphSubscription');
   const reverse = vi.spyOn(chain, 'resolveContextGraphIdByNameHash');
   const query = vi.spyOn(agent.store, 'query');
-  const drainPersistence = () => internals.enqueueContextGraphSubscriptionPersistWrite(
+  const drainPersistence = () => internals.contextGraphPersistence.enqueueSubscription(
     LOCAL_ID, async () => undefined,
   );
   return {
@@ -460,7 +461,7 @@ describe('duplicate Context Graph name hash observations', () => {
     vi.spyOn(f.chain, 'isContextGraphActiveOnChain').mockImplementation(async id => id !== BigInt(OWNED_ID));
     vi.spyOn(f.chain, 'getContextGraphAccessPolicy').mockResolvedValue(0);
     const result = await f.internals.recordCoreHostedPublicCg(FOREIGN_ID, local, { nudge: false });
-    await f.internals.enqueueContextGraphSubscriptionPersistWrite(local, async () => undefined);
+    await f.internals.contextGraphPersistence.enqueueSubscription(local, async () => undefined);
     expect(result).toBe(numeric ? 'recorded' : 'binding-pending');
     if (numeric) {
       expect(f.internals.subscribedContextGraphs.get(local)?.onChainHash).toBeUndefined();

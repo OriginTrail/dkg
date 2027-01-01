@@ -15,7 +15,7 @@ function fixture() {
     contextGraphSubscriptionRehydrationStatus: { persistedTotal: 0, activated: 0,
       hostedActivated: 0, hostedActivatedIds: [], rehydrationEnabled: true, activationCap: 1 },
     subscribedContextGraphs: new Map(),
-    clearContextGraphSubscriptionPersistRevisionStateIfIdle: vi.fn(),
+    contextGraphPersistence: { clearRevisionIfIdle: vi.fn() },
     eventBus: { emit: vi.fn() },
   });
   agent.contextGraphSubscriptionActivations = createTestSubscriptionActivations(agent);
@@ -95,7 +95,7 @@ it('accounts mixed active and dormant clear/deactivation as one batch before can
     dormancy: expect.arrayContaining([[ids[2], 'deactivated'], [ids[3], 'deactivated']]),
     pending: [], slots: [] }]);
   expect(await Promise.all(accountingWaits)).toEqual(ids.map(() => ({ kind: 'cancelled' })));
-  expect(agent.clearContextGraphSubscriptionPersistRevisionStateIfIdle.mock.calls).toEqual([[ids[0]], [ids[1]]]);
+  expect(agent.contextGraphPersistence.clearRevisionIfIdle.mock.calls).toEqual([[ids[0]], [ids[1]]]);
   expect(agent.getContextGraphSubscriptionRehydrationStatus()).toMatchObject({ persistedTotal: 2, activated: 0, hostedActivated: 0, dormant: 2 });
   expect([...agent.contextGraphSubscriptionRehydrationPendingIds]).toEqual([]);
   expect([...agent.contextGraphSubscriptionRehydrationSlotIds]).toEqual([]);
@@ -159,5 +159,5 @@ it('cancels an attempt once without publishing bookkeeping or changing lifecycle
   expect([...agent.contextGraphSubscriptionRehydrationPendingIds]).toEqual([id]);
   expect([...agent.contextGraphSubscriptionRehydrationSlotIds]).toEqual([id]);
   expect([...agent.contextGraphSubscriptionDormancyById]).toEqual([[id, 'activationCap']]);
-  expect(agent.clearContextGraphSubscriptionPersistRevisionStateIfIdle).not.toHaveBeenCalled();
+  expect(agent.contextGraphPersistence.clearRevisionIfIdle).not.toHaveBeenCalled();
 });

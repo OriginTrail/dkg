@@ -621,7 +621,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     /** Leaves, and resolves once the stored subscription is gone. */
     const leave = async () => {
       member.agent.unsubscribeFromContextGraph(contextGraphId);
-      await member.agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {});
+      await member.agent.contextGraphPersistence.enqueueSubscription(contextGraphId, async () => {});
       expect(saved.subscriptions.get(contextGraphId)?.subscribed).not.toBe(true);
     };
     const approvals = joinMessagesOf(curator.agent);
@@ -689,7 +689,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const written: unknown[] = [];
     const atStart: unknown[] = [];
     const stored = vi.spyOn(member.agent, 'persistJoinApprovalStateStrict').mockImplementation(async (...args) => {
-      await member.agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {}); // What is queued.
+      await member.agent.contextGraphPersistence.enqueueSubscription(contextGraphId, async () => {}); // What is queued.
       atStart.push([live()?.syncMode, saved.subscriptions.get(contextGraphId)?.subscribed === true, approvedMembers()]);
       const save = saved.subscriptions.set.bind(saved.subscriptions);
       if (atStart.length === 1) {
@@ -789,7 +789,7 @@ describe('what the user chose, across a join the node does by itself', () => {
     const sent = await joinState(before.agent, contextGraphId, before.address);
     expect(sent).toMatchObject({ status: 'pending', origin: again ? 'manual-retry' : 'manual' });
     before.agent.unsubscribeFromContextGraph(contextGraphId);
-    await before.agent.enqueueContextGraphSubscriptionPersistWrite(contextGraphId, async () => {}); // What is queued.
+    await before.agent.contextGraphPersistence.enqueueSubscription(contextGraphId, async () => {}); // What is queued.
     await before.agent.stop();
 
     // The curator decides after the restart.

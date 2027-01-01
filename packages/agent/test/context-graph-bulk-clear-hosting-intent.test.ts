@@ -1,3 +1,4 @@
+import { ContextGraphPersistenceCoordinator } from '../src/context-graph-persistence-coordinator.js';
 import { DKGEvent } from '@origintrail-official/dkg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
@@ -9,10 +10,10 @@ import type { ContextGraphSub, ContextGraphSubscriptionRecord, ContextGraphSubsc
 const LOCAL = 'bulk-clear-saved-core';
 const HASH = ethers.keccak256(ethers.toUtf8Bytes(LOCAL));
 interface State {
+  contextGraphPersistence: ContextGraphPersistenceCoordinator;
   node: unknown;
   gossip: unknown;
   subscribedContextGraphs: Map<string, ContextGraphSub>;
-  enqueueContextGraphSubscriptionPersistWrite(id: string, write: () => Promise<void>): Promise<void>;
 }
 function deferred() {
   let resolve!: () => void;
@@ -52,7 +53,7 @@ async function fixture(hosted: boolean, unbound = false) {
     outcome: 'unavailable', source: 'registered-chain', reason: 'temporary-authority-outage', metadataBootstrap: 'eligible',
   });
   await agent.rehydrateContextGraphSubscriptions(null);
-  const drain = () => state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => undefined);
+  const drain = () => state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => undefined);
   return { agent, state, store, original, rows, save, remove, drain };
 }
 
@@ -76,7 +77,7 @@ describe('bulk clear preserves independent saved Core hosting', () => {
     expect(state.contextGraphSubscriptionDormancyById.has('never-seen')).toBe(false);
     const subscription = f.agent.subscribeToContextGraph('never-seen', { syncMode: 'on-demand' });
     expect(subscription.syncMode).toBe('on-demand');
-    await state.enqueueContextGraphSubscriptionPersistWrite('never-seen', async () => undefined);
+    await state.contextGraphPersistence.enqueueSubscription('never-seen', async () => undefined);
     expect(f.rows.has('never-seen')).toBe(false);
   });
 
@@ -348,7 +349,7 @@ describe('bulk clear preserves independent saved Core hosting', () => {
 
   it('rechecks durable hosting after an earlier native queued write settles', async () => {
     const f = await fixture(false); const entered = deferred(); const release = deferred();
-    const earlier = f.state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => {
+    const earlier = f.state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => {
       entered.resolve(); await release.promise;
       await f.store.save({ ...f.original, subscribed: false, coreHosted: true });
     });
@@ -373,7 +374,7 @@ describe('bulk clear preserves independent saved Core hosting', () => {
 
   it('still clears a non-hosted pending save in native FIFO order', async () => {
     const f = await fixture(false); const entered = deferred(); const release = deferred();
-    const earlier = f.state.enqueueContextGraphSubscriptionPersistWrite(LOCAL, async () => {
+    const earlier = f.state.contextGraphPersistence.enqueueSubscription(LOCAL, async () => {
       entered.resolve(); await release.promise; await f.store.save(f.original);
     });
     await entered.promise;
