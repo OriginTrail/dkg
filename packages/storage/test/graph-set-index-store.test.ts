@@ -717,7 +717,7 @@ describe('GraphSetIndexStore', () => {
   it.each(['pattern', 'prefix', 'all'])('rechecks an estimated zero following a %s delete', async method => {
     const graph = 'urn:removed';
     const inner = Object.assign(new OxigraphStore(), { estimatedDeleteCounts: true as const });
-    const store = new GraphSetIndexStore(inner);
+    const store = new GraphSetIndexStore(Object.assign(new CountingStore(inner), { innerStore: inner }));
     await store.insert([q(graph, 'urn:remove')]);
     expect(await store.listGraphs()).toEqual([graph]);
     const drop = async () => { await inner.dropGraph(graph); return 0; };

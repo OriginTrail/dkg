@@ -174,11 +174,10 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private pendingFullRefresh: PendingFullRefreshSource | null = null;
 
   readonly graphEnumerationVisibility;
-  private readonly estimatedDeletes: boolean;
-
+  private readonly deleteChanged: ((removed: number) => boolean) | undefined;
   constructor(inner: TripleStore, options: GraphSetIndexStoreOptions = {}) {
-    this.estimatedDeletes = findTripleStoreCapability(inner, (candidate): candidate is TripleStore =>
-      (candidate as Partial<TripleStore>)?.estimatedDeleteCounts === true) !== null;
+    this.deleteChanged = findTripleStoreCapability(inner, (candidate): candidate is TripleStore =>
+      (candidate as Partial<TripleStore>)?.estimatedDeleteCounts === true) ? undefined : removed => removed > 0;
     this.inner = inner;
     this.innerStore = inner;
     this.graphEnumerationVisibility = composeGraphEnumerationVisibility(inner, graph => !isStorageHiddenGraph(graph));
@@ -214,7 +213,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   async deleteByPattern(pattern: Partial<Quad>, options?: QueryOptions): Promise<number> {
     return runLogicalStoreMutation(this.inner, 'deleteByPattern', options, options =>
       this.runMutation('deleteByPattern', DELETE_POLICY, pattern.graph ? [pattern.graph] : undefined, options,
-        () => this.inner.deleteByPattern(pattern, options), (removed) => this.estimatedDeletes || removed > 0));
+        () => this.inner.deleteByPattern(pattern, options), this.deleteChanged));
   }
 
   async deleteByPatternWithoutCount(
@@ -484,7 +483,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   async deleteBySubjectPrefix(graphUri: string, prefix: string, options?: QueryOptions): Promise<number> {
     return runLogicalStoreMutation(this.inner, 'deleteBySubjectPrefix', options, options =>
       this.runMutation('deleteBySubjectPrefix', DELETE_POLICY, [graphUri], options,
-        () => this.inner.deleteBySubjectPrefix(graphUri, prefix, options), (removed) => this.estimatedDeletes || removed > 0));
+        () => this.inner.deleteBySubjectPrefix(graphUri, prefix, options), this.deleteChanged));
   }
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
