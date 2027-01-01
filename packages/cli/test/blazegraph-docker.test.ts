@@ -578,6 +578,12 @@ describe('provisionBlazegraphDocker', () => {
     expect(BLAZEGRAPH_LOG_MAX_FILE).toBe('20');
     expect(runCall).toBeDefined();
     const runArgs = runCall ?? [];
+    expect(runArgs).toContain('--health-cmd');
+    const probe = runArgs[runArgs.indexOf('--health-cmd') + 1];
+    expect(probe).toContain('http://127.0.0.1:8080/bigdata/namespace/mynode/sparql');
+    expect(probe).toContain('GRAPH');
+    expect(runArgs).toContain('--health-start-period');
+    expect(runArgs[runArgs.indexOf('--health-start-period') + 1]).toBe('2m');
     expect(valuesForDockerFlag(runArgs, '-p')).toEqual([
       `127.0.0.1:10001:${BLAZEGRAPH_CONTAINER_PORT}`,
     ]);

@@ -16,6 +16,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { BLAZEGRAPH_JAVA_OPTS_VARIABLE } from './blazegraph-jvm.js';
 
+const HEALTH_START_MINUTES = 2;
+
 /**
  * What DKG sets on its Blazegraph container, as data. blazegraphRunArgs writes these settings as `docker run`
  * arguments, and blazegraphInspectedSettings names the fields `docker container inspect` shows them in, so a check
@@ -43,7 +45,7 @@ export function blazegraphRunArgs(settings: BlazegraphContainerSettings): string
     'run',
     '-d',
     '--restart', settings.restartPolicy,
-    ...(settings.healthCommand ? ['--health-cmd', settings.healthCommand, '--health-start-period', '2m'] : []),
+    ...(settings.healthCommand ? ['--health-cmd', settings.healthCommand, '--health-start-period', `${HEALTH_START_MINUTES}m`] : []),
     '--name', settings.name,
     '-p', `${publish.hostIp}:${publish.hostPort}:${publish.containerPort}`,
     ...Object.entries(settings.env).flatMap(([key, value]) => ['-e', `${key}=${value}`]),
@@ -56,7 +58,7 @@ export function blazegraphRunArgs(settings: BlazegraphContainerSettings): string
 
 export function managedHealthcheck(settings: BlazegraphContainerSettings) {
   return settings.healthCommand
-    ? { Test: ['CMD-SHELL', settings.healthCommand], StartPeriod: 120_000_000_000 }
+    ? { Test: ['CMD-SHELL', settings.healthCommand], StartPeriod: HEALTH_START_MINUTES * 60 * 1_000_000_000 }
     : undefined;
 }
 

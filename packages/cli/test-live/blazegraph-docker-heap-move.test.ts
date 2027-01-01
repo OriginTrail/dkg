@@ -224,10 +224,17 @@ it('reports a healthy empty namespace using the managed Docker probe', async () 
     docker(spec.dockerRunArgs(port, '-Xmx384m -XX:+ExitOnOutOfMemoryError'));
     await waitFor('the managed container to answer', 180_000, async () =>
       (await fetch(`${base}/bigdata/status`, { signal: AbortSignal.timeout(5000) })).ok ? true : undefined);
+    const health = () => JSON.parse(docker(['inspect', '--format', '{{json .State.Health}}', name]));
+    // Only count a Docker probe started after /status was already reachable.
+    const readyAt = Date.now();
+    await waitFor('a failed probe for the missing namespace', 100_000, async () => {
+      const log = health()?.Log as Array<{ Start: string; ExitCode: number }> | undefined;
+      return log?.some(row => Date.parse(row.Start) >= readyAt && row.ExitCode !== 0) ? true : undefined;
+    });
+    expect(health()?.Status).not.toBe('healthy');
     const { sparqlUrl } = await new BlazegraphNamespaceManager({
       namespaceApiUrl: blazegraphNamespaceApiUrlFromBaseUrl(base),
     }).ensure(ns);
-    const health = () => JSON.parse(docker(['inspect', '--format', '{{json .State.Health}}', name]));
     try {
       await waitFor('a healthy namespace probe', 100_000, async () => health()?.Status === 'healthy' ? true : undefined);
       expect(await statementCount(sparqlUrl)).toBe(0);
