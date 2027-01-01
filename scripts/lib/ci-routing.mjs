@@ -747,6 +747,11 @@ export const SUPPORT_PATH_ROUTES = Object.freeze([
     reason: 'storage conformance runs in the Blazegraph lane',
   },
   {
+    pattern: /^bench\/storage-amplification(?:-totals)?\.mjs$/,
+    lanes: ['bura_cli', 'tornado_core', 'tornado_blazegraph'],
+    reason: 'storage amplification tests load the benchmark and its byte accounting',
+  },
+  {
     // The CLI benchmark tests import the esbench suites and their support.
     pattern: /^bench\//,
     lanes: ['bura_cli'],
