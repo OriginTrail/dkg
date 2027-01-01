@@ -91,12 +91,19 @@ export function hideReadGraphPartitions(
 }
 
 function applyEdits(text: string, edits: SourceEdit[]): string {
-  let source = text;
-  // From the end; at one offset, a replacement before an insertion, so the insertion stays in front of it.
+  if (!edits.length) return text;
+  // Walk right to left so a replacement precedes any insertion at its start.
+  // Keep slices of the original: reslicing the growing query at each GRAPH
+  // flattens a new string for every filter in a wide query.
+  const pieces: string[] = [];
+  let cursor = text.length;
   for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
-    source = `${source.slice(0, edit.start)}${edit.text}${source.slice(edit.end)}`;
+    if (edit.end > cursor) throw new UnscopedReadGraphQueryError('Overlapping graph rewrites');
+    pieces.push(text.slice(edit.end, cursor), edit.text);
+    cursor = edit.start;
   }
-  return source;
+  pieces.push(text.slice(0, cursor));
+  return pieces.reverse().join('');
 }
 
 const NOT_A_TRIPLE_START = new Set(['FILTER', 'BIND', 'VALUES', 'OPTIONAL', 'MINUS', 'GRAPH', 'SERVICE', 'SELECT']);
