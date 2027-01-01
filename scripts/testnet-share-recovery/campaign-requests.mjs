@@ -2,10 +2,10 @@ import { getAllJobPages } from './job-pages.mjs';
 import { performance } from 'node:perf_hooks';
 
 export function campaignRequests({ base, token, log, timeoutMs, fetchImpl = fetch, deadline = ms => AbortSignal.timeout(ms) }) {
-  async function request(route, body, label, timeout = timeoutMs, signal) {
+  async function request(route, body, label, signal = deadline(timeoutMs)) {
     const startedAt = new Date().toISOString(), start = performance.now();
     try {
-      const r = await fetchImpl(base + route, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal: signal ?? AbortSignal.timeout(timeout) });
+      const r = await fetchImpl(base + route, { method: body ? 'POST' : 'GET', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined, signal });
       const text = await r.text(); let value; try { value = JSON.parse(text); } catch { value = { text }; }
       const result = { label, route, startedAt, durationMs: performance.now() - start, status: r.status, value };
       log(result); return result;
@@ -16,8 +16,8 @@ export function campaignRequests({ base, token, log, timeoutMs, fetchImpl = fetc
   async function requestAllJobs(route, label) {
     try {
       // The observer's timeout covers the walk, including any in-flight page.
-      const signal = deadline(timeoutMs);
-      return await getAllJobPages(pageRoute => request(pageRoute, undefined, label, undefined, signal), route, undefined, signal);
+      return await getAllJobPages((pageRoute, signal) => request(pageRoute, undefined, label, signal),
+        route, { signal: deadline(timeoutMs) });
     }
     catch (e) { return { label, route, status: null, error: e.message }; }
   }

@@ -15,13 +15,13 @@ export const JOB_PAGE_SIZE = 1000;
  * Every job of a list route, as the response of the complete route: `{ status: 200, value: { jobs } }` plus the first page's
  * request fields, so the evidence files keep the shape the verifiers read.
  *
- * `get(route)` resolves `{ status, value, ... }`, the value being the parsed body. A page that is not a `200` with a `jobs` array
+ * `get(route, signal)` resolves `{ status, value, ... }`, the value being the parsed body. A page that is not a `200` with a `jobs` array
  * ends the walk and is returned as it came, so the caller sees the failure exactly as a single read would show it. A first answer
  * with neither `complete` nor `nextCursor` is the complete list of a daemon that predates paging (it ignored the parameters) and is
  * returned as it came. Any other answer that cannot be continued (an incomplete page with no new cursor) throws: continuing could
  * repeat or skip jobs, and a truncated list must never be taken for a complete one.
  */
-export async function getAllJobPages(get, route, pageSize = JOB_PAGE_SIZE, signal) {
+export async function getAllJobPages(get, route, { pageSize = JOB_PAGE_SIZE, signal } = {}) {
   // Do not let a cycling daemon or a growing history turn a poll into
   // unbounded work. No partial observation is evidence about absence.
   const seen = new Set();
@@ -31,7 +31,7 @@ export async function getAllJobPages(get, route, pageSize = JOB_PAGE_SIZE, signa
   for (;;) {
     signal?.throwIfAborted();
     const params = new URLSearchParams({ pageSize: String(pageSize), ...(cursor === undefined ? {} : { cursor }) });
-    const page = await get(`${route}${route.includes('?') ? '&' : '?'}${params}`);
+    const page = await get(`${route}${route.includes('?') ? '&' : '?'}${params}`, signal);
     signal?.throwIfAborted();
     first ??= page;
     const body = page.value;

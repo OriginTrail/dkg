@@ -53,7 +53,7 @@ if (mode === 'prepare') {
         if (!fs.existsSync(path.join(home, `2963-fault-${name}.json`))) continue;
         for (const author of [undefined, campaign.author]) {
           const params = new URLSearchParams({ contextGraphId: cg, ...(author ? { agentAddress: author } : {}) });
-          await request(`/api/knowledge-assets/${name}?${params}`, undefined, `recovery-observe:${name}:${author ?? 'default'}`, campaign.readTimeoutMs);
+          await request(`/api/knowledge-assets/${name}?${params}`, undefined, `recovery-observe:${name}:${author ?? 'default'}`, AbortSignal.timeout(campaign.readTimeoutMs));
         }
       }
       if (monitoring) await new Promise(resolve => setTimeout(resolve, campaign.observationIntervalMs));
