@@ -45,7 +45,7 @@ import { enforceSignedRequestPostBody } from '../auth.js';
 import { knownNotWritableAnswer, resolveAwaitingWriteReadiness, type ContextGraphSubscriptionReader, type KnownNotWritable } from './context-graph-write-readiness.js';
 import type { CorsAllowlist } from './state.js';
 import { admissionStep, noteAdmissionResponse } from './async-admission-trace.js';
-import { recordStoreInternalLimitDiagnostic } from './store-internal-limit.js';
+import { renderWithStoreDiagnostic } from './store-internal-limit.js';
 
 export function isPayloadTooLargeError(err: unknown): err is PayloadTooLargeError {
   if (err instanceof PayloadTooLargeError) return true;
@@ -155,8 +155,7 @@ export function respondIfStoreUnavailable(
 ): StoreUnavailableOutcome | null {
   const classified = classifyStoreUnavailable(err);
   if (!classified) return null;
-  renderUnavailable(res, classified.body, { 'Retry-After': '1' });
-  if (classified.diagnostic) recordStoreInternalLimitDiagnostic(classified.diagnostic);
+  renderWithStoreDiagnostic(classified.diagnostic, () => renderUnavailable(res, classified.body, { 'Retry-After': '1' }));
   return classified.outcome;
 }
 

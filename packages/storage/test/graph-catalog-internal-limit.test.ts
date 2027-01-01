@@ -27,6 +27,7 @@ import {
   internalCatalogReadOptions,
   readCompleteGraphCatalog,
 } from '../src/graph-catalog-internal-limit.js';
+import * as catalogBytes from '../src/graph-catalog-response-limit.js';
 import { measureGraphCatalogBytes } from '../src/graph-catalog-response-limit.js';
 import { deserializeWorkerErrorV1, serializeWorkerErrorV1 } from '../src/worker-error-protocol.js';
 import { CountingStore, q } from './graph-set-index-store-harness.js';
@@ -199,16 +200,14 @@ describe('a caller pays for, and is bounded by, what it receives', () => {
     const inner = await seeded();
     const store = new GraphSetIndexStore(inner, { revalidateMs: 60_000 });
     try {
-      const measured = await store.acquireSortedGraphInventory();
-      expect((await store.acquireSortedGraphInventory()).graphs).toBe(measured.graphs);
-      const graphs = new Proxy(measured.graphs, { get(target, key, receiver) {
-        if (key === Symbol.iterator || (typeof key === 'string' && /^\d+$/.test(key))) {
-          throw new Error('cached catalog was remeasured');
-        }
-        return Reflect.get(target, key, receiver);
-      } });
-      vi.spyOn(store, 'acquireSortedGraphInventory').mockResolvedValue({ ...measured, graphs });
-      expect(await loadSortedGraphCatalog(store)).toBe(graphs);
+      const measure = vi.spyOn(catalogBytes, 'measureGraphCatalogBytes');
+      try {
+        const graphs = await loadSortedGraphCatalog(store);
+        expect(measure).toHaveBeenCalled();
+        measure.mockClear();
+        expect(await loadSortedGraphCatalog(store)).toBe(graphs);
+        expect(measure).not.toHaveBeenCalled();
+      } finally { measure.mockRestore(); }
     } finally { await store.close(); }
   });
 

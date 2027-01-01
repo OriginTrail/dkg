@@ -39,10 +39,6 @@ export async function acquireGraphInventory(store: TripleStore, prefix?: string,
 export async function readGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
   return boundGraphInventory(await acquireGraphInventory(store, undefined, options), options);
 }
-/** One complete inventory acquisition; its ceiling is independent of a caller's requested slice. */
-export function readCompleteGraphInventory(store: TripleStore, options?: QueryOptions): Promise<MeasuredGraphInventory> {
-  return acquireGraphInventory(store, undefined, options);
-}
 export async function readGraphInventoryByPrefix(store: TripleStore, prefix: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {
   return boundGraphInventory(await acquireGraphInventory(store, prefix, options), options);
 }

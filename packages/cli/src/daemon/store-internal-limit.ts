@@ -79,6 +79,12 @@ export function storeInternalLimitResponseBody(fields: StoreInternalLimitFields)
 }
 
 /** Called only after a 503 body was rendered, never while classifying a failure. */
+export function renderWithStoreDiagnostic<T>(fields: StoreInternalLimitFields | undefined, send: () => T): T {
+  const result = send();
+  if (fields) recordStoreInternalLimitDiagnostic(fields);
+  return result;
+}
+
 export function recordStoreInternalLimitDiagnostic(fields: StoreInternalLimitFields): void {
   try { recordStoreInternalLimit(fields); } catch { /* diagnostics cannot alter an answer */ }
 }

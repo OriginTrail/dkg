@@ -321,7 +321,7 @@ import {
 } from '../local-agents.js';
 
 import { actorFromRequestContext, type RequestContext } from './context.js';
-import { recordStoreInternalLimitDiagnostic } from '../store-internal-limit.js';
+import { renderWithStoreDiagnostic } from '../store-internal-limit.js';
 import { classifyRetryableUnavailable } from './knowledge-assets-error-mapping.js';
 
 type ResolveOk<T> = { ok: true; value: T };
@@ -609,13 +609,11 @@ export async function handleEpcisRoutes(ctx: RequestContext): Promise<void> {
       }
       const retry = written ? undefined : classifyRetryableUnavailable(err);
       const message = sanitizeRpcMessage(err instanceof Error ? err.message : String(err));
-      const sent = jsonResponse(res, 503, {
+      return renderWithStoreDiagnostic(retry?.storeDiagnostic, () => jsonResponse(res, 503, {
         error: "EnqueueFailed",
         message: written ? `${message.replace(/\.$/, '')}. ${lookBeforeResending(cg.value, sg.value, written)}` : message,
         ...(written || retry ? { retryable: !written } : {}),
-      }, undefined, retry?.headers);
-      if (retry?.storeDiagnostic) recordStoreInternalLimitDiagnostic(retry.storeDiagnostic);
-      return sent;
+      }, undefined, retry?.headers));
     }
   }
 }

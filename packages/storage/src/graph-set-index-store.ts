@@ -1,4 +1,4 @@
-import { acquireGraphInventory, filterGraphInventory, measureGraphInventory, readCompleteGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
+import { acquireGraphInventory, filterGraphInventory, measureGraphInventory, boundGraphInventory, type MeasuredGraphInventory } from './graph-inventory-materialization.js';
 import { dispatchSubjectProjection, PreparedSubjectProjection } from './subject-projection.js';
 import { graphCatalogFlightKey } from './graph-catalog-flight-key.js';
 import { internalCatalogReadOptions, isStoreInternalLimitError } from './graph-catalog-internal-limit.js';
@@ -553,7 +553,7 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
       let discovered: MeasuredGraphInventory;
       try {
         discovered = await timeGraphCatalogRefresh(graphCatalogRefreshKind(sourceForScan),
-          () => readCompleteGraphInventory(this.inner, scanOptions));
+          () => acquireGraphInventory(this.inner, undefined, scanOptions));
         this.revalidateFailure = null;
       } finally {
         this.presence.end(listing);
