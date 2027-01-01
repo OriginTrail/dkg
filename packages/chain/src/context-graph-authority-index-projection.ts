@@ -99,6 +99,23 @@ export interface ContextGraphAuthorityIndexProjectionOptions {
   readonly now?: () => number;
 }
 
+type ProjectionSource = ContextGraphAuthorityProjectionServedEvidence['source'];
+const served: Record<ProjectionSource, number> = { scan: 0, cache: 0, log: 0, 'stale-cache': 0 };
+
+/** Process-wide projection decisions, including retained reads. No graph, peer or endpoint labels. */
+export function snapshotAuthorityProjectionSources(): Readonly<Record<ProjectionSource, number>> {
+  return { ...served };
+}
+
+function reportSource(
+  observer: ((evidence: ContextGraphAuthorityProjectionServedEvidence) => void) | undefined,
+  source: ProjectionSource,
+  ageMs: number,
+): void {
+  served[source]++;
+  observer?.(Object.freeze({ source, ageMs }));
+}
+
 /**
  * How one finalized authority read was answered.
  *
@@ -591,10 +608,8 @@ export class ContextGraphAuthorityIndexProjectionCache {
         // nothing else; reporting it as a scan let a consumer read local rows as
         // proof that every endpoint was alive, which is the one thing a fold
         // cannot witness.
-        input.onServed?.(Object.freeze({
-          source: projectionFoldedStoredRows(completed) ? 'log' : 'scan',
-          ageMs: Math.max(0, this.#now() - projection.fetchedAtMs),
-        }));
+        reportSource(input.onServed, projectionFoldedStoredRows(completed) ? 'log' : 'scan',
+          Math.max(0, this.#now() - projection.fetchedAtMs));
       }
     } catch (error) {
       // A caller that left did not observe an RPC failure.
@@ -728,12 +743,8 @@ export class ContextGraphAuthorityIndexProjectionCache {
     // scan, and neither is true of rows the tick folded. `stale-cache` wins when
     // it applies, because "a refresh FAILED" is the stronger statement — it is
     // evidence against the pool, where a fold is merely silent about it.
-    input.onServed?.(Object.freeze({
-      source: !fresh
-        ? 'stale-cache'
-        : (projectionFoldedStoredRows(projection) ? 'log' : 'cache'),
-      ageMs,
-    }));
+    const source = !fresh ? 'stale-cache' : projectionFoldedStoredRows(projection) ? 'log' : 'cache';
+    reportSource(input.onServed, source, ageMs);
     return { hit: true, value: projected.value };
   }
 
