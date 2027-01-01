@@ -29,10 +29,12 @@ export const minutesFor = (files) => Math.min(45, Math.max(10, Math.ceil(files.r
 /**
  * `files`: this machine's part of the plan. `known`: the list. `server`: Blazegraph's address with its path. `minutes`:
  * after that nothing new starts. `root` has to be installed and built. Vitest's own output goes to files in `work`.
- * `keep` gets the results after every try, so that a machine that is stopped loses only the last one.
+ * `keep` gets the results after every try, so that a machine that is stopped loses only the last one. It gets an empty
+ * one first, in the place of what an earlier run left.
  */
 export async function runFiles({ files, known, server, root, work, minutes, keep, log = console.log }) {
   mkdirSync(work, { recursive: true });
+  keep({ control: true, files: {} });
   const began = Date.now();
   const end = began + minutes * 60_000;
   /** What the code under test makes a namespace with. */

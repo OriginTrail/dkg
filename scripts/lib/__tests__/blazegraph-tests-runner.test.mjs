@@ -87,9 +87,9 @@ test('what a try shows is kept before the next one starts', async (t) => {
   const { run } = checkout(t, { 'new on blazegraph': [{ x: 'Error: no' }], 'new on oxigraph': [{ x: '' }] });
   const kept = [];
   await run(['new', 'ends'], undefined, kept);
-  // Both together, each one alone, and then the new failure twice more.
+  // Nothing at first, then both together, each one alone, and the new failure twice more.
   assert.deepEqual(kept.map(({ files }) => Object.values(files).map((record) => ['first', 'second', 'oxigraph'].filter((one) => record[one]).join(' + ') || 'nothing')),
-    [['nothing', 'nothing'], ['first', 'nothing'], ['first', 'nothing'], ['first + second', 'nothing'], ['first + second + oxigraph', 'nothing']]);
+    [[], ['nothing', 'nothing'], ['first', 'nothing'], ['first', 'nothing'], ['first + second', 'nothing'], ['first + second + oxigraph', 'nothing']]);
 });
 
 test('no file starts when the control does not behave on one of the stores, and no result of an earlier run in the same folder counts', async (t) => {
@@ -101,7 +101,9 @@ test('no file starts when the control does not behave on one of the stores, and 
   assert.deepEqual([again.first, again.namespaces], [undefined, undefined]);
   calls();
   answer({ 'good on blazegraph': [{ x: '' }] });
-  assert.deepEqual(await run(['good']), { control: false, files: {} });
+  const kept = [];
+  await run(['good'], { red: {} }, kept);
+  assert.deepEqual(kept, [{ control: true, files: {} }, { control: false, files: {} }]);
   assert.deepEqual(calls(), ['control on blazegraph', 'control on blazegraph']);
   // The comparison would ask Blazegraph once more.
   answer({ ...CONTROL, 'control on oxigraph': CONTROL['control on blazegraph'], 'good on blazegraph': [{ x: '' }] });
