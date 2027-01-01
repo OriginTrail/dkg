@@ -221,6 +221,7 @@ function makeReader(options: {
   source?: ChainEventLogAuthoritySource | undefined;
   sourceProvider?: () => ChainEventLogAuthoritySource | undefined;
   contractAddress?: string;
+  currentStorage?: () => string;
   finalityConfirmations?: number;
   latestBlockNumber?: () => number;
   /** The projection cache's clock, where a test has to age a projection. */
@@ -252,7 +253,9 @@ function makeReader(options: {
     index,
     deploymentId: DEPLOYMENT,
     initialize: async () => undefined,
-    requireContextGraphStorage: () => base,
+    requireContextGraphStorage: () => options.currentStorage
+      ? new ethers.Contract(options.currentStorage(), loadAbi('ContextGraphStorage'), provider)
+      : base,
     // Two attempts, then surface: enough for a retryable fence refusal to be
     // observable as a retry rather than as an infinite loop.
     readTipProvider: async (_label, read, opts) => {
@@ -846,6 +849,29 @@ describe('Context Graph authority index over the one log', () => {
     const cheap = makeReader({ store, source: logSource(store) });
     expect(await cheap.reader.resolveFinalizedContextGraphIdByNameHash(NAME_HASH)).toBe(7n);
     expect(cheap.calls.getLogs).toBe(0);
+  });
+
+  it('skips the retired event source when the Hub rotates during anchor resolution', async () => {
+    const store = seededStore();
+    const original = logSource(store);
+    const readContextGraphEvents = vi.fn(original.pageSource.readContextGraphEvents.bind(original.pageSource));
+    let address = STORAGE;
+    const source: ChainEventLogAuthoritySource = {
+      ...original,
+      pageSource: { ...original.pageSource, readContextGraphEvents },
+      async resolveAnchor(input) {
+        const result = await original.resolveAnchor(input);
+        address = ROTATED_STORAGE;
+        index.clear();
+        return result;
+      },
+    };
+    const { reader, index, authorityLogs } = makeReader({ store, source, currentStorage: () => address });
+    authorityLogs.push({ ...liveCreationLog(20, 7n, NAME_HASH), address: ROTATED_STORAGE } as ethers.Log);
+    const snapshot = await reader.readContextGraphAuthoritySnapshot(7n);
+    expect(address).toBe(ROTATED_STORAGE);
+    expect(snapshot.governanceContract).toBe(ROTATED_STORAGE);
+    expect(readContextGraphEvents).not.toHaveBeenCalled();
   });
 
   it('never reads a log bound to the ContextGraphStorage the Hub rotated away from', async () => {

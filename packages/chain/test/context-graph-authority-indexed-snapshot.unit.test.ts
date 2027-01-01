@@ -121,7 +121,7 @@ function makeIndexedAuthorityAdapter(
     ...(options.indexTickMs === undefined ? {} : { indexTickMs: options.indexTickMs }),
   });
   adapter.initialized = true;
-  adapter.init = async () => {};
+  let storageAddress = GOVERNANCE;
   adapter.cgRegistryScanPageSize = options.authorityIndexPageSize ?? 10;
 
   const evidence: IndexedAuthorityEvidence = {
@@ -289,6 +289,16 @@ function makeIndexedAuthorityAdapter(
   adapter.contracts = {
     contextGraphStorage: { connect: () => contract, getAddress: contract.getAddress },
   };
+  // Simulate Hub resolution only. Keep the old contract handle stable until
+  // production init() asks the Hub for the replacement.
+  adapter.initContracts = async () => {
+    const bound = storageAddress;
+    adapter.contracts.contextGraphStorage = {
+      connect: () => ({ ...contract, getAddress: async () => bound }),
+      getAddress: async () => bound,
+    };
+    adapter.initialized = true;
+  };
   adapter.readTipProvider = async (
     _label: string,
     read: (selectedProvider: IndexedAuthorityProvider) => Promise<unknown>,
@@ -312,16 +322,7 @@ function makeIndexedAuthorityAdapter(
     holdBlockRead: scenario.holdBlockRead,
     holdHeadRead: scenario.holdHeadRead,
     rotateStorage: (movedTo) => {
-      // Preserve the retired handle until the next call to production init().
-      // Only the Hub resolution step is simulated.
-      delete adapter.init;
-      adapter.initContracts = async () => {
-        adapter.contracts.contextGraphStorage = {
-          connect: () => ({ ...contract, getAddress: async () => movedTo }),
-          getAddress: async () => movedTo,
-        };
-        adapter.initialized = true;
-      };
+      storageAddress = movedTo;
       adapter.finalizeKnownHubRotation();
     },
     holdIndexPageRead: () => {
@@ -456,21 +457,14 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     const harness = makeIndexedAuthorityAdapter();
     const addresses = trackRotationLogReads(harness);
     const movedTo = `0x${'99'.repeat(20)}`;
-    const { getBlock } = harness.provider;
-    let rotated = false;
-    harness.provider.getBlock = async tag => {
-      const block = await getBlock(tag);
-      if (tag === 'latest' && !rotated) {
-        rotated = true;
-        harness.rotateStorage(movedTo);
-      }
-      return block;
-    };
     bindProductionRpcTipReader(harness);
-    await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
+    const gate = harness.holdHeadRead();
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    await gate.entered;
+    try { harness.rotateStorage(movedTo); } finally { gate.release(); }
+    await expect(pending).resolves.toMatchObject({
       contextGraphId: '9', governanceContract: movedTo,
     });
-    expect(rotated).toBe(true);
     expect(new Set(addresses)).toEqual(new Set([movedTo]));
   });
 
