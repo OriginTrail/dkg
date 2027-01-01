@@ -167,6 +167,7 @@ describe('/api/status chain endpoint observability', () => {
 
     expect(chainRpcStatusFields()).toEqual({
       rpcRequestTiming: snapshotRpcRequestTiming(),
+      authorityProjectionSources: { scan: 0, cache: 0, log: 0, 'stale-cache': 0 },
       rpcRequestGovernor: null,
       rpcFailovers: 1,
       rpcExhaustions: 1,

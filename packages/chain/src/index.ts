@@ -27,6 +27,7 @@ export { assertContextGraphAuthorityIndexId } from
   './context-graph-authority-index-id.js';
 export {
   resolveContextGraphAuthorityIndexTickMs,
+  snapshotAuthorityProjectionSources,
   type ContextGraphAuthorityProjectionServedEvidence,
 } from './context-graph-authority-index-projection.js';
 export {

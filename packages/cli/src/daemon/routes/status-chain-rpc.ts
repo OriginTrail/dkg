@@ -3,6 +3,7 @@
 import {
   getKnowledgeAssetVersionSnapshotHealth,
   getRpcFailoverStats,
+  snapshotAuthorityProjectionSources,
   snapshotRpcRequestTiming,
 } from '@origintrail-official/dkg-chain';
 import type { DaemonRouteRpcTransport } from '../rpc-runtime.js';
@@ -15,6 +16,8 @@ import type { DaemonRouteRpcTransport } from '../rpc-runtime.js';
 export function chainRpcStatusFields(transport?: DaemonRouteRpcTransport) {
   const rpcFailoverStats = getRpcFailoverStats();
   return {
+    // Counts projection decisions, not physical RPCs or whole HTTP requests.
+    authorityProjectionSources: snapshotAuthorityProjectionSources(),
     rpcRequestTiming: snapshotRpcRequestTiming(),
     rpcRequestGovernor: transport?.snapshotGovernor() ?? null,
     // Multi-RPC failover observability (counts only — no RPC URLs).

@@ -14,6 +14,7 @@ import {
   contextGraphAuthorityIndexScope,
   resolveContextGraphAuthorityIndexTickMs,
   type ContextGraphAuthorityIndexCompletedProjection,
+  snapshotAuthorityProjectionSources,
   type ContextGraphAuthorityProjectionServedEvidence,
 } from '../src/context-graph-authority-index-projection.js';
 import type {
@@ -256,6 +257,7 @@ describe('finalized Context Graph authority projection cache', () => {
   });
 
   it('answers inside T from the last completed projection with zero reads', async () => {
+    const before = snapshotAuthorityProjectionSources();
     const h = makeHarness();
     const first = await h.read();
     expect(h.reads.refreshes).toBe(1);
@@ -268,6 +270,9 @@ describe('finalized Context Graph authority projection cache', () => {
     expect(second).toBe(first);
     expect(h.reads.refreshes).toBe(1);
     expect(h.physicalReads()).toBe(physical);
+    expect(snapshotAuthorityProjectionSources()).toEqual({
+      ...before, scan: before.scan + 1, cache: before.cache + 1,
+    });
     expect(h.served).toEqual([
       { source: 'scan', ageMs: 0 },
       { source: 'cache', ageMs: T - 1 },
@@ -599,9 +604,11 @@ describe('finalized Context Graph authority projection cache', () => {
     });
     h.failRefresh(outage);
 
+    const staleBefore = snapshotAuthorityProjectionSources()['stale-cache'];
     h.clock.nowMs = START_MS + 18_000;
     expect(await h.read()).toBe(cached);
     expect(h.served.at(-1)).toEqual({ source: 'stale-cache', ageMs: 18_000 });
+    expect(snapshotAuthorityProjectionSources()['stale-cache']).toBe(staleBefore + 1);
     expect(h.reads.refreshes).toBe(2);
 
     h.clock.nowMs = START_MS + 18_001;
@@ -1134,6 +1141,7 @@ describe('finalized Context Graph authority projection cache', () => {
     // zero the RFC-64 breaker's exhaustion count while every endpoint was
     // down. That is why the discriminator is `origin.kind` and not the stamp
     // derived from it: this is the input where the two disagree.
+    const logBefore = snapshotAuthorityProjectionSources().log;
     const folded = await h.read(9n, undefined, async () => ({
       ...(await h.refresh()),
       origin: { kind: 'log' as const, dataFetchedAtMs: h.clock.nowMs + 10_000 },
@@ -1147,6 +1155,7 @@ describe('finalized Context Graph authority projection cache', () => {
     await h.read();
     expect(h.reads.refreshes).toBe(1);
     expect(h.served.at(-1)).toEqual({ source: 'log', ageMs: 1_000 });
+    expect(snapshotAuthorityProjectionSources().log).toBe(logBefore + 2);
   });
 });
 
