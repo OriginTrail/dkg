@@ -156,9 +156,8 @@ async function runScenario(size, cardinality) {
 }
 
 function buildGuidance(results) {
-  const terminalStage = STAGES.at(-1)?.name;
   const values = results.map((result) => {
-    const measurement = result.measurements.find(({ stage }) => stage === terminalStage);
+    const measurement = result.measurements.at(-1);
     if (measurement === undefined) {
       throw new Error(`${result.cardinality}/${result.size}: terminal lifecycle measurement is missing`);
     }
