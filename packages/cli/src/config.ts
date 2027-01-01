@@ -392,10 +392,9 @@ export interface ChainConfig extends ChainSignerSettings {
    * Funding floors for funding-aware operational-wallet selection (wei of the
    * native gas token / TRAC). A wallet is preferred for a publish only when its
    * native balance > `minPublisherNativeWei` AND its own-TRAC covers the publish
-   * above `minPublisherTracWei`; below the floor it is deprioritized (best-funded
-   * fallback still sends). Both default to `0n` (only strictly-empty wallets are
-   * skipped) — per-chain non-zero native defaults are supplied by the network
-   * overlay.
+   * above `minPublisherTracWei`. Both default to `0n` unless configured.
+   * A confirmed shortfall across all wallets refuses the publish with
+   * `NO_FUNDED_PUBLISHER_WALLET`.
    *
    * Persisted config (JSON/YAML) cannot express a bigint: use a decimal wei
    * **string** (recommended — wei amounts overflow the safe number range) or an

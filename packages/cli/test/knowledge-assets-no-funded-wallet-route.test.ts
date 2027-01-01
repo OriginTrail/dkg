@@ -86,7 +86,7 @@ describe('POST /api/knowledge-assets/:name/vm/publish — NO_FUNDED_PUBLISHER_WA
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contextGraphId: CG_ID }),
     });
-    return { status: res.status, body: await res.json().catch(() => null) };
+    return { status: res.status, headers: res.headers, body: await res.json().catch(() => null) };
   }
 
   it('maps a NO_FUNDED_PUBLISHER_WALLET error to HTTP 400 with { code, error } (code-first)', async () => {
@@ -126,6 +126,19 @@ describe('POST /api/knowledge-assets/:name/vm/publish — NO_FUNDED_PUBLISHER_WA
       error: 'PCA funding verification is inconclusive; retry when chain reads recover.',
       retryable: true,
     });
+  });
+
+  it('exposes a pre-broadcast fee cap refusal without internal details', async () => {
+    await startWithPublishImpl(async () => {
+      throw Object.assign(new Error('private endpoint'), { code: 'FEE_CAP_BELOW_BASE_FEE' });
+    });
+    const res = await postPublish();
+    expect(res.status).toBe(503);
+    expect(res.headers.get('retry-after')).toBe('12');
+    expect(res.body).toEqual({
+      code: 'FEE_CAP_BELOW_BASE_FEE', retryable: true, error: expect.stringContaining('chain.maxFeePerGasWei'),
+    });
+    expect(JSON.stringify(res.body)).not.toContain('private endpoint');
   });
 
   it('keeps a genuine on-chain revert as 500', async () => {
