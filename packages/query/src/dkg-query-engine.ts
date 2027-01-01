@@ -1,4 +1,4 @@
-import { applyMergedGraphDataset } from './sparql-graph-dataset.js';
+import { applyMergedGraphDataset, assertDescriptionDatasetCompatible } from './sparql-graph-dataset.js';
 import { graphCandidates, graphCandidateIris, mergeGraphCandidates, type GraphCandidate } from './graph-candidates.js';
 import { memoryViewDiscoveredGraph } from '@origintrail-official/dkg-core';
 import { resolveViewGraphs, type ViewResolution } from './view-graph-resolution.js';
@@ -445,10 +445,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       const result = await this.execAndNormalize(reportGraphScopeRewrite(applyMergedGraphDataset(scope, plan.readGraph, [], this.sparqlEngine)), reads);
       return await current() ? result : undefined;
     }
-    // As on the per-asset route, a store other than Oxigraph cannot combine DESCRIBE with a GRAPH clause.
-    if (scope.operation === 'DESCRIBE' && this.sparqlEngine !== 'oxigraph') {
-      throw new ScopedQueryViolationError('DESCRIBE cannot be combined with a GRAPH clause on this store');
-    }
+    assertDescriptionDatasetCompatible(scope, this.sparqlEngine);
     const { authorized, held: graphs } = await this.resolveViewGraphSet(
       options.view, options.contextGraphId, options,
       reads.withGraphInventoryRevision({ key: plan.readGraph, revision: `${plan.generation}:${revision}` }),

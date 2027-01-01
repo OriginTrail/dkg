@@ -150,8 +150,17 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     for (const target of [`<${G1}>`, '?g']) {
       const describe = `DESCRIBE ?s WHERE { GRAPH ${target} { ?s a <urn:Product> } }`;
       if (endpoint) {
+        const list = vi.spyOn(store, 'listGraphs');
+        const byPrefix = store.listGraphsByPrefix && vi.spyOn(store, 'listGraphsByPrefix');
+        const inventory = store.readGraphInventory && vi.spyOn(store, 'readGraphInventory');
+        for (const spy of [list, byPrefix, inventory]) spy?.mockClear();
         for (const options of [MERGED, VM]) {
           await expect(engine.query(describe, options)).rejects.toThrow('DESCRIBE cannot be combined with a GRAPH clause on this store');
+          if (options === MERGED) {
+            expect(list).not.toHaveBeenCalled();
+            if (byPrefix) expect(byPrefix).not.toHaveBeenCalled();
+            if (inventory) expect(inventory).not.toHaveBeenCalled();
+          }
         }
         continue;
       }
