@@ -1,3 +1,4 @@
+import { rememberRollback } from '../update/rollback-avoidance.js';
 import { readRollbackTarget } from '../update/rollback-target.js';
 import { Command } from 'commander';
 import { existsSync } from 'node:fs';
@@ -207,6 +208,7 @@ program
         );
         process.exit(1);
       }
+      await rememberRollback(currentVersion, console.warn);
       console.log(`Rolled back to ${targetVersion}. Run "dkg start" to start with the rolled-back version.`);
       return;
     }
@@ -228,6 +230,7 @@ program
     })) {
       process.exit(1);
     }
+    if (targetVersion !== currentVersion) await rememberRollback(currentVersion, console.warn);
     const commitFile = join(dkgDir(), '.current-commit');
     const versionFile = join(dkgDir(), '.current-version');
     if (existsSync(join(targetDir, '.git'))) {

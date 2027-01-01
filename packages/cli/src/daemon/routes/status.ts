@@ -891,6 +891,7 @@ export async function handleStatusRoutes(ctx: RequestContext): Promise<void> {
       updateChannelTargetMissing: daemonState.lastUpdateCheck.channelTargetMissing,
       latestCommit: daemonState.lastUpdateCheck.latestCommit || null,
       latestVersion: daemonState.lastUpdateCheck.latestVersion || null,
+      skippedRollbackVersion: daemonState.lastUpdateCheck.skippedRollbackVersion ?? null,
     });
   }
 

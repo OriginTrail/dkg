@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { rememberRollback, rolledBackVersion } from '../src/update/rollback-avoidance.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The installers are replaced (the checks stay real), so a test sees which
@@ -42,6 +46,7 @@ const GIT_AU = {
 type RegistryReply = { latest: string } | 'error';
 
 const io = {
+  rollback: undefined as string | undefined,
   currentCommit: 'aaa1111',
   currentVersion: '9.0.0',
   /** Successive ls-remote answers (a SHA, or 'error'); the last one repeats. */
@@ -55,12 +60,14 @@ function next<T>(queue: T[]): T {
 }
 
 beforeEach(() => {
+  io.rollback = undefined;
   io.currentCommit = 'aaa1111';
   io.currentVersion = '9.0.0';
   io.remote = ['bbb2222'];
   io.registry = [{ latest: '9.1.0' }];
   for (const installer of Object.values(installers)) installer.mockClear();
   vi.spyOn(_autoUpdateIo, 'readFile').mockImplementation((async (path: any) => {
+    if (String(path).endsWith('rolled-back-npm-version') && io.rollback !== undefined) return io.rollback;
     if (String(path).endsWith('.current-commit')) return io.currentCommit;
     if (String(path).endsWith('.current-version')) return io.currentVersion;
     throw Object.assign(new Error(`ENOENT: ${path}`), { code: 'ENOENT' });
@@ -160,6 +167,42 @@ describe('createNpmUpdateRunCheck — persisted rollout deadline', () => {
       autoApply: { gate: fixture.gate, nodeRole, onRestart },
     });
   }
+
+  it('persists the departed version under the node home, and replaces it on a later rollback', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dkg-rollback-'));
+    try {
+      vi.mocked(_autoUpdateIo.readFile).mockRestore();
+      vi.spyOn(_autoUpdateIo, 'dkgDir').mockReturnValue(dir);
+      expect(await rolledBackVersion()).toBeUndefined();
+      await rememberRollback('9.1.0', vi.fn());
+      expect(await rolledBackVersion()).toBe('9.1.0');
+      await rememberRollback('9.2.0', vi.fn());
+      expect(await rolledBackVersion()).toBe('9.2.0');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  it.each(['core', 'edge'] as const)('skips a rolled-back npm version on %s and admits the next one', async role => {
+    io.rollback = '9.1.0';
+    const boot = gateFixture();
+    await npmRunCheck(boot, undefined, role)();
+    expect(boot.logs.join(' ')).toContain('skipping 9.1.0 after manual rollback');
+    expect(boot.sleep).not.toHaveBeenCalled();
+    expect(installers.npmCore).not.toHaveBeenCalled();
+    expect(installers.npmEdge).not.toHaveBeenCalled();
+    io.registry = [{ latest: '9.1.1' }];
+    await npmRunCheck(gateFixture(), undefined, role)();
+    expect((role === 'edge' ? installers.npmEdge : installers.npmCore).mock.calls[0][0]).toBe('9.1.1');
+  });
+
+  it('checks the new target again after hold-off and defers on malformed rollback state', async () => {
+    io.registry = [{ latest: '9.1.1' }, { latest: '9.1.0' }];
+    io.rollback = '9.1.0';
+    await npmRunCheck(gateFixture())();
+    expect(installers.npmCore).not.toHaveBeenCalled();
+    io.rollback = 'corrupt';
+    await npmRunCheck(gateFixture())();
+    expect(installers.npmCore).not.toHaveBeenCalled();
+  });
 
   it('keys the deadline by the detected version and keeps it across a restart mid-hold', async () => {
     const fixture = gateFixture({ restartDuringHold: true });

@@ -26,6 +26,7 @@ import {
   type NpmVersionStatus,
 } from './auto-update.js';
 import type { UpdateCheckOutcome, UpdateHoldoffGate } from './auto-update-holdoff-gate.js';
+import { rolledBackVersion } from '../update/rollback-avoidance.js';
 import type { LastUpdateCheck } from './state.js';
 import type { ResolvedAutoUpdateConfig } from '../config.js';
 
@@ -103,6 +104,20 @@ export interface NpmUpdateRunCheckDeps {
  * skips a version withdrawn during the wait.
  */
 export function createNpmUpdateRunCheck(deps: NpmUpdateRunCheckDeps): () => Promise<void> {
+  const eligible = async (outcome: UpdateCheckOutcome): Promise<UpdateCheckOutcome> => {
+    if (!deps.autoApply || outcome.status === 'failed') return outcome;
+    delete deps.lastUpdateCheck.skippedRollbackVersion;
+    if (outcome.status !== 'available') return outcome;
+    try {
+      if (outcome.target !== await rolledBackVersion()) return outcome;
+      deps.lastUpdateCheck.skippedRollbackVersion = outcome.target;
+      deps.log(`Auto-update (npm): skipping ${outcome.target} after manual rollback.`);
+      return { status: 'none' };
+    } catch (error) {
+      deps.log(`Auto-update (npm): cannot check the rollback marker, deferring this update. ${error}`);
+      return { status: 'failed' };
+    }
+  };
   const check = async (): Promise<UpdateCheckOutcome> => {
     const npmStatus = await checkForNpmVersionUpdate(deps.log, deps.allowPrerelease, deps.channel);
     const derived = deriveUpdateCheckState(npmStatus);
@@ -118,7 +133,7 @@ export function createNpmUpdateRunCheck(deps: NpmUpdateRunCheckDeps): () => Prom
           `Auto-update (npm): WARNING — channel "${npmStatus.channel}" has no acceptable target (tag missing or rejected by allowPrerelease); node will not update until it is published.`,
         );
     }
-    return npmCheckOutcome(npmStatus);
+    return eligible(npmCheckOutcome(npmStatus));
   };
 
   const { autoApply } = deps;
@@ -138,7 +153,7 @@ export function createNpmUpdateRunCheck(deps: NpmUpdateRunCheckDeps): () => Prom
       'Auto-update (npm): re-check after the hold-off failed; not applying — the rollout deadline is kept and the next poll retries.',
     // Re-resolve the channel target AFTER the hold-off so a version withdrawn /
     // rolled back during the wait is not installed; a newer one is applied.
-    revalidate: () => resolveCurrentNpmTarget(deps.log, deps.allowPrerelease, deps.channel),
+    revalidate: async () => eligible(await resolveCurrentNpmTarget(deps.log, deps.allowPrerelease, deps.channel)),
     apply: async (version) => {
       // OT-RFC-41 Bundle B1b: Edge → npm install -g, Core → slot install.
       const status = autoApply.nodeRole === 'edge'
