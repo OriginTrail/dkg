@@ -18,7 +18,7 @@ export type ViewSemanticsDeltaKind = 'none' | 'copies-removed' | 'rows-added' | 
 export const VIEW_SEMANTICS_DELTA_KINDS: readonly ViewSemanticsDeltaKind[] =
   ['none', 'copies-removed', 'rows-added', 'rows-removed-or-changed'];
 
-/** The `source` of the sampler's own reads; the engine offers none of them for sampling. */
+/** Diagnostic source label of the sampler's background reads. */
 export const VIEW_SEMANTICS_DELTA_SOURCE = 'view-semantics-delta';
 
 const MAX_SHAPE_LENGTH = 400;
@@ -167,7 +167,7 @@ export interface ViewSemanticsDeltaSample {
   readonly run: (semantics: ViewQuerySemantics, signal: AbortSignal) => Promise<QueryResult>;
   /** Whether the read graph is still ready at the generation it had when the sample was offered. */
   readonly isCurrent: () => boolean;
-  /** Runs both reads under the read graph's write lock, when the node has one. */
+  /** Runs both reads under the read graph's write lock. Without one, the sample is skipped. */
   readonly withWriteLock?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
@@ -321,6 +321,9 @@ export class ViewSemanticsDeltaSampler {
 
   /** Both answers and their difference (none when they cannot be compared), or `undefined` when the read graph changed meanwhile. */
   private async measure(sample: ViewSemanticsDeltaSample): Promise<{ kind: ViewSemanticsDeltaKind | undefined; shape: string } | undefined> {
+    // Generation checks cannot detect an ordinary content write between the two answers.
+    if (!sample.withWriteLock) return undefined;
+    const withWriteLock = sample.withWriteLock;
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(new Error('The sample ran past its deadline')), this.maxSampleMs);
     try {
@@ -332,7 +335,7 @@ export class ViewSemanticsDeltaSampler {
         deadline.signal.throwIfAborted();
         return { perAsset, merged, current: sample.isCurrent() };
       };
-      const answers = await withDefaultStoreWorkPriority('background', () => (sample.withWriteLock ? sample.withWriteLock(both) : both()));
+      const answers = await withDefaultStoreWorkPriority('background', () => withWriteLock(both));
       if (!answers.current) return undefined;
       return { kind: classifyViewSemanticsDelta(sample.sparql, answers.perAsset, answers.merged), shape: viewQueryShape(sample.sparql) };
     } finally {

@@ -5,6 +5,7 @@ import {
   readGraphStateReset, READ_GRAPH_STATE_PREDICATES, BlazegraphStore, CURRENT_READ_GRAPH_VERSIONS, OxigraphStore, sparqlEngineOf, workingMemoryIdentityRule,
   type Quad, type ReadGraphState, type ReadGraphStateRow, type TripleStore,
 } from '@origintrail-official/dkg-storage';
+import { QueryMaterializationBudget } from '../src/query-store-read-context.js';
 import { DKGQueryEngine } from '../src/dkg-query-engine.js';
 import type { QueryOptions } from '../src/query-engine.js';
 import { ScopedQueryViolationError } from '../src/scoped-query-error.js';
@@ -400,16 +401,30 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     };
     const query = store.query.bind(store);
     const sampleReads: boolean[] = [];
+    const sampleSignals: AbortSignal[] = [];
     vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
-      if (options?.source === VIEW_SEMANTICS_DELTA_SOURCE) sampleReads.push(holding);
+      if (options?.source === VIEW_SEMANTICS_DELTA_SOURCE) {
+        sampleReads.push(holding);
+        expect(options.priority).toBe('background');
+        expect(options.signal?.aborted).toBe(false);
+        sampleSignals.push(options.signal!);
+      }
       return query(sparql, options);
     });
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    const publicQueries = vi.spyOn(sampling, 'query');
     const unpriced = 'SELECT ?p WHERE { ?p a <urn:Product> FILTER NOT EXISTS { ?p <urn:price> ?x } }';
     // The caller's signal ends with its answer; the sample reads with its own.
     const caller = new AbortController();
-    await sampling.query(JOIN, { ...VM, signal: caller.signal });
+    const budget = new QueryMaterializationBudget(1_000_000);
+    const charges: boolean[] = [];
+    const consume = budget.consumeBytes.bind(budget);
+    vi.spyOn(budget, 'consumeBytes').mockImplementation(bytes => {
+      charges.push(holding);
+      consume(bytes);
+    });
+    await sampling.query(JOIN, { ...VM, signal: caller.signal, materializationBudget: budget });
     caller.abort();
     await sampling.query(unpriced, MERGED);
     // Merged does not apply here, so there is nothing to compare.
@@ -417,6 +432,10 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     // A query that generates values during evaluation is counted, not compared.
     await sampling.query('SELECT ?p (STRUUID() AS ?id) WHERE { ?p a <urn:Product> }', VM);
     await sampler.idle();
+    expect(publicQueries).toHaveBeenCalledTimes(4); // Samples call only the view executors.
+    expect(sampleSignals).not.toContain(caller.signal);
+    expect(charges.length).toBeGreaterThan(0);
+    expect(charges).not.toContain(true); // A sample holding the lock must not charge the caller.
     expect(locked).toEqual([READ, READ]);
     expect(sampleReads.length).toBeGreaterThanOrEqual(4);
     expect(sampleReads.every(Boolean)).toBe(true);
@@ -435,9 +454,55 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     expect(new DKGQueryEngine(store).viewSemanticsDeltaReport()).toEqual([]);
   });
 
+  it('aborts a blocked background store read, releases its lock and counts a skip', async () => {
+    await fresh();
+    let held = false, aborted = false;
+    readGraphs.withWriteLock = async <T>(_graph: string, work: () => Promise<T>) => {
+      held = true;
+      try { return await work(); } finally { held = false; }
+    };
+    const query = store.query.bind(store);
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source !== VIEW_SEMANTICS_DELTA_SOURCE) return query(sparql, options);
+      const signal = options.signal!;
+      return new Promise<never>((_, reject) => {
+        const fallback = setTimeout(() => reject(new Error('sampler failed to abort')), 2_000);
+        const stop = () => {
+          clearTimeout(fallback);
+          aborted = held;
+          reject(signal.reason);
+        };
+        if (signal.aborted) stop();
+        else signal.addEventListener('abort', stop, { once: true });
+      });
+    });
+    const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1, maxSampleMs: 100 });
+    const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    await sampling.query(JOIN, VM);
+    await sampler.idle();
+    expect(aborted).toBe(true);
+    expect(held).toBe(false);
+    expect(sampling.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
+  });
+
+  it('keeps the foreground answer but skips sampling when the source supplies no write lock', async () => {
+    await fresh();
+    const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
+    const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
+    const unsampled = await new DKGQueryEngine(store, { readGraphs }).query(JOIN, VM);
+    expect(unsampled.bindings).toEqual([]);
+    const reads = vi.spyOn(store, 'query');
+    expect(await sampling.query(JOIN, VM)).toEqual(unsampled);
+    const foregroundReads = reads.mock.calls.length;
+    await sampler.idle();
+    expect(reads).toHaveBeenCalledTimes(foregroundReads);
+    expect(sampling.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
+  });
+
   it('samples queries from a read graph that requests are not answered from yet', async () => {
     await fresh();
     readGraphs.serving = false;
+    readGraphs.withWriteLock = async (_graph, work) => work();
     const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const sampling = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: sampler });
     await expect(sampling.query(JOIN, MERGED)).rejects.toBeInstanceOf(SemanticsUnsupportedError);
@@ -448,9 +513,18 @@ describe(`view queries with semantics on ${endpoint ? 'Blazegraph' : 'Oxigraph'}
     // A sample whose read graph changes while it runs is dropped, not planned again.
     const changingSampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
     const changing = new DKGQueryEngine(store, { readGraphs, viewSemanticsDelta: changingSampler });
+    const query = store.query.bind(store);
+    let mergedReads = 0;
+    vi.spyOn(store, 'query').mockImplementation(async (sparql, options) => {
+      if (options?.source === VIEW_SEMANTICS_DELTA_SOURCE && sparql.includes(`<${READ}>`)) {
+        mergedReads++;
+        if (mergedReads === 1) await readGraphs.set(READ, 'ready', 8);
+      }
+      return query(sparql, options);
+    });
     await changing.query(JOIN, VM);
-    await readGraphs.set(READ, 'ready', 8);
     await changingSampler.idle();
+    expect(mergedReads).toBe(1);
     expect(changing.viewSemanticsDeltaReport([id])).toMatchObject([{ samples: 0, skipped: 1 }]);
   });
 

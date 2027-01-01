@@ -147,7 +147,7 @@ describe('the shape of a query', () => {
 function sample(answers: { perAsset: QueryResult; merged: QueryResult }, overrides: Partial<ViewSemanticsDeltaSample> = {}) {
   const run = vi.fn(async (semantics: ViewQuerySemantics, _signal: AbortSignal) => (semantics === 'merged' ? answers.merged : answers.perAsset));
   const offered: ViewSemanticsDeltaSample = {
-    contextGraphId: 'cg-a', view: 'verifiable-memory', sparql: SELECT, run, isCurrent: () => true, ...overrides,
+    contextGraphId: 'cg-a', view: 'verifiable-memory', sparql: SELECT, run, isCurrent: () => true, withWriteLock: work => work(), ...overrides,
   };
   return { offered, run };
 }
@@ -191,6 +191,15 @@ describe('the semantic-delta sampler', () => {
       shapes: [{ shape: 'SELECT ?s ?o WHERE { ?s ?p ?o }', view: 'verifiable-memory', samples: 1, lastSampledAt: '2026-11-11T02:05:00.000Z',
         kinds: { 'none': 0, 'copies-removed': 0, 'rows-added': 1, 'rows-removed-or-changed': 0 } }],
     }]);
+  });
+
+  it('skips a source without a write lock before either read can observe racing content', async () => {
+    const sampler = new ViewSemanticsDeltaSampler({ sampleRate: 1 });
+    const { offered, run } = sample({ perAsset: rows('before'), merged: rows('after') }, { withWriteLock: undefined });
+    sampler.offer(offered);
+    await sampler.idle();
+    expect(run).not.toHaveBeenCalled();
+    expect(sampler.report()).toMatchObject([{ samples: 0, skipped: 1, kinds: { 'rows-removed-or-changed': 0 } }]);
   });
 
   it('samples at its rate and drops offers beyond its queue', async () => {
