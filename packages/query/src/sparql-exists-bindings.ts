@@ -2,6 +2,7 @@
 import { isSparqlKeyword, type PreparedSparqlQuery } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { readBindAssignment, readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { isSubqueryGroup } from './sparql-graph-block.js';
+import { bindProjectedExists } from './sparql-exists-projection.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 
 /** The tokens that bind a name first and last. Outside the group that opens at `maybe`, a solution can lack the last one. */
@@ -58,6 +59,7 @@ type Group = {
  * For Blazegraph alone: other stores read these names without a declaration.
  */
 export function preserveExistsBindings(scope: PreparedSparqlQuery, handing = true): PreparedSparqlQuery {
+  scope = bindProjectedExists(scope);
   const { tokens } = scope.prepared;
   const { braces, parentheses } = scope.structure;
   const symbol = (index: number, value: string) => tokens[index]?.kind === 'symbol' && tokens[index].logicalValue === value;
