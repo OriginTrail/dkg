@@ -5713,10 +5713,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     );
   }
 
-  installVmReconcileActiveFetchCooldown(this: DKGAgent, localCgId: string, now: number): symbol {
+  installVmReconcileActiveFetchCooldown(
+    this: DKGAgent, localCgId: string, now: number, pausedOrdinals?: ReadonlyMap<number, number>,
+  ): symbol {
     const owner = Symbol(localCgId);
     this.vmReconcileFetchCooldowns.delete(localCgId);
-    this.vmReconcileFetchCooldowns.set(localCgId, { startedAt: now, owner });
+    this.vmReconcileFetchCooldowns.set(localCgId, { startedAt: now, owner, pausedOrdinals });
     return owner;
   }
 
@@ -6317,17 +6319,24 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // New assets neither wait for this cooldown nor change it (#4550): it is about those
     // that the graph has been missing for longer, and goes on for them meanwhile.
     let heldBackOrdinal: number | undefined;
+    let priorPause: { owner: symbol; pausedOrdinals: ReadonlyMap<number, number> } | undefined;
+    let admittedTargets = currentTargets;
     if (this.shouldRunVmReconcileActiveFetch(localCgId)) {
       activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
     } else {
-      admission = this.vmReconcileRotationPolicy.beginBatch(
-        currentTargets.filter(({ ordinal }) => newOrdinals.has(ordinal)), observedCandidatePeerIds);
+      const gate = this.vmReconcileFetchCooldowns.get(localCgId);
+      if (gate?.pausedOrdinals) priorPause = { owner: gate.owner, pausedOrdinals: gate.pausedOrdinals };
+      const at = Date.now();
+      const waits = (ordinal: number) => !newOrdinals.has(ordinal)
+        && (!priorPause || (priorPause.pausedOrdinals.get(ordinal) ?? -Infinity) > at);
+      admittedTargets = currentTargets.filter(({ ordinal }) => !waits(ordinal));
+      admission = this.vmReconcileRotationPolicy.beginBatch(admittedTargets, observedCandidatePeerIds);
       if (admission.firstEligibleOrdinal === undefined) {
         this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
         return noRecovery(firstEligibleOrdinal, true);
       }
       const suppressedOrdinals = new Set(suppressedRecords.map(({ ordinal }) => ordinal));
-      heldBackOrdinal = currentTargets.find(({ ordinal }) => !newOrdinals.has(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
+      heldBackOrdinal = currentTargets.find(({ ordinal }) => waits(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
     }
 
     // Capture the authenticated join-approval hint before consulting metadata:
@@ -6518,7 +6527,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // first target keeps its own live read (a probe sizes its single asset itself),
       // so preparing never adds a read the unprepared path would not make. Pure
       // metadata: nothing is marked handled or attempted.
-      transportPreparation?.preparePass(currentTargets
+      transportPreparation?.preparePass(admittedTargets
         .slice(1)
         .map((candidate) => ({ kaId: candidate.kaId })));
     };
@@ -6974,11 +6983,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
         this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
       }
     } else {
-      if (
-        activeFetchCooldownOwner !== undefined
-        && this.readVmReconcileActiveFetchCooldown(localCgId)?.owner === activeFetchCooldownOwner
-      ) {
-        this.installVmReconcileActiveFetchCooldown(localCgId, Date.now());
+      const owner = activeFetchCooldownOwner ?? priorPause?.owner;
+      if (owner !== undefined && this.readVmReconcileActiveFetchCooldown(localCgId)?.owner === owner) {
+        // Keep earlier expiries intact. A second unsuccessful slice must not
+        // restart a minute for the first one. Bound the ledger even on a
+        // graph with millions of gaps, reverting to the old gate on overflow.
+        const at = Date.now();
+        const slots = new Map<number, number>();
+        for (const [ordinal, until] of priorPause?.pausedOrdinals ?? []) {
+          if (until > at) slots.set(ordinal, until);
+        }
+        for (const { target } of older) {
+          slots.set(target.ordinal, at + DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS);
+          if (slots.size > 256) break;
+        }
+        this.installVmReconcileActiveFetchCooldown(localCgId, at, slots.size > 256 ? undefined : slots);
       }
     }
     timing.finish(eligible.length, preparation ? () => preparation.stats() : undefined);

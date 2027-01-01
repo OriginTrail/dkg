@@ -332,6 +332,27 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     expect(harness.fetched[1]!.uals.length).toBeGreaterThan(1);
   });
 
+  it('lets an unrelated older asset through after a failed round without reasking for the missing one', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/disjoint-cooldown';
+    const harness = await createRecoveryHarness({
+      name: 'DisjointCooldown', localCgId, peers: ['12D3KooWBridgeCooldownHolder'], targetCount: 3,
+      onFetch: (_peer, requested, recovered) => {
+        if (requested.some(t => t.ordinal !== 1)) return 'incomplete';
+        recovered.add(1);
+        return 'found';
+      },
+    });
+    agents.push(harness.agent);
+    const attempt = (...ids: number[]) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, ids.map(id => harness.targets[id]!), 100, () => true,
+    );
+    await attempt(0);
+    await attempt(0, 1);
+    await attempt(2);
+    await attempt(0, 2);
+    expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+  });
+
   it('does not perform optional footprint RPCs while exact recovery is cooling down', async () => {
     const holder = '12D3KooWBridgeCooldownHolder';
     const localCgId = '0x0000000000000000000000000000000000000001/host-bridge-cooldown';
