@@ -47,19 +47,10 @@ export async function persistLiftJobRecord(
   // a delayed request once a different state is visible. They cannot prove
   // that concurrently executing requests are ordered (see canFenceLiftJobRecord).
   if (typeof over === 'object' && supportsAtomicSparqlModify(store)) {
-    const { previous } = over;
-    if (previous.jobId !== job.jobId) throw new Error('Mismatched LiftJob predecessor');
-    return replaceNamedLiftJobRecord(store, graphUri, job, [
-      { predicate: CONTROL_STATUS, object: literal(previous.status) },
-      { predicate: CONTROL_UPDATED_AT, object: integer(previous.timestamps.updatedAt) },
-      ...(previous.claim?.claimToken ? [{ predicate: CONTROL_CLAIM_TOKEN, object: literal(previous.claim.claimToken) }] : []),
-    ], true);
+    return replaceNamedLiftJobRecord(store, graphUri, job, over);
   }
-  const claimToken = job.claim?.claimToken;
-  if (typeof over === 'string' && claimToken && canFenceLiftJobRecord(store)) {
-    const claim = { predicate: CONTROL_CLAIM_TOKEN, object: literal(claimToken) };
-    return replaceNamedLiftJobRecord(store, graphUri, job,
-      over === 'any' ? [claim] : [claim, { predicate: CONTROL_STATUS, object: literal(over) }]);
+  if (typeof over === 'string' && job.claim?.claimToken && canFenceLiftJobRecord(store)) {
+    return replaceNamedLiftJobRecord(store, graphUri, job, over);
   }
   const { jobRef, jobQuads, requestQuads } = serializeJobRecord(job, graphUri);
   // The storage try helper validates both groups before capability dispatch or refusal,
@@ -78,17 +69,26 @@ export async function persistLiftJobRecord(
  * not report that, so the payload is read back: a write that did nothing must not count.
  */
 async function replaceNamedLiftJobRecord(
-  store: TripleStore, graphUri: string, job: LiftJob, replaced: readonly Pick<Quad, 'predicate' | 'object'>[],
-  reassertRequest = false,
+  store: TripleStore, graphUri: string, job: LiftJob, over: ReplacedLiftJobRecord,
 ): Promise<void> {
+  const previous = typeof over === 'object' ? over.previous : undefined;
+  if (previous && previous.jobId !== job.jobId) throw new Error('Mismatched LiftJob predecessor');
+  const token = (previous ?? job).claim?.claimToken;
+  const status = previous?.status ?? over;
+  const replaced = [
+    ...(typeof status === 'string' && status !== 'any' ? [{ predicate: CONTROL_STATUS, object: literal(status) }] : []),
+    ...(previous ? [{ predicate: CONTROL_UPDATED_AT, object: integer(previous.timestamps.updatedAt) }] : []),
+    ...(token ? [{ predicate: CONTROL_CLAIM_TOKEN, object: literal(token) }] : []),
+  ];
   const { jobRef, jobQuads, requestRef, requestQuads } = serializeJobRecord(job, graphUri);
-  const quads = reassertRequest ? [...jobQuads, ...requestQuads] : jobQuads;
+  const quads = previous ? [...jobQuads, ...requestQuads] : jobQuads;
   // The plain replacement checks this in every adapter, an update in none.
   assertQuadLiteralsMutf8Safe(quads, { maxBytes: JAVA_WRITE_UTF_MAX_BYTES, label: 'persistLiftJobRecord' });
   const row = ({ predicate, object }: Pick<Quad, 'predicate' | 'object'>) =>
     `${formatSparqlTerm(predicate, { position: 'predicate' })} ${formatSparqlTerm(object, { position: 'object' })}`;
-  const inJob = (...rows: string[]) => `GRAPH <${graphUri}> { <${jobRef}> ${rows.join(' ;\n')} }`;
-  const request = reassertRequest ? `GRAPH <${graphUri}> { <${requestRef}> ${requestQuads.map(row).join(' ;\n')} }` : '';
+  const inSubject = (subject: string, rows: string[]) => `GRAPH <${graphUri}> { <${subject}> ${rows.join(' ;\n')} }`;
+  const inJob = (...rows: string[]) => inSubject(jobRef, rows);
+  const request = previous ? inSubject(requestRef, requestQuads.map(row)) : '';
   await tryUpdateWithTouchedGraphs(store,
     `DELETE { ${inJob('?p ?o')} } INSERT { ${inJob(...jobQuads.map(row))} ${request} } WHERE { ${inJob(...replaced.map(row), '?p ?o')} }`,
     [graphUri], {
