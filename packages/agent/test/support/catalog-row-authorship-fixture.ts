@@ -64,6 +64,8 @@ interface FixtureOptions {
   readonly assertionCoordinate?: string;
   readonly duplicateTarget?: boolean;
   /** Sign a bucket of this many rows, the target first; one row by default. */
+  readonly laterBlobDigest?: typeof BLOB_DIGEST | `0x${string}`;
+  readonly blobDigest?: typeof BLOB_DIGEST | `0x${string}`;
   readonly rowCount?: number;
   /** The kaId of the bucket's last row, when the bucket has more than one. */
   readonly lastRowKaId?: string;
@@ -155,7 +157,7 @@ async function buildFixture(options: FixtureOptions = {}): Promise<Fixture> {
     projectionId: 'cg-shared-v1',
     sealDigest: SEAL_DIGEST,
     transfer: {
-      blobDigest: BLOB_DIGEST,
+      blobDigest: options.blobDigest ?? BLOB_DIGEST,
       byteLength: '16',
       chunkCount: '1',
       chunkSize: '262144',
@@ -168,6 +170,7 @@ async function buildFixture(options: FixtureOptions = {}): Promise<Fixture> {
   const extraRowCount = Math.max(0, (options.rowCount ?? 1) - 1);
   const extraRows = Array.from({ length: extraRowCount }, (_, index) => ({
     ...structuredClone(row),
+    ...(options.laterBlobDigest ? { transfer: { ...row.transfer, blobDigest: options.laterBlobDigest } } : {}),
     assertionCoordinate: `fixture-${index + 1}` as AuthorCatalogRowV1['assertionCoordinate'],
     kaId: (index === extraRowCount - 1 && options.lastRowKaId !== undefined
       ? options.lastRowKaId

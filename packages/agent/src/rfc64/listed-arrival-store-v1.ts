@@ -18,8 +18,8 @@
  * keeps them longer and removes nothing.
  */
 
-import { createHash, randomBytes } from 'node:crypto';
-import { lstat, open, readdir, rename, unlink } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { lstat, readdir, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 import {
@@ -31,7 +31,8 @@ import {
   assertRfc64ExistingDirectoryV1, createRfc64DurableFileStoreV1, ensureRfc64SecureDirectoryTreeV1,
 } from './durable-file-store-v1.js';
 import type { Rfc64PersistenceRootOwnershipV1 } from './persistence-root-ownership-v1-internal.js';
-import { RFC64_SECURE_FILE_MODE_V1, applyRfc64OwnerOnlyPermissionsV1, fsyncRfc64DirectoryV1 } from './secure-filesystem-policy-v1.js';
+import { replaceFile } from './replace-file.js';
+import { fsyncRfc64DirectoryV1 } from './secure-filesystem-policy-v1.js';
 
 export const RFC64_LISTED_ARRIVAL_DIRECTORY_NAME_V1 = 'listed-arrivals-v1';
 /** An entry takes about 200 bytes, and a list has at most 1,024 rows. */
@@ -210,25 +211,6 @@ class FileListedArrivalStoreV1 implements Rfc64ListedArrivalStoreV1 {
 }
 
 /** A crash leaves the old file or the new one, never a part of one. */
-async function replaceFile(directory: string, file: string, bytes: Uint8Array): Promise<void> {
-  const temporary = join(directory, `.${file}.${randomBytes(8).toString('hex')}.tmp`);
-  try {
-    const handle = await open(temporary, 'wx', RFC64_SECURE_FILE_MODE_V1);
-    try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
-    await applyRfc64OwnerOnlyPermissionsV1(temporary, RFC64_SECURE_FILE_MODE_V1, { entryKind: 'file' });
-    await rename(temporary, join(directory, file));
-  } catch (cause) {
-    await unlink(temporary).catch(() => undefined);
-    throw cause;
-  }
-  await fsyncRfc64DirectoryV1(directory);
-}
-
 /** Open only with package-internal authority backed by the live persistence lease. */
 export async function openRfc64ListedArrivalStoreForOwnedPersistenceRootV1(
   ownership: Rfc64PersistenceRootOwnershipV1,

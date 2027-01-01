@@ -32,8 +32,7 @@ export const RFC64_KA_BUNDLE_STORE_FILE_MODE = RFC64_SECURE_FILE_MODE_V1;
 /** Gate-1 native transport response ceiling minus its one-byte status prefix. */
 export const RFC64_KA_BUNDLE_STORE_MAX_BYTES_V1 = 8 * 1024 * 1024 - 1;
 
-const BUNDLES_DIRECTORY = 'bundles';
-const BUNDLE_FILE_SUFFIX = '.bundle';
+import { BUNDLES_DIRECTORY, bundleRelativePath } from './bundle-layout.js';
 
 export const RFC64_KA_BUNDLE_STORE_ERROR_CODES_V1 = Object.freeze([
   'ka-bundle-store-input',
@@ -279,11 +278,6 @@ function assertBundleMatchesDigest(
   } catch (cause) {
     fail(errorCode, 'opaque KA bundle is not canonical for its blob digest', cause);
   }
-}
-
-function bundleRelativePath(blobDigest: Digest32V1): string {
-  const hex = blobDigest.slice(2);
-  return join(BUNDLES_DIRECTORY, hex.slice(0, 2), `${hex}${BUNDLE_FILE_SUFFIX}`);
 }
 
 function snapshotDigest(value: unknown, label: string): Digest32V1 {
