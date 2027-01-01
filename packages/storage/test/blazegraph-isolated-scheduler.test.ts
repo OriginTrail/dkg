@@ -29,7 +29,14 @@ it('keeps normal reads, control reads and writes behind the same physical reques
 
 it('retains read-admission ownership across nested reads without deadlocking', async () => {
   const entered = gate(), release = gate(); const order: string[] = [];
-  vi.stubGlobal('fetch', vi.fn(async (_url, init) => { order.push(String(init.body)); return response(); }));
+  const outsideQuery = 'SELECT ?s WHERE { ?s ?p ?o }';
+  vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
+    const source = String(init.body);
+    order.push(source);
+    return source === outsideQuery
+      ? Response.json({ head: { vars: ['s'] }, results: { bindings: [{ s: { type: 'uri', value: 'urn:asset' } }] } })
+      : response();
+  }));
   const store = new BlazegraphStore('http://fixture/sparql', { isolatedScheduler: scheduler() });
   const owned = store.withQueryReadAdmission(async () => {
     await store.query(query); entered.resolve(); await release.promise;
@@ -37,9 +44,10 @@ it('retains read-admission ownership across nested reads without deadlocking', a
       .rejects.toThrow('Mutations are not allowed');
   });
   await entered.promise;
-  const outside = store.query('SELECT ?s WHERE { ?s ?p ?o }');
+  const outside = store.query(outsideQuery);
   try { await setImmediate(); expect(order).toHaveLength(1); } finally { release.resolve(); await Promise.all([owned, outside]); }
-  expect(order).toEqual([query, query, 'SELECT ?s WHERE { ?s ?p ?o }']);
+  expect(order).toEqual([query, query, outsideQuery]);
+  expect(await outside).toMatchObject({ bindings: [{ s: 'urn:asset' }] });
 });
 
 it('keeps a cancelled request owned until its transport settles and expires queued work without sending it', async () => {
