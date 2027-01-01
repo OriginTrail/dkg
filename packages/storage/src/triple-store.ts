@@ -711,21 +711,19 @@ export async function createTripleStore(
   const constructionAuthority = getManagedOxigraphRuntimeConstructionAuthorityV1(config);
   // The read-graph layer sits directly above the adapter and under the partition guard.
   const adapter = await factory(resolveAdapterOptions(config), constructionAuthority);
-  let store: TripleStore;
+  let store = adapter;
   try {
-    store = guardReadGraphPartition(wrapReadGraphLayer(adapter, config));
+    store = guardReadGraphPartition(wrapReadGraphLayer(store, config));
+    const largeLiteralStorage = resolveLargeLiteralStorageOptions(config);
+    if (largeLiteralStorage) store = new SharedMemoryLiteralBlobStore(store, largeLiteralStorage);
+    store = wrapGraphSetIndex(store, config);
+    // Changelog observes logical mutations first and reuses the graph-set
+    // index for reconciliation, hiding its reserved graph from callers.
+    return wrapChangelog(store, config);
   } catch (error) {
-    // Construction owns the adapter until it can return a usable store.
-    try { await adapter.close(); } catch { /* preserve the construction refusal */ }
+    // Ownership transfers only after the outermost wrapper succeeds. Close
+    // the last constructed layer once: it owns the layers below it.
+    try { await store.close(); } catch { /* preserve the construction refusal */ }
     throw error;
   }
-  const largeLiteralStorage = resolveLargeLiteralStorageOptions(config);
-  const withLargeLiteralStorage = largeLiteralStorage
-    ? new SharedMemoryLiteralBlobStore(store, largeLiteralStorage)
-    : store;
-  const withGraphSetIndex = wrapGraphSetIndex(withLargeLiteralStorage, config);
-  // Changelog is the OUTERMOST decorator: it observes logical mutations first,
-  // reuses the graph-set index's fast listGraphs() for reconcile, and hides its
-  // own reserved graph from everything above.
-  return wrapChangelog(withGraphSetIndex, config);
 }

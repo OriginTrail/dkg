@@ -40,6 +40,21 @@ describe('factory ownership of refused adapters', () => {
     expect(close).toHaveBeenCalledTimes(1);
   });
 
+  it('drains the wrapped adapter when later literal storage configuration fails', async () => {
+    const adapter = new OxigraphStore();
+    const original = adapter.close.bind(adapter);
+    const close = vi.spyOn(adapter, 'close').mockImplementation(async () => {
+      await original();
+      throw new Error('secondary cleanup failure');
+    });
+    await expect(createTripleStore({
+      ...register(adapter),
+      readGraphs: { modes: { default: 'off' } },
+      largeLiteralStorage: { enabled: true },
+    })).rejects.toThrow('largeLiteralStorage.directory is required');
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
   it('leaves a successfully constructed adapter open until its caller closes the store', async () => {
     const adapter = new OxigraphStore();
     const close = vi.spyOn(adapter, 'close');
