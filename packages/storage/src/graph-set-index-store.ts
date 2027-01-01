@@ -172,12 +172,12 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
    * while deferring expensive full-store scans until the next graph read.
    */
   private pendingFullRefresh: PendingFullRefreshSource | null = null;
-
   readonly graphEnumerationVisibility;
-  private readonly deleteChanged: ((removed: number) => boolean) | undefined;
+  private readonly deleteCountsAreEstimated: boolean;
+  private readonly deleteChanged = (removed: number) => this.deleteCountsAreEstimated || removed > 0;
   constructor(inner: TripleStore, options: GraphSetIndexStoreOptions = {}) {
-    this.deleteChanged = findTripleStoreCapability(inner, (candidate): candidate is TripleStore =>
-      (candidate as Partial<TripleStore>)?.estimatedDeleteCounts === true) ? undefined : removed => removed > 0;
+    this.deleteCountsAreEstimated = findTripleStoreCapability(inner, (candidate): candidate is { readonly estimatedDeleteCounts: true } =>
+      (candidate as Partial<TripleStore>)?.estimatedDeleteCounts === true) !== null;
     this.inner = inner;
     this.innerStore = inner;
     this.graphEnumerationVisibility = composeGraphEnumerationVisibility(inner, graph => !isStorageHiddenGraph(graph));

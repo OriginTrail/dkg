@@ -714,6 +714,23 @@ describe('GraphSetIndexStore', () => {
     expect(counting.listGraphsCalls).toBe(2);
   });
 
+  it.each(['pattern', 'prefix', 'all'])('preserves the warm index after an exact zero %s delete', async method => {
+    const graph = 'urn:still-here';
+    const counting = new CountingStore(new OxigraphStore());
+    const store = new GraphSetIndexStore(counting);
+    try {
+      await store.insert([q(graph, 'urn:present')]);
+      expect(await store.listGraphs()).toEqual([graph]);
+      const probes = counting.hasGraphOptions.length;
+      const removed = method === 'prefix' ? await store.deleteBySubjectPrefix(graph, 'urn:missing')
+        : await store.deleteByPattern({ subject: 'urn:missing', ...(method === 'all' ? {} : { graph }) });
+      expect(removed).toBe(0);
+      expect(await store.listGraphs()).toEqual([graph]);
+      expect(counting.listGraphsCalls).toBe(1);
+      expect(counting.hasGraphOptions).toHaveLength(probes);
+    } finally { await store.close(); }
+  });
+
   it.each(['pattern', 'prefix', 'all'])('rechecks an estimated zero following a %s delete', async method => {
     const graph = 'urn:removed';
     const inner = Object.assign(new OxigraphStore(), { estimatedDeleteCounts: true as const });
