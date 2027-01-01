@@ -61,3 +61,21 @@ export function decodeExistingChatTurn(
   if (!found || !isSafeIri(found) || !turnId || turnId !== expectedTurnId) return null;
   return { uri: found, turnId, createdAt: literalValue(selected?.ts ?? '').trim() || null };
 }
+
+/** Completion appends a transition. Mentions still belong to its original assistant message. */
+export async function completedTurnAssistant(
+  sessionId: string, turnId: string,
+  query: (sparql: string) => Promise<{ bindings?: Record<string, string>[] }>,
+): Promise<string | undefined> {
+  const session = `urn:dkg:chat:session:${sessionId}`;
+  if (!isSafeIri(session) || !turnId.trim()) return;
+  const result = await query(`SELECT DISTINCT ?msg WHERE {
+    ${chatTurnSubjectPattern(`<${session}>`, '?turn', JSON.stringify(turnId.trim()))}
+    ?turn <http://dkg.io/ontology/hasAssistantMessage> ?msg .
+    ?msg <http://schema.org/isPartOf> <${session}> .
+    FILTER NOT EXISTS { ?msg <http://schema.org/isPartOf> ?other . FILTER(?other != <${session}>) }
+  } LIMIT 2`);
+  if (result.bindings?.length !== 1) return;
+  const id = result.bindings[0]?.msg?.replace(/^<(.+)>$/, '$1');
+  return id?.startsWith('urn:dkg:chat:msg:') && isSafeIri(id) ? id : undefined;
+}

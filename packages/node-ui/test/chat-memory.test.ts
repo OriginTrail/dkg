@@ -1007,16 +1007,40 @@ describe('ChatMemoryManager WM write discipline', () => {
     expect(call[3]).toEqual({ agentAddress: 'did:dkg:agent:test' });
   });
 
+  it('links final reply mentions only to an unambiguous existing assistant message', async () => {
+    const manager = createManager();
+    const extract = trackFn([{ name: 'Alice', type: 'Person' }]);
+    (manager as any).callMentionExtraction = extract;
+    const msg = '<urn:dkg:chat:msg:m1>';
+    mockQuery.returns.push({ bindings: [] }, { bindings: [{ msg }, { msg: 'urn:dkg:chat:msg:m2' }] }, { bindings: [{ msg }] });
+    for (let i = 0; i < 2; i++) {
+      await manager.enrichCompletedReply('s1', 't1', 'Alice answered');
+      expect(extract.calls).toHaveLength(0);
+      expect(mockWriteAssertion.calls).toHaveLength(0);
+    }
+    await manager.enrichCompletedReply('s1', 't1', 'Alice answered');
+    expect(extract.calls).toEqual([['User: \nAssistant: Alice answered']]);
+    expect(mockWriteAssertion.calls).toHaveLength(1);
+    const quads = mockWriteAssertion.calls[0]![2] as Array<{ predicate: string; object: string }>;
+    expect(quads.filter(q => q.predicate.endsWith('mentionedIn')).map(q => q.object)).toEqual(['urn:dkg:chat:msg:m1']);
+  });
+
   it('mention-extraction writes to chat-turns with the manager agentAddress', async () => {
     const manager = createManager();
-    (manager as any).callMentionExtraction = async () => [{ name: 'Alice', type: 'Person' }];
-
-    await (manager as any).extractAndWriteMentions(
-      'urn:dkg:chat:msg:u1',
-      'Alice asked about the DKG',
-      'urn:dkg:chat:msg:a1',
-      'Explained it to Alice',
-    );
+    const extract = trackFn(['Alice', 'Bob', 'Carol', 'Dave'].map(name => ({ name, type: 'Person' })));
+    (manager as any).callMentionExtraction = extract;
+    const user = 'urn:dkg:chat:msg:u1', assistant = 'urn:dkg:chat:msg:a1';
+    await (manager as any).extractAndWriteMentions([
+      { uri: user, text: 'Alice and Carol' }, { uri: assistant, text: 'Bob and Carol' },
+    ]);
+    expect(extract.calls).toEqual([['User: Alice and Carol\nAssistant: Bob and Carol']]);
+    const quads = mockWriteAssertion.calls[0]![2] as Array<{ subject: string; predicate: string; object: string }>;
+    const targets = (slug: string) => quads.filter(q => q.subject.endsWith(':' + slug)
+      && q.predicate.endsWith('mentionedIn')).map(q => q.object);
+    expect(targets('alice')).toEqual([user]);
+    expect(targets('bob')).toEqual([assistant]);
+    expect(targets('carol')).toEqual([user, assistant]);
+    expect(targets('dave')).toEqual([user, assistant]);
 
     expect(mockWriteAssertion.calls).toHaveLength(1);
     const call = mockWriteAssertion.calls[0]!;

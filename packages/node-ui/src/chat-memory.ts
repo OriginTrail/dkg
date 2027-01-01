@@ -1,4 +1,4 @@
-import { chatTurnSubjectPattern, scopedChatTurnUri, decodeExistingChatTurn, type ExistingChatTurn } from './chat-turn-subject.js';
+import { completedTurnAssistant, chatTurnSubjectPattern, scopedChatTurnUri, decodeExistingChatTurn, type ExistingChatTurn } from './chat-turn-subject.js';
 import { isSafeIri } from '@origintrail-official/dkg-core';
 import { LlmClient } from './llm/client.js';
 import type { LlmConfig } from './llm/types.js';
@@ -288,6 +288,8 @@ Available patterns:
 
 Always include LIMIT (default 50). Use FILTER with regex or CONTAINS for text search.`;
 
+type MentionMessage = { uri: string; text: string };
+
 export class ChatMemoryManager {
   private initialization?: Promise<void>;
   private registry: { config: LlmConfig; byAgent: Map<string, ChatMemoryManager> };
@@ -536,7 +538,9 @@ export class ChatMemoryManager {
 
     // Fire-and-forget: extract entity mentions and write them as separate triples
     if (this.llmConfig?.apiKey) {
-      this.extractAndWriteMentions(userMsgUri, userMessage, assistantMsgUri, assistantReply)
+      this.extractAndWriteMentions([
+        { uri: userMsgUri, text: userMessage }, { uri: assistantMsgUri, text: assistantReply },
+      ])
         .catch(() => {/* best-effort */});
     }
   }
@@ -660,13 +664,18 @@ export class ChatMemoryManager {
     await this.writeChatTurns(quads);
   }
 
+  async enrichCompletedReply(session: string, turn: string, reply: string): Promise<void> {
+    if (!this.llmConfig?.apiKey || !reply.trim()) return;
+    const target = await completedTurnAssistant(session, turn, q => this.tools.query(q, this.wmReadOpts()));
+    if (target) await this.extractAndWriteMentions([{ uri: target, text: reply }]);
+  }
+
   private async extractAndWriteMentions(
-    userMsgUri: string,
-    userMessage: string,
-    assistantMsgUri: string,
-    assistantReply: string,
+    messages: readonly [MentionMessage] | readonly [MentionMessage, MentionMessage],
   ): Promise<void> {
-    const allText = `User: ${userMessage}\nAssistant: ${assistantReply}`;
+    const [user, assistant] = messages.length === 2 ? messages : [undefined, messages[0]];
+    const allText = `User: ${user?.text ?? ''}\nAssistant: ${assistant.text}`;
+    const targets = messages.map(({ uri, text }) => ({ uri, lower: text.toLowerCase() }));
     const entities = await this.callMentionExtraction(allText);
     if (entities.length === 0) return;
 
@@ -688,19 +697,10 @@ export class ChatMemoryManager {
       );
 
       // Use entity as subject to avoid re-declaring message entities (DKG Rule 4)
-      const userLower = userMessage.toLowerCase();
-      const assistantLower = assistantReply.toLowerCase();
-      const nameLower = ent.name.toLowerCase();
-
-      if (userLower.includes(nameLower)) {
-        quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: userMsgUri, graph: '' });
-      }
-      if (assistantLower.includes(nameLower)) {
-        quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: assistantMsgUri, graph: '' });
-      }
-      if (!userLower.includes(nameLower) && !assistantLower.includes(nameLower)) {
-        quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: userMsgUri, graph: '' });
-        quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: assistantMsgUri, graph: '' });
+      const name = ent.name.toLowerCase();
+      const matches = targets.filter(target => target.lower.includes(name));
+      for (const { uri } of matches.length ? matches : targets) {
+        quads.push({ subject: entityUri, predicate: MENTIONED_IN, object: uri, graph: '' });
       }
     }
 

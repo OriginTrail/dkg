@@ -490,6 +490,59 @@ describe('persistOpenClawTurn', () => {
     persistenceState: 'stored' as const,
   };
 
+  it('enriches only the first stored transition even when completion is resent', async () => {
+    const enrichCompletedReply = vi.fn().mockRejectedValue(new Error('offline'));
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'failed' }, undefined);
+    expect(enrichCompletedReply).not.toHaveBeenCalled();
+    const first = await persistOpenClawTurn(manager, payload, undefined);
+    expect(first).toMatchObject({ statusCode: 200, body: { transitioned: true } });
+    expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    const results = await Promise.all([1, 2].map(() => persistOpenClawTurn(manager, payload, undefined)));
+    expect(results.map(r => r.statusCode)).toEqual([200, 200]);
+    expect(manager.storeChatExchange).toHaveBeenCalledTimes(1);
+    expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, payload.assistantReply);
+  });
+
+  it('never enriches a failed transition and uses the successful retry text', async () => {
+    const enrichCompletedReply = vi.fn().mockResolvedValue(undefined);
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+    manager.recordChatTurnPersistenceTransition.mockRejectedValueOnce(new Error('write failed'));
+    expect((await persistOpenClawTurn(manager, payload, undefined)).statusCode).toBe(500);
+    expect(enrichCompletedReply).not.toHaveBeenCalled();
+    const retry = { ...payload, assistantReply: 'retry text' };
+    expect((await persistOpenClawTurn(manager, retry, undefined)).body).toMatchObject({ transitioned: true });
+    expect(enrichCompletedReply.mock.calls).toEqual([[payload.sessionId, payload.turnId, retry.assistantReply]]);
+  });
+
+  it('does not hold the completion or its duplicate behind pending enrichment', async () => {
+    let release!: () => void;
+    const work = new Promise<void>(resolve => { release = resolve; });
+    const enrichCompletedReply = vi.fn(() => work);
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    try {
+      await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+      expect((await persistOpenClawTurn(manager, payload, undefined)).body).toMatchObject({ transitioned: true });
+      expect((await persistOpenClawTurn(manager, payload, undefined)).body).toMatchObject({ duplicate: true });
+      expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    } finally { release(); }
+  });
+
+  it('enriches the winning reply when two distinct completions arrive together', async () => {
+    const enrichCompletedReply = vi.fn().mockResolvedValue(undefined);
+    const manager = Object.assign(makeDurableChatTurnStore(), { enrichCompletedReply });
+    await persistOpenClawTurn(manager, { ...payload, persistenceState: 'pending' }, undefined);
+    const results = await Promise.all(['first', 'second'].map(assistantReply =>
+      persistOpenClawTurn(manager, { ...payload, assistantReply }, undefined)));
+    expect(results[0].body).toMatchObject({ transitioned: true });
+    expect(results[1].body).toMatchObject({ duplicate: true });
+    expect(enrichCompletedReply).toHaveBeenCalledTimes(1);
+    expect(enrichCompletedReply).toHaveBeenCalledWith(payload.sessionId, payload.turnId, 'first');
+  });
+
   it('persists the verified refs in place of the ones the payload carries', async () => {
     const memoryManager = makeDurableChatTurnStore();
 
