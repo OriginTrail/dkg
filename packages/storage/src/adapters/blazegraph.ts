@@ -55,6 +55,7 @@ import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
+import { recordBlazegraphTimeout } from './blazegraph-stalls.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
@@ -381,16 +382,19 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       deadline.signal,
       { storeOperation: operation },
     );
-    return scheduled.finally(deadline.dispose);
+    return scheduled.catch(error => {
+      if (error instanceof StoreOperationTimeoutError && error.outcome !== 'not_started') {
+        recordBlazegraphTimeout(this, source);
+      }
+      throw error;
+    }).finally(deadline.dispose);
   }
 
   getPressureSnapshot(): StorePressureSnapshot {
     return this.schedulers.shared.snapshot;
   }
 
-  // -------------------------------------------------------------------
   // Mutations
-  // -------------------------------------------------------------------
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     if (quads.length === 0) return;
@@ -629,9 +633,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     });
   }
 
-  // -------------------------------------------------------------------
   // Queries
-  // -------------------------------------------------------------------
 
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
@@ -775,9 +777,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return { type: 'quads', quads };
   }
 
-  // -------------------------------------------------------------------
   // Graph management
-  // -------------------------------------------------------------------
 
   async hasGraph(graphUri: string, options?: QueryOptions): Promise<boolean> {
     const r = await this.runQueryPlan(statements.hasGraph(graphUri), options);
@@ -800,9 +800,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
         deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, this.graphEnumerationVisibility))));
   }
 
-  // -------------------------------------------------------------------
   // Counts
-  // -------------------------------------------------------------------
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
     const r = await this.runQueryPlan(statements.countQuads(graphUri), options);
@@ -814,17 +812,13 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return 0;
   }
 
-  // -------------------------------------------------------------------
   // Lifecycle
-  // -------------------------------------------------------------------
 
   async close(): Promise<void> {
     // Blazegraph is an external service — nothing to close.
   }
 
-  // -------------------------------------------------------------------
   // Internal helpers
-  // -------------------------------------------------------------------
 
   /**
    * Send a statement plan under its own operation; nothing for a null plan.
