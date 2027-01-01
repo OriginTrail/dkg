@@ -32,9 +32,10 @@ const quads = [
   { subject: 'urn:kamstrup:assessment:W10', predicate: 'urn:dmaast:device', object: 'urn:kamstrup:device:W10' },
   { subject: 'urn:kamstrup:assessment:W10', predicate: 'urn:dmaast:status', object: '"inspection-requested"' },
 ];
-const source = `(strategy dmaast/record-w10 (version "1.0.0") (scope graph:dmaast-kamstrup) (goal record-assessment)
+const assetProgram = (quads: { subject: string; predicate: string; object: string }[]) => `(strategy dmaast/record-w10 (version "1.0.0") (scope graph:dmaast-kamstrup) (goal record-assessment)
   (supervise one-for-one (max-restarts 1) (window-ms 60000)
     (delegate recorder (grant dkg.asset.create) (call dkg/asset-create@1 ${JSON.stringify(JSON.stringify({ quads }))}))))`;
+const source = assetProgram(quads);
 type Layer = 'wm' | 'swm' | 'vm';
 type Runtime = NonNullable<Awaited<ReturnType<typeof startConfiguredSemanticRuntime>>>;
 const runtimes: Runtime[] = [];
@@ -44,7 +45,8 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function fixture(layer: Layer = 'wm', storeReadback = false) {
+function fixture(layer: Layer = 'wm', storeReadback = false, input = quads) {
+  const source = assetProgram(input);
   const binding: SemanticProgramBinding = {
     operationIri: operation, contextGraphId: graph, enabled: true,
     allowedCallerAgentAddresses: [caller], executorAgentAddress: executor,
@@ -383,20 +385,23 @@ describe('tenant-approved asset creation through real Wasm', () => {
     const key = (time: string) => exactStoredTripleKey({ ...quads[0], object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#time>` });
     expect(key('00:30:00.1200+02:00')).toEqual(key('22:30:00.12Z'));
     expect(key('00:30:00.1201+02:00')).not.toEqual(key('22:30:00.12Z'));
+    expect(key('24:00:00Z')).toEqual(key('00:00:00Z'));
+    expect(key('24:00:00.000+02:00')).toEqual(key('22:00:00Z'));
+    expect(key('24:00:00.01Z')).not.toEqual(key('00:00:00.01Z'));
     expect(key('22:30:00.12')).not.toEqual(key('22:30:00.12Z'));
   });
 
-  it.skipIf(!process.env.BLAZEGRAPH_TEST_URL)('reconciles offset literals after a lost Blazegraph write response', async () => {
-    const store = new BlazegraphStore(process.env.BLAZEGRAPH_TEST_URL!);
+  it('reconciles offset literals after a lost write response', async () => {
+    const endpoint = process.env.BLAZEGRAPH_TEST_URL;
+    const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
     const target = `urn:test:offset:${randomUUID()}`;
-    const f = fixture();
-    Object.assign(f.agent.store, { sparqlEngine: 'blazegraph' });
     const input = [
       { ...quads[0], object: '"10:40:28.001+02:00"^^<http://www.w3.org/2001/XMLSchema#time>' },
-      { ...quads[1], object: '"2026-11-03T10:40:28.120000-02:00"^^<http://www.w3.org/2001/XMLSchema#dateTimeStamp>' },
+      // Oxigraph reads xsd:dateTimeStamp back as a different RDF datatype.
+      { ...quads[1], object: `"2026-11-03T10:40:28.120000-02:00"^^<http://www.w3.org/2001/XMLSchema#${endpoint ? 'dateTimeStamp' : 'dateTime'}>` },
     ];
-    f.state.source = source.replace(JSON.stringify(JSON.stringify({ quads })), JSON.stringify(JSON.stringify({ quads: input })));
-    f.binding.program.sourceHash = createHash('sha256').update(f.state.source).digest('hex');
+    const f = fixture('wm', false, input);
+    Object.assign(f.agent.store, { sparqlEngine: endpoint ? 'blazegraph' : 'oxigraph' });
     const query = f.agent.assertion.query.getMockImplementation()!;
     f.agent.assertion.query.mockImplementation(async (cg, name) => {
       if (!name.startsWith('program-asset-')) return query(cg, name);
@@ -506,6 +511,7 @@ describe('asset input boundary', () => {
     ['dateTimeStamp', '2026-11-03T10:40:28', false],
     ['dateTimeStamp', '2026-11-03T10:40:28.001Z', true],
     ['dateTimeStamp', '2026-11-03T10:40:28.120000-02:00', true],
+    ['dateTime', '2026-11-03T24:00:00Z', false],
     ['dateTime', '2026-11-03T10:40:28.3001Z', false],
     ['dateTime', '2026-11-03T10:40:28', false],
     ['date', '2026-11-03+02:00', false],

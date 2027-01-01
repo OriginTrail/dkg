@@ -7,7 +7,7 @@ import { canonicalizeJson, sparqlIri, type CanonicalJsonValue } from '@origintra
 import type { RuntimeAdapterOperation, SemanticRuntimeStore } from '@origintrail-official/dkg-semantic-runtime';
 import { Parser } from 'n3';
 import { sparqlEngineOf } from '@origintrail-official/dkg-storage';
-import { exactStoredTripleKey as tripleKey } from './semantic-runtime-rdf.js';
+import { exactStoredTripleKey as tripleKey, XSD as xsd, hasXsdTimezone } from './semantic-runtime-rdf.js';
 
 export type AssetLayer = 'wm' | 'swm' | 'vm';
 interface Triple { subject: string; predicate: string; object: string }
@@ -22,13 +22,15 @@ const MAX_QUADS = 256;
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const canonical = (value: unknown) => canonicalizeJson(value as CanonicalJsonValue, { maxBytes: MAX_BYTES });
 function checkBlazegraphTemporal(value: string, datatype: string): void {
-  const xsd = 'http://www.w3.org/2001/XMLSchema#';
-  const zone = /(?:Z|[+-]\d\d:\d\d)$/.test(value);
+  const zone = hasXsdTimezone(value);
   if (datatype === xsd + 'date') {
     if (zone) throw new Error(`UNSUPPORTED_BLAZEGRAPH_DATE: use a date without a time zone (${value})`);
     return;
   }
   if (datatype !== xsd + 'dateTime' && datatype !== xsd + 'dateTimeStamp' && datatype !== xsd + 'time') return;
+  if (datatype !== xsd + 'time' && /T24:/.test(value)) {
+    throw new Error(`UNSUPPORTED_BLAZEGRAPH_TIME: spell midnight as 00:00 on the following day (${value})`);
+  }
   if (!zone || /\.\d{3}\d*[1-9]/.test(value)) {
     throw new Error(`UNSUPPORTED_BLAZEGRAPH_TIME: use a zone and millisecond precision (${value})`);
   }
