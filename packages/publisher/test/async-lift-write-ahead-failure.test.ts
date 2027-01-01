@@ -302,6 +302,51 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
       return async () => land!();
     }
 
+    it('leaves the lease intact when the store runs updates side by side', async () => {
+      runUpdatesSideBySide();
+      const land = failFirstFailureRecord();
+      const { publisher, seen } = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
+      const id = await enqueue(publisher, 'create');
+      await expect(publisher.processNext('wallet-1')).rejects.toThrow();
+      const previous = await publisher.getStatus(id);
+      expect(previous?.claim).toBeDefined();
+      expect(await publisher.processNext('wallet-1')).toBeNull();
+      expect(await publisher.getStatus(id)).toEqual(previous);
+      expect(seen).toEqual({ attempts: 1, sent: [] });
+      await land();
+    });
+
+    it.each(['wallet-1', 'wallet-2'])('leaves a newer claim to %s after a local fault', async wallet => {
+      const land = failFirstFailureRecord();
+      const first = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
+      const second = publisherOf('create');
+      const id = await enqueue(first.publisher, 'create');
+      await expect(first.publisher.processNext('wallet-1')).rejects.toThrow();
+      const previous = await first.publisher.getStatus(id);
+      expect(previous?.claim).toBeDefined();
+      h.advance(600_000);
+      await second.publisher.recover();
+      const fresh = await second.publisher.claimNext(wallet);
+      expect(fresh?.claim.claimToken).not.toEqual(previous?.claim?.claimToken);
+      expect(fresh?.jobId).toBe(id);
+      expect(await first.publisher.processNext('wallet-1')).toBeNull();
+      expect((await first.publisher.getStatus(id))?.claim).toEqual(fresh?.claim);
+      await land();
+      expect((await first.publisher.getStatus(id))?.claim).toEqual(fresh?.claim);
+      expect(first.seen.sent).toEqual([]);
+    });
+
+    it('reclaims a failed local pre-send read once the store responds, without advancing time', async () => {
+      const land = failFirstFailureRecord();
+      const { publisher, seen } = publisherOf('create', { verdict: 'not-found', beforeRecord: failFirstRead });
+      const jobId = await enqueue(publisher, 'create');
+      await expect(publisher.processNext('wallet-1')).rejects.toThrow(storeDeadline().message);
+      expect(await publisher.processNext('wallet-1')).toMatchObject({ jobId, status: 'finalized' });
+      await land();
+      expect((await publisher.getStatus(jobId))?.status).toBe('finalized');
+      expect(seen.sent).toEqual([attemptHash(2)]);
+    });
+
     // Each of these would replace or remove the hash of the transaction that the second attempt sent. The job would
     // then name another one, or look unsent and be sent again.
     it.each((['create', 'update'] as const).flatMap((kind) =>
@@ -324,8 +369,9 @@ describe('a failed write-ahead before the publish transaction is sent', () => {
         const first = publisher.processNext('wallet-1');
         if (late === 'failure record') {
           await expect(first).rejects.toThrow();
-          h.advance(301_000); // nobody recorded a failure, so the claim has to run out
-          await publisher.recover();
+          // The original worker has unwound. Its next turn can recover
+          // exactly this local claim without a lease expiry or a sweep.
+          expect(await publisher.processNext('wallet-2')).toBeNull();
         } else {
           expectFailed(await first);
           h.advance(100);
