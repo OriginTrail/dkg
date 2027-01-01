@@ -69,7 +69,7 @@ test('a literal cell is decoded from the term or from a SPARQL results object', 
   assert.deepEqual(literalOf(`"q${BS}"q${BS}${BS}"`), { value: `q"q${BS}`, datatype: null });
   assert.deepEqual(literalOf(typedAs('5.0', 'float')), { value: '5.0', datatype: `${XSD}float` });
   assert.deepEqual(literalOf(typedAs('x', 'string')), { value: 'x', datatype: null });
-  assert.deepEqual(literalOf('"hi"@en'), { value: 'hi', datatype: null });
+  assert.deepEqual(literalOf('"hi"@en'), { value: 'hi', language: 'en', datatype: null });
   assert.deepEqual(literalOf({ type: 'literal', value: `a${TAB}b` }), { value: `a${TAB}b`, datatype: null });
   assert.deepEqual(literalOf({ type: 'typed-literal', value: '100.0', datatype: `${XSD}double` }), { value: '100.0', datatype: `${XSD}double` });
   for (const notALiteral of ['urn:x', '<urn:x>', '"open', `"bad${BS}q"`, `"x"^^urn:y`, { type: 'uri', value: 'urn:x' }, null]) {
@@ -172,10 +172,12 @@ test('store cells keep raw controls, surrogate pairs, and text datatype semantic
   }
   assert.deepEqual(literalOf(`"${BS}uD83D${BS}uDE00"`), { value: String.fromCodePoint(0x1f600), datatype: null });
   assert.equal(literalOf(`"${BS}U00110000"`), null);
-  const datatype = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString';
-  for (const cell of [{ datatype: XSD + 'string' }, { 'xml:lang': 'en', datatype }, { lang: 'en', datatype }]) {
-    assert.deepEqual(literalOf({ type: 'literal', value: 'x', ...cell }), { value: 'x', datatype: null });
+  const value = 'first plain asset';
+  const check = o => checkRows('plain', rowsOf('plain', ROOT).map(row => ({ ...row, o })), ROOT).verdict;
+  for (const cell of [`"${value}"@en`, { value, 'xml:lang': 'en' }, { value, lang: 'en' }]) {
+    assert.equal(check(cell), 'different');
   }
+  assert.equal(check({ value, datatype: XSD + 'string' }), check(`"${value}"`));
 });
 
 test('store cells reject bare datatypes and raw line breaks', () => {
@@ -184,55 +186,27 @@ test('store cells reject bare datatypes and raw line breaks', () => {
   }
 });
 
-function runWorkflow(failure, admissions = ['200:accepted:job']) {
+function runWorkflow(failure, admissions = ['200:accepted:job'], receiver = ['changed']) {
   const graph = 'did:dkg:context-graph:cg/_shared_memory';
-  const workflow = fileURLToPath(new URL('../qa/content-shapes.sh', import.meta.url));
-  return spawnSync('bash', ['-c', `
-    set -eu
-    STAMP=1 AUTH=test ARRIVAL_SECS=10 JOB_SECS=10 MISSED_FIRST=""
-    exec 3>&2
-    . "$WORKFLOW"
-    ok() { echo "unexpected success"; exit 1; }
-    bad() { echo "$*"; }
-    store_label() { echo "node$1"; }
-    node_port() { echo "$1"; }
-    json() { echo scope; }
-    # A file descriptor keeps the scripted queue advancing even in command substitutions.
-    exec 4<<<"$ADMISSIONS"
-    api() {
-      case "$3" in
-        */share-async)
-          echo 'share POST' >&3
-          IFS= read -r response <&4 || { echo 'unexpected POST' >&3; exit 1; }
-          echo "$response" ;;
-        */share-jobs/*) echo "poll $3" >&3; echo status ;;
-        *) echo 201:created: ;;
-      esac
-    }
-    code_of() { cut -d: -f1 <<<"$1"; }
-    body_of() { echo "$1"; }
-    field() {
-      case "$2" in
-        admissionOutcome) cut -d: -f2 <<<"$1" ;;
-        jobId) cut -d: -f3 <<<"$1" ;;
-        existingJobId) cut -d: -f4 <<<"$1" ;;
-        state) echo "$END_STATE" ;;
-        lastError) echo rejected ;;
-      esac
-    }
-    devnet_query_api_settling() {
-      echo "observed $1" >&3
-      if [[ "$1" = *:2 ]]; then echo "$CHANGED"; else echo "$RIGHT"; fi
-    }
-    shapes() { node "$CLI" "$@"; }
-    sleep() { echo 'retry' >&3; }
-    share_and_expect core 1 cg '' plain 2
-  `], { encoding: 'utf8', env: {
-    ...process.env, ADMISSIONS: admissions.join('\n'), WORKFLOW: workflow, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
-    RIGHT: JSON.stringify(rowsOf('plain', graph)),
-    CHANGED: JSON.stringify(rowsOf('plain', graph).map(row => ({ ...row, o: '"changed"' }))),
+  const here = fileURLToPath(new URL('./fixtures', import.meta.url));
+  const right = rowsOf('plain', graph);
+  const responses = { ready: right, missing: [], changed: right.map(row => ({ ...row, o: '"changed"' })) };
+  return spawnSync('bash', [`${here}/content-shapes-workflow.sh`], { encoding: 'utf8', env: {
+    ...process.env, ADMISSIONS: admissions.join('\n'), HERE: here, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
+    RIGHT: JSON.stringify(right), RECEIVER: receiver.map(key => JSON.stringify(responses[key])).join('\n'),
   } });
 }
+
+test('retries only the missing receiver and reports success after arrival', () => {
+  const result = runWorkflow(false, undefined, ['missing', 'ready']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.stderr.trim().split('\n'), [
+    'share POST', 'poll /api/knowledge-assets/swm/share-jobs/job',
+    'observed http://127.0.0.1:1', 'observed http://127.0.0.1:2', 'retry', 'observed http://127.0.0.1:2',
+  ]);
+  assert.match(result.stdout, /^OK .*in shared memory on every node/);
+  assert.doesNotMatch(result.stdout, /BAD/);
+});
 
 test('reports a changed receiver value without retrying it as missing', () => {
   const result = runWorkflow(false);

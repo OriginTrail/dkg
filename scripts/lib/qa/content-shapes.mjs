@@ -104,12 +104,15 @@ export function assetBody(key, contextGraphId, name, subject, subGraphName) {
 export function literalOf(cell) {
   if (cell !== null && typeof cell === 'object') {
     if (typeof cell.value !== 'string' || cell.type === 'uri' || cell.type === 'bnode') return null;
-    const datatype = cell['xml:lang'] || cell.lang || cell.datatype === XSD + 'string' ? null : cell.datatype;
+    const language = cell['xml:lang'] || cell.lang;
+    if (language) return { value: cell.value, language, datatype: null };
+    const datatype = cell.datatype === XSD + 'string' ? null : cell.datatype;
     return { value: cell.value, datatype: typeof datatype === 'string' ? datatype : null };
   }
   if (typeof cell !== 'string' || cell[0] !== '"') return null;
   const term = parseStoreLiteralTerm(cell, { combineSurrogatePairs: true });
   if (!term) return null;
+  if (term.kind === 'language') return { value: term.value, language: term.language, datatype: null };
   return { value: term.value, datatype: term.kind === 'typed' && term.datatype !== XSD + 'string' ? term.datatype : null };
 }
 
@@ -124,7 +127,7 @@ function durationSeconds(lexical) {
 
 // Same value, whatever lexical form the store chose to answer in.
 export function sameValue(expected, actual) {
-  if (!actual || expected.datatype !== actual.datatype) return false;
+  if (!actual || expected.language !== actual.language || expected.datatype !== actual.datatype) return false;
   if (expected.value === actual.value) return true;
   const local = (expected.datatype ?? '').slice(XSD.length);
   if (local === 'dateTime') {
