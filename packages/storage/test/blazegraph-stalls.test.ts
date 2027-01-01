@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
 import { blazegraphStall, recordBlazegraphTimeout } from '../src/adapters/blazegraph-stalls.js';
+import { StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 
 it('reports one sustained multi-source incident, including behind decorators, and forgets a quiet one', () => {
@@ -35,8 +36,49 @@ it('keeps the original error when real adapter reads time out', async () => {
       const result = store.query('SELECT * WHERE { ?s ?p ?o }', { source }).catch(error => error);
       await vi.advanceTimersByTimeAsync(25);
       expect(await result).toMatchObject({ code: 'STORE_OPERATION_TIMEOUT' });
+      if (time < 120_000) {
+        expect(log).not.toHaveBeenCalled();
+        expect(blazegraphStall(store)).toBeUndefined();
+      }
     }
     expect(blazegraphStall(store)).toBeDefined();
     expect(log).toHaveBeenCalledOnce();
   } finally { vi.useRealTimers(); vi.unstubAllGlobals(); log.mockRestore(); }
+});
+
+it('does not count queued cancellations as another backend timeout source', async () => {
+  vi.useFakeTimers();
+  const start = Date.now();
+  const scheduler = new StorePriorityScheduler({ maxConcurrent: 1, queueWaitTimeoutMs: 10_000 });
+  const store = new BlazegraphStore('http://test.invalid', { timeout: 10, isolatedScheduler: scheduler });
+  const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const blocker = scheduler.run('normal', 'block', () => hold);
+  try {
+    recordBlazegraphTimeout(store, 'only', start);
+    vi.setSystemTime(start + 60_000);
+    const caller = new AbortController();
+    const cancelled = store.query('ASK { ?s ?p ?o }', { source: 'cancelled', signal: caller.signal });
+    caller.abort(new Error('withdrawn'));
+    await expect(cancelled).rejects.toThrow('withdrawn');
+    const expired = store.query('ASK { ?s ?p ?o }', { source: 'queued' }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(20);
+    expect(await expired).toMatchObject({ outcome: 'not_started' });
+    release();
+    await blocker;
+    expect(fetch).not.toHaveBeenCalled();
+    recordBlazegraphTimeout(store, 'only', start + 60_050);
+    recordBlazegraphTimeout(store, 'only', start + 120_000);
+    expect(log).not.toHaveBeenCalled();
+    expect(blazegraphStall(store, start + 120_000)).toBeUndefined();
+  } finally {
+    release();
+    await blocker;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    log.mockRestore();
+  }
 });
