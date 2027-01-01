@@ -37,6 +37,31 @@ const bounded = <T>(promise: Promise<T>) => Promise.race([
 ]);
 
 describe('async promote admission under store pressure (#3331)', () => {
+  it.each(['disconnect', 'deadline'])('cancels the conflict read on %s and drains its mutation lock', async mode => {
+    const active = gate();
+    let armed = true;
+    const { queue } = fixture(async (method, args, run) => {
+      const options = args[1] as { source?: string; signal?: AbortSignal };
+      if (armed && method === 'query' && options?.source === 'publisher.asyncPromote.findActiveConflict') {
+        armed = false;
+        active.enter();
+        return new Promise((_, reject) => {
+          options.signal?.addEventListener('abort', () => reject(options.signal?.reason), { once: true });
+          void active.held.then(() => reject(new Error('test cleanup')));
+        });
+      }
+      return run();
+    }, { admissionTimeoutMs: mode === 'deadline' ? 30 : 1000 });
+    const controller = new AbortController();
+    const result = queue.enqueue(request, { signal: controller.signal }).catch(error => error);
+    try {
+      await active.entered;
+      if (mode === 'disconnect') controller.abort();
+      expect(await result).toMatchObject({ phase: 'conflict', admissionOutcome: 'not_admitted' });
+      expect(await bounded(queue.list())).toEqual({ value: [] });
+    } finally { active.release(); }
+  });
+
   it('cancels disconnected admission before persistence without writing a late job', async () => {
     const delay = gate(); let armed = true;
     const { queue } = fixture(async (method, args, run) => {

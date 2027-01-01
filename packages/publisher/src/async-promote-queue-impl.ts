@@ -742,7 +742,10 @@ export class TripleStoreAsyncPromoteQueue implements AsyncPromoteQueue, PromoteT
   ): Promise<ActivationConflict | null> {
     const pending = this.admissions.findPendingConflict(lookup.laneScope, excludeJobId, excludeAttempt);
     if (pending) return { kind: 'pending', error: pending };
-    const jobs = await readPromoteOwnershipCandidates(this.store, this.graphUri, lookup, controlStoreOptions('share', FIND_ACTIVE_CONFLICT_SOURCE));
+    const jobs = await readPromoteOwnershipCandidates(this.store, this.graphUri, lookup, {
+      ...controlStoreOptions('share', FIND_ACTIVE_CONFLICT_SOURCE),
+      ...(excludeAttempt && { signal: excludeAttempt.conflictSignal }),
+    });
     for (const job of jobs) this.admissions.observe(job);
     const job = jobs.find(job => job.jobId !== excludeJobId
       && (ACTIVE_PROMOTE_STATES.includes(job.state) || hasUnfinishedBoundObligation(job)));

@@ -64,6 +64,10 @@ export class PromoteAdmissionAttempt {
   get phase(): PromoteAdmissionPhase { return this.state.phase; }
   get jobId(): string | undefined { return this.state.jobId; }
   private expired = false;
+  // Scope cancellation to the read-only ownership check. A caller going
+  // away after persistence starts must not interrupt or restart the write.
+  private readonly conflictRead = new AbortController();
+  get conflictSignal(): AbortSignal { return this.conflictRead.signal; }
   private phaseStarted = performance.now();
   private readonly deadlineAt: number;
   constructor(timeoutMs: number, private readonly emit: (event: PromoteAdmissionEvent) => void, private readonly signal?: AbortSignal) {
@@ -86,7 +90,12 @@ export class PromoteAdmissionAttempt {
       ? { ...this.state, admissionOutcome: 'indeterminate' }
       : { ...this.state, admissionOutcome: 'not_admitted' }, cause);
   }
-  expire(): PromoteAdmissionError { this.expired = true; return this.error(); }
+  expire(): PromoteAdmissionError {
+    this.expired = true;
+    const error = this.error();
+    if (this.phase === 'conflict') this.conflictRead.abort(error);
+    return error;
+  }
   report(outcome: PromoteAdmissionEvent['outcome'], event: PromoteAdmissionEvent['event'] = 'phase_settled'): void {
     try { this.emit({ event, phase: this.phase, elapsedMs: Math.round(performance.now() - this.phaseStarted), outcome }); }
     catch { /* Observation cannot alter admission or release its integrity lock. */ }
