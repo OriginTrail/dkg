@@ -129,11 +129,7 @@ export class SwmFanoutPeerSelector {
 
     for (const peerId of candidatePeers) {
       const refusal = input.carriedByCatalog ? this.read(catalogKey(input.contextGraphId, peerId), now) : undefined;
-      if (refusal !== undefined) {
-        skippedRecentPeers.push(peerId);
-        continue;
-      }
-      const outcome = this.get(input.contextGraphId, peerId, now);
+      const outcome = refusal ?? this.get(input.contextGraphId, peerId, now);
       if (outcome === 'good') {
         knownGoodPeers.push(peerId);
       } else if (outcome) {

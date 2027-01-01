@@ -204,6 +204,23 @@ describe('active SWM fanout peer selection', () => {
     expect(selector.get('cg', 'a', 102)).toBeUndefined();
   });
 
+  it('keeps a queued early attempt eligible for delivery on the regular watchdog', async () => {
+    const selector = createSwmFanoutPeerSelector();
+    const sendReliable = vi.fn()
+      .mockResolvedValueOnce({ delivered: false, queued: true, attempts: 1, messageId: 'early', error: 'queued' })
+      .mockResolvedValueOnce({ delivered: true, queued: false, attempts: 1, messageId: 'regular' });
+    const record = vi.fn();
+    const sender = fakeTopUpAgent({ selector, now: 5, sendReliable, recordSwmFanoutPeerRecord: record });
+    const input = { shareOperationId: 'op', cgId: 'cg', payload: new Uint8Array([1]), missingPeers: ['peer-a'] };
+    await SwmSubstrateMethods.prototype.swmSubstrateTopUp.call(sender, { ...input, sooner: true });
+    expect(record.mock.calls[0]?.[2].stage).toBe('early');
+    expect(selector.get('cg', 'peer-a', 5)).toBeUndefined();
+    await SwmSubstrateMethods.prototype.swmSubstrateTopUp.call(sender, input);
+    expect(sendReliable).toHaveBeenCalledTimes(2);
+    expect(record.mock.calls[1]?.[2].stage).toBe('watchdog');
+    expect(selector.get('cg', 'peer-a', 5)).toBe('good');
+  });
+
   it('skips a catalog refusal on watchdog retries only until cooldown expires', async () => {
     const selector = createSwmFanoutPeerSelector({ negativeTtlMs: 100 });
     selector.recordDelivery('cg', { peerId: 'peer-a', outcome: 'rejected' }, { stage: 'initial', carriedByCatalog: true }, 0);

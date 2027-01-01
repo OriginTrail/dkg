@@ -17,7 +17,7 @@ import { Messenger } from '../src/p2p/messenger.js';
 import { createSwmAckQuorum } from '../src/swm/ack-quorum.js';
 import { FANOUT_RESPONSE_RETRYABLE, executeSubstrateFanOut, type FanOutPeerRecord } from '../src/swm/substrate-fanout.js';
 import {
-  classifySwmFanoutPeerOutcome, createSwmFanoutPeerSelector, type SelectSwmFanoutPeersInput, type SwmFanoutPeerOutcome,
+  type SwmDeliveryAttempt, createSwmFanoutPeerSelector, type SelectSwmFanoutPeersInput, type SwmFanoutPeerOutcome,
 } from '../src/swm/swm-fanout-peer-selection.js';
 
 const TAKEN = new Uint8Array();
@@ -69,7 +69,7 @@ function network(receivers: readonly string[], answer: (receiver: string, second
   const sender = {
     log: { info: vi.fn(), warn: vi.fn() }, isPeerDialable: async () => true, messenger, swmAckQuorum: quorum,
     selectSwmFanoutPeersForActiveShare: (input: SelectSwmFanoutPeersInput) => choice.select({ ...input, now }),
-    recordSwmFanoutPeerRecord: (id: string, record: FanOutPeerRecord) => choice.record(id, record.peerId, classifySwmFanoutPeerOutcome(record), now),
+    recordSwmFanoutPeerRecord: (id: string, record: FanOutPeerRecord, attempt: SwmDeliveryAttempt) => choice.recordDelivery(id, record, attempt, now),
     recordSwmFanoutPeerOutcome: (id: string, peerId: string, outcome: SwmFanoutPeerOutcome) => choice.record(id, peerId, outcome, now),
   };
   return {
