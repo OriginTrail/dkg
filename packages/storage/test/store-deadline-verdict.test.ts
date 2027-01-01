@@ -1,11 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   assertManagedOxigraphSparqlResponseComplete, MANAGED_OXIGRAPH_CANCELLATION_SUFFIX,
 } from '../src/adapters/sparql-response-policy.js';
 import {
   didStoreOperationReachDeadline, isStoreOperationTimeoutError, StoreOperationTimeoutError, STORE_OPERATION_TIMEOUT_CODE,
 } from '../src/store-operation-timeout.js';
+
+// Translate just this diagnostic *before* the constructor can infer a legacy
+// deadline from its wording. The policy must supply the typed evidence.
+vi.mock('../src/store-operation-timeout.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/store-operation-timeout.js')>();
+  return {
+    ...actual,
+    StoreOperationTimeoutError: class extends actual.StoreOperationTimeoutError {
+      constructor(options: ConstructorParameters<typeof actual.StoreOperationTimeoutError>[0]) {
+        super(options.backend === 'oxigraph-server' ? { ...options, message: 'cancelled' } : options);
+      }
+    },
+  };
+});
 
 it('tags the managed evaluator cancellation even if its diagnostic is later changed', () => {
   expect.assertions(3);

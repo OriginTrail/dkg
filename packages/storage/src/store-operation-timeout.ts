@@ -56,7 +56,7 @@ export class StoreOperationTimeoutError extends Error implements StoreOperationT
   readonly operation: string;
   readonly storeOperation?: StoreOperation;
   readonly storeOperationOutcomeTag = STORE_OPERATION_OUTCOME_TAG;
-  readonly deadlineExceeded?: boolean;
+  readonly deadlineExceeded: boolean;
   readonly timeoutMs?: number;
   readonly outcome: StoreOperationOutcome;
 
