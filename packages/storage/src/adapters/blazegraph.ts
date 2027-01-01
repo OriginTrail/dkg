@@ -1,3 +1,4 @@
+import { checkBlazegraphObjects } from './blazegraph-literal-fidelity.js';
 import { classifyStoreReadTransport, StoreReadHttpResponseError } from '../store-read-transport-failure.js';
 import { withAdmittedReadCancellation, type AdmittedReadDeadline } from '../admitted-read-cancellation.js';
 import { refuseWithheldGraphQuery } from '../withheld-graph-query.js';
@@ -388,14 +389,13 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return this.schedulers.shared.snapshot;
   }
 
-  // -------------------------------------------------------------------
   // Mutations
-  // -------------------------------------------------------------------
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     if (quads.length === 0) return;
     // The N-Quads body bypasses the SPARQL builders, and Blazegraph stores an
     // RFC 3987-invalid IRI verbatim: every term is checked before admission.
+    checkBlazegraphObjects(quads);
     statements.checkIris.insert(quads);
     await this.runStoreWork('insert', {
       ...options,
@@ -486,6 +486,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     quads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
+    checkBlazegraphObjects(quads);
     const plan = prepareAtomicGraphReplace('blazegraph', graphUri, quads);
     try {
       await this.sparqlUpdate(
@@ -506,6 +507,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
+    for (const a of assets) checkBlazegraphObjects(a.graphQuads, a.metadataQuads);
     statements.checkIris.replaceAssetGroup(assets);
     await this.withStoreAdmission('replaceAssetGroup', options, async deadline => {
       // Choose the write strategy after admission. Receipt confirmation ends
@@ -547,6 +549,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     metadataQuads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
+    checkBlazegraphObjects(graphQuads, metadataQuads);
     const plan = prepareAtomicGraphAndSubjectReplace(
       'blazegraph', graphUri, graphQuads, metaGraphUri, metadataSubject, metadataQuads,
     );
@@ -575,6 +578,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     // Blazegraph runs one UPDATE request (DELETE WHERE + INSERT DATA) as a single
     // transaction, so the subject is replaced atomically. No staging/cleanup: a
     // failed request commits nothing.
+    checkBlazegraphObjects(quads);
     const update = prepareAtomicSubjectReplace('blazegraph', graphUri, subject, quads);
     await this.sparqlUpdate(
       withReadGraphOperations(update, options),
@@ -590,6 +594,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     insertQuads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
+    checkBlazegraphObjects(replacementQuads, insertQuads);
     const update = prepareAtomicSubjectAndInsert(
       'blazegraph', graphUri, subject, replacementQuads, insertQuads,
     );
@@ -610,6 +615,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
       label: 'BlazegraphStore.rfc64AuthorCommitCasV1',
     });
+    checkBlazegraphObjects(plan.semanticQuads);
     statements.checkIris.rfc64AuthorCommitCasV1(plan);
     return executeRfc64AuthorCommitCasV1({
       executeUpdate: () => this.sparqlUpdate(
@@ -629,9 +635,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     });
   }
 
-  // -------------------------------------------------------------------
   // Queries
-  // -------------------------------------------------------------------
 
   async query(sparql: string, options?: TripleStoreQueryOptions): Promise<QueryResult> {
     refuseWithheldGraphQuery(options, 'BlazegraphStore');
@@ -775,9 +779,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return { type: 'quads', quads };
   }
 
-  // -------------------------------------------------------------------
   // Graph management
-  // -------------------------------------------------------------------
 
   async hasGraph(graphUri: string, options?: QueryOptions): Promise<boolean> {
     const r = await this.runQueryPlan(statements.hasGraph(graphUri), options);
@@ -800,9 +802,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
         deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, this.graphEnumerationVisibility))));
   }
 
-  // -------------------------------------------------------------------
   // Counts
-  // -------------------------------------------------------------------
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
     const r = await this.runQueryPlan(statements.countQuads(graphUri), options);
@@ -814,17 +814,13 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return 0;
   }
 
-  // -------------------------------------------------------------------
   // Lifecycle
-  // -------------------------------------------------------------------
 
   async close(): Promise<void> {
     // Blazegraph is an external service — nothing to close.
   }
 
-  // -------------------------------------------------------------------
   // Internal helpers
-  // -------------------------------------------------------------------
 
   /**
    * Send a statement plan under its own operation; nothing for a null plan.

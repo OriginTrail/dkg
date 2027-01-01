@@ -106,6 +106,21 @@ describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ 
     if (blaze) await blaze.dropGraph(G).catch(() => {});
   });
 
+  it.each([
+    ['--02-29', 'gMonthDay'], ['0009223372036854775808', 'integer'],
+    ['0170141183460469231732', 'decimal'], ['2026-06-29T12:00:00+05:60', 'dateTime'],
+    ['-0004-02-29', 'date'], ['1234567890-01-01', 'date'],
+  ])('refuses lossy %s before storing any part of the asset', async (v, dt) => {
+    const graph = G + ':lossy:' + graphSeq++;
+    const object = lit(v, dt);
+    const safe = lit('1', 'integer');
+    try {
+      expect(await roundTrip(oxi, graph, [object])).toEqual([object]);
+      await expect(roundTrip(blaze, graph, [safe, object])).rejects.toThrow(/Blazegraph cannot preserve/);
+      expect(await blaze.query(`ASK { GRAPH <${graph}> { ?s ?p ?o } }`)).toMatchObject({ value: false });
+    } finally { await oxi.dropGraph(graph); await blaze.dropGraph(graph); }
+  });
+
   it('xsd:string elision', async () => {
     await expectCrossBackendLeafAgreement([lit('Bitcoin', 'string'), lit('a b c', 'string'), lit('', 'string')]);
   });
