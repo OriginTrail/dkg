@@ -542,6 +542,11 @@ describe('runDaemonInner StorageACK timing wiring', () => {
     const createArg = await captureCreateArg({ storageAck, storageAckHandlerDeadlineMs: 60_000 });
 
     expect(createArg.storageAckTiming).toMatchObject({ handlerDeadlineMs, sendTimeoutMs, maxConcurrentCollections: 1 });
+    const { resolveStorageAckTiming } = await vi.importActual<typeof import('@origintrail-official/dkg-publisher')>(
+      '@origintrail-official/dkg-publisher',
+    );
+    expect(resolveStorageAckTiming(createArg.storageAckTiming, 'agent timing', { environmentDeadline: '0' }))
+      .toMatchObject({ handlerDeadlineMs, sendTimeoutMs });
     const lines = fixture.stdoutLines.join('').split('\n').filter(line => line.includes('[storage-ack]'));
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('DKG_STORAGE_ACK_HANDLER_DEADLINE_MS and storageAckHandlerDeadlineMs have no effect');

@@ -734,14 +734,17 @@ function normalizeStorageAckConfig(config: DKGAgentConfig): StorageAckNormalized
     }
   }
 
-  const timing = resolveStorageAckTiming(
-    config.storageAckTiming,
-    'DKGAgentConfig.storageAckTiming',
-    {
-      fallbackSendTimeoutMs: config.ackSendTimeoutMs,
-      fallbackHandlerDeadlineMs: config.ackHandlerDeadlineMs,
-    },
-  );
+  const nested = config.storageAckTiming;
+  // Validate malformed input as supplied. Spreading a scalar would silently accept it.
+  const merged = (nested != null && (typeof nested !== 'object' || Array.isArray(nested))) ||
+    (config.ackHandlerDeadlineMs === undefined && config.ackSendTimeoutMs === undefined)
+    ? nested
+    : {
+        ...nested,
+        handlerDeadlineMs: nested?.handlerDeadlineMs === undefined ? config.ackHandlerDeadlineMs : nested.handlerDeadlineMs,
+        sendTimeoutMs: nested?.sendTimeoutMs === undefined ? config.ackSendTimeoutMs : nested.sendTimeoutMs,
+      };
+  const timing = resolveStorageAckTiming(merged, 'DKGAgentConfig.storageAckTiming');
 
   const {
     storageAckTiming: _storageAckTiming, storageAckHandlerDeadlineMs: _storageAckHandlerDeadlineMs,
