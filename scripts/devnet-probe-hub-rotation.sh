@@ -6,10 +6,8 @@
 #      storage ACK is signed for, gets a second copy at a new address, as a
 #      redeploy does (scripts/lib/qa/hub-rotation-contract.mjs).
 #   2. Without a restart, a node publishes through the new address. That takes
-#      the publisher and a quorum of Cores that have all noticed the change.
-#      What it shared for the new address before that is published as well: a
-#      share is sealed for one address, and once the Hub has given that up, the
-#      share holds up its author's list until it expires or is shared again.
+#      the publisher and a quorum of Cores that have noticed the change.
+#      Leave one additional share unpublished across the restore.
 #   3. The Hub gets the original address back, and lists every contract as it
 #      did before.
 #   4. The registered graphs the nodes could read before the first change stay
@@ -76,6 +74,11 @@ else
   ok "KnowledgeAssetsLifecycle has a new address in the Hub: $COPY"
   publish_to 1 "$COPY"
   publish_to 2 "$COPY"
+  if EXPECTED_LIFECYCLE="$COPY" node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" 1; then
+    ok "node 1 left a share sealed for the temporary address unpublished"
+  else
+    fail "could not establish the unpublished share before restoring the Hub"
+  fi
   if ORIGINAL=$(restore); then
     ok "the Hub lists every contract as it did before, KnowledgeAssetsLifecycle at $ORIGINAL"
     if node "$AUTHORITY_PROBE" observe "$DEVNET_DIR" "$API_PORT_BASE" "$AUTHORITY_STATE"; then

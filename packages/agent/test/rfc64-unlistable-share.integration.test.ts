@@ -55,6 +55,29 @@ const quadsAbout = async (author: DKGAgent, text: string) => {
 const leftOutLines = (lines: readonly string[]) => lines.filter((line) => line.includes('"catalog_share_')).map((line) => JSON.parse(line));
 
 describe('a share that cannot be listed', () => {
+  it('isolates an unpublished seal signed under the former lifecycle contract', async () => {
+    const receiver = await startAgent('rotation-receiver');
+    const author = await startAgent('rotation-author', [receiver.peerId]);
+    neverExpires(author);
+    await connectBothWays(author, receiver);
+    const warnings = captured(author, 'warn');
+    const former = await share(author, 1n, 'old-contract', {
+      lifecycleAddress: '0x6666666666666666666666666666666666666666' as typeof MEMBER,
+    });
+    const later = await share(author, 2n, 'after-rotation');
+    await settled(author, receiver);
+    expect(await held(receiver, [former, later])).toEqual([false, true]);
+    expect(memberCatalog(receiver)).toMatchObject({ inventoryRowCount: '1' });
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 61_000);
+    try {
+      await again(author);
+      expect(leftOutLines(warnings)).toContainEqual(expect.objectContaining({
+        kaUal: former.kaUal, name: 'old-contract', reason: expect.any(String),
+      }));
+    } finally { clock.mockRestore(); }
+  }, 120_000);
+
   it('lets the later shares of its author reach the others, and stays with those who have it', async () => {
     const receiver = await startAgent('unlistable-receiver');
     const author = await startAgent('unlistable-author', [receiver.peerId]);
