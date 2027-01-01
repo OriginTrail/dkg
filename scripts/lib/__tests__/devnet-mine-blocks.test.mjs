@@ -37,6 +37,11 @@ test('devnet_mine_blocks mines one block per call in a single batch', async t =>
   assert.deepEqual(requests, [[1, 2, 3].map(id => ({ jsonrpc: '2.0', id, method: 'evm_mine', params: [] }))]);
 });
 
+test('devnet_mine_blocks accepts out-of-order replies without output', async t => {
+  const { port } = await chain(t, body => mined(body).reverse());
+  assert.deepEqual(await mine(3, port), { status: 0, stdout: '', stderr: '' });
+});
+
 test('devnet_mine_blocks sends its largest accepted batch and reads the answer back', async t => {
   const { port, requests } = await chain(t, mined);
   const result = await mine(5000, port);
@@ -56,6 +61,10 @@ for (const [name, answer] of [
   ['one call answered with an error', body => body.map((call, i) => i === 1
     ? { jsonrpc: '2.0', id: call.id, error: { code: -32000, message: 'refused' } }
     : { jsonrpc: '2.0', id: call.id, result: '0x0' })],
+  ['a duplicate ID', body => mined(body).fill(mined(body)[0])],
+  ['an unknown ID', body => mined(body).map(a => ({ ...a, id: a.id + 1 }))],
+  ['an absent ID', body => mined(body).map(a => ({ result: a.result, jsonrpc: a.jsonrpc }))],
+  ['a different RPC version', body => mined(body).map(a => ({ ...a, jsonrpc: '1.0' }))],
   ['fewer answers than calls', body => mined(body).slice(1)],
   ['a single object in place of the batch', () => ({ jsonrpc: '2.0', id: 1, result: true })],
   ['an answer without a result', body => body.map(call => ({ jsonrpc: '2.0', id: call.id }))],
