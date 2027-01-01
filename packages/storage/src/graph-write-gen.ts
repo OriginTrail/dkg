@@ -1,4 +1,4 @@
-import { findTripleStoreCapability } from './triple-store.js';
+import { findTripleStoreCapability, type Quad } from './triple-store.js';
 
 /**
  * Per-graph write-generation tracking (#1609).
@@ -51,6 +51,10 @@ export interface GraphWriteRevision {
 }
 
 /** Explicit write ownership used by every adapter and lifecycle boundary. */
+export function quadWriteScope(quads: readonly Quad[]): GraphWriteScope {
+  return { kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] };
+}
+
 export type GraphWriteScope =
   | Readonly<{ kind: 'all' }>
   | Readonly<{ kind: 'graphs'; graphs: readonly string[] }>;

@@ -20,7 +20,7 @@ import type { AtomicAssetReplacement } from '../atomic-asset-group.js';
  * write checks reject, deletes reject what the grammar refuses.
  */
 import type { SparqlTermPosition } from '@origintrail-official/dkg-core';
-import type { GraphWriteScope } from '../graph-write-gen.js';
+import { quadWriteScope, type GraphWriteScope } from '../graph-write-gen.js';
 import type { Rfc64AuthorCommitCasUpdateV1 } from '../rfc64-author-commit-cas.js';
 import type { Quad } from '../triple-store.js';
 import { renderBlankNodeSafeDelete } from './blank-node-safe-delete.js';
@@ -218,7 +218,7 @@ export function sparqlStatements(
       return update('delete', (render) => {
         const statement = renderBlankNodeSafeDelete(quads, render);
         if (statement === null) return null;
-        return { update: statement, scope: graphs(...new Set(quads.map((q) => q.graph || ''))) };
+        return { update: statement, scope: quadWriteScope(quads) };
       });
     },
 

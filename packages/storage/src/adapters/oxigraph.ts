@@ -26,7 +26,7 @@ import {
   parseRdfLiteralTerm,
 } from '@origintrail-official/dkg-rdf-utils';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { GraphWriteGenTracker, type GraphWriteScope } from '../graph-write-gen.js';
+import { GraphWriteGenTracker, quadWriteScope, type GraphWriteScope } from '../graph-write-gen.js';
 import { buildAtomicSubjectAndInsertUpdate } from '../atomic-subject-insert.js';
 import {
   buildAtomicGraphAndSubjectReplaceUpdate,
@@ -231,13 +231,13 @@ export class OxigraphStore implements TripleStore, ReadGraphCapableAdapter {
     statements.checkIris.insert(quads);
     if (operationsOf(options)) this.writable.update(withReadGraphOperations(statements.insertData(quads).update!, options));
     else this.writable.load(`${quadsToNQuads(quads)}\n`, { format: 'application/n-quads' });
-    this.completeWrite({ kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] }, options);
+    this.completeWrite(quadWriteScope(quads), options);
   }
 
   async delete(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     while (this.saveReading) await this.saveReading;
     deleteQuads(() => this.writable, quads, options, toOxQuad);
-    this.completeWrite({ kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] }, options);
+    this.completeWrite(quadWriteScope(quads), options);
   }
 
   async deleteByPattern(pattern: Partial<DKGQuad>, options?: QueryOptions): Promise<number> {

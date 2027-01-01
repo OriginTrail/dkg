@@ -9,7 +9,7 @@ import { sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { TripleStore, Quad, TripleStoreQueryOptions, QueryResult, UpdateOptions } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
-import { GraphWriteGenTracker, type GraphWriteLifecycle, type GraphWriteScope } from '../graph-write-gen.js';
+import { GraphWriteGenTracker, quadWriteScope, type GraphWriteLifecycle, type GraphWriteScope } from '../graph-write-gen.js';
 import {
   RFC64_EXACT_BINDINGS_RESULT_ERROR_CODE_V1,
   Rfc64ExactBindingsReadResultErrorV1,
@@ -877,7 +877,3 @@ registerTripleStoreAdapter('oxigraph-worker', async (opts) => new OxigraphWorker
   operationTimeoutMs: typeof opts?.operationTimeoutMs === 'number' ? (opts.operationTimeoutMs as number) : undefined,
   readOnly: opts?.readOnly === true,
 }));
-
-function quadWriteScope(quads: Quad[]): GraphWriteScope {
-  return { kind: 'graphs', graphs: [...new Set(quads.map(q => q.graph || ''))] };
-}
