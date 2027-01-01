@@ -535,7 +535,7 @@ describe('bounded SWM result materialization', () => {
       }
       const pages = read.mock.calls.filter(([query]) => query.includes('OFFSET'));
       expect(pages.length).toBeGreaterThan(objects.length);
-      for (const [query] of pages) expect(query).toContain('ORDER BY ?s ?p STR(?o) DATATYPE(?o) LANG(?o) ?o');
+      for (const [query] of pages) expect(query).toContain(`ORDER BY ${storageIndex.ROW_ORDER}`);
     } finally {
       await store.close();
     }

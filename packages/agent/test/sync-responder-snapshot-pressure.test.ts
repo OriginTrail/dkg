@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { OxigraphStore, ROW_ORDER } from '@origintrail-official/dkg-storage';
 import { createGraphMembershipSnapshot } from '../src/sync/graph-membership-snapshot.js';
 import { estimateStringRowHeapBytes } from '../src/sync/memory-telemetry.js';
 import { readExactGraphPlanSnapshot, readRowsPageFromExactGraphPlan, type ExactGraphPagePlan } from '../src/sync/responder/exact-graph-reader.js';
@@ -38,7 +38,7 @@ it.each(['metadata', 'delta'])('orders equal-valued RDF terms across legacy %s p
     }
     const pages = query.mock.calls.filter(([text]) => text.includes('OFFSET'));
     expect(pages.length).toBeGreaterThan(inputs.length);
-    for (const [text] of pages) expect(text).toContain('ORDER BY ?g ?s ?p STR(?o) DATATYPE(?o) LANG(?o) ?o');
+    for (const [text] of pages) expect(text).toContain(`ORDER BY ?g ${ROW_ORDER}`);
   } finally {
     await store.close();
   }
