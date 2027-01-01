@@ -14,7 +14,10 @@ import { isSubqueryGroup } from './sparql-graph-block.js';
  * pattern still has exactly the mapping the expression should see. */
 export function bindProjectedExists(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   if (!scope.prepared.tokens.some((_, i, tokens) => isSparqlKeyword(tokens, i, 'EXISTS'))) return scope;
-  return inSelect(scope, createVariableAllocator(scope, true), 0);
+  const allocate = createVariableAllocator(scope);
+  // Keep the bare stem out of the generated projection aliases.
+  allocate('__dkg_exists_');
+  return inSelect(scope, allocate, 0);
 }
 
 function inSelect(input: PreparedSparqlQuery, allocate: VariableAllocator, depth: number): PreparedSparqlQuery {
@@ -33,6 +36,10 @@ function inSelect(input: PreparedSparqlQuery, allocate: VariableAllocator, depth
     i = close;
   }
   const scope = nested.length ? transitionGraphScope(input, applyEdits(input.source, nested)) : input;
+  return bindInCurrentSelect(scope, allocate);
+}
+
+function bindInCurrentSelect(scope: PreparedSparqlQuery, allocate: VariableAllocator): PreparedSparqlQuery {
   const { where, structure, prepared: { tokens }, source } = scope;
   if (!where || scope.operation !== 'SELECT') return scope;
   const word = (i: number, name: string) => isSparqlKeyword(tokens, i, name);

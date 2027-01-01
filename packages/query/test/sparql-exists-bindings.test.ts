@@ -606,13 +606,14 @@ if (process.env.BLAZEGRAPH_TEST_URL) it('binds projected EXISTS and orders by ex
   try {
     await send({ update: `INSERT DATA { GRAPH <${target}> { <urn:b> <urn:p> "0" . <urn:a> <urn:p> "1" } }` });
     const test = `EXISTS { GRAPH <${target}> { ?s <urn:p> "1" } }`;
-    const query = preserveExistsBindings(prepared(`SELECT ?s (${test} AS ?e) (NOT ${test} AS ?n) (IF(${test}, "yes", "no") AS ?label)
-      WHERE { GRAPH <${target}> { ?s <urn:p> ?o } } ORDER BY DESC(EXISTS { GRAPH <${target}> { ?s <urn:p> "0" } })`)).source;
-    const result = await (await send({ query })).json();
-    expect(result.results.bindings.map((row: Record<string, { value: string }>) =>
-      ['s', 'e', 'n', 'label'].map(name => row[name]?.value))).toEqual([
-      ['urn:b', 'false', 'true', 'no'], ['urn:a', 'true', 'false', 'yes'],
-    ]);
+    const expected = [['urn:b', 'false', 'true', 'no'], ['urn:a', 'true', 'false', 'yes']];
+    for (const direction of ['ASC', 'DESC']) {
+      const query = preserveExistsBindings(prepared(`SELECT ?s (${test} AS ?e) (NOT ${test} AS ?n) (IF(${test}, "yes", "no") AS ?label)
+        WHERE { GRAPH <${target}> { ?s <urn:p> ?o } } ORDER BY ${direction}(EXISTS { GRAPH <${target}> { ?s <urn:p> "0" } })`)).source;
+      const result = await (await send({ query })).json();
+      expect(result.results.bindings.map((row: Record<string, { value: string }>) =>
+        ['s', 'e', 'n', 'label'].map(name => row[name]?.value))).toEqual(direction === 'DESC' ? expected : [...expected].reverse());
+    }
   } finally {
     await send({ update: `DROP SILENT GRAPH <${target}>` });
   }
