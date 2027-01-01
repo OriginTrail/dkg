@@ -1,5 +1,5 @@
 import { rememberRollback } from '../update/rollback-avoidance.js';
-import { readRollbackTarget, readSlotRelease } from '../update/rollback-target.js';
+import { readRollbackTarget, activeSlotVersion } from '../update/rollback-target.js';
 import { Command } from 'commander';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -24,7 +24,7 @@ import {
   readApiPort, dkgDir, logPath, ensureDkgDir, removeApiPort,
   apiPortPath,
   resolveChainConfig,
-  swapSlot, releasesDir, slotEntryPoint,
+  swapSlot,
   isStandaloneInstall, repoDir, isDkgMonorepo,
   resolveContextGraphs, resolveNetworkDefaultContextGraphs,
   readNodeRoleFromConfigSync,
@@ -208,7 +208,7 @@ program
         );
         process.exit(1);
       }
-      await rememberRollback(dkgDir(), currentVersion, console.warn);
+      if (targetVersion !== currentVersion) await rememberRollback(dkgDir(), currentVersion, console.warn);
       console.log(`Rolled back to ${targetVersion}. Run "dkg start" to start with the rolled-back version.`);
       return;
     }
@@ -224,8 +224,7 @@ program
     if (!await checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
     // The CLI may itself run from the inactive slot. Snapshot the slot
     // being left before the swap so the next update skips the right build.
-    const activeEntry = slotEntryPoint(join(releasesDir(), target === 'b' ? 'a' : 'b'));
-    const departed = activeEntry ? readSlotRelease(activeEntry).version : null;
+    const departed = activeSlotVersion(selected.activeSlot);
     if (!await executeRollbackActivation(() => swapSlot(target), {
       stopDaemon: stopDaemonIfRunning,
       prepareStores: () => prepareRollbackStores(dkgDir(), targetVersion, currentVersion),

@@ -17,7 +17,12 @@ export type RollbackTarget =
   | { kind: 'none'; reason: 'edge-missing' | 'edge-empty' | 'slots-uninitialized' }
   | { kind: 'none'; reason: 'slot-missing' | 'slot-unbuilt'; slot: 'a' | 'b' }
   | { kind: 'edge'; source: string; version: string }
-  | { kind: 'core'; source: string; slot: 'a' | 'b'; directory: string; version: string | null; readGraphPartition?: unknown };
+  | { kind: 'core'; source: string; activeSlot: 'a' | 'b'; slot: 'a' | 'b'; directory: string; version: string | null; readGraphPartition?: unknown };
+
+export function activeSlotVersion(slot: 'a' | 'b'): string | null {
+  const entry = slotEntryPoint(join(releasesDir(), slot));
+  return entry ? readSlotRelease(entry).version : null;
+}
 
 /** The target used both by the rollback command and read-graph startup checks. */
 export async function readRollbackTarget(role: 'core' | 'edge'): Promise<RollbackTarget> {
@@ -34,5 +39,5 @@ export async function readRollbackTarget(role: 'core' | 'edge'): Promise<Rollbac
   if (!existsSync(directory)) return { kind: 'none', reason: 'slot-missing', slot };
   const entryPoint = slotEntryPoint(directory);
   if (entryPoint === null) return { kind: 'none', reason: 'slot-unbuilt', slot };
-  return { kind: 'core', source: `slot ${slot}`, slot, directory, ...readSlotRelease(entryPoint) };
+  return { kind: 'core', activeSlot: current, source: `slot ${slot}`, slot, directory, ...readSlotRelease(entryPoint) };
 }

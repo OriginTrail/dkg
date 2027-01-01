@@ -207,6 +207,25 @@ describe('dkg rollback readies the local stores for the target version', () => {
     else expect(existsSync(marker())).toBe(false);
   });
 
+  it('records the departing b slot when the CLI runs from a', async () => {
+    wiring.active = 'b';
+    await writeTargetSlot('10.0.27', 'b');
+    await writeTargetSlot(wiring.current, 'a');
+    expect(await rollback()).toBeUndefined();
+    expect(wiring.calls).toContain('swap:a');
+    expect(await readFile(marker(), 'utf8')).toBe('10.0.27');
+  });
+
+  it.each(['core', 'edge'] as const)('keeps an older skip on a same-version %s rollback', async role => {
+    wiring.role = role;
+    await writeFile(marker(), '10.0.28');
+    await writeFile(join(wiring.root, 'previous-version'), wiring.current);
+    await writeTargetSlot(wiring.current, 'a');
+    await writeTargetSlot(wiring.current, 'b');
+    expect(await rollback()).toBeUndefined();
+    expect(await readFile(marker(), 'utf8')).toBe('10.0.28');
+  });
+
   it('keeps the marker untouched when Core cannot stop', async () => {
     await writeTargetSlot('10.0.27', 'a');
     await writeTargetSlot('10.0.26');
