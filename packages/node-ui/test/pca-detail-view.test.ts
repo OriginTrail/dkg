@@ -515,9 +515,16 @@ describe('ConvictionDetailView §8A owner-gating', () => {
         expect(submit.disabled).toBe(true);
         const recheck = Array.from(submit.closest('section')!.querySelectorAll('button'))
           .find(button => button.textContent === 'Recheck')!;
+        const remove = Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Remove')!;
+        await act(async () => { remove.click(); });
+        const confirm = btn(container, '[data-testid="pca-deregister-btn"]');
+        expect(confirm.disabled).toBe(false);
         mocks.fetchPca.mockRejectedValueOnce(new Error('temporarily offline'));
         await act(async () => { recheck.click(); });
         await waitForText(container, 'Couldn’t refresh this account.');
+        expect(confirm.disabled).toBe(true);
+        await act(async () => { confirm.click(); });
+        expect(mocks.walletDeregisterAgent).not.toHaveBeenCalled();
         expect(container.textContent).toContain('0xpendingprimary');
         expect(submit.disabled).toBe(true);
         const retry = Array.from(container.querySelectorAll('button')).find(button => button.textContent === 'Retry')!;

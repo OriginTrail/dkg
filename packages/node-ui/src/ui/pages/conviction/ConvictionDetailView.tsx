@@ -111,21 +111,21 @@ export function ConvictionDetailView({ accountId }: { accountId: string }) {
   );
 }
 
-function useDetailSigner<M extends (typeof detailActions)[DetailDeviceAction]['method']>(
-  access: PcaOwnerAccess, action: { method: M },
+function useDetailSigner<K extends DetailDeviceAction>(
+  access: PcaOwnerAccess, action: K,
 ) {
   const deviceProgress = useWalletTxProgress<DetailDeviceAction>({
     labels: {
       idle: 'Confirm on your device',
       approveActive: 'Confirm on your device (1 of 2): approve TRAC',
       approveReady: 'Allowance ready — continue to the owner action',
-      actionActive: (v) => detailActions[v ?? 'topup'].prompt,
+      actionActive: () => detailActions[action].prompt,
       submitted: 'Waiting for on-chain confirmation',
       confirmed: 'Transaction confirmed on-chain',
       failed: 'Wallet transaction failed',
     },
-    flow: (v) => detailDeviceFlow(v ?? 'topup'),
-    describeActionError: (err, v) => describeDetailWalletError(err, v ?? 'topup'),
+    flow: () => detailDeviceFlow(action),
+    describeActionError: err => describeDetailWalletError(err, action),
   });
   const owner = usePinnedOwnerActionSubmitter({
     // Item 3 (#1375) — resolve the owner submitter ONCE from `access` for THIS account. daemon
@@ -134,7 +134,10 @@ function useDetailSigner<M extends (typeof detailActions)[DetailDeviceAction]['m
     access,
     onWalletProgress: access.mode === 'wallet' ? deviceProgress.onProgress : undefined,
   });
-  return { submit: owner[action.method], deviceProgress };
+  return {
+    submit: owner[detailActions[action].method],
+    deviceProgress: { ...deviceProgress, begin: () => deviceProgress.begin(action) },
+  };
 }
 
 function DetailBody({
@@ -162,9 +165,9 @@ function DetailBody({
   onRetryWallets: () => void;
   refresh: () => void;
 }) {
-  const primary = useDetailSigner(access, detailActions.primary);
-  const funding = useDetailSigner(access, detailActions.topup);
-  const removal = useDetailSigner(access, detailActions.remove);
+  const primary = useDetailSigner(access, 'primary');
+  const funding = useDetailSigner(access, 'topup');
+  const removal = useDetailSigner(access, 'remove');
   const health = healthForSnapshot(snapshot);
   const ownerTitle = guidance.disabledReason;
 

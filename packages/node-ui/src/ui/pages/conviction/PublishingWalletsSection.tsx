@@ -68,8 +68,9 @@ export function PublishingWalletsSection({
     }
   };
   const runRemove = async (addr: string) => {
+    if (!access.writesEnabled) return;
     if (access.mode === 'wallet') {
-      deviceProgress.begin('remove');
+      deviceProgress.begin();
     } else {
       deviceProgress.reset();
     }
@@ -213,7 +214,7 @@ function WalletProbeRow({
                     name that consequence explicitly (deregistering your own signer degrades
                     your own publishes). */}
                 <span>This is one of this node’s own signing wallets — its publishes will pay the direct cost (and revert if it holds no TRAC). Remove?</span>
-                <button type="button" className="v10-pca-card-btn ds-btn" data-testid="pca-deregister-btn" aria-label={`Confirm removing ${wallet}`} onClick={onConfirmRemove} disabled={removeBusy}>
+                <button type="button" className="v10-pca-card-btn ds-btn" data-testid="pca-deregister-btn" aria-label={`Confirm removing ${wallet}`} onClick={onConfirmRemove} disabled={!ownerIsPrimary || removeBusy}>
                   {removeBusy ? 'Removing…' : 'Yes, remove'}
                 </button>
                 <button type="button" className="v10-pca-card-btn ds-btn" aria-label={`Cancel removing ${wallet}`} onClick={onCancelRemove} disabled={removeBusy}>Cancel</button>

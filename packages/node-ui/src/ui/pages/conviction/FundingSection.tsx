@@ -50,7 +50,7 @@ export function FundingSection({
 
   const runFund = async () => {
     if (access.mode === 'wallet') {
-      deviceProgress.begin('topup');
+      deviceProgress.begin();
     } else {
       deviceProgress.reset();
     }

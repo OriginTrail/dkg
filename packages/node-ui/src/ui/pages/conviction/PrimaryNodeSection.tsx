@@ -35,7 +35,7 @@ export function PrimaryNodeSection({ accountId, current, submit, access, ownerTi
   const disabled = state.busy || !access.writesEnabled || (!!pending && !pending.checked);
   const change = async () => {
     if (disabled || !valid || current === node) return;
-    if (access.mode === 'wallet') deviceProgress.begin('primary');
+    if (access.mode === 'wallet') deviceProgress.begin();
     else deviceProgress.reset();
     setPending(undefined);
     setState({ busy: true, result: null, error: null });

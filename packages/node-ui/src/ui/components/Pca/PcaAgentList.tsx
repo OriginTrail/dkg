@@ -70,7 +70,7 @@ export function PcaAgentList({
                       data-testid="pca-deregister-btn"
                       aria-label={`Confirm removing ${addr}`}
                       onClick={() => onConfirmRemove(addr)}
-                      disabled={removeBusy}
+                      disabled={!ownerIsPrimary || removeBusy}
                     >
                       {removeBusy ? 'Removing…' : 'Yes, remove'}
                     </button>
