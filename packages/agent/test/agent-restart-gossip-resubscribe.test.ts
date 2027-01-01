@@ -259,6 +259,7 @@ describe('DKGAgent same-instance restart re-subscribes gossip', () => {
     const canUse = vi.spyOn(internals, 'resolveSharedMemoryReadAdmission');
     canUse.mockImplementationOnce(() => authority);
     const staleSubscription = internals.reconcileSharedMemoryGossipSubscription(OTHER_CG);
+    expect(canUse.mock.calls.map(([id]) => id)).toContain(OTHER_CG);
     await agent.stop();
     await agent.start();
     const manager = internals.gossip;

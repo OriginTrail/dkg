@@ -1,4 +1,4 @@
-import { intersectLocalRoster, localRoster, verifiedRoster } from './internal/catalog-roster.js';
+import { readPrivateRosterGate, verifiedRoster } from './internal/catalog-roster.js';
 import type { AuthorityReadResult } from './internal/authority-read-result.js';
 import { selectCatalogLocalAgent } from './internal/catalog-local-agent-selection.js';
 import { describeSeedRequestFailure } from './rfc64-seed-search.js';
@@ -47,7 +47,7 @@ import type { DKGAgent } from './dkg-agent.js';
 import { answerRfc64CatalogHeadReplayRequestV1, rfc64CatalogReplayPeerFailureV1 } from './internal/catalog-head-replay-peers.js';
 import { yieldMainThread } from './main-thread-time-slice.js';
 import { peekPersistedSubscriptionNameBindingRetry } from './context-graph-subscription-name-binding-retry.js';
-import { isApprovedPrivateReplicaDelegationActive, resolveApprovedPrivateReplicaAuthority, } from './approved-private-replica.js';
+import { isApprovedPrivateReplicaDelegationActive, resolveApprovedPrivateReplicaAuthority } from './approved-private-replica.js';
 import { Rfc64CatalogReplayConnectionRuntimeV1, type Rfc64CatalogReplayConnectionReservationV1, } from './rfc64/catalog-replay-connection-runtime-v1.js';
 import { createRfc64CatalogReplayConnectionRuntimeV1 } from './rfc64/catalog-replay-connection-adapter-v1.js';
 import { Rfc64CatalogReplayRecoveryRuntimeV1, type Rfc64CatalogReplayRecoveryRequestV1, type Rfc64CatalogReplayPeerFenceLeaseV1, } from './rfc64/catalog-replay-recovery-runtime-v1.js';
@@ -183,7 +183,6 @@ export {
 } from './rfc64/public-catalog-reconciliation-failure-v1.js';
 
 export { snapshotRfc64CatalogAccessPolicyAuthorityV1, snapshotRfc64CatalogDeploymentProfileV1, snapshotRfc64PublicCatalogAutoPublishConfigV1, snapshotRfc64PublicCatalogBootstrapConfigV1, } from './rfc64/catalog-authority-config-v1.js';
-import { CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcUsageSite } from '@origintrail-official/dkg-chain';
 import { AuthorityAcceptedCatchupBatch } from './sync/on-connect/graph-scope.js';
 
 export interface PublishOpenAuthorCatalogSuccessorParamsV1 {
@@ -1437,94 +1436,12 @@ export class Rfc64CatalogMethods extends DKGAgentBase {
     this: DKGAgent, contextGraphId: string,
     options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
   ): Promise<AuthorityReadResult<readonly EvmAddressV1[] | null>> {
-    const result = await this.readRfc64PrivateRosterGateV1(contextGraphId, options);
-    return verifiedRoster(result);
-  }
-
-  /** Acquire the fenced gate before normalizing its answered roster. */
-  async readRfc64PrivateRosterGateV1(
-    this: DKGAgent, contextGraphId: string,
-    options: Pick<ContextGraphAuthorityReadOptions, 'freshness'> = {},
-  ): Promise<AuthorityReadResult<readonly string[] | null>> {
-    // The creator's explicit local-first registration marker already proves
-    // this graph has no chain roster. Reading the general member-recovery
-    // authority here would ask the accepted catalog policy we are currently
-    // rotating to authorize its own successor. A concurrent admission can
-    // then make that read return unavailable and strand the new member behind
-    // the old policy. Read the creator's own confirmed _meta instead, while
-    // keeping merged revocations effective and fencing registration changes.
-    const localFirst = await this.isLocalFirstUnregisteredContextGraph(contextGraphId);
-    const accepted = this.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId);
-    const approvedAgent = this.localApprovedAgentByCG.get(contextGraphId);
-    let approvedReplicaGate: readonly string[] | undefined;
-    if (
-      !localFirst
-      && approvedAgent !== undefined
-      && accepted?.policy.accessPolicy === 1
-      && accepted.policy.source.kind === 'owner-signed-unregistered'
-    ) {
-      const revision = this.contextGraphMetaProjection
-        .readContextGraphAuthorityFactsRevision(contextGraphId);
-      const approved = await resolveApprovedPrivateReplicaAuthority(
-        this,
-        contextGraphId,
-        approvedAgent,
-        () => this.localApprovedAgentByCG.get(contextGraphId)?.toLowerCase()
-          === approvedAgent.toLowerCase(),
-        () => this.contextGraphMetaProjection
-          .readContextGraphAuthorityFactsRevision(contextGraphId) === revision,
-      ).catch(() => null);
-      if (
-        approved?.kind === 'unregistered-private-replica'
-        && approved.authority.ownerAddress === accepted.policy.source.ownerAddress
-      ) {
-        // The approved-member proof authenticates this replica's own private
-        // definition. Check finalized name absence independently, then read
-        // the effective local roster and fence both sources again after the
-        // store awaits. The general recovery helper would ask the accepted
-        // catalog policy to authorize the roster needed to authorize that
-        // same catalog transport, leaving cold approved replicas stuck.
-        const before = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined, options)
-          .catch(() => undefined);
-        if (before === undefined) return { kind: 'answered', value: null };
-        if (before === null) {
-          const merged = await this.getLocalMetadataMemberRecoveryGate(contextGraphId)
-            .catch(() => null);
-          const own = await this.getOwnCgMetaFacts(contextGraphId)
-            .catch(() => null);
-          const after = await this.readRfc64RegisteredAuthoritySnapshotV1(contextGraphId, undefined, options)
-            .catch(() => undefined);
-          if (
-            merged === null
-            || own === null
-            || after !== null
-            || this.contextGraphMetaProjection
-              .readContextGraphAuthorityFactsRevision(contextGraphId) !== revision
-            || this.localApprovedAgentByCG.get(contextGraphId)?.toLowerCase()
-              !== approvedAgent.toLowerCase()
-            || this.readAcceptedRfc64CatalogAccessSnapshotV1(contextGraphId)
-              ?.policyDigest !== accepted.policyDigest
-            // The clock is the one thing the fences above cannot see.
-            || !isApprovedPrivateReplicaDelegationActive(approved.authority)
-          ) return { kind: 'answered', value: null };
-          approvedReplicaGate = intersectLocalRoster(merged, own);
-        }
-      }
-    }
-    if (approvedReplicaGate === undefined
-      && !await this.hasConfirmedMetaState(contextGraphId).catch(() => false)) {
-      return { kind: 'answered', value: null };
-    }
-    if (approvedReplicaGate !== undefined) return { kind: 'answered', value: approvedReplicaGate };
-    if (localFirst) {
-      const value = await localRoster(this, contextGraphId,
-        () => this.contextGraphMetaProjection.readContextGraphAuthorityFactsRevision(contextGraphId),
-      ).catch(() => null);
-      return { kind: 'answered', value };
-    }
-    return await withRpcUsageSite(CG_AUTH_RPC_SITES.rfc64Roster,
-      () => this.readMemberRecoveryRoster(contextGraphId),
-    ).catch(() => ({ kind: 'answered' as const, value: null }));
+    return verifiedRoster(await readPrivateRosterGate({
+      agent: this,
+      readRevision: () => this.contextGraphMetaProjection.readContextGraphAuthorityFactsRevision(contextGraphId),
+      approvedAgent: () => this.localApprovedAgentByCG.get(contextGraphId),
+      resolveReplica: (...args) => resolveApprovedPrivateReplicaAuthority(this, ...args),
+    }, contextGraphId, options));
   }
 
   async hasRfc64VerifiedPrivateMembershipV1(
