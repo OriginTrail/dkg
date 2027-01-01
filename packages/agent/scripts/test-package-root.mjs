@@ -380,6 +380,7 @@ const blockedRfc64Modules = [
   'finalized-vm-store-materializer-v1.js',
   'bundle-layout.js',
   'bundle-retention.js',
+  'replace-file.js',
   'ka-bundle-store-v1-internal.js',
   'ka-bundle-store-v1.js',
   'listed-arrival-store-v1.js',

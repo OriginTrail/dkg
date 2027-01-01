@@ -161,6 +161,7 @@
     "./dist/rfc64/finalized-vm-store-materializer-v1.js": null,
     "./dist/rfc64/bundle-layout.js": null,
     "./dist/rfc64/bundle-retention.js": null,
+    "./dist/rfc64/replace-file.js": null,
     "./dist/rfc64/ka-bundle-store-v1-internal.js": null,
     "./dist/rfc64/ka-bundle-store-v1.js": null,
     "./dist/rfc64/listed-arrival-store-v1.js": null,

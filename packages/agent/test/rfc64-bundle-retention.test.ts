@@ -2,8 +2,8 @@
 import { access, mkdtemp, mkdir, writeFile, readdir, rm, symlink, utimes } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
-import { deriveAuthorCatalogScopeFromHeadV1, computeAuthorCatalogScopeDigestV1 } from '@origintrail-official/dkg-core';
+import { expect, it, vi } from 'vitest';
+import { assertCanonicalDigest, deriveAuthorCatalogScopeFromHeadV1, computeAuthorCatalogScopeDigestV1 } from '@origintrail-official/dkg-core';
 import { verifyControlEnvelopeIssuerSignatureV1 } from '@origintrail-official/dkg-chain';
 import { openRfc64PersistenceV1 } from '../src/rfc64/persistence-v1.js';
 import { bundleRelativePath, fileDigest } from '../src/rfc64/bundle-layout.js';
@@ -36,7 +36,43 @@ it('protects references from every head and recent files, and deletes nothing on
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-const id = (i: number) => `0x01${String(i).padStart(62, '0')}` as const;
+const id = (i: number) => {
+  const digest = `0x01${String(i).padStart(62, '0')}`;
+  assertCanonicalDigest(digest);
+  return digest;
+};
+
+const { block } = vi.hoisted(() => ({ block: new Set<string>() }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...fs, unlink: (file: string) => {
+    if (block.has(file)) throw new Error('file busy');
+    return fs.unlink(file);
+  } };
+});
+
+it('continues after unlink failure, observes the grace boundary and caps each sweep', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'bundle-limit-'));
+  const shard = join(root, 'bundles', '01');
+  const path = (i: number) => join(root, bundleRelativePath(id(i)));
+  const now = 1_800_000_000_000;
+  const cutoff = (now - 86_400_000) / 1000;
+  try {
+    await mkdir(shard, { recursive: true, mode: 0o700 });
+    for (let i = 0; i <= 258; i++) {
+      await writeFile(path(i), 'orphan');
+      await utimes(path(i), cutoff, i === 258 ? cutoff + 1 : cutoff - 1);
+    }
+    block.add(path(0));
+    const sweep = () => sweepOldBundles(root, async function* () {}, now);
+    expect(await sweep()).toBe(256);
+    expect(await readdir(shard)).toHaveLength(3);
+    expect(await sweep()).toBe(1);
+    expect(await readdir(shard)).toHaveLength(2);
+    await access(path(0));
+    await access(path(258));
+  } finally { block.clear(); await rm(root, { recursive: true, force: true }); }
+}, 30_000);
 
 it('resumes within one retained shard and skips malformed or misplaced names', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bundle-budget-'));

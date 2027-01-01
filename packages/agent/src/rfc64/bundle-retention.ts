@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { BUNDLES_DIRECTORY, bundleRelativePath, fileDigest } from './bundle-layout.js';
-import { randomUUID } from 'node:crypto';
-import { lstat, opendir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { replaceFile } from './replace-file.js';
+import { lstat, opendir, readFile, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import { assertCanonicalDigest } from '@origintrail-official/dkg-core';
+import { assertCanonicalDigest, type Digest32V1 } from '@origintrail-official/dkg-core';
 import { assertRfc64ExistingDirectoryV1 } from './durable-file-store-v1.js';
 
 const GRACE_MS = 86_400_000;
@@ -16,7 +16,7 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
   const check = (path: string) => assertRfc64ExistingDirectoryV1(path, 'bundle directory', { access: 'owner-only' });
   await check(root);
   await check(directory);
-  const candidates = new Map<string, string>();
+  const candidates = new Map<Digest32V1, string>();
   let budget = MAX_FILES;
   // Persist the last name, not a numeric offset that drifts after unlinks.
   // Sorting costs one shard's directory entries. Only the bounded window
@@ -47,11 +47,7 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
       if (--budget === 0) { last = digest; break outer; }
     }
   }
-  if (last || state) {
-    const tmp = marker + '.' + randomUUID();
-    await writeFile(tmp, last, { flag: 'wx', mode: 0o600 });
-    await rename(tmp, marker);
-  }
+  if (last || state) await replaceFile(root, '.retention-after', Buffer.from(last));
   if (!candidates.size) return 0;
   // No unlink until the last scope has been read successfully.
   for await (const digest of references()) {
@@ -60,7 +56,8 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
   }
   let removed = 0;
   for (const path of candidates.values()) {
-    await unlink(path);
+    // One inaccessible file must not starve other eligible bundles.
+    try { await unlink(path); } catch { continue; }
     if (++removed === MAX_UNLINKS) break;
   }
   return removed;
