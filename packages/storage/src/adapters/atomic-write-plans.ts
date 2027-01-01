@@ -6,11 +6,13 @@ import {
 } from '../atomic-graph-replace.js';
 import { buildAtomicSubjectAndInsertUpdate } from '../atomic-subject-insert.js';
 import type { Quad } from '../triple-store.js';
+import { checkBlazegraphObjects } from './blazegraph-literal-fidelity.js';
 import { sparqlStatements } from './sparql-statements.js';
 
 type Adapter = 'blazegraph' | 'sparql-http';
 
 function validateLiterals(adapter: Adapter, operation: string, quads: readonly Quad[]): void {
+  if (adapter === 'blazegraph') checkBlazegraphObjects(quads);
   assertQuadLiteralsMutf8Safe(quads, {
     maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
     label: `${adapter === 'blazegraph' ? 'BlazegraphStore' : 'SparqlHttpStore'}.${operation}`,
