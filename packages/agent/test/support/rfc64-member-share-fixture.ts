@@ -170,6 +170,7 @@ export async function share(
   revision = '',
   /** Shares are a second apart, in the order of their numbers, unless the test says otherwise. */
   sharedAt?: Date,
+  lifecycleAddress: EvmAddressV1 = KAV10,
 ): Promise<SharedAssetV1> {
   const quads: readonly Quad[] = privateOnly ? [] : [{
     subject: `https://example.org/member-asset-${kaNumber}`,
@@ -177,7 +178,7 @@ export async function share(
     object: `"Member asset ${kaNumber}${revision}"`,
     graph: '',
   }];
-  const seal = await memberSeal(kaNumber, quads, assertionVersion, privateOnly ? PRIVATE_ROOT : undefined);
+  const seal = await memberSeal(kaNumber, quads, assertionVersion, privateOnly ? PRIVATE_ROOT : undefined, lifecycleAddress);
   const assertionSeal = assertionSealFromCanonical(seal);
   const shareOperationId = `${assertionCoordinate}-share-${assertionVersion}${revision}`;
   const assertionUri = contextGraphAssertionUri(CONTEXT_GRAPH_ID, MEMBER, assertionCoordinate);
@@ -465,13 +466,14 @@ async function memberSeal(
   kaNumber: bigint,
   publicQuads: readonly Quad[],
   assertionVersion: string,
-  privateRoot?: Digest32V1,
+  privateRoot: Digest32V1 | undefined,
+  lifecycleAddress: EvmAddressV1,
 ): Promise<CanonicalGraphScopedAuthorSealV1> {
   const kaId = ((BigInt(MEMBER) << 96n) | kaNumber).toString();
   const assertionMerkleRoot = ethers.hexlify(computeFlatKCRootV10([...publicQuads], privateRoot ? [ethers.getBytes(privateRoot)] : [])) as Digest32V1;
   const typedData = buildAuthorAttestationTypedData({
     chainId: BigInt(DEPLOYMENT.assertedAtChainId),
-    kav10Address: DEPLOYMENT.assertedAtKav10Address,
+    kav10Address: lifecycleAddress,
     merkleRoot: ethers.getBytes(assertionMerkleRoot),
     authorAddress: MEMBER,
     reservedKaId: BigInt(kaId),
@@ -488,7 +490,7 @@ async function memberSeal(
     authorAttestationVS: signature.yParityAndS,
     authorSchemeVersion: '1',
     assertedAtChainId: DEPLOYMENT.assertedAtChainId,
-    assertedAtKav10Address: KAV10,
+    assertedAtKav10Address: lifecycleAddress,
     reservedKaId: kaId,
     assertionFinalizedAt: '2026-07-19T12:34:56.789Z',
     contentScopeVersion: '2',
