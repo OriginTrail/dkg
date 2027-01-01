@@ -62,17 +62,16 @@ export function storesOfDevnet(): { present: StoreKind[]; missing: string[] } {
 /** `status` 0: no connection. `status` -1: connected, but no answer in time. */
 export interface Answer { status: number; json: any }
 
-/** One request, sent once: the caller sees every answer the node gives. */
+/** One request, sent once: the caller sees every answer the node gives. A form goes out as it is, anything else as JSON. */
 export async function request(
   node: DevnetNode, method: 'GET' | 'POST' | 'PUT', path: string, body?: unknown, timeoutMs = 60_000,
 ): Promise<Answer> {
+  const authorization = { Authorization: `Bearer ${node.authToken}` };
+  // `fetch` itself writes the type of a form, with its boundary.
+  const sent = body instanceof FormData ? { headers: authorization, body }
+    : { headers: { ...authorization, 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
   try {
-    const res = await fetch(`http://127.0.0.1:${node.apiPort}${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${node.authToken}`, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(timeoutMs),
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
+    const res = await fetch(`http://127.0.0.1:${node.apiPort}${path}`, { method, ...sent, signal: AbortSignal.timeout(timeoutMs) });
     const raw = await res.text();
     try { return { status: res.status, json: JSON.parse(raw) }; } catch { return { status: res.status, json: { raw: raw.slice(0, 300) } }; }
   } catch (error) {
