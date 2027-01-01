@@ -1928,7 +1928,7 @@ export class EVMChainAdapterBase {
      * wallet that signed it, the nonce read at signing, and the lane-progress
      * callback a replacement refreshes. Without it the wait never replaces.
      * A registration also has the hook that keeps each replacement. */
-    speedUp?: { laneHeld: boolean; state: WalletWrites; signer: EvmSigner; nonce: number | undefined; markProgress?: () => void; beforeBroadcast?: BeforeRegistrationBroadcast },
+    speedUp?: Pick<SerializedSignerWriteContext, 'state' | 'markProgress'> & { signer: EvmSigner; nonce: number | undefined; beforeBroadcast?: BeforeRegistrationBroadcast },
   ): Promise<ethers.TransactionReceipt> {
     // Bounded set-retry, BROADCAST phase ONLY: after a full per-endpoint
     // broadcast pass exhausts with a retryable error (a brief all-endpoints-429),
@@ -1952,8 +1952,7 @@ export class EVMChainAdapterBase {
       txHash,
       nonce: speedUp.nonce, label, beforeBroadcast: beforeReplacement(speedUp.beforeBroadcast, speedUp.state.address),
       // The lane is held until the receipt, so no other write of this node can have the nonce.
-      ...(speedUp.laneHeld ? { heldLane: {} } : {}),
-      ...(speedUp.markProgress ? { onReplaced: speedUp.markProgress } : {}),
+      heldLane: {}, onReplaced: speedUp.markProgress,
     });
     const receipt = this.waitForReceiptWithFailover(txHash, label, recovery);
     return (speedUp ? speedUp.state.settledBy(speedUp.nonce, receipt) : receipt)
@@ -2176,7 +2175,7 @@ export class EVMChainAdapterBase {
     // once and add the headroom `bufferedGasLimit` computes from these options.
     opts: ContractWriteOptions | undefined,
   ): Promise<ethers.TransactionReceipt> {
-    const { signer, state, markProgress, prepare } = lane;
+    const { signer, prepare } = lane;
     // Parent span for the whole send. Broadcast + receipt-wait open their own
     // nested spans/metrics (chain.tx_submit / chain.tx_wait) inside
     // sendSignedTransactionAndWait; preparation failover is counted inside
@@ -2193,7 +2192,7 @@ export class EVMChainAdapterBase {
         await runBeforeBroadcast(opts?.beforeBroadcast, { txHash, from: signer.address, nonce, signedTx });
         // No caller relies on the hash alone, so any same-nonce replacement may be the one mined.
         return this.sendSignedTransactionAndWait(signedTx, txHash, label, {
-          laneHeld: true, state, signer, nonce, markProgress, beforeBroadcast: opts?.beforeBroadcast,
+          ...lane, nonce, beforeBroadcast: opts?.beforeBroadcast,
         });
       },
       { attributes: { 'rpc.method': 'eth_sendRawTransaction', 'dkg.chain_id': this.chainId } },

@@ -419,7 +419,8 @@ describe('a write whose transaction the endpoint accepted and forgot', () => {
     node.chain.forgetNext = Infinity;
     let firstEnded = false;
     const abi = new ethers.Interface(['function other(uint256 id)']);
-    const first = node.write(11).catch(() => {}).finally(() => {
+    const started = Date.now();
+    const first = node.write(11).then(() => undefined, error => error).finally(() => {
       firstEnded = true;
       node.chain.forgetNext = 0;
     });
@@ -430,9 +431,30 @@ describe('a write whose transaction the endpoint accepted and forgot', () => {
       for (const data of calls) expect(data).toBe(abi.encodeFunctionData('other', [11]));
       await vi.advanceTimersByTimeAsync(1_000);
     }
+    expect(await first).toMatchObject({ code: 'RPC_TIMEOUT' });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(20_000);
     expect(node.chain.accepted.length).toBeGreaterThan(3);
     expect((await settled(Promise.all([first, second]))).error).toBeUndefined();
     expect(ethers.Transaction.from(node.chain.accepted.at(-1)!).data).toBe(abi.encodeFunctionData('other', [22]));
+  });
+
+  it('does not resend a forgotten publish after another adapter acquires the released lane', async () => {
+    fakeClock();
+    const signerWrites = new SignerWriteRegistry();
+    const node = simulatedWalletChain({ signerWrites });
+    const queue = simulatedWalletChain({ signerWrites, ledger: node.chain });
+    node.chain.forgetNext = Infinity;
+    node.chain.forgetMethod = 'publish';
+    const methods: string[] = [];
+    for (const endpoint of node.endpoints) endpoint.onSend = method => methods.push(method);
+    const pending = node.publish().catch(error => error);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(methods).toContain('publish');
+    const sibling = queue.write(43);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(methods.filter(method => method === 'publish')).toHaveLength(1);
+    expect(node.chain.sent.some(tx => tx.method === 'other')).toBe(true);
+    await settled(Promise.all([pending, sibling]));
   });
 
   it('is not sent again while the endpoint counts it', async () => {

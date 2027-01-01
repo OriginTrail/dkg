@@ -70,6 +70,7 @@ function ledger(account?: bigint) {
     revertNext: false,
     /** How many of the next transactions are accepted and then forgotten. */
     forgetNext: 0,
+    forgetMethod: undefined as string | undefined,
     /** The bytes of every accepted send, forgotten or not. */
     accepted: [] as string[],
     sent: [] as Array<{ nonce: number; method: string; hash: string }>,
@@ -138,7 +139,7 @@ export function simulatedWalletChain(options: {
         }
         if (tx.nonce > next) throw new Error(`gap: next nonce ${next}, tx nonce ${tx.nonce}`);
         chain.accepted.push(signedTx);
-        if (chain.forgetNext > 0) {
+        if (chain.forgetNext > 0 && (!chain.forgetMethod || chain.forgetMethod === method)) {
           chain.forgetNext -= 1;
           return tx;
         }

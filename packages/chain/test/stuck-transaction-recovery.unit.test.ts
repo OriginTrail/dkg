@@ -316,6 +316,26 @@ describe('StuckTransactionRecovery', () => {
     expect(signedRequests[0]).toMatchObject({ maxFeePerGas: 100_000_000n, maxPriorityFeePerGas: 113n });
   });
 
+  it('bumps from the attempted price instead of resending an underpriced accepted version', async () => {
+    const original = await strandedPublish();
+    const chain = { latestNonce: 6722, pendingNonce: 6722, baseFeePerGas: 4_900_000n };
+    const sendAgain = vi.fn();
+    const { port, signedRequests } = fakePort(chain, {
+      readChainHead: async () => ({ ...chain }),
+      broadcast: async () => { throw new Error('replacement refused'); },
+      sendAgain,
+    });
+    const clock = { now: 0 };
+    const { recovery } = recoveryFor(original, port, clock);
+    for (const now of [30_000, 60_000]) {
+      clock.now = now;
+      await recovery.onPending({ deadlineMs: 600_000, deadlineReached: false });
+    }
+    expect(sendAgain).not.toHaveBeenCalled();
+    expect(signedRequests).toHaveLength(2);
+    expect(BigInt(signedRequests[1]!.maxFeePerGas!)).toBeGreaterThan(BigInt(signedRequests[0]!.maxFeePerGas!));
+  });
+
   it.each([true, false])('resends only accepted bytes after a fee bump (accepted %s)', async accepted => {
     const original = await strandedPublish();
     const chain = { latestNonce: 6722, pendingNonce: 6722, baseFeePerGas: 4_900_000n };

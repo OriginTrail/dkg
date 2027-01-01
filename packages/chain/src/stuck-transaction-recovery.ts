@@ -106,7 +106,7 @@ export function decideStuckTransaction(input: {
   readonly pendingNonce?: number;
   /** The latest block's base fee, or null when the chain reports none. */
   readonly baseFeePerGas: bigint | null;
-  /** `maxFeePerGas` of the most recently signed of the transaction's hashes. */
+  /** Fee cap of the latest accepted version, the one eligible for an identical resend. */
   readonly maxFeePerGas: bigint;
   readonly deadlineReached: boolean;
   readonly replacementsLeft: number;
@@ -126,7 +126,9 @@ export function decideStuckTransaction(input: {
       : { action: 'give-up' };
   }
   const underpriced = input.baseFeePerGas !== null && input.maxFeePerGas < input.baseFeePerGas;
-  if (underpriced && input.replacementsLeft > 0) return { action: 'replace', reason: 'underpriced', renewDeadline: false };
+  if (underpriced) return input.replacementsLeft > 0
+    ? { action: 'replace', reason: 'underpriced', renewDeadline: false }
+    : { action: 'wait' };
   return input.pendingNonce !== undefined && input.pendingNonce <= input.nonce ? { action: 'send-again' } : { action: 'wait' };
 }
 
@@ -242,7 +244,7 @@ export class StuckTransactionRecovery {
       latestNonce: head.latestNonce,
       pendingNonce: this.options.port.sendAgain && head.pendingNonce,
       baseFeePerGas: head.baseFeePerGas,
-      maxFeePerGas: newest.fees.maxFeePerGas,
+      maxFeePerGas: this.accepted().fees.maxFeePerGas,
       deadlineReached: context.deadlineReached,
       replacementsLeft: this.maxReplacements - this.replacements,
       renewalsLeft: this.maxDeadlineRenewals - this.renewals,
@@ -276,10 +278,14 @@ export class StuckTransactionRecovery {
     }
   }
 
+  private accepted() {
+    return this.tracked.find(tx => tx.txHash === this.acceptedTxHash)!;
+  }
+
   /** The version an endpoint accepted last, byte for byte. A failure changes nothing: the wait goes on. */
   private async sendAgain(): Promise<void> {
     const { label, nonce, port } = this.options;
-    const { signedTx, txHash } = this.tracked.find((tx) => tx.txHash === this.acceptedTxHash)!;
+    const { signedTx, txHash } = this.accepted();
     try {
       await port.sendAgain!(signedTx, txHash);
       this.log(`[chain] ${label} tx ${txHash} at nonce ${nonce} was not counted by the endpoint any more; sent it again`);

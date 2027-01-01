@@ -4482,7 +4482,7 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
     const [, approveMethod, approveArgs, approveSender] = sendSpy.calls[0];
     expect(approveMethod).toBe('approve');
     expect(approveArgs).toEqual([PARITY_KA_ADDRESS, 1n]);
-    expect(approveSender).toBe(walletB);
+    expect(approveSender.signer).toBe(walletB);
 
     expect(signSpy.calls).toHaveLength(1);
     // R1/OBS-1: prepareWithState prepares (and the write signs) on the per-provider runner
@@ -4514,7 +4514,7 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
     const [, approveMethod, approveArgs, approveSender] = sendSpy.calls[0];
     expect(approveMethod).toBe('approve');
     expect(approveArgs).toEqual([PARITY_KA_ADDRESS, 1n]);
-    expect(approveSender).toBe(walletA);
+    expect(approveSender.signer).toBe(walletA);
     // R1/OBS-1: signer reconnected per-provider — assert ADDRESS not identity.
     expect((signSpy.calls[0][0] as ethers.Wallet).address).toBe(walletA.address);
   });
@@ -4662,7 +4662,7 @@ describe('createKnowledgeAssets / updateKnowledgeCollectionV10 — approval sign
       sendSpy.calls[0];
     expect(approveMethod).toBe('approve');
     expect(approveArgs).toEqual([PARITY_KA_ADDRESS, 1n]);
-    expect(approveSender).toBe(walletB);
+    expect(approveSender.signer).toBe(walletB);
     expect(approveLabel).toBe('approve V10 update TRAC');
 
     expect(signSpy.calls).toHaveLength(1);
