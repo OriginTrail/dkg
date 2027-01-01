@@ -193,6 +193,8 @@ export interface UpdateOptions extends QueryOptions {
 }
 
 export interface TripleStore {
+  /** Delete counts derived from separate observations can miss concurrent changes. */
+  readonly estimatedDeleteCounts?: true;
   /** Execute a fresh read plan in one admission, at the supplied priority and
    * original deadline. Reads still go through this store's decorators; no
    * authorization or results may be cached by this capability. Implementations

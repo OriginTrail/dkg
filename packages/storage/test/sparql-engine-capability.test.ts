@@ -16,6 +16,13 @@ import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.
 
 const endpoint = 'http://127.0.0.1:1/sparql';
 
+it('treats remote delete counts as estimates even without engine discovery', async () => {
+  for (const store of [new BlazegraphStore(endpoint), new SparqlHttpStore({ queryEndpoint: endpoint })]) {
+    try { expect(store.estimatedDeleteCounts).toBe(true); }
+    finally { await store.close(); }
+  }
+});
+
 describe('sparqlEngineOf', () => {
   it('names Oxigraph for the embedded and worker stores', async () => {
     const embedded = new OxigraphStore();

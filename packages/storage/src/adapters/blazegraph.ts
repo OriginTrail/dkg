@@ -261,10 +261,10 @@ function createStoreOperationDeadline(
  * plus Blazegraph's N-Quads bulk-insert endpoint.
  */
 export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
+  readonly estimatedDeleteCounts = true as const;
   readonly sparqlEngine = 'blazegraph' as const;
   readonly atomicSparqlModify = true as const;
   private readonly queryAdmission = new QueryReadAdmission<AdmittedReadDeadline>();
-
   withQueryReadAdmission<T>(work: () => Promise<T>, options?: QueryOptions): Promise<T> {
     if (this.queryAdmission.active) return Promise.reject(new Error('Nested query read admission is not supported'));
     return this.runStoreWork('query', options, deadline => this.queryAdmission.run(deadline, work));
