@@ -65,6 +65,10 @@ export async function contextGraphAuthorityProjectionAnchorProvenByLogV1(
   }
 }
 
+function freshProviderScan(cached: ContextGraphAuthorityIndexProjection, withinTick?: boolean): boolean {
+  return withinTick === true && cached.origin.kind === 'scan';
+}
+
 /**
  * Revalidate a cached proof that a name was absent at its finalized anchor.
  * Bounded readers may use the local log generation as the first fence; live
@@ -100,7 +104,7 @@ export async function contextGraphFinalizedNameAbsenceAnchorHoldsV1(
     );
     options.signal?.throwIfAborted();
     if (provenByLog === true) return true;
-    if (input.withinTick === true && cached.origin.kind === 'scan') return true;
+    if (freshProviderScan(cached, input.withinTick)) return true;
   }
   if (await input.nothingRegisteredSince?.() === true) return true;
   const current = await input.readCurrentFinalized();
@@ -130,7 +134,12 @@ export async function peekRetainedAuthoritySnapshotsV1(
     signal: options.signal,
     project: (projection) => projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection),
     validateAnchor: proveAnchor,
-    validateIncomplete: async (cached) => options.freshness === 'bounded' && await proveAnchor(cached) === true,
+    // A fresh scan can cover an absent name. This only validates completeness.
+    // Long scans also need an anchor check against reorgs, even within this tick.
+    // A local peek cannot ask a paused provider, so it must return unknown unless
+    // the local log can independently prove that anchor.
+    validateIncomplete: async (cached, { withinTick }) => options.freshness === 'bounded'
+      && (freshProviderScan(cached, withinTick) || await proveAnchor(cached) === true),
     onServed: options.onContextGraphAuthorityProjectionServed,
   });
   options.signal?.throwIfAborted();

@@ -1015,6 +1015,49 @@ describe('Context Graph authority index over the one log', () => {
       expect(calls.getLogs).toBe(0);
     });
 
+    it('keeps a long provider scan behind the reorg check even within its tick', async () => {
+      const { reader, calls } = makeReader({
+        now: () => NOW_MS, latestBlockNumber: () => DEPLOY_BLOCK + 600,
+      });
+      await expect(reader.resolveFinalizedContextGraphIdByNameHash(ABSENT_NAME_HASH, bounded)).resolves.toBeNull();
+      expect(calls.getLogs).toBeGreaterThan(0);
+      const afterScan = { ...calls };
+      await expect(reader.peekFinalizedContextGraphAuthoritySnapshotsByNameHashes!([ABSENT_NAME_HASH], bounded))
+        .resolves.toBeUndefined();
+      expect(calls).toEqual(afterScan);
+    });
+
+    it('only peeks bounded absence from a provider scan inside its tick, with no RPC', async () => {
+      const clock = { nowMs: NOW_MS };
+      const { reader, calls, provider } = makeReader({
+        now: () => clock.nowMs,
+        latestBlockNumber: () => clock.nowMs < NOW_MS + TICK_MS ? LIVE_HEAD : LIVE_HEAD + 5,
+      });
+      const peek = reader.peekFinalizedContextGraphAuthoritySnapshotsByNameHashes!.bind(reader);
+      await expect(reader.resolveFinalizedContextGraphIdByNameHash(ABSENT_NAME_HASH, bounded)).resolves.toBeNull();
+      const afterScan = { ...calls };
+      expect(afterScan.getLogs).toBe(1);
+      clock.nowMs += TICK_MS - 1;
+      await expect(peek([ABSENT_NAME_HASH], bounded)).resolves.toEqual(new Map());
+      await expect(peek([ABSENT_NAME_HASH], { freshness: 'live' })).resolves.toBeUndefined();
+      await expect(peek([ABSENT_NAME_HASH])).resolves.toBeUndefined();
+      clock.nowMs++;
+      await expect(peek([ABSENT_NAME_HASH], bounded)).resolves.toBeUndefined();
+      expect(calls).toEqual(afterScan);
+
+      // A failed refresh makes stale data available during backoff. A scan
+      // from the previous tick still cannot prove absence without a log.
+      const failure = new RpcEndpointsExhaustedError('provider unavailable', 'mixed');
+      const refresh = vi.spyOn(provider, 'getLogs').mockRejectedValue(failure);
+      await expect(reader.resolveFinalizedContextGraphIdByNameHash(ABSENT_NAME_HASH, bounded))
+        .rejects.toThrow('provider unavailable');
+      expect(refresh).toHaveBeenCalled();
+      const duringBackoff = { ...calls };
+      await expect(peek([ABSENT_NAME_HASH], bounded)).resolves.toBeUndefined();
+      expect(calls).toEqual(duringBackoff);
+      expect(refresh).toHaveBeenCalledTimes(1);
+    });
+
     it('is answered by one provider scan a tick on a node whose log cannot answer', async () => {
       // No chain index at all: the fold is not there to take the read. The
       // scan a bounded read buys then answers the bounded reads of its tick.
