@@ -134,6 +134,10 @@ export async function peekRetainedAuthoritySnapshotsV1(
     signal: options.signal,
     project: (projection) => projectAuthoritySnapshotsByNameHashesV1(nameHashes, projection),
     validateAnchor: proveAnchor,
+    // A fresh scan can cover an absent name. This only validates completeness.
+    // Long scans also need an anchor check against reorgs, even within this tick.
+    // A local peek cannot ask a paused provider, so it must return unknown unless
+    // the local log can independently prove that anchor.
     validateIncomplete: async (cached, { withinTick }) => options.freshness === 'bounded'
       && (freshProviderScan(cached, withinTick) || await proveAnchor(cached) === true),
     onServed: options.onContextGraphAuthorityProjectionServed,

@@ -1015,6 +1015,18 @@ describe('Context Graph authority index over the one log', () => {
       expect(calls.getLogs).toBe(0);
     });
 
+    it('keeps a long provider scan behind the reorg check even within its tick', async () => {
+      const { reader, calls } = makeReader({
+        now: () => NOW_MS, latestBlockNumber: () => DEPLOY_BLOCK + 600,
+      });
+      await expect(reader.resolveFinalizedContextGraphIdByNameHash(ABSENT_NAME_HASH, bounded)).resolves.toBeNull();
+      expect(calls.getLogs).toBeGreaterThan(0);
+      const afterScan = { ...calls };
+      await expect(reader.peekFinalizedContextGraphAuthoritySnapshotsByNameHashes!([ABSENT_NAME_HASH], bounded))
+        .resolves.toBeUndefined();
+      expect(calls).toEqual(afterScan);
+    });
+
     it('only peeks bounded absence from a provider scan inside its tick, with no RPC', async () => {
       const clock = { nowMs: NOW_MS };
       const { reader, calls, provider } = makeReader({
