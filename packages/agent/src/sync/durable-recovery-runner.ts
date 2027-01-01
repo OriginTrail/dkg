@@ -1,3 +1,4 @@
+import { addAttempts, type Counts } from './catchup-attempt-totals.js';
 import type { GraphOwnedRecoveryInput } from './requester/graph-owned-recovery.js';
 import {
   exactRecoveryActionOutcome, observationOf, recoveryActionDiagnostics, runRecoveryRequest,
@@ -162,6 +163,7 @@ function withProgressTotals(
 type MutablePeerExecution = {
   diagnostics: DurableRecoveryDiagnostics;
   progressTotals: ProgressTotals;
+  counts: Counts;
 };
 
 type LocalStop = { stop: 'local'; refusal: NonNullable<DurableSyncResult['notAttempted']>; eligibilityFailed?: true };
@@ -181,7 +183,8 @@ async function graphStop(contextGraphId: string, deps: DurableRecoveryRunnerDepe
  * reads results per peer finds the deferral on the first peer it offered.
  */
 function deferredExecution(options: DurableRecoveryRunOptions | undefined): DurableRecoveryExecution {
-  const result = { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1 };
+  const result = { ...createIncompleteDurableSyncResult(), deferredBackpressure: 1,
+    recoveryAttempts: { attempts: 0, deferredBackpressure: 1 } };
   const peerId = options?.candidatePeerIds?.[0];
   return { outcome: 'deferred', result, peerResults: peerId === undefined ? [] : [{ peerId, result }], slices: 0, safeOffset: 0 };
 }
@@ -329,9 +332,10 @@ export class DurableRecoveryRunner {
     const recordPeerSlice = (peerId: string, diagnostics: DurableRecoveryDiagnostics): void => {
       let execution = peerExecutions.get(peerId);
       if (!execution) {
-        execution = { diagnostics, progressTotals: createProgressTotals() };
+        execution = { diagnostics, progressTotals: createProgressTotals(), counts: { attempts: 0 } };
         peerExecutions.set(peerId, execution);
       }
+      addAttempts(execution.counts, diagnostics);
       execution.diagnostics = diagnostics;
       accumulateProgress(execution.progressTotals, diagnostics);
     };
@@ -350,7 +354,7 @@ export class DurableRecoveryRunner {
         }
       }
       const peers = [...peerExecutions].map(([peerId, execution]) => ({
-        peerId, diagnostics: withProgressTotals(execution.diagnostics, execution.progressTotals),
+        peerId, counts: execution.counts, diagnostics: withProgressTotals(execution.diagnostics, execution.progressTotals),
       }));
       let diagnostics = withProgressTotals(lastDiagnostics, progressTotals);
       if (outcome !== 'terminal' && peers.length > 1) {
@@ -364,15 +368,28 @@ export class DurableRecoveryRunner {
       const deferred = <T extends DurableRecoveryDiagnostics>(value: T): T => (
         { ...value, deferredBackpressure: Math.max(1, value.deferredBackpressure ?? 0) }
       );
-      if (outcome === 'deferred') diagnostics = deferred(diagnostics);
+      if (outcome === 'deferred') {
+        diagnostics = deferred(diagnostics);
+        // A refusal while waiting for the next admission does not start
+        // a slice. Preserve that signal without inventing another fetch.
+        const last = peerExecutions.get(lastPeerId ?? '');
+        if (last && !last.diagnostics.deferredBackpressure) {
+          last.counts.deferredBackpressure = (last.counts.deferredBackpressure ?? 0) + 1;
+        }
+      }
+      // The combined answer is always the sum of the final per-peer counters.
+      const counts: Counts = { attempts: 0 };
+      for (const peer of peers) addAttempts(counts, peer.counts, peer.counts.attempts);
       return {
         outcome,
         // An ineligible continuation cannot erase evidence from slices that ran.
         ...interrupted,
         result: local && !slices ? skippedDurableSync(local.refusal)
-          : { ...diagnostics, ...interrupted, complete: outcome === 'terminal' },
-        peerResults: peers.map(({ peerId, diagnostics }) => ({ peerId,
+          : { ...diagnostics, ...interrupted, complete: outcome === 'terminal',
+              ...(counts.attempts !== 1 ? { recoveryAttempts: counts } : {}) },
+        peerResults: peers.map(({ peerId, diagnostics, counts: perPeer }) => ({ peerId,
           result: { ...(outcome === 'deferred' && peerId === lastPeerId ? deferred(diagnostics) : diagnostics),
+            ...(perPeer.attempts > 1 ? { recoveryAttempts: perPeer } : {}),
             ...interrupted, complete: outcome === 'terminal' && peerId === lastPeerId } })),
         slices,
         ...(lastPeerId ? { peerId: lastPeerId } : {}),

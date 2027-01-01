@@ -614,6 +614,7 @@ export {
   type CatchupPlaneSourceOverride,
   type CatchupPlaneResult,
 } from './sync/catchup-policy.js';
+export { collectCatchupAttempts, type CatchupAttemptTotals } from './sync/catchup-attempt-totals.js';
 // #2050 — the bounded repeat of the public SWM peer walk. Both drivers of that
 // walk call the same stop rule, and one of them is the CLI daemon's Worker
 // runner, so the rule and the operator-facing bounds it reads must be on the

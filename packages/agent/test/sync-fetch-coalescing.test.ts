@@ -1750,6 +1750,7 @@ describe('DKGAgent sync fetch coalescing', () => {
     const priorities: Array<number | undefined> = [];
     const sources: Array<string | undefined> = [];
     let durableCalls = 0;
+    let sharedCalls = 0;
 
     try {
       await agent.start();
@@ -1780,10 +1781,13 @@ describe('DKGAgent sync fetch coalescing', () => {
         _contextGraphIds: string[],
         options: { priority?: number; source?: string } | undefined,
       ) => {
+        sharedCalls += 1;
         priorities.push(options?.priority);
         sources.push(options?.source);
-        order.push('shared');
-        return cleanSharedMemorySyncResult();
+        order.push(`shared-${sharedCalls}`);
+        return sharedCalls === 1
+          ? { ...cleanSharedMemorySyncResult(), deferredBackpressure: 1 }
+          : cleanSharedMemorySyncResult();
       };
 
       const result = await (agent as any).runCatchupOverPeers(
@@ -1794,8 +1798,11 @@ describe('DKGAgent sync fetch coalescing', () => {
       );
 
       expect(result.deferredBackpressure).toBe(0);
-      expect(order).toEqual(['durable-1', 'durable-2', 'shared']);
+      expect(result.diagnostics.attemptTotals?.durable.deferredBackpressure).toBe(1);
+      expect(result.diagnostics.attemptTotals?.sharedMemory.deferredBackpressure).toBe(1);
+      expect(order).toEqual(['durable-1', 'durable-2', 'shared-1', 'shared-2']);
       expect(priorities).toEqual([
+        FOREGROUND_CATCHUP_SYNC_PRIORITY,
         FOREGROUND_CATCHUP_SYNC_PRIORITY,
         FOREGROUND_CATCHUP_SYNC_PRIORITY,
         FOREGROUND_CATCHUP_SYNC_PRIORITY,
@@ -1808,7 +1815,60 @@ describe('DKGAgent sync fetch coalescing', () => {
         'catchup-foreground',
         'catchup-foreground',
         'catchup-foreground',
+        'catchup-foreground',
       ]);
+    } finally {
+      await agent.stop().catch(() => {});
+    }
+  });
+
+  it.each([false, true, 'empty'] as const)('keeps clean retries and counts both planes (coordinated=%s)', async (coordinated) => {
+    const agent = await createAgentWithSend(async () => new Uint8Array(0));
+    const remotePeer = { toString: () => PEER_A };
+    let sharedCalls = 0;
+
+    try {
+      await agent.start();
+      (agent as any).waitForSyncProtocol = async () => true;
+      (agent as any).refreshMetaSyncedFlags = async () => undefined;
+      const durable = { ...cleanDurableSyncResult(), insertedTriples: 10, insertedDataTriples: 10 };
+      (agent as any).syncFromPeerDetailed = async () => durable;
+      if (coordinated) {
+        (agent as any).config.syncContextGraphs = ['coalesced-cg'];
+        (agent as any).syncDurableRecoveryContextGraph = async () => coordinated === 'empty' ? {
+          outcome: 'no-progress', result: { ...durable, complete: false, recoveryAttempts: { attempts: 0 } },
+          slices: 0, peerResults: [], safeOffset: 0,
+        } : ({
+          outcome: 'progress', result: durable, peerResults: [{ peerId: PEER_A, result: durable }],
+          slices: 1, peerId: PEER_A, safeOffset: 0,
+        });
+      }
+      (agent as any).syncSharedMemoryFromPeerDetailed = async () => {
+        sharedCalls += 1;
+        return sharedCalls === 1
+          ? {
+              ...cleanSharedMemorySyncResult(),
+              bytesReceived: 10,
+              failedPhases: 1,
+              deferredBackpressure: 1,
+            }
+          : { ...cleanSharedMemorySyncResult(), bytesReceived: 10 };
+      };
+
+      const result = await (agent as any).runCatchupOverPeers(
+        'coalesced-cg',
+        true,
+        [remotePeer],
+        { mode: 'foreground' },
+      );
+
+      expect(sharedCalls).toBe(2);
+      if (coordinated !== 'empty') expect(result.peersSucceeded).toBe(1);
+      expect(result.deferredBackpressure).toBe(0);
+      expect(result.diagnostics.attemptTotals).toMatchObject({
+        durable: coordinated === 'empty' ? { attempts: 0 } : { attempts: 1, insertedDataTriples: 10 },
+        sharedMemory: { attempts: 2, bytesReceived: 20, completedPhases: 2, failedPhases: 1, deferredBackpressure: 1 },
+      });
     } finally {
       await agent.stop().catch(() => {});
     }
@@ -2432,11 +2492,14 @@ describe('DKGAgent sync fetch coalescing', () => {
       });
       (agent as any).syncSharedMemoryFromPeerDetailed = async (peerId: string) => {
         sharedCalls.push(peerId);
-        const resolved = sharedCalls.length === 1 ? 2 : 3;
+        const call = sharedCalls.length;
+        const resolved = call < 3 ? 2 : 3;
         return {
           ...cleanSharedMemorySyncResult(),
-          completedPhases: 1,
-          ...(resolved < 3
+          ...(call === 2
+            ? { deferredBackpressure: 1 }
+            : { completedPhases: 1 }),
+          ...(call === 1
             ? {
               failedPhases: 1,
               localYield: true as const,
@@ -2449,11 +2512,16 @@ describe('DKGAgent sync fetch coalescing', () => {
 
       const recovery = await agent.syncContextGraphFromConnectedPeers('coalesced-cg', {
         includeSharedMemory: true,
+        mode: 'foreground',
       });
       const result = recovery;
 
       expect(durableCalls).toEqual([PEER_A]);
-      expect(sharedCalls).toEqual([PEER_A, PEER_A]);
+      expect(sharedCalls).toEqual([PEER_A, PEER_A, PEER_A]);
+      expect(result.deferredBackpressure).toBe(0);
+      expect(result.diagnostics.attemptTotals?.sharedMemory).toMatchObject({
+        attempts: 3, deferredBackpressure: 1, failedPhases: 1,
+      });
       expect(result.diagnostics.sharedMemory.swmCoverage).toEqual(coverage(3));
       expect(result.diagnostics.sharedMemory.continuationPasses).toBe(1);
       expect(result.diagnostics.sharedMemory.continuationStopReason).toBe('no-capable-peers');

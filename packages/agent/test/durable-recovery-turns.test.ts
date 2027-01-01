@@ -1,3 +1,4 @@
+import { collectCatchupAttempts } from '../src/sync/catchup-attempt-totals.js';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DURABLE_RECOVERY_PARKED_IDLE_MS,
@@ -505,7 +506,7 @@ function oneSlotNode(steps: Record<string, Step[]>, options: { selected?: readon
   });
   const run = (graph: string, candidatePeerIds?: string[]) => runner.run({
     contextGraphId: graph,
-    ...(candidatePeerIds ? { options: { candidatePeerIds } } : {}),
+    ...(candidatePeerIds ? { options: { candidatePeerIds, restrictToCandidatePeerIds: candidatePeerIds.length === 0 } } : {}),
     dependencies: dependencies(graph),
   });
   /** Release the one slice that holds the slot, which must be `graph`'s. */
@@ -569,6 +570,14 @@ describe('durable recovery under local backpressure', () => {
     expect(removed.every(graph => !node.turns.isDeferred(graph))).toBe(true);
     expect(node.attempts.filter(attempt => attempt.graph.startsWith('removed-'))).toHaveLength(removed.length);
     expect(node.warnings).toEqual([]);
+  });
+
+  it('reports zero durable attempts when recovery has no candidates', async () => {
+    const node = oneSlotNode({ g: [] });
+    expect(await node.run('g', [])).toMatchObject({
+      slices: 0, peerResults: [], result: { recoveryAttempts: { attempts: 0 } },
+    });
+    expect(node.attempts).toEqual([]);
   });
 
   it('returns catalog ownership to a foreground joiner while the slot stays occupied', async () => {
@@ -648,6 +657,9 @@ describe('durable recovery under local backpressure', () => {
     const again = await node.run('g', [PEERS[1]]);
     expect(again).toMatchObject({ outcome: 'deferred', slices: 0, result: { deferredBackpressure: 1 } });
     expect(again.peerResults.map(({ peerId }) => peerId)).toEqual([PEERS[1]]);
+    const expected = { recoveryAttempts: { attempts: 0, deferredBackpressure: 1 } };
+    expect(again.result).toMatchObject(expected);
+    expect(again.peerResults[0]?.result).toMatchObject(expected);
     expect(node.attempts).toHaveLength(1);
 
     // While the slot stays taken the runner only asks the admission, after 1 s, 2 s and 4 s.
@@ -892,6 +904,19 @@ describe('durable recovery under local backpressure', () => {
     expect(execution.outcome).toBe('deferred');
     expect(execution.result.deferredBackpressure).toBe(1);
     expect(execution.peerResults.find(({ peerId }) => peerId === PEERS[1])?.result.deferredBackpressure).toBe(1);
+    const totals = [];
+    for (const answers of [[execution.result], execution.peerResults.map(row => row.result)]) {
+      const diagnostics = {};
+      const record = collectCatchupAttempts(diagnostics);
+      record('durable', { notAttempted: 'durable-disabled' });
+      record('sharedMemory', { notAttempted: 'durable-disabled' });
+      for (const answer of answers) record('durable', answer);
+      expect(diagnostics).toMatchObject({ attemptTotals: {
+        durable: { attempts: 2, deferredBackpressure: 2 }, sharedMemory: { attempts: 0 },
+      } });
+      totals.push(diagnostics);
+    }
+    expect(totals[0]).toEqual(totals[1]);
   });
 
   it('treats a slice that leaves missing assets as an ordinary one when the owner has no exact request', async () => {

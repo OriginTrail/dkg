@@ -276,6 +276,7 @@ import {
   runCatchupPlanesWithPolicy,
   type CatchupMode,
 } from './sync/catchup-policy.js';
+import { collectCatchupAttempts } from './sync/catchup-attempt-totals.js';
 import {
   catchupPassNowMs,
   resolveSwmCatchupPassConfig,
@@ -6877,6 +6878,9 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       },
       sharedMemory: sharedRounds.diagnostics,
     };
+    // Primary, shared-only and continuation passes all classify the final
+    // answer. Earlier deferrals count only as work observed on the way.
+    const record = collectCatchupAttempts(diagnostics);
     const passTracker = sharedRounds.tracker;
 
     if (DEBUG_SYNC_PROGRESS) {
@@ -6943,6 +6947,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       const durableByPeer = new Map(
         recovery.peerResults.map(({ peerId, result }) => [peerId, result]),
       );
+      for (const { result } of recovery.peerResults) record('durable', result);
       const durableAttemptedPeers = recovery.peerResults.map(({ peerId }) => peerId);
       for (const peerId of durableAttemptedPeers) attemptedPeers.add(peerId);
       catchupPeers = includeSharedMemory ? syncCapable : durableAttemptedPeers;
@@ -6961,7 +6966,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                   remotePeerId,
                   [contextGraphId],
                   { ...(priority === undefined ? {} : { priority }), source },
-                ).catch(emptyShared),
+                ).catch(emptyShared).then<SharedMemorySyncResult>(answer => { record('sharedMemory', answer); return answer; }),
                 { sourceOverride: stats?.sourceOverride },
               )
             : null,
@@ -6985,12 +6990,12 @@ export class LifecycleSyncMethods extends DKGAgentBase {
               undefined,
               undefined,
               { ...(priority === undefined ? {} : { priority }), source },
-            ).catch(() => createFailedPeerDurableSyncResult()),
+            ).catch(() => createFailedPeerDurableSyncResult()).then<DurableSyncResult>(answer => { record('durable', answer); return answer; }),
             syncSharedMemory: ({ priority, source }) => this.syncSharedMemoryFromPeerDetailed(
               remotePeerId,
               [contextGraphId],
               { ...(priority === undefined ? {} : { priority }), source },
-            ).catch(emptyShared),
+            ).catch(emptyShared).then<SharedMemorySyncResult>(answer => { record('sharedMemory', answer); return answer; }),
           });
         },
       );
@@ -7102,7 +7107,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
                     remotePeerId,
                     [contextGraphId],
                     { ...(priority === undefined ? {} : { priority }), source },
-                  ).catch(emptyShared),
+                  ).catch(emptyShared).then<SharedMemorySyncResult>(answer => { record('sharedMemory', answer); return answer; }),
                   { sourceOverride: stats?.sourceOverride },
                 );
                 return { remotePeerId, shared };

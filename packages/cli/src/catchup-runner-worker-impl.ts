@@ -10,6 +10,7 @@ import {
   emptySharedMemorySyncResult,
   mapWithConcurrency,
   resolveSwmCatchupPassConfig,
+  collectCatchupAttempts,
   runCatchupPlaneWithPolicy,
   runCatchupPlanesWithPolicy,
   type CatchupPlaneContext,
@@ -76,10 +77,12 @@ parentPort!.on('message', async (message: any) => {
 function planeAttempts<T extends { deferredBackpressure?: number }>(
   request: (context: CatchupPlaneContext) => Promise<T | null>,
   retain: (answer: T, prior: T | null) => T | null,
+  observe: (answer: T) => void,
 ) {
   let retained: T | null = null;
   return async (context: CatchupPlaneContext) => {
     const final = await request(context);
+    if (final) observe(final);
     if (final?.deferredBackpressure) retained = retain(final, retained) ?? retained;
     return { evidence: final?.deferredBackpressure ? retained ?? final : final ?? retained,
       deferredBackpressure: final?.deferredBackpressure };
@@ -251,6 +254,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
     },
     sharedMemory: sharedRounds.diagnostics,
   };
+  const record = collectCatchupAttempts(diagnostics);
 
   // Probe every connected peer for PROTOCOL_SYNC up front, bounded by the shared
   // catch-up cap. This stays eager on purpose: `syncCapablePeers` and
@@ -381,6 +385,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
         const plane = classifyCatchupPlane(answer, false);
         return plane?.responded || plane?.progress.denied ? deferredDurableProgress(prior, answer) : null;
       },
+      answer => record('durable', answer),
     );
     const syncSharedMemory = planeAttempts<CatchupSharedMemoryPlane>(({ priority, source }) => {
       // A foreground subscribe job is already scoped to one explicit CG. For
@@ -416,7 +421,7 @@ async function runCatchup(request: CatchupRunRequest, runId: number): Promise<Ca
           sharedRan = true;
           return normalizeCatchupSharedMemoryResult(emptyShared(), policy);
         });
-    }, answer => answer);
+    }, answer => answer, answer => record('sharedMemory', answer.payload));
 
     // Narrow each fallback peer to the planes the AUTHORITY has not already
     // settled. One plane is often settled long before the other — a Context

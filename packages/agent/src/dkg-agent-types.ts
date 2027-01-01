@@ -1134,6 +1134,8 @@ export interface DurableSyncDiagnostics {
 }
 
 export interface CatchupSyncDiagnostics {
+  /** Observation only. Includes earlier admission attempts, which cannot establish readiness. */
+  attemptTotals?: import('./sync/catchup-attempt-totals.js').CatchupAttemptTotals;
   noProtocolPeers: number;
   durable: DurableSyncDiagnostics & { deferredBackpressure: number };
   sharedMemory: SwmCatchupDiagnostics;

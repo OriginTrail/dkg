@@ -7,6 +7,7 @@ import {
   normalizeSyncAdmissionSource,
   type DKGAgent,
   type SwmCatchupDiagnostics,
+  type CatchupAttemptTotals,
   type DurableSyncDiagnostics,
   type DurableSyncResult,
   type SharedMemorySyncResult,
@@ -89,6 +90,7 @@ export interface CatchupJobResult {
   /** Requested planes no peer was asked for; see `CatchupPlanesNotAttempted`. */
   planesNotAttempted?: CatchupPlanesNotAttempted;
   diagnostics?: {
+    attemptTotals?: CatchupAttemptTotals;
     noProtocolPeers: number;
     durable: {
       fetchedMetaTriples: number;
