@@ -6,7 +6,9 @@ import { hasDefaultGraphRead } from './sparql-default-graph-pattern.js';
 import { isRepeatedPathOperator } from './sparql-graph-dataset.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
-import { defaultGraphEdits, UnrewrittenPatternError, type SourceEdit } from './unscoped-default-graph-rewrite.js';
+import { isShortConstruct, writeOutConstructTemplate } from './sparql-short-construct.js';
+import { applySourceEdits, type SourceEdit } from './sparql-source-edits.js';
+import { defaultGraphEdits, UnrewrittenPatternError } from './unscoped-default-graph-rewrite.js';
 
 const CONTEXT_GRAPH_PREFIX = 'did:dkg:context-graph:';
 const QUERY_HINT_NAMESPACE = 'http://www.bigdata.com/queryHints#';
@@ -76,10 +78,10 @@ export function hideReadGraphPartitions(
   if (!store.defaultGraphIsGraphUnion) {
     if (scope.operation === 'DESCRIBE') throw new UnscopedReadGraphQueryError('DESCRIBE');
     if (hasDefaultGraphRead(scope)) throw new UnscopedReadGraphQueryError('A pattern outside GRAPH');
-    return transitionGraphScope(scope, applyEdits(scope.source, graphFilterEdits(scope)));
+    return transitionGraphScope(scope, applySourceEdits(scope.source, graphFilterEdits(scope)));
   }
   const query = scope.operation === 'DESCRIBE' ? transitionGraphScope(scope, describeAsConstruct(scope))
-    : isShortConstruct(scope) ? transitionGraphScope(scope, shortConstructAsLong(scope)) : scope;
+    : isShortConstruct(scope) ? shortConstructAsLong(scope) : scope;
   let edits: SourceEdit[];
   try {
     edits = [...graphFilterEdits(query), ...defaultGraphEdits(query, readGraphPartitionExclusionFilter)];
@@ -87,16 +89,7 @@ export function hideReadGraphPartitions(
     if (error instanceof UnrewrittenPatternError) throw new UnscopedReadGraphQueryError(error.what);
     throw error;
   }
-  return transitionGraphScope(query, applyEdits(query.source, edits));
-}
-
-function applyEdits(text: string, edits: SourceEdit[]): string {
-  let source = text;
-  // From the end; at one offset, a replacement before an insertion, so the insertion stays in front of it.
-  for (const edit of edits.sort((a, b) => b.start - a.start || b.end - a.end)) {
-    source = `${source.slice(0, edit.start)}${edit.text}${source.slice(edit.end)}`;
-  }
-  return source;
+  return transitionGraphScope(query, applySourceEdits(query.source, edits));
 }
 
 const NOT_A_TRIPLE_START = new Set(['FILTER', 'BIND', 'VALUES', 'OPTIONAL', 'MINUS', 'GRAPH', 'SERVICE', 'SELECT']);
@@ -209,22 +202,14 @@ function describeAsConstruct(scope: PreparedSparqlQuery): string {
   return `${prologue}CONSTRUCT { ${template.join(' ')} } WHERE { ${body} { ${branches.join(' UNION ')} } }`;
 }
 
-/** `CONSTRUCT WHERE { … }`: its template is its pattern, which can hold triples only. */
-function isShortConstruct(scope: PreparedSparqlQuery): boolean {
-  const operation = scope.prepared.prologue.endTokenIndex;
-  return scope.operation === 'CONSTRUCT' && isSparqlKeyword(scope.prepared.tokens, operation + 1, 'WHERE');
-}
-
 /** The same query with its template written out, so that its pattern can take filters. */
-function shortConstructAsLong(scope: PreparedSparqlQuery): string {
+function shortConstructAsLong(scope: PreparedSparqlQuery): PreparedSparqlQuery {
   const { tokens } = scope.prepared;
   const where = scope.where;
   if (!where) throw new UnscopedReadGraphQueryError('This CONSTRUCT');
-  const template = scope.source.slice(tokens[where.openingTokenIndex]!.end, tokens[where.closingTokenIndex]!.start).trim();
   if (tokens.slice(where.openingTokenIndex, where.closingTokenIndex).some(token => token.kind === 'symbol'
     && (token.logicalValue === '_' || token.logicalValue === '['))) {
     throw new UnscopedReadGraphQueryError('A short CONSTRUCT with a blank node');
   }
-  const operation = scope.prepared.prologue.endTokenIndex;
-  return `${scope.source.slice(0, tokens[operation]!.end)} { ${template} } ${scope.source.slice(tokens[operation + 1]!.start)}`;
+  return writeOutConstructTemplate(scope);
 }

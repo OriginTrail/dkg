@@ -3,16 +3,10 @@ import {
   isSparqlKeyword, readSparqlQueryBoundaries, type PreparedSparqlQuery, type SparqlLexicalToken,
 } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { createVariableAllocator, type VariableAllocator } from './sparql-rewrite-names.js';
+import type { SourceEdit } from './sparql-source-edits.js';
 import {
   parseTriplesBlock, UnreadTriplesBlockError, type SparqlPath, type SparqlTriplePattern,
 } from './sparql-triples-block.js';
-
-/** A replacement of one source span. */
-export interface SourceEdit {
-  readonly start: number;
-  readonly end: number;
-  readonly text: string;
-}
 
 /** A query whose patterns outside GRAPH this rewrite cannot keep apart from the hidden graphs. */
 export class UnrewrittenPatternError extends Error {

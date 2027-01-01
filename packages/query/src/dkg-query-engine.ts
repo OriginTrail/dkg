@@ -81,7 +81,9 @@ import {
 import { injectMinTrustFilter } from './sparql-min-trust.js';
 import { ExplicitGraphMembershipCheck, explicitGraphTargets, laneOverNamedGraphs,
   type ExplicitGraphMembershipCounts } from './explicit-graph-membership.js';
-import { prepareCallerGraphAssignments, boundByGraphDataset } from './sparql-graph-dataset.js';
+import { countRowsWithoutBindings, renameMadeBlankNodes } from './sparql-blazegraph-forms.js';
+import { prepareConstrainedGraphBlocks, boundByGraphDataset } from './sparql-graph-dataset.js';
+import { writeOutConstructTemplate } from './sparql-short-construct.js';
 import { CallerSparqlRejectedError } from './caller-sparql-error.js';
 import { ScopedContentGraphDiscoveryMemo, type ScopedContentGraphDiscoverySnapshot } from './scoped-content-graph-discovery-memo.js';
 import {
@@ -218,8 +220,8 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
     }
     if (plan.kind !== 'view') assertNoMergedSemanticsWithoutView(options);
     switch (plan.kind) {
-      case 'scoped': return this.queryScoped(initialGraphScope, options, plan, this.requireReadDatasets(reads));
-      case 'view': return this.queryView(initialGraphScope, plan.options, this.requireReadDatasets(reads), reads.catalog);
+      case 'scoped': return this.queryScoped(this.prepareForContextGraph(initialGraphScope), options, plan, this.requireReadDatasets(reads));
+      case 'view': return this.queryView(this.prepareForContextGraph(initialGraphScope), plan.options, this.requireReadDatasets(reads), reads.catalog);
       case 'unscoped': {
         const policy = unscopedDatasetPolicy(this.store, options?.withheldGraphRoots);
         if (policy.kind === 'withheld') assertWithheldGraphQuery(initialGraphScope);
@@ -237,6 +239,14 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
         });
       }
     }
+  }
+
+  /**
+   * The forms that a read in a context graph writes in another way first. Its rewrites put GRAPH blocks and subselects
+   * around the pattern, which a short CONSTRUCT cannot hold, and Blazegraph's `COUNT(*)` leaves out some rows.
+   */
+  private prepareForContextGraph(scope: PreparedGraphScope): PreparedGraphScope {
+    return writeOutConstructTemplate(this.sparqlEngine === 'blazegraph' ? countRowsWithoutBindings(scope) : scope);
   }
 
   /** On Oxigraph a scoped read selects its graphs through its dataset, so a read without one is refused. */
@@ -292,7 +302,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       ? await heldGraphSelection(candidates, catalogReads, options?.signal) : variableAllowedGraphs;
     // Explicit IRIs retain static route authority; only opted-in variables gain
     // classified same-CG content selected for this caller and sub-graph.
-    const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareCallerGraphAssignments(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
+    const routedScope = 'kind' in datasetGraphs ? initialGraphScope : prepareConstrainedGraphBlocks(this.sparqlEngine, requireGraphScopeRewrite(constrainGraphVariablesToAllowedSet(initialGraphScope,
       datasetGraphs, { boundByDataset: boundByGraphDataset(this.sparqlEngine, initialGraphScope, datasetGraphs) })));
     const routeOptions = { discover: (prefix: string) => this.discoverGraphsByPrefix(prefix, reads), engine: this.sparqlEngine,
       selectHeld: this.sparqlEngine === 'oxigraph' && requiresHeldGraphDataset(initialGraphScope)
@@ -309,8 +319,9 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       const dataScope = await resolve(route.data);
       const sharedScope = await resolve(route.sharedMemory);
       const dataResult = await this.execCallerQuery(dataScope, reads);
+      if (sharedScope.source === dataScope.source) return mergePartAnswers([dataResult]);
       const smResult = await this.execCallerQuery(sharedScope, reads);
-      return mergeSharedMemoryAndDataResults(dataResult, smResult);
+      return mergePartAnswers([dataResult, this.sparqlEngine === 'blazegraph' ? renameMadeBlankNodes(smResult) : smResult]);
     }
     return this.execWithExclusions(await resolve(route.target), reads, plan.excludedGraphPrefixes);
   }
@@ -660,7 +671,7 @@ export class DKGQueryEngine implements GraphAwareQueryEngine {
       effectiveScope = transitionGraphScope(constrainedScope, rewritten.value);
     }
     // Normalize caller graph assignments after the trust rewrite.
-    effectiveScope = prepareCallerGraphAssignments(this.sparqlEngine, effectiveScope);
+    effectiveScope = prepareConstrainedGraphBlocks(this.sparqlEngine, effectiveScope);
 
     if ('kind' in datasetGraphs) {
       return this.execAndNormalize(reportGraphScopeRewrite(rewriteGraphSet(effectiveScope, datasetGraphs, 'union-only', this.sparqlEngine)), reads);
@@ -1076,29 +1087,15 @@ function parseCanonicalIntegerBinding(value: string | undefined): bigint | undef
   }
 }
 
-function mergeSharedMemoryAndDataResults(
-  dataResult: StoreQueryResult,
-  smResult: StoreQueryResult,
-): QueryResult {
-  if (dataResult.type === 'quads' || smResult.type === 'quads') {
-    const mergedQuads = dedupeQuads([
-      ...(dataResult.type === 'quads' ? dataResult.quads : []),
-      ...(smResult.type === 'quads' ? smResult.quads : []),
-    ]);
-    return { bindings: [], quads: mergedQuads };
+/** Puts the answers for the published and the shared part together, each row and each statement once. */
+function mergePartAnswers(answers: readonly StoreQueryResult[]): QueryResult {
+  if (answers.some(({ type }) => type === 'quads')) {
+    return { bindings: [], quads: dedupeQuads(answers.flatMap(answer => (answer.type === 'quads' ? answer.quads : []))) };
   }
-
-  if (dataResult.type === 'boolean' || smResult.type === 'boolean') {
-    const value = (dataResult.type === 'boolean' ? dataResult.value : false)
-      || (smResult.type === 'boolean' ? smResult.value : false);
-    return { bindings: [{ result: String(value) }] };
+  if (answers.some(({ type }) => type === 'boolean')) {
+    return { bindings: [{ result: String(answers.some(answer => answer.type === 'boolean' && answer.value)) }] };
   }
-
-  const mergedBindings = dedupeBindings([
-    ...(dataResult.type === 'bindings' ? dataResult.bindings : []),
-    ...(smResult.type === 'bindings' ? smResult.bindings : []),
-  ]);
-  return { bindings: mergedBindings };
+  return { bindings: dedupeBindings(answers.flatMap(answer => (answer.type === 'bindings' ? answer.bindings : []))) };
 }
 
 function dedupeBindings(
