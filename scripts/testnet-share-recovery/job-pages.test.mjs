@@ -1,3 +1,4 @@
+import { campaignRequests } from './campaign-requests.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { JOB_PAGE_SIZE, getAllJobPages } from './job-pages.mjs';
@@ -28,7 +29,7 @@ const row = (n, t = n) => ({ id: `job-${String(n).padStart(3, '0')}`, t });
 
 test('follows the cursor to a complete page and returns each job once in the shape of the complete route', async () => {
   const fake = daemon(Array.from({ length: 25 }, (_, i) => row(i + 1)));
-  const response = await getAllJobPages(fake.get, '/api/publisher/jobs', 10);
+  const response = await getAllJobPages(fake.get, '/api/publisher/jobs', { pageSize: 10 });
   assert.equal(response.status, 200);
   assert.deepEqual(Object.keys(response.value), ['jobs']);
   assert.deepEqual(ids(response), Array.from({ length: 25 }, (_, i) => row(i + 1).id));
@@ -48,7 +49,7 @@ test('asks for the daemon maximum by default and extends a route that already ha
 });
 
 test('an empty list is one complete page', async () => {
-  const response = await getAllJobPages(daemon([]).get, '/api/knowledge-assets/swm/share-jobs', 5);
+  const response = await getAllJobPages(daemon([]).get, '/api/knowledge-assets/swm/share-jobs', { pageSize: 5 });
   assert.deepEqual(response, { label: 'observe', route: '/api/knowledge-assets/swm/share-jobs?pageSize=5', status: 200, value: { jobs: [] } });
 });
 
@@ -60,10 +61,10 @@ test('complete is never proof of absence: a job admitted behind the walk is miss
     if (fake.requests.length === 1) fake.rows.push(row(7, 100), row(8, 999));
     return page;
   };
-  const walked = await getAllJobPages(get, '/api/knowledge-assets/swm/share-jobs', 3);
+  const walked = await getAllJobPages(get, '/api/knowledge-assets/swm/share-jobs', { pageSize: 3 });
   assert.deepEqual(ids(walked), ['job-001', 'job-002', 'job-003', 'job-004', 'job-005', 'job-006', 'job-008']);
   assert.ok(!ids(walked).includes('job-007'), 'the job behind the cursor is not part of this walk');
-  const again = await getAllJobPages(fake.get, '/api/knowledge-assets/swm/share-jobs', 3);
+  const again = await getAllJobPages(fake.get, '/api/knowledge-assets/swm/share-jobs', { pageSize: 3 });
   assert.ok(ids(again).includes('job-007') && ids(again).includes('job-008'));
 });
 
@@ -74,7 +75,7 @@ test('a job that changes between pages is listed once', async () => {
     if (fake.requests.length === 1) fake.rows.find(r => r.id === 'job-002').state = 'finalized';
     return page;
   };
-  const walked = await getAllJobPages(get, '/api/publisher/jobs', 4);
+  const walked = await getAllJobPages(get, '/api/publisher/jobs', { pageSize: 4 });
   assert.deepEqual(ids(walked), Array.from({ length: 6 }, (_, i) => row(i + 1).id));
 });
 
@@ -84,7 +85,7 @@ test('returns the daemon answer unchanged when it is not a page of jobs, mid-wal
   const fake = daemon(Array.from({ length: 6 }, (_, i) => row(i + 1)));
   let calls = 0;
   const get = async (route) => (++calls === 2 ? busy : fake.get(route));
-  assert.equal(await getAllJobPages(get, '/api/publisher/jobs', 2), busy);
+  assert.equal(await getAllJobPages(get, '/api/publisher/jobs', { pageSize: 2 }), busy);
   assert.equal(calls, 2);
   // Only a 200 is a page, whatever else the body holds.
   const odd = { status: 206, value: { jobs: [{ jobId: 'a' }], nextCursor: null, complete: true } };
@@ -117,3 +118,61 @@ for (const [name, answers] of [
     await assert.rejects(getAllJobPages(async () => ({ status: 200, value: pages.shift() }), '/api/publisher/jobs'), /the list is not complete/);
   });
 }
+
+test('rejects a non-adjacent cursor cycle even when pages are empty', async () => {
+  const cursors = ['a', 'b', 'a'];
+  let calls = 0;
+  await assert.rejects(getAllJobPages(async () => ({
+    status: 200, value: { jobs: [], complete: false, nextCursor: cursors[calls++] },
+  }), '/jobs'), /not complete/);
+  assert.equal(calls, 3);
+});
+
+test('rejects contradictory terminal metadata and oversized paged results', async () => {
+  for (const value of [{ jobs: [], complete: true, nextCursor: 'more' },
+    { jobs: [{}, {}], complete: true, nextCursor: null }]) {
+    await assert.rejects(getAllJobPages(async () => ({ status: 200, value }), '/jobs', { pageSize: 1 }), /not complete/);
+  }
+});
+
+test('never returns partial or late evidence when the whole walk times out', async () => {
+  const controller = new AbortController();
+  let pages = 0;
+  const get = async () => {
+    if (++pages === 2) controller.abort(new Error('poll expired'));
+    return { status: 200, value: { jobs: [{}], complete: pages === 2, nextCursor: pages === 2 ? null : 'b' } };
+  };
+  await assert.rejects(getAllJobPages(get, '/jobs', { pageSize: 1, signal: controller.signal }), /poll expired/);
+  await assert.rejects(getAllJobPages(get, '/jobs', { pageSize: 1, signal: controller.signal }), /poll expired/);
+  assert.equal(pages, 2);
+});
+
+test('the live observer cancels the pending second fetch at the original walk deadline', async () => {
+  const controller = new AbortController();
+  const deadlines = [];
+  const signals = [];
+  const events = [];
+  const { requestAllJobs } = campaignRequests({
+    base: 'http://localhost', token: 'test', timeoutMs: 40, log: event => events.push(event),
+    deadline(ms) {
+      deadlines.push(ms);
+      return controller.signal;
+    },
+    async fetchImpl(_url, { signal }) {
+      signals.push(signal);
+      if (signals.length === 1) return Response.json({ jobs: [{ jobId: 'a' }], complete: false, nextCursor: 'b' });
+      return new Promise((_, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        controller.abort(new Error('walk expired'));
+      });
+    },
+  });
+  const result = await requestAllJobs('/jobs', 'watch');
+  assert.deepEqual(deadlines, [40]);
+  assert.equal(signals.length, 2);
+  for (const signal of signals) assert.equal(signal, controller.signal);
+  assert.deepEqual(events.map(event => event.status), [200, null]);
+  assert.equal(result.status, null);
+  assert.equal(result.error, 'walk expired');
+  assert.equal(result.value, undefined);
+});
