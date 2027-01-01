@@ -70,7 +70,7 @@ def reduce_asset(name, *, published, seal, before_seal, current, before_lifecycl
     }
 
 
-def reduce_assets(names, *, context_graph, author, published, index, before, graph_proofs, inventory, catalog, valid_pairs):
+def reduce_assets(names, *, context_graph, author, published, index, before, current, previous, graph_proofs, inventory, catalog, valid_pairs):
     inventory_by_name = defaultdict(list)
     for row in inventory:
         inventory_by_name[row['assertion_coordinate']].append(row)
@@ -79,10 +79,9 @@ def reduce_assets(names, *, context_graph, author, published, index, before, gra
         reduce_asset(
             name,
             published=name in published, valid_pairs=valid_pairs,
-            seal=index[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'].rows,
-            before_seal=before[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'].rows,
-            current=index[f'urn:dkg:assertion:{context_graph}:{author}:{name}'],
-            before_lifecycle=before[f'urn:dkg:assertion:{context_graph}:{author}:{name}'],
+            seal=index[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'],
+            before_seal=before[f'did:dkg:context-graph:{context_graph}/assertion/{author}/{name}'],
+            current=current[name], before_lifecycle=previous[name],
             graph_proof=graph_proofs[name],
             inventory=inventory_by_name.get(name, ()),
             catalog_occurrences=catalog_counts[name],

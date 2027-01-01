@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 from campaign_manifest import campaign_counts, load_campaign
-from metadata_evidence import index_authoritative_metadata
+from metadata_evidence import index_authoritative_metadata, subject_evidence
 from payload_evidence import audit_graphs
 from publication_evidence import validate_publication_cohort
 from scope_evidence import load_scope_evidence
@@ -49,7 +49,7 @@ def main(arm, label):
     index = index_authoritative_metadata(rdf, metadata_graph)
     before = index_authoritative_metadata(pre, metadata_graph)
     coordinates = {
-        name: property_values(before[f'did:dkg:context-graph:{cg}/assertion/{author}/{name}'].rows, 'kaUal')[0]
+        name: property_values(before[f'did:dkg:context-graph:{cg}/assertion/{author}/{name}'], 'kaUal')[0]
         for name in names
     }
 
@@ -63,9 +63,14 @@ def main(arm, label):
         rdf, cg, arm, coordinates, published, read_json(root / 'context-graph.json')['value']['onChainId'],
         campaign['triplesPerAsset'],
     )
+    def lifecycle_evidence(rows):
+        return {name: subject_evidence(rows[f'urn:dkg:assertion:{cg}:{author}:{name}']) for name in names}
+
+    current = lifecycle_evidence(index)
+    previous = lifecycle_evidence(before)
     assets = reduce_assets(
         names, context_graph=cg, author=author, published=published, index=index, before=before,
-        valid_pairs=valid_operation_pairs(index, before),
+        current=current, previous=previous, valid_pairs=valid_operation_pairs(current, previous),
         graph_proofs=graph_audit['assets'], inventory=inventory, catalog=catalog,
     )
     summary = {

@@ -10,7 +10,7 @@ def index_authoritative_metadata(rows, metadata_graph):
         if (row['g']['type'] == 'uri' and row['g']['value'] == metadata_graph
                 and row['s']['type'] == 'uri' and row['p']['type'] == 'uri'):
             index[row['s']['value']].append(row)
-    return defaultdict(lambda: subject_evidence([]), {s: subject_evidence(rows) for s, rows in index.items()})
+    return index
 
 
 OPERATION_KEYS = tuple('http://dkg.io/ontology/' + key
