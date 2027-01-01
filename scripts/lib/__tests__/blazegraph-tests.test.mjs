@@ -44,19 +44,20 @@ test('every entry of the list has a group that there is, and the beginning of it
 test('a file runs with the config that starts no chain where it can, and of some packages only what names a store', (t) => {
   const dir = fs.mkdtempSync(path.join(tmpdir(), 'dkg-blazegraph-tests-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  for (const [file, text] of [['one', 'new OxigraphStore()'], ['two', 'render(<Page />)'], ['three', "await DKGAgent.create({ name: 'x' })"]]) {
+  for (const [file, text] of [['one', 'new OxigraphStore()'], ['two', 'render(<Page />)'], ['three', "await DKGAgent.create({ name: 'x' })"], ['four', 'new OxigraphWorkerStore()']]) {
     fs.mkdirSync(path.join(dir, 'packages/node-ui/test'), { recursive: true });
     fs.writeFileSync(path.join(dir, `packages/node-ui/test/${file}.test.ts`), text);
   }
   const files = testFiles({
     root: dir,
     configs: (name) => (name === 'agent' ? ['vitest.config.ts', 'vitest.unit.config.ts', 'vitest.blazegraph.config.ts'] : name === 'node-ui' ? ['vitest.config.ts'] : []),
-    listFiles: (name, config) => (name === 'node-ui' ? ['test/one.test.ts', 'test/two.test.ts', 'test/three.test.ts']
+    listFiles: (name, config) => (name === 'node-ui' ? ['test/one.test.ts', 'test/two.test.ts', 'test/three.test.ts', 'test/four.test.ts']
       : config === 'vitest.unit.config.ts' ? ['test/unit.test.ts'] : ['test/chain.test.ts', 'test/unit.test.ts']),
   });
   assert.deepEqual(Object.fromEntries(files), {
     'packages/agent/test/unit.test.ts': 'vitest.unit.config.ts', 'packages/agent/test/chain.test.ts': 'vitest.config.ts',
     'packages/node-ui/test/one.test.ts': 'vitest.config.ts', 'packages/node-ui/test/three.test.ts': 'vitest.config.ts',
+    'packages/node-ui/test/four.test.ts': 'vitest.config.ts',
   });
 });
 

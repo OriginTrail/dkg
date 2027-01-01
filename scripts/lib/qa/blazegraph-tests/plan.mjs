@@ -8,7 +8,7 @@ export const WHOLE = ['agent', 'publisher', 'query', 'storage', 'cli'];
 export const SOME = ['random-sampling', 'epcis', 'node-ui', 'mcp-dkg', 'adapter-openclaw'];
 /** CI runs the tests of this package with a newer Node, because programs need its WebAssembly. */
 const NEWER_NODE = { files: 'packages/cli/', version: '26.8.2' };
-const NAMES_A_STORE = /\b(?:OxigraphStore|createTripleStore|GraphManager)\b|\bDKGAgent\.create\(/;
+const NAMES_A_STORE = /\b(?:Oxigraph(?:Worker)?Store|createTripleStore|GraphManager)\b|\bDKGAgent\.create\(/;
 /** What a file takes when no earlier run has noted it. */
 const USUAL_SECONDS = 5;
 
