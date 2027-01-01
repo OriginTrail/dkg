@@ -178,7 +178,13 @@ test('store cells keep raw controls, surrogate pairs, and text datatype semantic
   }
 });
 
-function runWorkflow(failure) {
+test('store cells reject bare datatypes and raw line breaks', () => {
+  for (const cell of ['"raw\nbreak"', '"raw\rbreak"', '"x"^^http://example.org/t']) {
+    assert.equal(literalOf(cell), null);
+  }
+});
+
+function runWorkflow(failure, admissions = ['200:accepted:job']) {
   const graph = 'did:dkg:context-graph:cg/_shared_memory';
   const workflow = fileURLToPath(new URL('../qa/content-shapes.sh', import.meta.url));
   return spawnSync('bash', ['-c', `
@@ -191,12 +197,25 @@ function runWorkflow(failure) {
     store_label() { echo "node$1"; }
     node_port() { echo "$1"; }
     json() { echo scope; }
-    api() { echo response; }
-    code_of() { echo 200; }
-    body_of() { echo body; }
+    # A file descriptor keeps the scripted queue advancing even in command substitutions.
+    exec 4<<<"$ADMISSIONS"
+    api() {
+      case "$3" in
+        */share-async)
+          echo 'share POST' >&3
+          IFS= read -r response <&4 || { echo 'unexpected POST' >&3; exit 1; }
+          echo "$response" ;;
+        */share-jobs/*) echo "poll $3" >&3; echo status ;;
+        *) echo 201:created: ;;
+      esac
+    }
+    code_of() { cut -d: -f1 <<<"$1"; }
+    body_of() { echo "$1"; }
     field() {
       case "$2" in
-        jobId) echo job ;;
+        admissionOutcome) cut -d: -f2 <<<"$1" ;;
+        jobId) cut -d: -f3 <<<"$1" ;;
+        existingJobId) cut -d: -f4 <<<"$1" ;;
         state) echo "$END_STATE" ;;
         lastError) echo rejected ;;
       esac
@@ -206,10 +225,10 @@ function runWorkflow(failure) {
       if [[ "$1" = *:2 ]]; then echo "$CHANGED"; else echo "$RIGHT"; fi
     }
     shapes() { node "$CLI" "$@"; }
-    sleep() { echo 'unexpected retry'; exit 1; }
+    sleep() { echo 'retry' >&3; }
     share_and_expect core 1 cg '' plain 2
   `], { encoding: 'utf8', env: {
-    ...process.env, WORKFLOW: workflow, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
+    ...process.env, ADMISSIONS: admissions.join('\n'), WORKFLOW: workflow, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
     RIGHT: JSON.stringify(rowsOf('plain', graph)),
     CHANGED: JSON.stringify(rowsOf('plain', graph).map(row => ({ ...row, o: '"changed"' }))),
   } });
@@ -230,3 +249,23 @@ test('reports a failed share job before observing the receiving nodes', () => {
   assert.match(result.stdout, /share job ended 'failed'.*rejected/);
   assert.doesNotMatch(result.stdout, /Another value|NOT in shared memory/);
 });
+
+for (const [description, script, job, count] of [
+  ['accepted', ['200:accepted:new'], 'new', 1],
+  ['already queued', ['409:conflict::existing'], 'existing', 1],
+  ['indeterminate', ['503:indeterminate:maybe'], 'maybe', 1],
+  ['indeterminate without a job', ['503:indeterminate:'], null, 1],
+  ['refused', ['403:denied:'], null, 1],
+  ['not admitted then accepted', ['503:not_admitted:', '200:accepted:second'], 'second', 2],
+]) {
+  test(`share admission: ${description}`, () => {
+    const result = runWorkflow(true, script);
+    assert.equal(result.status, 0, result.stderr);
+    const trace = result.stderr.split('\n');
+    assert.equal(trace.filter(line => line === 'share POST').length, count);
+    assert.equal(trace.filter(line => line === 'retry').length, count - 1);
+    assert.deepEqual(trace.filter(line => line.startsWith('poll ')),
+      job ? [`poll /api/knowledge-assets/swm/share-jobs/${job}`] : []);
+    assert.match(result.stdout, job ? /share job ended 'failed'/ : /share was not accepted/);
+  });
+}

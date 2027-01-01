@@ -29,7 +29,7 @@ import { tsImport } from 'tsx/esm/api';
 import { startedDirectly } from '../started-directly.mjs';
 
 // Keep this standalone devnet checker runnable before the workspace build.
-const { parseRdfLiteralTerm, parseSparqlTsvLiteralTerm } = await tsImport(
+const { parseStoreLiteralTerm } = await tsImport(
   '../../../packages/rdf-utils/src/index.ts', import.meta.url,
 );
 
@@ -108,11 +108,7 @@ export function literalOf(cell) {
     return { value: cell.value, datatype: typeof datatype === 'string' ? datatype : null };
   }
   if (typeof cell !== 'string' || cell[0] !== '"') return null;
-  const options = { combineSurrogatePairs: true };
-  // A query result can contain a raw control character from a store.
-  // The TSV grammar accepts those controls, but reserves tabs as delimiters.
-  const term = parseRdfLiteralTerm(cell, options)
-    ?? (Array.from(cell).some(ch => ch.charCodeAt(0) < 32 && !['\t', '\n', '\r'].includes(ch)) ? parseSparqlTsvLiteralTerm(cell.replaceAll(TAB, BS + 't'), options) : null);
+  const term = parseStoreLiteralTerm(cell, { combineSurrogatePairs: true });
   if (!term) return null;
   return { value: term.value, datatype: term.kind === 'typed' && term.datatype !== XSD + 'string' ? term.datatype : null };
 }
