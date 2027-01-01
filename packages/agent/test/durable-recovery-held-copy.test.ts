@@ -570,7 +570,8 @@ describe('counting an unchanged recovery write', () => {
     const { run } = storeStep(recovered, store);
     syncProgressUsage.reset();
     try {
-      for (const expected of [1, 0, 1]) {
+      const checkRecovery = async (status: 'stored' | 'held') => {
+        const expected = status === 'stored' ? 1 : 0;
         const accumulator = createDurableSyncAccumulator();
         const consume = materializedAssetConsumer({
           context: { ctx: createOperationContext('sync'), logDebug: () => {}, logWarn: () => {} },
@@ -581,8 +582,11 @@ describe('counting an unchanged recovery write', () => {
         expect(accumulator.diagnosticsSnapshot()).toMatchObject({
           verifiedHeldAssets: expected ? 0 : 1, insertedDataTriples: expected ? recovered.dataQuads.length : 0,
         });
-        if (expected === 0) await store.delete([recovered.dataQuads.at(-1)!]);
-      }
+      };
+      await checkRecovery('stored');
+      await checkRecovery('held');
+      await store.delete([recovered.dataQuads.at(-1)!]);
+      await checkRecovery('stored');
     } finally {
       await store.close();
       syncProgressUsage.reset();
