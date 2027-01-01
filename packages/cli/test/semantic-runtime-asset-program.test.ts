@@ -35,7 +35,11 @@ const quads = [
 const assetProgram = (quads: { subject: string; predicate: string; object: string }[]) => `(strategy dmaast/record-w10 (version "1.0.0") (scope graph:dmaast-kamstrup) (goal record-assessment)
   (supervise one-for-one (max-restarts 1) (window-ms 60000)
     (delegate recorder (grant dkg.asset.create) (call dkg/asset-create@1 ${JSON.stringify(JSON.stringify({ quads }))}))))`;
-const source = assetProgram(quads);
+async function storedTriples(store: OxigraphStore | BlazegraphStore, target: string) {
+  const result = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${target}> { ?s ?p ?o } }`);
+  if (result.type !== 'quads') throw new Error('Expected stored triples');
+  return result.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object }));
+}
 type Layer = 'wm' | 'swm' | 'vm';
 type Runtime = NonNullable<Awaited<ReturnType<typeof startConfiguredSemanticRuntime>>>;
 const runtimes: Runtime[] = [];
@@ -90,9 +94,7 @@ function fixture(layer: Layer = 'wm', storeReadback = false, input = quads) {
         const store = new OxigraphStore();
         try {
           await store.insert(required(name).quads.map(q => ({ ...q, graph: 'urn:receipt-readback' })));
-          const result = await store.query('CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <urn:receipt-readback> { ?s ?p ?o } }');
-          if (result.type !== 'quads') throw new Error('Expected receipt quads');
-          return result.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object }));
+          return await storedTriples(store, 'urn:receipt-readback');
         } finally { await store.close(); }
       }),
       create: vi.fn(async (_graph: string, name: string) => { if (assets.has(name)) throw new Error('duplicate create'); assets.set(name, { quads: [], memoryLayer: 'WM' }); return `urn:asset:${name}`; }),
@@ -381,6 +383,16 @@ describe('tenant-approved asset creation through real Wasm', () => {
     expect(f.agent.assertion.create).not.toHaveBeenCalled();
   });
 
+  it('compares dateTimeStamp offsets without reducing precision or changing datatype', () => {
+    const key = (time: string, type = 'dateTimeStamp') => exactStoredTripleKey({
+      ...quads[1], object: `"2026-11-03T${time}"^^<http://www.w3.org/2001/XMLSchema#${type}>`,
+    });
+    const exact = key('10:40:28.1200-02:00');
+    expect(exact).toEqual(key('12:40:28.12Z'));
+    expect(exact).not.toEqual(key('12:40:28.1201Z'));
+    expect(exact).not.toEqual(key('12:40:28.12Z', 'dateTime'));
+  });
+
   it('compares offset times across midnight without losing fractional seconds', () => {
     const key = (time: string) => exactStoredTripleKey({ ...quads[0], object: `"${time}"^^<http://www.w3.org/2001/XMLSchema#time>` });
     expect(key('00:30:00.1200+02:00')).toEqual(key('22:30:00.12Z'));
@@ -405,9 +417,7 @@ describe('tenant-approved asset creation through real Wasm', () => {
     const query = f.agent.assertion.query.getMockImplementation()!;
     f.agent.assertion.query.mockImplementation(async (cg, name) => {
       if (!name.startsWith('program-asset-')) return query(cg, name);
-      const response = await store.query(`CONSTRUCT { ?s ?p ?o } WHERE { GRAPH <${target}> { ?s ?p ?o } }`);
-      if (response.type !== 'quads') throw new Error('Expected stored triples');
-      return response.quads.map(({ subject, predicate, object }) => ({ subject, predicate, object }));
+      return storedTriples(store, target);
     });
     const write = f.agent.assertion.write.getMockImplementation()!;
     f.agent.assertion.write.mockImplementationOnce(async (cg, name, triples) => {
