@@ -515,20 +515,21 @@ export async function reconcileContextGraph(
     const scanStartedAt = performance.now();
     const isCurrent = deps.isTargetCurrent && (() => deps.isTargetCurrent!(localCgId, onChainCgId));
     try {
-      await drainWorkers(ordinals, ordinalConcurrency, (ordinal, _index, signal, stopDispatch) => {
+      await drainWorkers(ordinals, ordinalConcurrency, async (ordinal, _index, signal, stopDispatch) => {
         const stale = () => { staleTarget = true; stopDispatch(); };
-        const run = () => {
-          if (signal.aborted) return Promise.resolve();
+        try {
+          if (isCurrent && !await isCurrent()) return stale();
+          if (signal.aborted) return;
           highestDispatched = Math.max(highestDispatched ?? ordinal, ordinal);
-          return deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head })
-            .then(async outcome => {
-              processed += 1;
-              if (isCurrent && !await isCurrent()) return stale();
-              outcomes.set(ordinal, outcome);
-            });
-        };
-        // Keep a synchronous failure inside the pool's try before another worker claims a row.
-        return isCurrent ? Promise.resolve(isCurrent()).then(current => current ? run() : stale()) : run();
+          const outcome = await deps.reconcileOrdinal(localCgId, onChainCgId, ordinal, headBlock, { headOrdinal: head });
+          processed += 1;
+          if (isCurrent && !await isCurrent()) return stale();
+          outcomes.set(ordinal, outcome);
+        } catch (error) {
+          // Stop siblings before an async callback propagates a synchronous throw.
+          stopDispatch();
+          throw error;
+        }
       });
     } catch (error) {
       // In-flight work is drained before any completion moves the scan.

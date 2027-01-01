@@ -23,9 +23,22 @@ import { makeDeps, recoveryTarget } from './support/chain-reconciler-fixture.js'
 
 describe('reconcileContextGraph — sweep', () => {
   it.each([0, 3])('caps unlimited concurrency to the %i ordinals in the pass', async count => {
-    const { deps, attempted } = makeDeps({ getKCCount: async () => count, maxOrdinalConcurrency: Infinity });
+    let active = 0;
+    let peak = 0;
+    const attempted: number[] = [];
+    const { deps } = makeDeps({
+      getKCCount: async () => count, maxOrdinalConcurrency: Infinity,
+      reconcileOrdinal: async (_cg, _onchain, ordinal) => {
+        attempted.push(ordinal);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        return { status: 'reconciled', blockNumber: 0 };
+      },
+    });
     const result = await reconcileContextGraph(deps, createCursorState(0), 'cg', 1n);
     expect(attempted).toEqual(Array.from({ length: count }, (_, i) => i));
+    expect(peak).toBe(count);
     expect(result.watermark).toBe(count);
   });
 
@@ -1055,19 +1068,21 @@ describe('reconcileContextGraph — sweep', () => {
     expect(persisted).toEqual([]);
   });
 
-  it('stops dispatch synchronously before the next worker can claim an ordinal', async () => {
+  it.each([false, true])('stops dispatch on a synchronous throw with preflight %s', async preflight => {
+    const failure = new Error('synchronous failure');
     const attempted: number[] = [];
     const { deps } = makeDeps({
+      ...(preflight ? { isTargetCurrent: async () => true } : {}),
       getKCCount: async () => 6,
       maxOrdinalsPerPass: 6,
       maxOrdinalConcurrency: 2,
       reconcileOrdinal: (_cg, _onchain, ordinal) => {
         attempted.push(ordinal);
-        throw new Error('synchronous failure');
+        throw failure;
       },
     });
     await expect(reconcileContextGraph(deps, createCursorState(0), 'cg', 1n))
-      .rejects.toThrow('synchronous failure');
+      .rejects.toBe(failure);
     expect(attempted).toEqual([0]);
   });
 

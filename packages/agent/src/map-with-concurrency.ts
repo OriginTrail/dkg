@@ -153,18 +153,26 @@ export async function mapWithConcurrencyAbortAndDrain<T, R>(
   resolve: (row: T, index: number, signal: AbortSignal) => Promise<R>,
   externalSignal?: AbortSignal,
 ): Promise<R[]> {
-  return drainWorkers(rows, concurrency, resolve, externalSignal);
+  const results: R[] = [];
+  await drainWorkers(rows, concurrency, async (row, index, signal, stopDispatch) => {
+    try {
+      results[index] = await resolve(row, index, signal);
+    } catch (error) {
+      stopDispatch();
+      throw error;
+    }
+  }, externalSignal);
+  return results;
 }
 
-export async function drainWorkers<T, R>(
+export async function drainWorkers<T>(
   rows: readonly T[], concurrency: number,
-  resolve: (row: T, index: number, signal: AbortSignal, stopDispatch: () => void) => Promise<R>,
+  resolve: (row: T, index: number, signal: AbortSignal, stopDispatch: () => void) => Promise<void>,
   externalSignal?: AbortSignal,
-): Promise<R[]> {
+): Promise<void> {
   if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new RangeError('concurrency must be a positive safe integer');
   externalSignal?.throwIfAborted();
   const controller = new AbortController();
-  const results: R[] = [];
   let next = 0;
   let failed = false;
   let failure: unknown;
@@ -184,7 +192,7 @@ export async function drainWorkers<T, R>(
       while (!controller.signal.aborted && next < rows.length) {
         const index = next++;
         try {
-          results[index] = await resolve(rows[index]!, index, controller.signal, stopDispatch);
+          await resolve(rows[index]!, index, controller.signal, stopDispatch);
         } catch (error) {
           stop(error);
         }
@@ -194,6 +202,5 @@ export async function drainWorkers<T, R>(
     externalSignal?.removeEventListener('abort', onAbort);
   }
   if (failed) throw failure;
-  return results;
 }
 
