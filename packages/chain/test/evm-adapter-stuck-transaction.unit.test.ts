@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+import { SignerWriteRegistry, SignerWriteState, walletScope } from '../src/signer-write-state.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
 import type { ReplacementBroadcastSignal } from '../src/chain-adapter.js';
+import { fakeClock, settled, simulatedWalletChain } from './helpers/simulated-wallet-chain.js';
 
 const PRIVATE_KEY = '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80';
 const ADMIN_KEY = '0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a';
@@ -371,10 +373,102 @@ describe('V10 write speed-up through the adapter', () => {
       original.signedTx,
       original.txHash,
       'approve V10 publish TRAC',
-      { signer, nonce: original.nonce, markProgress: () => { progress += 1; } },
+      { state: walletScope(new SignerWriteState(), signer.address), signer, nonce: original.nonce, markProgress: () => { progress += 1; } },
     );
     expect(sent).toHaveLength(2);
     expect(receipt.hash).toBe(ethers.Transaction.from(sent[1]).hash);
     expect(progress).toBe(1);
+  });
+});
+
+describe('a write whose transaction the endpoint accepted and forgot', () => {
+  // A check comes every 5 s here, a quarter of the simulated receipt timeout of 20 s.
+  const CHECK_MS = 5_000;
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it.each([1, 2])('is sent again unchanged, and the other adapter of the wallet goes on after %i checks', async (forgotten) => {
+    fakeClock();
+    const signerWrites = new SignerWriteRegistry();
+    const node = simulatedWalletChain({ signerWrites });
+    const queue = simulatedWalletChain({ signerWrites, ledger: node.chain });
+    node.chain.forgetNext = forgotten;
+
+    const [first, second] = await Promise.all([settled(node.write()), settled(queue.publish())]);
+    expect(first.error).toBeUndefined();
+    expect(second.error).toBeUndefined();
+    expect(first.tookMs).toBeLessThan((forgotten + 1) * CHECK_MS);
+    expect(second.tookMs).toBeLessThan((forgotten + 2) * CHECK_MS);
+    expect(node.sent()).toEqual(['12 other', '13 approve', '14 publish']);
+    expect(node.reverted()).toBe(0);
+
+    // Every send with the first number was the very same transaction.
+    const withFirstNonce = node.chain.accepted.filter((signedTx) => ethers.Transaction.from(signedTx).nonce === 12);
+    expect(withFirstNonce).toHaveLength(forgotten + 1);
+    expect(new Set(withFirstNonce).size).toBe(1);
+  });
+
+  it('keeps the lane while the endpoint forgets every send, so no other write gets its number', async () => {
+    fakeClock();
+    const signerWrites = new SignerWriteRegistry();
+    const node = simulatedWalletChain({ signerWrites });
+    const queue = simulatedWalletChain({ signerWrites, ledger: node.chain });
+    node.chain.forgetNext = Infinity;
+    let firstEnded = false;
+    const abi = new ethers.Interface(['function other(uint256 id)']);
+    const started = Date.now();
+    const first = node.write(11).then(() => undefined, error => error).finally(() => {
+      firstEnded = true;
+      node.chain.forgetNext = 0;
+    });
+    const second = queue.write(22);
+
+    while (!firstEnded) {
+      const calls = new Set(node.chain.accepted.map((signedTx) => ethers.Transaction.from(signedTx).data));
+      for (const data of calls) expect(data).toBe(abi.encodeFunctionData('other', [11]));
+      await vi.advanceTimersByTimeAsync(1_000);
+    }
+    expect(await first).toMatchObject({ code: 'RPC_TIMEOUT' });
+    expect(Date.now() - started).toBeGreaterThanOrEqual(20_000);
+    expect(node.chain.accepted.length).toBeGreaterThan(3);
+    expect((await settled(Promise.all([first, second]))).error).toBeUndefined();
+    expect(ethers.Transaction.from(node.chain.accepted.at(-1)!).data).toBe(abi.encodeFunctionData('other', [22]));
+  });
+
+  it('does not resend a forgotten publish after another adapter acquires the released lane', async () => {
+    fakeClock();
+    const signerWrites = new SignerWriteRegistry();
+    const node = simulatedWalletChain({ signerWrites });
+    const queue = simulatedWalletChain({ signerWrites, ledger: node.chain });
+    node.chain.forgetNext = Infinity;
+    node.chain.forgetMethod = 'publish';
+    const methods: string[] = [];
+    for (const endpoint of node.endpoints) endpoint.onSend = method => methods.push(method);
+    const pending = node.publish().catch(error => error);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(methods).toContain('publish');
+    const sibling = queue.write(43);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(methods.filter(method => method === 'publish')).toHaveLength(1);
+    expect(node.chain.sent.some(tx => tx.method === 'other')).toBe(true);
+    const outcome = await settled(Promise.all([pending, sibling]));
+    expect(outcome.error).toBeUndefined();
+    const [publisher, receipt] = outcome.value!;
+    expect(receipt).toBeDefined();
+    expect(publisher).toBeInstanceOf(Error);
+    expect(publisher.message).toMatch(/timed out/);
+    expect(methods.filter(method => method === 'publish')).toHaveLength(1);
+  });
+
+  it('is not sent again while the endpoint counts it', async () => {
+    fakeClock();
+    const node = simulatedWalletChain();
+    node.chain.blockMs = 4 * CHECK_MS - 1_000;
+    expect((await settled(node.write())).error).toBeUndefined();
+    expect(node.chain.accepted).toHaveLength(1);
+    expect(node.endpoints[0]!.asked.sends).toBe(1);
   });
 });

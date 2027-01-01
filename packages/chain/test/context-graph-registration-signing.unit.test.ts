@@ -77,7 +77,7 @@ async function registration(options: { refuse: (data: string) => boolean; tooLow
     parametersStorage: { connect: () => ({ contextGraphRegistrationDeposit: async () => DEPOSIT }) },
   };
   let creates = 0;
-  adapter.prepareAcrossProviders = vi.fn(async (_contract: unknown, method: string, _args: unknown, signer: unknown) => {
+  adapter.prepareWithState = vi.fn(async (_contract: unknown, method: string, _args: unknown, signer: unknown) => {
     if (method === 'createContextGraph') {
       creates += 1;
       if (options.tooLowFirst && creates === 1) {
@@ -151,7 +151,7 @@ describe('a context graph registration whose transaction was never sent', () => 
     // A rejection more than one write can receive, like a shared endpoint validation or an abort reason.
     const shared = new Error('configured chain id does not match the endpoint');
     const { adapter, sent } = await registration({ refuse: () => false });
-    adapter.prepareAcrossProviders.mockRejectedValueOnce(shared);
+    adapter.prepareWithState.mockRejectedValueOnce(shared);
     await expect(adapter.createOnChainContextGraph(PARAMS)).rejects.toBe(shared);
     expect(isTransactionNotSubmitted(shared)).toBe(false);
 

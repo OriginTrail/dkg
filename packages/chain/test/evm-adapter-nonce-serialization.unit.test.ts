@@ -14,7 +14,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ethers } from 'ethers';
 import { EVMChainAdapter, type EVMAdapterConfig } from '../src/evm-adapter.js';
-import { SignerTxSerializer } from '../src/signer-tx-serializer.js';
+import { WalletTestAdapter, walletRegistry } from './helpers/wallet-test-adapter.js';
 import {
   ChainWriteAheadHookError,
   getChainWriteAheadHookCause,
@@ -129,13 +129,9 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
     vi.setSystemTime(0);
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
-      const a = new EVMChainAdapter(minimalConfig());
+      const { signerWrites } = walletRegistry({ observeAfterMs: 1_000, observeIntervalMs: 1_000, stallAfterMs: 2_000 });
+      const a = new EVMChainAdapter(minimalConfig({ signerWrites }));
       const signer = new ethers.Wallet(DEPLOYER_PK);
-      (a as any).signerTxSerializer = new SignerTxSerializer({
-        observeAfterMs: 1_000,
-        observeIntervalMs: 1_000,
-        stallAfterMs: 2_000,
-      });
       (a as any).broadcastSignedTransactionWithRetries = recorder(async () => undefined);
       (a as any).waitForReceiptWithFailover = recorder(
         async (txHash: string) => fakeReceipt(txHash),
@@ -292,7 +288,7 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
     // the approve nonce. Prove the wiring: the serializer lock is entered
     // before the approve fires. If someone moves the approve back outside the
     // lock, `run` is never reached and this turns red.
-    const a = new EVMChainAdapter(minimalConfig());
+    const a = new WalletTestAdapter(minimalConfig());
     (a as any).initialized = true;
     (a as any).contracts = {
       knowledgeAssetsLifecycle: {
@@ -301,10 +297,7 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
         }),
       },
     };
-    const serializer = (a as any).signerTxSerializer;
-    const origRun = serializer.run.bind(serializer);
-    const runSpy = recorder((...args: unknown[]) => origRun(...args));
-    serializer.run = runSpy;
+    const runSpy = vi.spyOn(await a.serializer(), 'run');
     const SENTINEL = 'APPROVE_REACHED_INSIDE_LOCK';
     const ensureV10ApproveTrac = recorder(async () => {
       throw new Error(SENTINEL);
@@ -314,7 +307,7 @@ describe('dispatchSerializedV10Write — per-wallet nonce serialization (#953)',
     await expect(a.createKnowledgeAssets(minimalPublishParams())).rejects.toThrow(SENTINEL);
 
     // The lock was entered (run called) AND the approve was reached from inside it.
-    expect(runSpy.calls).toHaveLength(1);
+    expect(runSpy).toHaveBeenCalledOnce();
     expect(ensureV10ApproveTrac.calls).toHaveLength(1);
   });
 
@@ -528,7 +521,7 @@ describe('sendContractTransaction — universal per-wallet serialization (Phase 
     expect(unlockedSend.calls[0].slice(1, 5)).toEqual([
       'approve',
       [V10_KA_ADDRESS, 1n],
-      signer,
+      expect.objectContaining({ signer, prepare: expect.any(Function) }),
       'approve V10 publish TRAC',
     ]);
   });
@@ -552,7 +545,7 @@ describe('sendContractTransaction — universal per-wallet serialization (Phase 
     (a as any).sendContractTransaction = publicSend;
     const scopedSend = recorder(async () => fakeReceipt('approve'));
     let populateCalls = 0;
-    (a as any).prepareAcrossProviders = recorder(async () => {
+    const prepare = recorder(async () => {
       populateCalls += 1;
       if (populateCalls === 1) {
         throw Object.assign(new Error('execution reverted'), { revert: { name: 'TooLowAllowance' } });
@@ -570,7 +563,7 @@ describe('sendContractTransaction — universal per-wallet serialization (Phase 
       V10_KA_ADDRESS,
       1n,
       'approve V10 publish TRAC (forced re-approve, #888)',
-      scopedSend,
+      { prepare, sendContractTransaction: scopedSend },
     );
 
     expect(result).toEqual({ transaction: { nonce: 1 }, signer });
@@ -629,7 +622,7 @@ describe('rebroadcastReceiptBatch — in the lane of the wallet that signed the 
   });
 
   function onChain(config: Partial<EVMAdapterConfig> = {}) {
-    const a = new EVMChainAdapter(minimalConfig(config));
+    const a = new WalletTestAdapter(minimalConfig(config));
     (a as any).initialized = true;
     const pending = new Map<string, number>();
     const pendingOf = (address: string) => pending.get(address) ?? 7;
@@ -653,9 +646,9 @@ describe('rebroadcastReceiptBatch — in the lane of the wallet that signed the 
   }
 
   /** Hold a wallet's lane, as a write that has read its nonce and not yet sent does. */
-  function holdLane(a: EVMChainAdapter, pk: string) {
+  function holdLane(a: WalletTestAdapter, pk: string) {
     const release = deferred();
-    const held = (a as any).signerTxSerializer.run(new ethers.Wallet(pk).address, () => release.promise, 'test hold');
+    const held = a.hold(new ethers.Wallet(pk).address, release.promise, 'test hold');
     return { release: () => release.resolve(), held };
   }
 

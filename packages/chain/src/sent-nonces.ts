@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { signerWalletKey } from './signer-wallet-key.js';
 
 /**
  * The next nonce each wallet of this node should get, known from what the node sent.
@@ -81,6 +82,7 @@ export class SentNonces {
    * is right even when it is lower than the one before: the chain has then gone back.
    */
   accepted(address: string, nonce: number | undefined): void {
+    address = signerWalletKey(address);
     if (nonce === undefined) return;
     this.next.set(address, nonce + 1);
     this.used(address, { nonce });
@@ -88,6 +90,7 @@ export class SentNonces {
 
   /** The same for a registration, which can be sent again when the wallet has sent more after it. */
   acceptedRegistration(address: string, nonce: number | undefined, data: string): void {
+    address = signerWalletKey(address);
     if (nonce === undefined) return;
     this.next.set(address, Math.max(this.next.get(address) ?? 0, nonce + 1));
     this.used(address, { nonce, registration: ethers.keccak256(data) });
@@ -95,6 +98,7 @@ export class SentNonces {
 
   /** Did the nonce last go to anything but this registration? Sending it again could push that out. */
   usedByAnother(address: string, nonce: number, data: string): boolean {
+    address = signerWalletKey(address);
     const last = this.uses.get(address)?.filter((use) => use.nonce === nonce).at(-1);
     return last !== undefined && last.registration !== ethers.keccak256(data);
   }
@@ -109,6 +113,7 @@ export class SentNonces {
    * before the signature.
    */
   async prepare<T>(address: string, label: string, prepare: (wait?: NonceWait) => Promise<T>): Promise<T> {
+    address = signerWalletKey(address);
     const atLeast = this.next.get(address);
     if (atLeast === undefined) return prepare();
     const wait = new NonceWait(atLeast);

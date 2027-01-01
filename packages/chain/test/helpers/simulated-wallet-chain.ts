@@ -62,22 +62,33 @@ function execute({ allowance, account }: Funds, to: string, data: string): Funds
   return left < 0n ? undefined : { account, allowance: { ...allowance, [to.toLowerCase()]: left } };
 }
 
-export function simulatedWalletChain(options: {
-  endpoints?: number;
-  approvalPolicy?: ApprovalPolicy;
-  /** What the wallet's Conviction Account can still pay. */
-  account?: bigint;
-} = {}) {
-  const chain = {
-    states: [{ next: 12, allowance: {}, minedAt: 0, account: options.account }] as State[],
+function ledger(account?: bigint) {
+  return {
+    states: [{ next: 12, allowance: {}, minedAt: 0, account }] as State[],
     /** How long a transaction sent from now on takes to be mined; never before an earlier one. */
     blockMs: 0,
     revertNext: false,
+    /** How many of the next transactions are accepted and then forgotten. */
+    forgetNext: 0,
+    forgetMethod: undefined as string | undefined,
+    /** The bytes of every accepted send, forgotten or not. */
+    accepted: [] as string[],
     sent: [] as Array<{ nonce: number; method: string; hash: string }>,
     receipts: new Map<string, { status: number; minedAt: number }>(),
     depositReads: 0,
     accountReads: 0,
   };
+}
+
+export function simulatedWalletChain(options: {
+  ledger?: ReturnType<typeof ledger>;
+  signerWrites?: import('../../src/signer-write-state.js').SignerWriteRegistry;
+  endpoints?: number;
+  approvalPolicy?: ApprovalPolicy;
+  /** What the wallet's Conviction Account can still pay. */
+  account?: bigint;
+} = {}) {
+  const chain = options.ledger ?? ledger(options.account);
   const tip = () => chain.states[chain.states.length - 1];
   const endpoints: SimulatedEndpoint[] = Array.from({ length: options.endpoints ?? 1 }, () => ({
     behind: 0, losesAnswers: false, asked: { count: 0, estimate: 0, sends: 0, allowance: 0 },
@@ -127,6 +138,11 @@ export function simulatedWalletChain(options: {
           );
         }
         if (tx.nonce > next) throw new Error(`gap: next nonce ${next}, tx nonce ${tx.nonce}`);
+        chain.accepted.push(signedTx);
+        if (chain.forgetNext > 0 && (!chain.forgetMethod || chain.forgetMethod === method)) {
+          chain.forgetNext -= 1;
+          return tx;
+        }
         const after = chain.revertNext ? undefined : execute(funds, tx.to!, tx.data);
         chain.revertNext = false;
         const minedAt = Math.max(before, Date.now() + chain.blockMs);
@@ -152,6 +168,7 @@ export function simulatedWalletChain(options: {
     privateKey: PRIVATE_KEY,
     hubAddress: '0x0000000000000000000000000000000000000001',
     chainId: 'gnosis:100',
+    signerWrites: options.signerWrites,
     receiptTimeoutMs: 20_000,
     ...(options.approvalPolicy ? { approvalPolicy: options.approvalPolicy } : {}),
   });
@@ -191,7 +208,7 @@ export function simulatedWalletChain(options: {
       await adapter.ensureV10ApproveTrac(
         signer, KA, COST, 'approve', false, ctx.sendContractTransaction, method === 'publish' ? epochs : undefined);
       return adapter.signPreparedTransaction(await adapter.prepareV10WithAllowanceRecovery(
-        signer, ka, method, epochs, KA, COST, 'approve again', ctx.sendContractTransaction,
+        signer, ka, method, epochs, KA, COST, 'approve again', ctx,
       ));
     }, () => { throw new Error('null receipt'); });
   return {
@@ -202,7 +219,7 @@ export function simulatedWalletChain(options: {
     update: () => publish(undefined, 'update'),
     register: () => adapter.createOnChainContextGraph({ accessPolicy: 1, publishPolicy: 0 }),
     /** Any other contract write of the wallet. */
-    write: () => adapter.sendContractTransaction(ka, 'other', [id += 1], signer, 'other write'),
+    write: (value = ++id) => adapter.sendContractTransaction(ka, 'other', [value], signer, 'other write'),
     /** The last write didn't take its TRAC, for example because a Conviction Account paid. */
     leaveAllowance: () => { tip().allowance = { ...chain.states[1].allowance }; },
     sent: () => chain.sent.map((tx) => `${tx.nonce} ${tx.method}`),

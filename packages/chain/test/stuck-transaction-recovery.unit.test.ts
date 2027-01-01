@@ -144,6 +144,19 @@ describe('stuck-transaction decision', () => {
       .toEqual({ action: 'final-lookup' });
   });
 
+  it('sends it again only while it is next to mine, priced right and not counted by the endpoint', () => {
+    const priced = { ...base, latestNonce: 6722, maxFeePerGas: 2n * GWEI, deadlineReached: false };
+    expect(decideStuckTransaction({ ...priced, pendingNonce: 6722 })).toEqual({ action: 'send-again' });
+    expect(decideStuckTransaction({ ...priced, pendingNonce: 6723 })).toEqual({ action: 'wait' });
+    expect(decideStuckTransaction({ ...priced, pendingNonce: undefined })).toEqual({ action: 'wait' });
+    expect(decideStuckTransaction({ ...priced, latestNonce: 6721, pendingNonce: 6721 })).toEqual({ action: 'wait' });
+    expect(decideStuckTransaction({ ...priced, latestNonce: 6723, pendingNonce: 6722 })).toEqual({ action: 'wait' });
+    expect(decideStuckTransaction({ ...priced, maxFeePerGas: 614n, pendingNonce: 6722 }))
+      .toEqual({ action: 'replace', reason: 'underpriced', renewDeadline: false });
+    expect(decideStuckTransaction({ ...priced, deadlineReached: true, pendingNonce: 6722 }))
+      .toEqual({ action: 'replace', reason: 'unmined', renewDeadline: true });
+  });
+
   it('checks every 30 s, or four times per receipt timeout when that is shorter', () => {
     expect(stuckTransactionCheckIntervalMs(600_000)).toBe(STUCK_TRANSACTION_CHECK_INTERVAL_MS);
     expect(stuckTransactionCheckIntervalMs(1_000)).toBe(250);
@@ -301,6 +314,88 @@ describe('StuckTransactionRecovery', () => {
     clock.now = 30_000;
     await recovery.onPending({ deadlineMs: 600_000, deadlineReached: false });
     expect(signedRequests[0]).toMatchObject({ maxFeePerGas: 100_000_000n, maxPriorityFeePerGas: 113n });
+  });
+
+  it('bumps from the attempted price instead of resending an underpriced accepted version', async () => {
+    const original = await strandedPublish();
+    const chain = { latestNonce: 6722, pendingNonce: 6722, baseFeePerGas: 4_900_000n };
+    const sendAgain = vi.fn();
+    const { port, signedRequests } = fakePort(chain, {
+      readChainHead: async () => ({ ...chain }),
+      broadcast: async () => { throw new Error('replacement refused'); },
+      sendAgain,
+    });
+    const clock = { now: 0 };
+    const { recovery } = recoveryFor(original, port, clock);
+    for (const now of [30_000, 60_000]) {
+      clock.now = now;
+      await recovery.onPending({ deadlineMs: 600_000, deadlineReached: false });
+    }
+    expect(sendAgain).not.toHaveBeenCalled();
+    expect(signedRequests).toHaveLength(2);
+    expect(BigInt(signedRequests[1]!.maxFeePerGas!)).toBeGreaterThan(BigInt(signedRequests[0]!.maxFeePerGas!));
+  });
+
+  it.each([true, false])('resends only accepted bytes after a fee bump (accepted %s)', async accepted => {
+    const original = await strandedPublish();
+    const chain = { latestNonce: 6722, pendingNonce: 6722, baseFeePerGas: 4_900_000n };
+    const again = vi.fn(async (_bytes: string, _hash: string) => {});
+    const { port, signedTxs } = fakePort(chain, {
+      readChainHead: async () => ({ ...chain }),
+      broadcast: async () => { if (!accepted) throw new Error('replacement refused'); },
+      sendAgain: again,
+    });
+    const clock = { now: 0 };
+    const { recovery } = recoveryFor(original, port, clock);
+    clock.now = 30_000;
+    await recovery.onPending({ deadlineMs: 600_000, deadlineReached: false });
+    expect(signedTxs).toHaveLength(1);
+    expect(again).not.toHaveBeenCalled();
+    chain.baseFeePerGas = 23n;
+    clock.now += 30_000;
+    await recovery.onPending({ deadlineMs: 600_000, deadlineReached: false });
+    const bytes = accepted ? signedTxs[0]! : original.signedTx;
+    expect(again.mock.calls).toEqual([[bytes, ethers.keccak256(bytes)]]);
+    expect(signedTxs).toHaveLength(1);
+  });
+
+  it.each(['accepted', 'refused'])('sends the version accepted last again without a new signature (%s)', async (answer) => {
+    const original = await strandedPublish();
+    const chain = { latestNonce: 6722, pendingNonce: 6722, baseFeePerGas: 23n };
+    const again: Array<[string, string]> = [];
+    const { port, events } = fakePort(chain, {
+      readChainHead: async () => ({ ...chain }),
+      sendAgain: async (signedTx, txHash) => {
+        again.push([signedTx, txHash]);
+        if (answer === 'refused') throw new Error('nonce too low');
+      },
+    });
+    const clock = { now: 0 };
+    const { recovery, logs } = recoveryFor(original, port, clock);
+    clock.now = 30_000;
+    await expect(recovery.onPending({ deadlineMs: 600_000, deadlineReached: false })).resolves.toEqual({ action: 'continue-polling' });
+    expect(again).toEqual([[original.signedTx, original.txHash]]);
+    expect(events).toEqual([]);
+    expect(recovery.txHashes()).toEqual([original.txHash]);
+    expect(recovery.describeTimeout()).toBe('');
+    expect(logs.join('\n')).toContain(answer === 'refused' ? 'could not be sent again: nonce too low' : 'sent it again');
+  });
+
+  it('never sends a write outside its lane again', async () => {
+    const original = await strandedPublish();
+    let reads = 0;
+    const { port, events } = fakePort({ latestNonce: 6722, baseFeePerGas: 23n }, {
+      readChainHead: async () => {
+        reads += 1;
+        return { latestNonce: 6722, pendingNonce: 6722, baseFeePerGas: 23n };
+      },
+    });
+    const clock = { now: 0 };
+    const { recovery } = recoveryFor(original, port, clock);
+    clock.now = 30_000;
+    await expect(recovery.onPending({ deadlineMs: 600_000, deadlineReached: false })).resolves.toEqual({ action: 'continue-polling' });
+    expect(reads).toBe(1);
+    expect(events).toEqual([]);
   });
 
   it('treats a failed chain read as nothing to do', async () => {
@@ -599,6 +694,33 @@ describe('recovery read budgets', () => {
       ['stuck transaction check', 30_000 + STUCK_TRANSACTION_READ_BUDGET_MS],
       ['replacement fee pricing', 30_000 + STUCK_TRANSACTION_READ_BUDGET_MS],
     ]);
+  });
+
+  it.each(['outside', 'held', 'stalled'])('uses the lane independently of progress (%s)', async mode => {
+    vi.useFakeTimers({ now: 0 });
+    const original = await strandedPublish();
+    const broadcast = vi.fn(async (_bytes: string, _hash: string) => {});
+    const provider = {
+      getTransactionCount: async (_address: string, tag: string) =>
+        tag === 'pending' && mode === 'stalled' ? new Promise<number>(() => {}) : 6722,
+      getBlock: async () => ({ baseFeePerGas: 23n }),
+    } as unknown as ethers.JsonRpcProvider;
+    const recovery = stuckTransactionRecoveryFor({
+      signer: wallet, signedTx: original.signedTx, txHash: original.txHash, nonce: 6722, label: 'write',
+      ...(mode === 'outside' ? { onReplaced: vi.fn() } : { heldLane: {} }),
+    }, {
+      receiptTimeoutMs: 600_000, feeFloor: chainFeeFloor(100n),
+      readHead: async (_label, read) => read(provider),
+      read: async () => ({ maxFeePerGas: 2n * GWEI, maxPriorityFeePerGas: GWEI }) as never,
+      broadcast,
+    })!;
+    vi.setSystemTime(30_000);
+    const result = recovery.onPending({ deadlineMs: 30_000, deadlineReached: mode === 'stalled' });
+    await vi.advanceTimersByTimeAsync(1_001);
+    const outcome = await result;
+    if (mode === 'outside') expect(broadcast).not.toHaveBeenCalled();
+    if (mode === 'held') expect(broadcast).toHaveBeenCalledWith(original.signedTx, original.txHash, 'write');
+    if (mode === 'stalled') expect(outcome.action).toBe('replacement-broadcast');
   });
 
   it('lets the receipt timeout surface when the chain-head read stalls until its budget', async () => {

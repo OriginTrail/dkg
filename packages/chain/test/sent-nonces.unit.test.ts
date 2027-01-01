@@ -4,7 +4,8 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NONCE_WAIT_MS } from '../src/sent-nonces.js';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
+import { NONCE_WAIT_MS, SentNonces } from '../src/sent-nonces.js';
 import { TRANSACTION_LOOKUP_REPEAT_MS } from '../src/transaction-lookup.js';
 import { fakeClock, settled, simulatedWalletChain as setup, type SimulatedEndpoint } from './helpers/simulated-wallet-chain.js';
 
@@ -20,6 +21,73 @@ describe('a write after a transaction of this node', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it.each(['explicit', 'default'])('isolates independent ledgers with the same chain ID (%s registry)', async mode => {
+    const runtime = () => setup(mode === 'explicit' ? { signerWrites: new SignerWriteRegistry() } : {});
+    const first = runtime();
+    const other = runtime();
+    expect((await settled(first.write())).error).toBeUndefined();
+    const second = await settled(other.write());
+    expect(second.error).toBeUndefined();
+    expect(second.tookMs).toBeLessThan(NONCE_WAIT_MS);
+    expect(other.endpoints[0].asked.count).toBe(1);
+    expect(first.sent()).toEqual(['12 other']);
+    expect(other.sent()).toEqual(['12 other']);
+  });
+
+  it('uses a single preparation floor and registration history across address casing', async () => {
+    const sent = new SentNonces();
+    sent.accepted('0xAb', 12);
+    expect(await sent.prepare('0xaB', 'publish', async wait => !!wait)).toBe(true);
+    sent.acceptedRegistration('0xaB', 13, '0x01');
+    expect(sent.usedByAnother('0xAb', 13, '0x01')).toBe(false);
+    expect(sent.usedByAnother('0xAb', 13, '0x02')).toBe(true);
+    expect(sent.usedByAnother('0xaB', 12, '0x01')).toBe(true);
+  });
+
+  it('does not spend the stale allowance the first adapter already consumed', async () => {
+    const signerWrites = new SignerWriteRegistry();
+    const node = setup({ signerWrites });
+    const queue = setup({ signerWrites, ledger: node.chain });
+    expect((await settled(node.publish())).error).toBeUndefined();
+    catchesUpAfter(queue.endpoints[0], 2_000);
+    expect((await settled(queue.publish())).error).toBeUndefined();
+    expect(queue.sent()).toEqual(['12 approve', '13 publish', '14 approve', '15 publish']);
+    expect(queue.reverted()).toBe(0);
+  });
+
+  it('accounts for an unmined spend from another adapter until a later receipt settles it', async () => {
+    const signerWrites = new SignerWriteRegistry();
+    const node = setup({ signerWrites });
+    const queue = setup({ signerWrites, ledger: node.chain });
+    expect((await settled(node.publish())).error).toBeUndefined();
+    node.leaveAllowance();
+    node.chain.blockMs = 30_000;
+    expect((await settled(node.publish())).error).toMatchObject({ code: 'RPC_TIMEOUT' });
+    node.chain.blockMs = 0;
+    expect((await settled(queue.publish())).error).toBeUndefined();
+    queue.leaveAllowance();
+    expect((await settled(node.publish())).error).toBeUndefined();
+    expect(node.sent()).toEqual(['12 approve', '13 publish', '14 publish', '15 approve', '16 publish', '17 publish']);
+    expect(node.reverted()).toBe(0);
+  });
+
+  it('waits across adapters after the queue drains and the second endpoint is still behind', async () => {
+    const signerWrites = new SignerWriteRegistry();
+    const node = setup({ signerWrites });
+    const queue = setup({ signerWrites, ledger: node.chain });
+    expect((await settled(node.write())).error).toBeUndefined();
+    catchesUpAfter(queue.endpoints[0], 2_000);
+    const queued = await settled(queue.publish());
+    expect(queued.error).toBeUndefined();
+    expect(queued.tookMs).toBeGreaterThanOrEqual(2_000);
+    expect(queue.endpoints[0].asked.count).toBeGreaterThan(2);
+    catchesUpAfter(node.endpoints[0], 2_000);
+    const next = await settled(node.write());
+    expect(next.error).toBeUndefined();
+    expect(next.tookMs).toBeGreaterThanOrEqual(2_000);
+    expect(node.sent()).toEqual(['12 other', '13 approve', '14 publish', '15 other']);
   });
 
   it('waits for the endpoint and approves again, when it still shows the allowance the last publish used up', async () => {

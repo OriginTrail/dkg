@@ -19,6 +19,7 @@ import { generateEd25519Keypair } from '@origintrail-official/dkg-core';
 import { createTripleStore, type TripleStore } from '@origintrail-official/dkg-storage';
 import {
   RpcRequestGovernor,
+  SignerWriteRegistry,
   ChainRpcTransportError,
   EVMChainAdapter,
   MockChainAdapter,
@@ -169,7 +170,7 @@ describe('publisher runtime drainRpcUsage — REAL runtime, real adapters, loopb
         rpcUrl: loopback.url,
         hubAddress: HUB,
         chainId: 'evm:31337',
-      })!, governor),
+      })!, governor, new SignerWriteRegistry()),
     });
     expect(runtime.walletIds).toHaveLength(WALLETS.length);
     expect(admit.mock.calls.length).toBeGreaterThan(1);
@@ -202,7 +203,9 @@ describe('publisher runtime drainRpcUsage — REAL runtime, real adapters, loopb
     expect(projected).toBeDefined();
     // This is the same projection + process-state binding performed by the
     // daemon composition root before it constructs both consumers.
-    const sharedChainConfig = bindRuntimeRpcRequestGovernor(projected!, governor);
+    const signerWrites = new SignerWriteRegistry();
+    const bind = vi.spyOn(signerWrites, 'forChain');
+    const sharedChainConfig = bindRuntimeRpcRequestGovernor(projected!, governor, signerWrites);
     const beforePublisher = snapshotProcessRpcUsage();
 
     runtime = await createPublisherRuntimeFromAgent({
@@ -236,6 +239,7 @@ describe('publisher runtime drainRpcUsage — REAL runtime, real adapters, loopb
     const drained = runtime.drainRpcUsage();
     expect(rpcUsageWindowTotal(drained)).toBe(0);
 
+    expect(bind).toHaveBeenCalledTimes(WALLETS.length);
     const publisherHits = loopback.totalHits();
     agent = await DKGAgent.create({
       name: 'shared-rpc-governor-agent',
@@ -250,6 +254,8 @@ describe('publisher runtime drainRpcUsage — REAL runtime, real adapters, loopb
       },
     });
     await expect(agent.getNodeIdentityId()).resolves.toBeGreaterThan(0n);
+    expect(bind).toHaveBeenCalledTimes(WALLETS.length + 1);
+    for (const result of bind.mock.results) expect(result.value).toBe(bind.mock.results[0]!.value);
     const agentUsage = agent.drainRpcUsage();
     expect(rpcUsageWindowTotal(agentUsage)).toBeGreaterThan(0);
     expect(rpcUsageWindowTotal(agentUsage)).toBe(loopback.totalHits() - publisherHits);

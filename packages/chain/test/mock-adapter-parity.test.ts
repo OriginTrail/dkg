@@ -206,6 +206,7 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   // enrichment). EVM-only — the mock has no provider/ERC-20 balance surface
   // and selects from its single signerAddress, so there is nothing to mirror.
   'selectFundedSigner',
+  'fundedChooser',
   'isWalletPublishFundable',
   'isConvictionFundedAgent',
   'getWalletFunding',
@@ -266,7 +267,7 @@ const MOCK_EXEMPT_FROM_EVM = new Set<string>([
   'readProviderRetryingNull',
   'queryFilterWithFailover',
   'rebindContract',
-  'prepareAcrossProviders',
+  'prepareWithState',
   'sendSignedTransactionAndWait',
   'sendContractTransaction',
   // TS-private / protected write-serialization plumbing. The EVM adapter uses

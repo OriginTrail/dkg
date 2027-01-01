@@ -1449,7 +1449,7 @@ export class PublishMethods extends EVMChainAdapterBase {
           kav10Address,
           newTokenAmount,
           'approve V10 update TRAC (forced re-approve, #888)',
-          ctx.sendContractTransaction,
+          ctx,
         );
         session.assertCurrent();
         return this.signPreparedTransaction(prepared);

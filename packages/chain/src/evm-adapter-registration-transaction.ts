@@ -92,23 +92,24 @@ export class RegistrationTransactionMethods extends EVMChainAdapterBase {
     // The registry behind an earlier contract is not the one that is looked up afterwards.
     if (tx.to !== ethers.getAddress(await this.contracts.contextGraphs!.getAddress())) throw new Error('registrations go to another contract now');
     const { nonce } = tx;
-    const receipt = await this.withSerializedSignerWrite(signer, async ({ markProgress }) => {
-      if (this.sentNonces.usedByAnother(signer.address, nonce, tx.data)) throw new Error(`another transaction of this node has nonce ${nonce}`);
+    const receipt = await this.withSerializedSignerWrite(signer, async ({ markProgress, state }) => {
+      if (state.usedByAnother(nonce, tx.data)) throw new Error(`another transaction of this node has nonce ${nonce}`);
       const stillCurrent = () => requireCurrent(sentRegistrationCall(this.contracts.contextGraphs!, tx.data));
       // Asked before a version is kept, so that none is kept in vain, and again right before it is sent.
       const keep: BeforeRegistrationBroadcast = async (signed) => { await stillCurrent(); await beforeBroadcast(signed); };
       const { signedTx, txHash, nextNonce, maxReplacements } = await this.pricedForNow(sent.signedTx, keep);
       await stillCurrent();
-      this.unminedSpends.record(signer.address, { to: tx.to, nonce }, ethers.MaxUint256);
+      state.record({ to: tx.to, nonce }, ethers.MaxUint256);
       await this.broadcastSignedTransactionWithRetries(signedTx, txHash, LABEL);
       if (nextNonce < nonce) throw new Error(`it has nonce ${nonce}, and the wallet's transaction with nonce ${nextNonce} has to be mined before it`);
-      this.sentNonces.acceptedRegistration(signer.address, nonce, tx.data);
+      state.acceptedRegistration(nonce, tx.data);
       const waitMs = Math.ceil(this.receiptTimeoutMs / (1 + MAX_STUCK_TRANSACTION_DEADLINE_RENEWALS));
       const recovery = this.createStuckTransactionRecovery({
         signer, signedTx, txHash, nonce, label: LABEL, maxReplacements,
-        beforeBroadcast: beforeReplacement(async (signed) => { await keep(signed); await stillCurrent(); }, signer.address), onReplaced: markProgress,
+        beforeBroadcast: beforeReplacement(async (signed) => { await keep(signed); await stillCurrent(); }, state.address), onReplaced: markProgress,
+        heldLane: { beforeSendingAgain: stillCurrent },
       }, waitMs);
-      return this.unminedSpends.settledBy(signer.address, nonce, this.waitForReceiptWithFailover(txHash, LABEL, recovery, waitMs))
+      return state.settledBy(nonce, this.waitForReceiptWithFailover(txHash, LABEL, recovery, waitMs))
         .catch(explainOutOfGasRevert(signedTx));
     }, 'send a context graph registration again').finally(() => this.contextGraphAuthorityIndex?.dropProjections());
     return createdContextGraphId(this.contracts.contextGraphStorage, receipt);

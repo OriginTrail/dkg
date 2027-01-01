@@ -661,7 +661,8 @@ export class ContextGraphMethods extends EVMChainAdapterBase {
     // An earlier registration that is sent but not mined will still take its deposit, which the
     // estimate can't see. How much it takes isn't known here, so any such one counts as all.
     const approveIfOneIsUnmined = async (send: ContractWriteSender): Promise<void> => {
-      if (this.unminedSpends.total(this.signer.address, await contextGraphs.getAddress()) === 0n) return;
+      const address = await contextGraphs.getAddress();
+      if (await this.signerWrites.withState(({ spends }) => spends.total(this.signer.address, address)) === 0n) return;
       const deposit = await readDeposit();
       if (deposit > 0n) await approveDeposit(deposit, false, send);
     };

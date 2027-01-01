@@ -124,7 +124,7 @@ describe('contract recovery never re-signs after a signer refusal', () => {
     const approvals: unknown[][] = [];
     adapter.ensureV10ApproveTrac = async (...args: unknown[]) => { approvals.push(args); };
     let preparations = 0;
-    adapter.prepareAcrossProviders = async (_contract: unknown, _method: unknown, _args: unknown, signer: unknown) => {
+    adapter.prepareWithState = async (_contract: unknown, _method: unknown, _args: unknown, signer: unknown) => {
       preparations += 1;
       if (preparations <= staleAllowanceReads) {
         throw Object.assign(new Error('execution reverted'), { revert: { name: 'TooLowAllowance' } });
@@ -279,9 +279,8 @@ describe('the RPC population of a transaction is bounded, its signing request is
     cleanups.push(() => adapter.destroy());
     adapter.providers = providers;
     const contract = { connect: () => ({ doWrite: { populateTransaction: async () => ({ to: KAV, data: TX.data }) } }) };
-    const write = async () => adapter.signPreparedTransaction(
-      await adapter.prepareAcrossProviders(contract, 'doWrite', [], signer, 'publish'),
-    );
+    const write = () => adapter.withSerializedSignerWrite(signer, async (ctx: any) =>
+      adapter.signPreparedTransaction(await ctx.prepare(contract, 'doWrite', [], 'publish')), 'publish');
     return { write, bound, release };
   }
 

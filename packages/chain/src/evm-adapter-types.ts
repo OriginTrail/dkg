@@ -21,6 +21,8 @@ export interface EVMAdapterBaseConfig {
   rpcUrls?: string[];
   /** Process-shared transport budget injected by the daemon composition root. */
   rpcRequestAdmission?: RpcRequestAdmission;
+  /** Share when adapters write on behalf of the same node. */
+  signerWrites?: import('./signer-write-state.js').SignerWriteRegistry;
   /**
    * Public RPC endpoints safe to hand to browser wallets for
    * `wallet_addEthereumChain`. These are intentionally separate from

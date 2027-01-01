@@ -5,10 +5,41 @@
  * What stands in for the chain and the endpoints: helpers/simulated-wallet-chain.ts.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { SignerWriteRegistry } from '../src/signer-write-state.js';
+import { UnminedSpends } from '../src/unmined-spends.js';
 import { ethers } from 'ethers';
 import { COST, fakeClock, settled, simulatedWalletChain as setup } from './helpers/simulated-wallet-chain.js';
 
 const BLOCK_MS = 5_000;
+
+it('isolates pending nonces and spends across networks in one signer registry', async () => {
+  const registry = new SignerWriteRegistry();
+  const wallet = '0xAB', to = '0xCD';
+  registry.forChain(100n).sent.accepted(wallet, 7);
+  registry.forChain(100n).spends.record(wallet, { nonce: 7, to }, 12n);
+  const needsNonceCheck = (chain: bigint) =>
+    registry.forChain(chain).sent.prepare(wallet, 'next', async wait => wait !== undefined);
+  expect(await needsNonceCheck(31337n)).toBe(false);
+  expect(registry.forChain(31337n).spends.total(wallet, to)).toBe(0n);
+  expect(await needsNonceCheck(100n)).toBe(true);
+  expect(registry.forChain(100n).spends.total(wallet, to)).toBe(12n);
+});
+
+it('uses the same wallet across preparation, unsent cleanup and settlement', async () => {
+  const spends = new UnminedSpends();
+  const tx = { nonce: 7, to: '0xcd' };
+  const refused = { mayHaveBeenAccepted: false };
+  await expect(spends.inLane('0xaB', async () => {
+    spends.record('0xAb', tx, 12n);
+    expect(spends.total('0xAB', '0xCD')).toBe(12n);
+    throw refused;
+  })).rejects.toBe(refused);
+  expect(spends.total('0xab', '0xcd')).toBe(0n);
+  spends.record('0xab', tx, 13n);
+  expect(spends.total('0xAb', '0xcd')).toBe(13n);
+  await spends.settledBy('0xaB', 7, Promise.resolve({ status: 1 }));
+  expect(spends.total('0xab', '0xcd')).toBe(0n);
+});
 
 describe('a wallet whose last write is not mined yet', () => {
   beforeEach(() => { fakeClock(); });
@@ -191,15 +222,17 @@ describe('a wallet whose last write is not mined yet', () => {
   });
 
   describe('registering a graph', () => {
-    it('approves its deposit when an earlier registration timed out and is mined later', async () => {
-      const { chain, register, sent, reverted, leaveAllowance } = setup();
+    it.each(['same', 'second'])('accounts for a pending deposit on the %s adapter', async which => {
+      const signerWrites = new SignerWriteRegistry();
+      const { chain, register, sent, reverted, leaveAllowance } = setup({ signerWrites });
       await settled(register());
       leaveAllowance();
       chain.blockMs = 30_000; // longer than the wait for the receipt
       expect((await settled(register())).error).toMatchObject({ code: 'RPC_TIMEOUT' });
       chain.blockMs = 0;
+      const followUp = which === 'same' ? register : setup({ ledger: chain, signerWrites }).register;
       const reads = chain.depositReads;
-      expect((await settled(register())).value).toMatchObject({ success: true });
+      expect((await settled(followUp())).value).toMatchObject({ success: true });
       expect(sent()).toEqual([
         '12 approve', '13 createContextGraph', '14 createContextGraph', '15 approve', '16 createContextGraph']);
       expect(reverted()).toBe(0);
