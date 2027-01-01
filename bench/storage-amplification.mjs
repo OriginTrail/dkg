@@ -101,9 +101,7 @@ async function runScenario(size, cardinality) {
   const store = new OxigraphStore(persistPath);
   const totals = new LogicalTotals();
   const measurements = [];
-  let previousDirectoryBytes = 0;
   let cumulativeFlushBytes = 0;
-  let peakDirectoryBytes = previousDirectoryBytes;
 
   try {
     for (const stage of STAGES) {
@@ -115,9 +113,7 @@ async function runScenario(size, cardinality) {
       const currentFileBytes = await assertSettledDirectory(workDir, persistPath);
       // OxigraphStore writes a complete sibling snapshot before its atomic
       // rename. During that overlap the old and new snapshots coexist.
-      const transientPeakBytes = previousDirectoryBytes + currentFileBytes;
-      peakDirectoryBytes = Math.max(peakDirectoryBytes, transientPeakBytes);
-      previousDirectoryBytes = currentFileBytes;
+      const transientPeakBytes = (measurements.at(-1)?.physicalBytes ?? 0) + currentFileBytes;
       cumulativeFlushBytes += currentFileBytes;
 
       if (await store.countQuads() !== logicalTriples) {
@@ -141,7 +137,10 @@ async function runScenario(size, cardinality) {
     await store.close();
     await assertSettledDirectory(workDir, persistPath);
     const compactionRecovery = await verifyRecovery(workDir, persistPath, cardinality, size, totals.logicalTriples);
-    peakDirectoryBytes = Math.max(peakDirectoryBytes, previousDirectoryBytes + compactionRecovery.steadyStateBytes);
+    const peakDirectoryBytes = Math.max(
+      ...measurements.map(stage => stage.transientPeakBytes),
+      (measurements.at(-1)?.physicalBytes ?? 0) + compactionRecovery.steadyStateBytes,
+    );
 
     return {
       size,
