@@ -189,12 +189,10 @@ export async function createTransferredAsset(mode: 'queued' | 'direct', {
     ...(current ? [{ subject: assertionLifecycleUri(contextGraphId, address, name),
       predicate: VM_CURRENT_ASSERTION_PRED, object: `"${current}"`, graph: metaGraph }] : []),
   ]);
-  const prepareQueued = async () => {
+  if (mode === 'queued') {
     await stageShareOfQueuedPublish(store, transferred, quads, { publisherPeerId: stagedPeer, accessPolicy: 'public' });
-    return () => publishUpdate('queued', host, transferred, quads, secret);
-  };
-  const publish = mode === 'queued' ? await prepareQueued()
-    : () => FinalizedVmPublishMethods.prototype.publishFromFinalizedAssertion.call(host, contextGraphId, name);
+  }
+  const publish = () => publishUpdate(mode, host, transferred, quads, secret);
   await privateStore.replaceKnowledgeAssetPrivateTriples(contextGraphId, scope, secret);
   privateWrite.mockClear();
   return { publish, materialize, resolveSigner, address, sealed, load, store, marker, submit, stage, privateWrite, owner,
