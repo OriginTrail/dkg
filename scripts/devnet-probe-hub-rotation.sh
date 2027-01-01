@@ -74,7 +74,7 @@ else
   ok "KnowledgeAssetsLifecycle has a new address in the Hub: $COPY"
   publish_to 1 "$COPY"
   publish_to 2 "$COPY"
-  if node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" 1; then
+  if EXPECTED_LIFECYCLE="$COPY" node "$REPO_ROOT/scripts/lib/qa/share-arrives.mjs" 1; then
     ok "node 1 left a share sealed for the temporary address unpublished"
   else
     fail "could not establish the unpublished share before restoring the Hub"

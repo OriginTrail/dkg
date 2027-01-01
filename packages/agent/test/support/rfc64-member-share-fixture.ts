@@ -162,7 +162,7 @@ export async function share(
   agent: DKGAgent,
   kaNumber: bigint,
   assertionCoordinate: string,
-  assertionVersion = '1',
+  version: string | { lifecycleAddress: EvmAddressV1 } = '1',
   settle = true,
   accessPolicy: 'public' | 'ownerOnly' = 'public',
   privateOnly = false,
@@ -170,8 +170,9 @@ export async function share(
   revision = '',
   /** Shares are a second apart, in the order of their numbers, unless the test says otherwise. */
   sharedAt?: Date,
-  lifecycleAddress: EvmAddressV1 = KAV10,
 ): Promise<SharedAssetV1> {
+  const assertionVersion = typeof version === 'string' ? version : '1';
+  const lifecycleAddress = typeof version === 'string' ? KAV10 : version.lifecycleAddress;
   const quads: readonly Quad[] = privateOnly ? [] : [{
     subject: `https://example.org/member-asset-${kaNumber}`,
     predicate: 'https://schema.org/name',

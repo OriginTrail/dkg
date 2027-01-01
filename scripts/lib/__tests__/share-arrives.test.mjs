@@ -61,3 +61,26 @@ test('the readers are the nodes that say they follow the graph', async () => {
   answers[2] = { status: 0, text: '' };
   await assert.rejects(followersOf(devnet, GRAPH), /whether node 2 follows devnet-test can't be told: no answer/);
 });
+
+test('delivery alone is insufficient when checking the lifecycle of a new seal', async () => {
+  const original = '0x' + '11'.repeat(20);
+  const temporary = '0x' + 'aa'.repeat(20);
+  let name;
+  const check = expectedLifecycle => shareArrives({
+    writer: 2, readers: [3], contextGraphId: GRAPH, seconds: 1, expectedLifecycle,
+    share: async asset => { name = asset.name; },
+    devnet: {
+      client: async () => ({}),
+      rows: async () => it(name),
+      stored: (node, pattern) => {
+        assert.equal(node, 2);
+        assert.ok(pattern.includes('/' + name + '"'));
+        assert.ok(pattern.includes('assertedAtKav10Address'));
+        assert.ok(pattern.includes('devnet-test/_meta'));
+        return !pattern.includes('LCASE') || pattern.includes(original) ? 1 : 0;
+      },
+    },
+  });
+  await assert.rejects(check(temporary), /exactly one seal/);
+  assert.match(await check(original), /node 3/);
+});

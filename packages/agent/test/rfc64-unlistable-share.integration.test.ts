@@ -61,8 +61,9 @@ describe('a share that cannot be listed', () => {
     neverExpires(author);
     await connectBothWays(author, receiver);
     const warnings = captured(author, 'warn');
-    const former = await share(author, 1n, 'old-contract', '1', true, 'public', false, '', undefined,
-      '0x6666666666666666666666666666666666666666' as typeof MEMBER);
+    const former = await share(author, 1n, 'old-contract', {
+      lifecycleAddress: '0x6666666666666666666666666666666666666666' as typeof MEMBER,
+    });
     const later = await share(author, 2n, 'after-rotation');
     await settled(author, receiver);
     expect(await held(receiver, [former, later])).toEqual([false, true]);

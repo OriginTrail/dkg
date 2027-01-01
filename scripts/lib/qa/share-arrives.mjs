@@ -42,7 +42,7 @@ function newestList(devnet, node, contextGraphId) {
  * `writer` shares one asset; after how many seconds each reader shows it and, when `listed`, has applied a newer list.
  * Throws with every reader that doesn't.
  */
-export async function shareArrives({ devnet, writer, readers, contextGraphId, seconds, listed = false, share = shareOne, everyMs }) {
+export async function shareArrives({ devnet, writer, readers, contextGraphId, seconds, listed = false, share = shareOne, everyMs, expectedLifecycle }) {
   const name = `share-arrives-${writer}-${Date.now()}`, subject = `urn:devnet:${name}`;
   const listOf = reader => (listed && reader !== writer ? newestList(devnet, reader, contextGraphId) : undefined);
   const before = new Map(readers.map(reader => [reader, listOf(reader)]));
@@ -65,6 +65,21 @@ export async function shareArrives({ devnet, writer, readers, contextGraphId, se
   }));
   const text = seen.map(entry => entry.text).join(', ');
   if (readers.length === 0 || seen.some(entry => entry.failed)) throw new Error(text || `no node follows ${contextGraphId}`);
+  if (expectedLifecycle !== undefined) {
+    if (!/^0x[0-9a-f]{40}$/i.test(expectedLifecycle)) throw new Error('invalid expected lifecycle address');
+    // Check the author's own signed assertion for this exact generated name.
+    // The shared-memory view only proves delivery of the content.
+    const graph = `did:dkg:context-graph:${contextGraphId}`;
+    const seal = `?assertion <http://dkg.io/ontology/assertedAtKav10Address> ?contract ;
+      <http://dkg.io/ontology/kaUal> ?ual .
+      FILTER(STR(?g) = ${JSON.stringify(graph + '/_meta')} &&
+        STRSTARTS(STR(?assertion), ${JSON.stringify(graph + '/assertion/')}) &&
+        STRENDS(STR(?assertion), ${JSON.stringify('/' + name)}))`;
+    if (devnet.stored(writer, seal) !== 1 ||
+        devnet.stored(writer, `${seal} FILTER(LCASE(STR(?contract)) = "${expectedLifecycle.toLowerCase()}")`) !== 1) {
+      throw new Error(`node ${writer}: ${name} does not have exactly one seal for ${expectedLifecycle}`);
+    }
+  }
   return text;
 }
 
@@ -76,7 +91,7 @@ async function main(writers) {
   const readers = named.length > 0 ? named.map(Number) : await followersOf(devnet, contextGraphId);
   for (const writer of writers.map(Number)) {
     await check(`a share of node ${writer} reaches the nodes ${readers.join(', ')}`,
-      () => shareArrives({ devnet, writer, readers, contextGraphId, seconds, listed: process.env.LISTED === '1' }));
+      () => shareArrives({ devnet, writer, readers, contextGraphId, seconds, listed: process.env.LISTED === '1', expectedLifecycle: process.env.EXPECTED_LIFECYCLE }));
   }
   process.exitCode = finish();
 }
