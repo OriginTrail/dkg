@@ -368,8 +368,8 @@ describe('a registry above the fast cap without Multicall3', () => {
     adapter.resolveContextGraphIdsByNameHashes(ids.map(name), { signal });
 
   /** `graphs` graphs with a name each, on a chain whose creation logs take `pages` pages. */
-  function longRegistry(graphs: bigint, pages: number) {
-    const scenario = historicalFixture(Array.from({ length: pages }, () => []), graphs);
+  function longRegistry(graphs: bigint, pages: number, realLogPage = false) {
+    const scenario = historicalFixture(Array.from({ length: pages }, () => []), graphs, realLogPage);
     let latestId = graphs;
     const provider = scenario.adapter.providers[0];
     let atAnchor = graphs;
@@ -395,12 +395,11 @@ describe('a registry above the fast cap without Multicall3', () => {
     cause: new EvmLogRangeUnavailableError('historical logs unavailable', { kind: 'depth' }),
   });
 
-  it.each(['serves', 'refuses'] as const)('checks the backup before any slot when it %s history', async backup => {
-    const { adapter, resolveContractDeployBlock, provider, slotReads, queryEventLogsPage, parseLog } = longRegistry(100n, 2);
+  function twoEndpoints(backup: 'serves' | 'refuses') {
+    const { adapter, resolveContractDeployBlock, provider, slotReads, parseLog } = longRegistry(100n, 2, true);
     parseLog.mockImplementation(({ data }) => ({
       name: 'ContextGraphCreated', args: { contextGraphId: BigInt(data), nameHash: name(BigInt(data)) },
     }));
-    queryEventLogsPage.mockRestore();
     const calls: number[] = [];
     const endpoints = [0, 1].map(index => ({
       ...provider,
@@ -417,6 +416,11 @@ describe('a registry above the fast cap without Multicall3', () => {
     adapter.contracts.contextGraphStorage.connect = (provider: unknown) => provider;
     const scanProviders = endpoints.map(provider => ({ provider, backendHead: 103 }));
     resolveContractDeployBlock.mockResolvedValue({ fromBlock: 100, head: 103, scanProviders });
+    return { adapter, calls, slotReads };
+  }
+
+  it.each(['serves', 'refuses'] as const)('checks the backup before any slot when it %s history', async backup => {
+    const { adapter, calls, slotReads } = twoEndpoints(backup);
     await expect(lookUp(adapter, [100n])).resolves.toEqual(new Map([[name(100n), 100n]]));
     expect(calls.slice(0, 2)).toEqual([0, 1]);
     if (backup === 'serves') expect(new Set(slotReads)).toEqual(new Set([100n]));

@@ -3604,8 +3604,8 @@ export class EVMChainAdapterBase {
         // The others were short of this page when the scan read their heads, often by a
         // block or two on a fast chain. Once the eligible ones refuse, they may have it.
         const behind = scanProviders.filter(({ backendHead }) => backendHead < hi);
-        let pageError: unknown;
-        let refusal: 'none' | 'depth' | 'other' = 'none';
+        const eligibleErrors: unknown[] = [];
+        let firstIneligible: unknown;
         for (const { provider: candidate, backendHead } of [...ordered, ...behind]) {
           let hasPage = backendHead >= hi;
           try {
@@ -3660,12 +3660,11 @@ export class EVMChainAdapterBase {
             // never hides why one that has it refused.
             // Keep the last eligible provider's diagnostics independent
             // of the all-provider decision to allow a slot fallback.
-            if (hasPage) {
-              if (refusal !== 'other') refusal = historyUnavailable(err) ? 'depth' : 'other';
-              pageError = err;
-            } else pageError ??= err;
+            if (hasPage) eligibleErrors.push(err);
+            else firstIneligible ??= err;
           }
         }
+        const pageError = eligibleErrors.length ? eligibleErrors.at(-1) : firstIneligible;
         // Every eligible backend failed for this page → one error/timeout outcome.
         const outcome = pageError ? this._rpcOutcomeForError(pageError) : 'error';
         metrics.chainRpcTotal.add(1, {
@@ -3678,7 +3677,9 @@ export class EVMChainAdapterBase {
         const message = `${label}: no configured RPC could serve the log range [${lo}, ${hi}]` +
           `${pageError ? `: ${hostOnlyRpcText(errorMessage(pageError))}` : ''}.`;
         const options = pageError ? { cause: pageError } : undefined;
-        if (refusal === 'depth') throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
+        if (eligibleErrors.length > 0 && eligibleErrors.every(historyUnavailable)) {
+          throw new EvmLogRangeUnavailableError(message, { kind: 'depth' }, options);
+        }
         throw new Error(message, options);
       },
       {
