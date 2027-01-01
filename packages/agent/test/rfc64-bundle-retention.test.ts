@@ -43,10 +43,11 @@ const id = (i: number) => {
   return digest;
 };
 
-const { block } = vi.hoisted(() => ({ block: new Set<string>() }));
+const { block, attempts } = vi.hoisted(() => ({ block: new Set<string>(), attempts: [] as string[] }));
 vi.mock('node:fs/promises', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs/promises')>();
   return { ...fs, unlink: (file: string) => {
+    if (file.endsWith('.bundle')) attempts.push(file);
     if (block.has(file)) throw new Error('file busy');
     return fs.unlink(file);
   } };
@@ -66,10 +67,14 @@ it('continues after unlink failure, observes the grace boundary and caps each sw
     }
     for (let i = 0; i < 257; i++) block.add(path(i));
     const sweep = () => sweepOldBundles(root, async function* () {}, now);
+    attempts.length = 0;
     expect(await sweep()).toBe(0);
+    expect(attempts).toHaveLength(256);
+    expect(attempts.at(-1)).toBe(path(255));
     expect(await readdir(shard)).toHaveLength(259);
     // The same prefix stays blocked, but the tail must be reachable.
     expect(await sweep()).toBe(1);
+    expect(attempts.slice(256)).toEqual([path(256), path(257)]);
     await expect(access(path(257))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readdir(shard)).toHaveLength(258);
     block.clear();
@@ -108,11 +113,12 @@ it.each([false, true])('reopens both applied and staged catalogs before deletion
   let store = await open();
   try {
     await mkdir(join(root, 'bundles', '01'), { recursive: true, mode: 0o700 });
-    for (const i of [1, 2, 3]) {
+    for (const i of [4, 1, 2, 3]) {
       await writeFile(path(i), 'saved', { mode: 0o600 });
       await utimes(path(i), 1, 1);
+      if (i === 4) continue;
       if (i === 3) break;
-      const list = await buildFixture({ mode: 'direct', blobDigest: id(i),
+      const list = await buildFixture({ mode: 'direct', blobDigest: id(i), rowCount: 2, laterBlobDigest: id(4),
         contextGraphId: `0x1111111111111111111111111111111111111111/catalog-${i}` });
       for (const envelope of [list.delegation, list.head, list.directory, list.bucket]) {
         if (missing && i === 2 && envelope === list.bucket) continue;
@@ -131,6 +137,7 @@ it.each([false, true])('reopens both applied and staged catalogs before deletion
     expect(store.inventory.listAppliedCatalogHeadsV1()).toHaveLength(2);
     await access(path(1));
     await access(path(2));
+    await access(path(4));
     if (missing) await access(path(3));
     else await expect(access(path(3))).rejects.toMatchObject({ code: 'ENOENT' });
   } finally { await store.close(); await rm(dir, { recursive: true, force: true }); }

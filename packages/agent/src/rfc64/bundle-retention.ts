@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { BUNDLES_DIRECTORY, bundleRelativePath, fileDigest, parseBundleDigest } from './bundle-layout.js';
+import { BUNDLES_DIRECTORY, bundleRelativePath, fileDigest, parseBundleDigest, isBundleShard, shardOf } from './bundle-layout.js';
 import { replaceFile } from './replace-file.js';
 import { lstat, opendir, readFile, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -16,8 +16,22 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
   const check = (path: string) => assertRfc64ExistingDirectoryV1(path, 'bundle directory', { access: 'owner-only' });
   await check(root);
   await check(directory);
-  const candidates = new Map<Digest32V1, string>();
-  let budget = MAX_FILES;
+  const { after, present } = await readCursor(root);
+  const { candidates, scannedThrough } = await scan(directory, root, after, check, now);
+  if (candidates.size) {
+    // No unlink until the last scope has been read successfully.
+    for await (const digest of references()) {
+      assertCanonicalDigest(digest, 'listed bundle');
+      candidates.delete(digest);
+    }
+  }
+  const { removed, attemptedThrough } = await removeCandidates(candidates);
+  const last = attemptedThrough ?? scannedThrough;
+  if (last || present) await replaceFile(root, '.retention-after', Buffer.from(last ?? ''));
+  return removed;
+}
+
+async function readCursor(root: string) {
   // Persist the last name, not a numeric offset that drifts after unlinks.
   // Sorting costs one shard's directory entries. Only the bounded window
   // needs file metadata. Invalid cursor contents can never supply a path.
@@ -27,45 +41,45 @@ export async function sweepOldBundles(root: string, references: () => AsyncItera
     return null;
   });
   const cursor = state?.isFile() && state.size === 66 ? await readFile(marker, 'utf8') : '';
-  const after = parseBundleDigest(cursor) ?? '';
-  let last = '';
+  return { after: parseBundleDigest(cursor), present: !!state };
+}
+
+type CheckDirectory = (path: string) => Promise<unknown>;
+async function scan(directory: string, root: string, after: Digest32V1 | null, check: CheckDirectory, now: number) {
+  const candidates = new Map<Digest32V1, string>();
+  let budget = MAX_FILES;
   for await (const digest of orderedDigests(directory, after, check)) {
     const path = join(root, bundleRelativePath(digest));
     const file = await lstat(path);
     if (file.isFile() && file.nlink === 1 && file.mtimeMs <= now - GRACE_MS) candidates.set(digest, path);
-    if (--budget === 0) { last = digest; break; }
+    if (--budget === 0) return { candidates, scannedThrough: digest };
   }
-  if (candidates.size) {
-    // No unlink until the last scope has been read successfully.
-    for await (const digest of references()) {
-      assertCanonicalDigest(digest, 'listed bundle');
-      candidates.delete(digest);
-    }
-  }
+  return { candidates, scannedThrough: undefined };
+}
+
+async function removeCandidates(candidates: Map<Digest32V1, string>) {
   let removed = 0, attempts = 0;
   for (const [digest, path] of candidates) {
     try { await unlink(path); removed++; } catch { /* Retry on a future pass. */ }
     if (++attempts === MAX_UNLINKS) {
       // Resume after the last attempted file, including a persistent failure.
-      last = digest;
-      break;
+      return { removed, attemptedThrough: digest };
     }
   }
-  if (last || state) await replaceFile(root, '.retention-after', Buffer.from(last));
-  return removed;
+  return { removed, attemptedThrough: undefined };
 }
 
-async function* orderedDigests(directory: string, after: string, check: (path: string) => Promise<unknown>) {
+async function* orderedDigests(directory: string, after: Digest32V1 | null, check: CheckDirectory) {
   const shards: string[] = [];
   for await (const dir of await opendir(directory)) {
-    if (dir.isDirectory() && /^[0-9a-f]{2}$/.test(dir.name) && dir.name >= after.slice(2, 4)) shards.push(dir.name);
+    if (dir.isDirectory() && isBundleShard(dir.name) && (!after || dir.name >= shardOf(after))) shards.push(dir.name);
   }
   for (const prefix of shards.sort()) {
     const shard = join(directory, prefix);
     await check(shard);
     for (const name of (await readdir(shard)).sort()) {
       const digest = fileDigest(prefix, name);
-      if (!digest || digest <= after) continue;
+      if (!digest || (after && digest <= after)) continue;
       yield digest;
     }
   }
