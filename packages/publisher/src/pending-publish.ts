@@ -104,7 +104,7 @@ export class PendingPublishRegistry {
     return this.effectivePolicy === 'enabled' || (this.effectivePolicy === 'preserve-persisted' && persisted);
   }
   private protected(record: PendingRecord): boolean {
-    return !record.recoveryCompleted && this.requiresRecovery(record.persistedRecovery);
+    return !record.pending.cleanupStarted && !record.recoveryCompleted && this.requiresRecovery(record.persistedRecovery);
   }
   /** Serialize current protection only at the persistence boundary. */
   journalSnapshot(): JournalEntry[] {
@@ -220,7 +220,7 @@ export class PendingPublishRegistry {
   }
   async protectRecovery(revision: number): Promise<void> {
     for (const record of this.entries.values()) {
-      if (record.admittedRevision > revision || !this.requiresRecovery(record.persistedRecovery)) continue;
+      if (record.pending.cleanupStarted || record.admittedRevision > revision || !this.requiresRecovery(record.persistedRecovery)) continue;
       record.recoveryCompleted = false;
       this.clearExpiryTimer(record);
     }
@@ -251,7 +251,7 @@ export class PendingPublishRegistry {
   get confirmationScan(): PendingConfirmationScan {
     // Capture admission evidence with this revision. Completion releases only
     // entries admitted before this snapshot; later admissions cannot starve them.
-    const admitted = [...this.entries.values()].map(({ pending, admittedRevision }) => ({
+    const admitted = [...this.entries.values()].filter(record => !record.pending.cleanupStarted).map(({ pending, admittedRevision }) => ({
       revision: admittedRevision,
       bound: pending.confirmationBound?.blockNumber ?? 1,
       receipt: pending.confirmationBound,

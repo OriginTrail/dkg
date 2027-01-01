@@ -180,7 +180,33 @@ describe('default pending publish recovery and expiry', () => {
     } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
   });
 
-  it('cannot promote partially deleted data, even after restart', async () => {
+  it('keeps expiry out while the first confirmation lookup holds the UAL', async () => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled' });
+    const blocked = gate();
+    const entered = gate();
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      const query = store.query.bind(store);
+      vi.spyOn(store, 'query').mockImplementationOnce(async (...args) => {
+        entered.release();
+        await blocked.promise;
+        return query(...args);
+      });
+      const remove = vi.spyOn(store, 'delete');
+      const confirm = handler.confirmPublish(ual);
+      await entered.promise;
+      await vi.advanceTimersByTimeAsync(3_600_001);
+      expect(remove).not.toHaveBeenCalled();
+      blocked.release();
+      expect(await confirm).toBe(true);
+      await handler.pausePendingExpiry();
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: true });
+    } finally { blocked.release(); await store.close(); }
+  });
+
+  it.each(['enabled', 'disabled'] as const)('resumes partial cleanup before %s confirmation recovery', async confirmationRecovery => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
     let rows: JournalEntry[] = [];
@@ -196,10 +222,17 @@ describe('default pending publish recovery and expiry', () => {
       expect(decodePublishAck(await handler.handler(publish, publishPeer('again'))).rejectionReason).toMatch(/expiring/);
       expect(await handler.confirmPublish(ual)).toBe(false);
       await handler.pausePendingExpiry();
-      const reopened = create();
+      const reopened = new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery });
       expect(await reopened.restorePendingPublishes()).toBe(1);
       expect(await reopened.confirmPublish(ual)).toBe(false);
+      const registry = pendingRegistry(reopened);
+      expect(registry.confirmationScan.fromBlockAfter(-1)).toBeUndefined();
+      expect(registry.journalSnapshot()[0]?.awaitingConfirmationRecovery).toBeFalsy();
       await vi.advanceTimersByTimeAsync(10);
+      expect(rows).toEqual([]);
+      expect(reopened.hasPendingPublishes).toBe(false);
+      await expect(store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }')).resolves.toMatchObject({ value: false });
+      registry.completeRecovery(registry.confirmationScan.revision);
       expect(rows).toEqual([]);
     } finally { await store.close(); }
   });

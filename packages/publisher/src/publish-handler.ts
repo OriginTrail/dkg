@@ -126,6 +126,13 @@ function resolveGraphScopedPublishRequest(
   };
 }
 
+interface PublishConfirmation {
+  publisherAddress: string;
+  merkleRoot: Uint8Array;
+  startKAId: bigint;
+  endKAId: bigint;
+}
+
 /**
  * Handles incoming /dkg/publish/1.0.0 protocol messages on the receiving node.
  * Validates the request, verifies the merkle tree, stores public triples
@@ -218,7 +225,7 @@ export class PublishHandler {
   ): Promise<boolean> {
     const merkleHex = ethers.hexlify(merkleRoot);
     for (const [ual, pending] of this.pendingPublishes) {
-      if (ethers.hexlify(pending.expectedMerkleRoot) === merkleHex) {
+      if (!pending.cleanupStarted && ethers.hexlify(pending.expectedMerkleRoot) === merkleHex) {
         return this.confirmPublish(ual, {
           publisherAddress: onChainData.publisherAddress,
           merkleRoot,
@@ -238,18 +245,14 @@ export class PublishHandler {
    */
   async confirmPublish(
     ual: string,
-    onChainData?: {
-      publisherAddress: string;
-      merkleRoot: Uint8Array;
-      startKAId: bigint;
-      endKAId: bigint;
-    },
+    onChainData?: PublishConfirmation,
     ctx?: OperationContext,
   ): Promise<boolean> {
-    return this.pendingPublishes.confirm(ual, pending => this.promotePending(pending, ual, onChainData, ctx));
+    return this.pendingPublishes.confirm(ual, pending => this.promotePending(pending, onChainData, ctx));
   }
 
-  private async promotePending(pending: PendingPublish, ...[ual, onChainData, ctx]: Parameters<PublishHandler['confirmPublish']>): Promise<boolean> {
+  private async promotePending(pending: PendingPublish, onChainData?: PublishConfirmation, ctx?: OperationContext): Promise<boolean> {
+    const { ual } = pending;
     const opCtx = ctx ?? createOperationContext('publish');
 
     // Dedup guard: if already confirmed (e.g. by FinalizationHandler), skip
