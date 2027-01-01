@@ -11,9 +11,10 @@ interface XsdDateTimeCanonicalizationPolicy {
   readonly fractionalSeconds:
     | 'truncate-to-milliseconds'
     | 'at-most-milliseconds'
+    | 'preserve'
     | 'reject-nonzero-submillisecond';
   /** Hash terms use their shortest millisecond form; seals use fixed millis. */
-  readonly fractionalOutput: 'trim' | 'milliseconds';
+  readonly fractionalOutput: 'trim' | 'milliseconds' | 'exact';
   /** Oxigraph's term-value policy admits a restricted hour-24 rollover. */
   readonly hour24: 'oxigraph-rollover' | 'reject';
   /** Extended XSD years and ECMAScript ISO instants use different spellings. */
@@ -40,6 +41,7 @@ export function assertCanonicalIsoUtcMillisV1(
 type XsdDateTimeCanonicalizationMode =
   | 'term'
   | 'assertion-seal'
+  | 'store-comparison'
   | 'author-seal-store';
 
 const CANONICALIZATION_POLICIES = {
@@ -58,6 +60,15 @@ const CANONICALIZATION_POLICIES = {
     year: 'four-digit',
     fractionalSeconds: 'at-most-milliseconds',
     fractionalOutput: 'milliseconds',
+    hour24: 'reject',
+    yearOutput: 'ecmascript-iso',
+  },
+  'store-comparison': {
+    timezone: 'required',
+    timezoneOffsets: 'any',
+    year: 'four-digit',
+    fractionalSeconds: 'preserve',
+    fractionalOutput: 'exact',
     hour24: 'reject',
     yearOutput: 'ecmascript-iso',
   },
@@ -80,6 +91,11 @@ export function canonicalizeTermXsdDateTimeValue(value: string): string | null {
 /** Exact bounded UTC form accepted by assertion-seal decoding. */
 export function canonicalizeAssertionSealXsdDateTimeValue(value: string): string | null {
   return canonicalizeXsdDateTimeValue(value, 'assertion-seal');
+}
+
+/** Store equality only. Preserve every significant digit during UTC conversion. */
+export function canonicalizeStoreComparisonDateTime(value: string): string | null {
+  return canonicalizeXsdDateTimeValue(value, 'store-comparison');
 }
 
 /** Exact-millisecond instant form accepted after author-seal store read-back. */
@@ -180,9 +196,16 @@ function canonicalizeXsdDateTimeValue(
   const outputYear = options.yearOutput === 'ecmascript-iso'
     ? formatEcmascriptIsoYear(normalized.y)
     : formatXsdYear(normalized.y);
+  // Offsets shift whole minutes. Only trailing fractional zeroes are insignificant.
+  let significant = trimmedMilliseconds;
+  if (options.fractionalOutput === 'exact') {
+    let end = fraction.length;
+    while (end && fraction[end - 1] === '0') end--;
+    significant = fraction.slice(0, end);
+  }
   const outputFraction = options.fractionalOutput === 'milliseconds'
     ? `.${millisecondDigits}`
-    : trimmedMilliseconds === '' ? '' : `.${trimmedMilliseconds}`;
+    : significant === '' ? '' : `.${significant}`;
   return `${outputYear}-${padXsdDateTimeComponent(normalizedValue.month)}`
     + `-${padXsdDateTimeComponent(normalizedValue.day)}`
     + `T${padXsdDateTimeComponent(normalizedHour)}`

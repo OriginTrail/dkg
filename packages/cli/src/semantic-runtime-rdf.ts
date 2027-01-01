@@ -1,17 +1,8 @@
 import { Parser } from 'n3';
-import { canonicalizeExactStoreDateTime, sparqlIri } from '@origintrail-official/dkg-core';
+import { canonicalizeStoreComparisonDateTime as exactUtc, sparqlIri } from '@origintrail-official/dkg-core';
 export const XSD = 'http://www.w3.org/2001/XMLSchema#';
 export function hasXsdTimezone(value: string): boolean {
   return /(?:Z|[+-]\d\d:\d\d)$/.test(value);
-}
-// Offsets shift whole minutes. Normalize the calendar with the existing
-// millisecond codec and reattach every significant finer digit verbatim.
-function exactUtc(value: string): string | null {
-  const fraction = /\.(\d{3})(\d+)(?=Z$|[+-]\d\d:\d\d$)/.exec(value);
-  if (!fraction) return canonicalizeExactStoreDateTime(value);
-  const tail = fraction[2]!.replace(/0+$/, '');
-  const utc = canonicalizeExactStoreDateTime(value.replace(fraction[0], '.' + fraction[1]));
-  return utc ? utc.slice(0, -1) + tail + 'Z' : null;
 }
 
 type Triple = { subject: string; predicate: string; object: string };
