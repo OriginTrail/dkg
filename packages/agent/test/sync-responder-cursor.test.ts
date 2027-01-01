@@ -1,5 +1,6 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { OxigraphStore } from '@origintrail-official/dkg-storage';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import type { TripleStore } from '@origintrail-official/dkg-storage';
+import { openLaneStore } from './_helpers/lane-store.js';
 import { registerSyncHandler } from '../src/sync/responder/sync-handler.js';
 import type { SyncRequestEnvelope } from '../src/sync/auth/request-build.js';
 import type { OperationContext } from '@origintrail-official/dkg-core';
@@ -42,11 +43,13 @@ function captureHandler() {
 }
 
 describe('sync responder — Phase C sinceBatchId delta filter', () => {
-  let store: OxigraphStore;
+  let store: TripleStore;
+  let close: () => Promise<unknown>;
+  afterEach(async () => { await close(); });
   let cap: ReturnType<typeof captureHandler>;
 
   beforeEach(async () => {
-    store = new OxigraphStore();
+    ({ store, close } = await openLaneStore());
     const quads = [] as { graph: string; subject: string; predicate: string; object: string }[];
     // 10 KCs, batchId 1..10, each with one KA root entity carrying data.
     for (let i = 1; i <= 10; i++) {
