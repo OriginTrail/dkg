@@ -30,7 +30,17 @@ export async function readCompleteBlazegraphResult(source: string, read: () => P
   for (let attempt = 0; attempt < 2; attempt++) {
     if (answer.type !== 'bindings' || !answer.variables?.length) break;
     const variables = answer.variables;
-    if (!answer.bindings.some(row => variables.some(key => row[key] === undefined && (required ??= mandatory(source)).has(key)))) break;
+    let retry = false;
+    for (const row of answer.bindings) {
+      for (const key of variables) {
+        if (Object.hasOwn(row, key) && row[key] !== undefined) continue;
+        required ??= mandatory(source);
+        if (!required.size) return answer;
+        if (required.has(key)) { retry = true; break; }
+      }
+      if (retry) break;
+    }
+    if (!retry) break;
     if (Date.now() >= nextWarning) {
       nextWarning = Date.now() + 60_000;
       console.warn('[BlazegraphStore] Missing a required SELECT binding. Retrying the buffered read.');
