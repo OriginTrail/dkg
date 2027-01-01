@@ -1,3 +1,4 @@
+import { buildLiftJobAcceptedReset } from '../src/async-lift-publisher-utils.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OVERSIZED_RDF_LITERAL_ERROR_CODE } from '@origintrail-official/dkg-core';
 import { OxigraphStore, UnsupportedTripleStoreCapabilityError, controlStoreOptions, type Quad, type QueryOptions, type TripleStore } from '@origintrail-official/dkg-storage';
@@ -111,6 +112,28 @@ async function graphRows(store: TripleStore, graph: string) {
 }
 
 describe('async-lift primary request/job persistence', () => {
+  it('rejects delayed claims across repeated recovery resets with a fixed clock', async () => {
+    const { publisher, inner } = fixture();
+    const id = await publisher.enqueueKnowledgeAssetVmPublish(kaVmPublishRequest());
+    let previous = await publisher.getStatus(id);
+    const claimed = await publisher.claimNext('wallet-1');
+    if (!claimed || previous?.status !== 'accepted') throw new Error('missing test job');
+    const graph = DEFAULT_CONTROL_GRAPH_URI;
+    const now = previous.timestamps.updatedAt;
+    for (let i = 0; i < 2; i++) {
+      const attempt = { ...claimed, timestamps: { ...previous.timestamps, claimedAt: now } };
+      await persistLiftJobRecord(inner, graph, attempt);
+      const reset = buildLiftJobAcceptedReset(attempt, {
+        now, recoveredFrom: 'claimed', txHashChecked: undefined, stampRetriedAt: false,
+      });
+      await persistLiftJobRecord(inner, graph, reset, { previous: attempt });
+      const rows = await subjectRows(inner, graph, jobSubject(id));
+      await expect(persistLiftJobRecord(inner, graph, attempt, { previous })).rejects.toThrow('not written');
+      expect(await subjectRows(inner, graph, jobSubject(id))).toEqual(rows);
+      previous = reset;
+    }
+  });
+
   it.each(['claimed', 'recover-reset', 'reaccept'])('a late %s write leaves the broadcast intact', async kind => {
     const { publisher, inner } = fixture();
     Object.defineProperty(inner, 'readGraphCapabilities', { value: { ...inner.readGraphCapabilities, serialUpdates: false } });
