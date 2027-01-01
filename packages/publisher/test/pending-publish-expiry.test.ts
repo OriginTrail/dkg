@@ -593,7 +593,7 @@ describe('default pending publish recovery and expiry', () => {
       vi.mocked(store.deleteBySubjectPrefix).mockRestore();
       expect(await handler.confirmByMerkleRoot(root, { publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0' })).toBe(true);
       await vi.advanceTimersByTimeAsync(30_001);
-      expect(handler.hasPendingPublishes).toBe(false);
+      expect(pendingRegistry(handler).journalSnapshot()).toMatchObject([{ ual, cleanupStarted: true }]);
       await expect(data()).resolves.toMatchObject({ value: true });
     } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
   });

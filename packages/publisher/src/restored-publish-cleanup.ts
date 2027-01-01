@@ -31,16 +31,23 @@ async function expireRestoredLegacy(store: TripleStore, graphManager: GraphManag
   const graph = graphManager.dataGraphUri(contextGraphId);
   // Admission shares the registry's per-context root locks. A newer owner
   // may already be confirmed (and gone from memory) when a retry starts.
+  let sharedRoot = false;
   for (const root of rootEntities) {
     const owners = await store.query(`SELECT ?owner WHERE { GRAPH <${assertSafeIri(meta)}> {
       ?owner <http://dkg.io/ontology/rootEntity> <${assertSafeIri(root)}> .
       FILTER(?owner != <${assertSafeIri(ual)}> && !STRSTARTS(STR(?owner), CONCAT(STR(<${assertSafeIri(ual)}>), "/")))
     } } LIMIT 1`);
     if (owners.type !== 'bindings') throw new Error('Missing root ownership result');
-    if (owners.bindings.length) continue;
+    if (owners.bindings.length) {
+      // A legacy journal records roots, not per-triple ownership. Keep
+      // the durable cleanup marker until removal can be proven safe.
+      sharedRoot = true;
+      continue;
+    }
     await deleteByPatternWithoutCount(store, { graph, subject: root });
     await store.deleteBySubjectPrefix(graph, root + '/.well-known/genid/');
   }
+  if (sharedRoot) throw new Error('Legacy publish cleanup deferred because another publication references the root');
   await store.deleteBySubjectPrefix(meta, ual + '/');
   await deleteByPatternWithoutCount(store, { graph: meta, subject: ual });
 }
