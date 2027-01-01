@@ -52,6 +52,7 @@ import {
   parseBlazegraphHeapOverride,
   parseDockerMemTotal,
 } from './blazegraph-jvm.js';
+import { STORE_IDENTITY_READ } from './store-health-check.js';
 import { blazegraphRunArgs, type BlazegraphContainerSettings } from './blazegraph-container-settings.js';
 
 const {
@@ -317,7 +318,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function createBlazegraphContainerSpec(containerName: string): BlazegraphContainerSpec {
+// ASK can still succeed behind a wedged journal. Use the same exact named-graph
+// lookup as the node, without requiring a tag to have been written yet. Docker
+// reports health only. A slow read must never trigger a destructive restart.
+function healthCommand(namespace: string): string {
+  const name = encodeURIComponent(namespace).replaceAll("'", '%27');
+  const url = `http://127.0.0.1:${BLAZEGRAPH_CONTAINER_PORT}/bigdata/namespace/${name}/sparql`;
+  return `body=$(curl -fsS --max-time 8 -H 'Accept: application/sparql-results+json' `
+    + `-H 'X-BIGDATA-MAX-QUERY-MILLIS: 6000' --data-urlencode 'query=${STORE_IDENTITY_READ}' '${url}') `
+    + `&& printf '%s' "$body" | grep -q '"bindings"'`;
+}
+
+export function createBlazegraphContainerSpec(containerName: string, namespace?: string): BlazegraphContainerSpec {
   const volumeName = `${containerName}-data`;
   const dataPath = BLAZEGRAPH_DATA_PATH;
   const mountSpec = `type=volume,source=${volumeName},target=${dataPath}`;
@@ -330,6 +342,7 @@ export function createBlazegraphContainerSpec(containerName: string): Blazegraph
     name: containerName,
     image: BLAZEGRAPH_IMAGE,
     restartPolicy: 'unless-stopped',
+    ...(namespace ? { healthCommand: healthCommand(namespace) } : {}),
     // Blazegraph is an implementation detail of the local node. Do not
     // publish its unauthenticated SPARQL/update endpoint on every interface.
     publish: { hostIp: '127.0.0.1', hostPort, containerPort: BLAZEGRAPH_CONTAINER_PORT },
@@ -631,7 +644,7 @@ export async function provisionBlazegraphDocker(
     log(`  Normalized Blazegraph namespace "${opts.namespace}" → "${namespace}".`);
   }
   const containerName = opts.containerName ?? sanitiseContainerName(namespace);
-  const containerSpec = createBlazegraphContainerSpec(containerName);
+  const containerSpec = createBlazegraphContainerSpec(containerName, namespace);
   // An invalid heap setting fails before any container is started or removed.
   const heapOverrideMb = parseBlazegraphHeapOverride((opts.env ?? process.env)[BLAZEGRAPH_HEAP_MB_VARIABLE]);
 

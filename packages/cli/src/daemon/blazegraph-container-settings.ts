@@ -25,6 +25,7 @@ export interface BlazegraphContainerSettings {
   readonly name: string;
   readonly image: string;
   readonly restartPolicy: string;
+  readonly healthCommand?: string;
   /** `-p hostIp:hostPort:containerPort` */
   readonly publish: { readonly hostIp: string; readonly hostPort: number; readonly containerPort: number };
   /** `-e`, on top of the image's environment */
@@ -42,6 +43,7 @@ export function blazegraphRunArgs(settings: BlazegraphContainerSettings): string
     'run',
     '-d',
     '--restart', settings.restartPolicy,
+    ...(settings.healthCommand ? ['--health-cmd', settings.healthCommand, '--health-start-period', '2m'] : []),
     '--name', settings.name,
     '-p', `${publish.hostIp}:${publish.hostPort}:${publish.containerPort}`,
     ...Object.entries(settings.env).flatMap(([key, value]) => ['-e', `${key}=${value}`]),
@@ -64,6 +66,9 @@ export function blazegraphInspectedSettings(settings: BlazegraphContainerSetting
   return {
     config: {
       Image: settings.image,
+      ...(settings.healthCommand ? { Healthcheck: {
+        Test: ['CMD-SHELL', settings.healthCommand], StartPeriod: 120_000_000_000,
+      } } : {}),
       Env: Object.entries(settings.env).map(([key, value]) => `${key}=${value}`),
     },
     hostConfig: {
@@ -349,7 +354,7 @@ export function plannedDifferences(info: Record<string, unknown>, planned: Plann
   check('HostConfig', 'Mounts', otherMounts, [], otherMounts.length === 0);
   check('Config', 'Env', config.Env, mergedEnvironment(image.Env, spec.config.Env));
   check('Config', 'Labels', config.Labels, image.Labels);
-  for (const field of IMAGE_FIELDS) check('Config', field, config[field], image[field]);
+  for (const field of IMAGE_FIELDS) check('Config', field, config[field], spec.config[field] ?? image[field]);
   check('Config', 'Hostname', config.Hostname, undefined);
   check('Config', 'MacAddress', config.MacAddress, undefined);
   if (planned.defaultRuntime !== undefined && normalizedSetting(host.Runtime) !== undefined) {

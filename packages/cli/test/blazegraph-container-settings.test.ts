@@ -109,6 +109,19 @@ const oldOnMonitoring = () => onNetwork(runContainer(), 'monitoring', runningEnd
 const newOnMonitoring = () => onNetwork(createdContainer(), 'monitoring', createdEndpoint({ ...MONITORING, Aliases: ['metrics', 'bbbbbbbbbbbb'] }));
 
 describe('blazegraphRunArgs', () => {
+  it('checks the managed namespace through an exact named-graph lookup and preserves the probe on a move', () => {
+    const managed = createBlazegraphContainerSpec(NAME, 'my space');
+    const settings = managed.settings(9999, OPTIONS);
+    const args = managed.dockerRunArgs(9999, OPTIONS);
+    const cmd = args[args.indexOf('--health-cmd') + 1];
+    expect(cmd).toContain('/bigdata/namespace/my%20space/sparql');
+    expect(cmd).toContain('GRAPH <urn:dkg:store-meta>');
+    expect(cmd).toContain('--max-time 8');
+    expect(blazegraphInspectedSettings(settings).config.Healthcheck).toEqual({
+      Test: ['CMD-SHELL', cmd], StartPeriod: 120_000_000_000,
+    });
+    expect(spec.dockerRunArgs(9999, OPTIONS)).not.toContain('--health-cmd');
+  });
   it('writes the spec\'s settings as the docker run arguments the provisioner sends', () => {
     const settings = spec.settings(9999, OPTIONS);
     expect(blazegraphRunArgs(settings)).toEqual([
