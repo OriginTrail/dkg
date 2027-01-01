@@ -223,7 +223,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
     let markWriteStarted!: () => void;
     const writeStarted = new Promise<void>((resolve) => { markWriteStarted = resolve; });
     const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
-    const write = persistence.enqueueMembership('cg\0node\0peer', async () => {
+    const write = persistence.enqueueMembership({ contextGraphId: 'cg', principalType: 'node', principalId: 'peer' }, async () => {
       markWriteStarted();
       await writeGate;
     });
@@ -387,7 +387,7 @@ describe('DKGAgent outbox shutdown lifecycle', () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const persistence = new ContextGraphPersistenceCoordinator(() => false);
-    void persistence.enqueueMembership('stuck', async () => gate);
+    void persistence.enqueueMembership({ contextGraphId: 'stuck', principalType: 'node', principalId: 'peer' }, async () => gate);
     await Promise.resolve();
     const closeStore = vi.fn(async () => {});
     const stopNode = vi.fn(async () => {});

@@ -98,7 +98,7 @@ async function fixture(role: 'member' | 'host', options: { target?: 'member' | '
   const drain = async () => {
     for (const id of [LOCAL, HASH]) {
       await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
-      await state.contextGraphPersistence.enqueueMembership(key(id, 'node', agent.peerId), async () => undefined);
+      await state.contextGraphPersistence.enqueueMembership({ contextGraphId: id, principalType: 'node', principalId: agent.peerId }, async () => undefined);
       if (core) await agent.awaitHostModePersistence(id);
     }
   };
@@ -211,7 +211,7 @@ describe('persisted activation commits admitted wire adoption after successful e
     expect(runtime.wireIdToLocalCgId.get(HASH)).toBe(LOCAL);
     for (const id of [LOCAL, HASH]) {
       await runtime.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
-      await runtime.contextGraphPersistence.enqueueMembership([id, 'node', restored.peerId].join('\0'), async () => undefined);
+      await runtime.contextGraphPersistence.enqueueMembership({ contextGraphId: id, principalType: 'node', principalId: restored.peerId }, async () => undefined);
     }
     expect(f.retainedRows().find(row => row.id === LOCAL)).toMatchObject({ subscribed: true, coreHosted: true });
     expect(f.retainedRows().some(row => row.id === HASH)).toBe(false);

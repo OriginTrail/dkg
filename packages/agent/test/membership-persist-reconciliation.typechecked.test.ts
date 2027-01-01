@@ -67,7 +67,7 @@ describe('membership lifecycle reconciliation after coalescing', () => {
       const member: ContextGraphMembershipRecord = {
         contextGraphId: 'cg', principalType: 'node', principalId: 'peer', status: 'active',
       };
-      const held = persistence.enqueueMembership('cg\0node\0peer', () => active.promise);
+      const held = persistence.enqueueMembership({ contextGraphId: 'cg', principalType: 'node', principalId: 'peer' }, () => active.promise);
       const upsert = () => agent.upsertContextGraphMember(member);
       const remove = () => agent.deleteContextGraphMember('cg', 'node', 'peer');
       const displaced = superseded === 'upsert' ? upsert() : remove();

@@ -465,7 +465,7 @@ describe('persistJoinApprovalStateStrict nesting', () => {
   it('does not coalesce a waiting approval into a background update for the same peer', async () => {
     const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
     const held = gate(), entered = gate();
-    const blocker = agent.contextGraphPersistence.enqueueMembership('join-cg\0node\0peer-1', async () => {
+    const blocker = agent.contextGraphPersistence.enqueueMembership({ contextGraphId: 'join-cg', principalType: 'node', principalId: 'peer-1' }, async () => {
       entered.open();
       await held.promise;
     }, { strict: true });
@@ -604,12 +604,12 @@ describe('DKGAgent.stop() subscription persistence drain', () => {
     // A membership write is active and a second, join-approval-shaped one is
     // queued behind it, not yet running, when stop() is called.
     const activeMembership = agent.contextGraphPersistence.enqueueMembership(
-      'join-cg\0node\0peer',
+      { contextGraphId: 'join-cg', principalType: 'node', principalId: 'peer' },
       () => heldMembership.promise,
       { strict: true },
     );
     const queuedJoin = agent.contextGraphPersistence.enqueueMembership(
-      'join-cg\0node\0peer',
+      { contextGraphId: 'join-cg', principalType: 'node', principalId: 'peer' },
       () => agent.contextGraphPersistence.enqueueSubscription('join-cg', async () => { saved.push('subscription'); }),
       { strict: true },
     );

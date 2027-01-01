@@ -158,10 +158,14 @@ export class ContextGraphPersistenceCoordinator {
     subscription: Parameters<typeof projectJoinApprovalSubscriptionRecord>[1];
   }): Promise<void> {
     const { contextGraphId, subscription, membership, ...transaction } = input;
-    await this.enqueueMembership(membership, () => this.enqueueSubscription(contextGraphId, () =>
+    await this.enqueueMemberSubscription(membership, () =>
       persistJoinApprovalTransaction({ ...transaction, membership,
         subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription) }),
-    ), { strict: true });
+    );
+  }
+
+  async enqueueMemberSubscription(identity: MembershipIdentity, write: () => Promise<void>): Promise<void> {
+    await this.enqueueMembership(identity, () => this.enqueueSubscription(identity.contextGraphId, write), { strict: true });
   }
 
   nextRevision(contextGraphId: string): number {
@@ -209,11 +213,11 @@ export class ContextGraphPersistenceCoordinator {
   }
 
   enqueueMembership(
-    identity: MembershipIdentity | string,
+    identity: MembershipIdentity | { localOrigin: string },
     write: () => Promise<void>,
     options?: { strict?: boolean },
   ): Promise<PersistWriteOutcome> {
-    const key = typeof identity === 'string' ? identity :
+    const key = 'localOrigin' in identity ? `local-origin\0${identity.localOrigin}` :
       membershipLaneKey(identity.contextGraphId, identity.principalType, identity.principalId);
     return this.membership.enqueue(key, write, options);
   }

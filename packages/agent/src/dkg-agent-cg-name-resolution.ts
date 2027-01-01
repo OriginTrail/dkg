@@ -709,8 +709,7 @@ export class ContextGraphNameResolutionMethods extends DKGAgentBase {
           membershipStore: this.config.contextGraphMembershipStore,
           principalId: this.normalizeMembershipPrincipal('node', this.peerId),
           destinationCurrent,
-          queueSubscription: (sourceId, write) => this.contextGraphPersistence.enqueueSubscription(sourceId, write),
-          queueMembership: (identity, write) => this.contextGraphPersistence.enqueueMembership(identity, write, { strict: true }).then(() => undefined),
+          queueMemberSubscription: (identity, write) => this.contextGraphPersistence.enqueueMemberSubscription(identity, write),
           captureSource: (row) => captureInactiveContextGraphNamePredecessor(row, destination, {
             current: (sourceId) => this.subscribedContextGraphs.get(sourceId),
             binding: this.contextGraphBindingState,

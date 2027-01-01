@@ -64,7 +64,7 @@ async function fixture(initial: ContextGraphSubscriptionRecord[] = [predecessor(
   const drain = async () => {
     for (const id of [LOCAL, HASH, ...initial.map(row => row.id)]) {
       await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
-      await state.contextGraphPersistence.enqueueMembership(memberKey(id, agent.peerId), async () => undefined, { strict: true });
+      await state.contextGraphPersistence.enqueueMembership({ contextGraphId: id, principalType: 'node', principalId: agent.peerId }, async () => undefined, { strict: true });
     }
   };
   return { agent, state, store, chain, save, remove, loadAll, events, create, drain, members, membershipStore, rows: () => rows.map(row => ({ ...row })), fail: () => { failDestination = true; } };
@@ -268,7 +268,7 @@ describe('durable dormant name predecessor retirement', () => {
 
   it('does not coalesce a prior pending background membership upsert with retirement', async () => {
     const saved = predecessor(); const f = await fixture([saved]);
-    const key = HASH + '\0node\0' + f.agent.peerId;
+    const key = { contextGraphId: HASH, principalType: 'node', principalId: f.agent.peerId };
     let entered!: () => void; let release!: () => void; let queued!: () => void;
     const started = new Promise<void>(resolve => { entered = resolve; }); const held = new Promise<void>(resolve => { release = resolve; });
     const retirementQueued = new Promise<void>(resolve => { queued = resolve; });
@@ -278,7 +278,10 @@ describe('durable dormant name predecessor retirement', () => {
       status: 'active', role: 'subscriber', metadata: { onChainId: '323' } });
     const enqueue = f.state.contextGraphPersistence.enqueueMembership.bind(f.state.contextGraphPersistence);
     vi.spyOn(f.state.contextGraphPersistence, 'enqueueMembership').mockImplementation((id, write, options) => {
-      const result = enqueue(id, write, options); if (id === key) queued(); return result;
+      const result = enqueue(id, write, options);
+      if ('contextGraphId' in id && id.contextGraphId === key.contextGraphId &&
+          id.principalType === key.principalType && id.principalId === key.principalId) queued();
+      return result;
     });
     f.agent.subscribeToContextGraph(LOCAL, { deferSharedMemoryGossipSubscribe: true });
     await retirementQueued; release(); await blocker; await update; await f.drain();

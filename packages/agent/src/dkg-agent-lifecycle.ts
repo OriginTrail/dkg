@@ -8250,7 +8250,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
     try {
       if (originPersistence !== undefined) {
         await this.contextGraphPersistence.enqueueMembership(
-          `local-origin\0${contextGraphId}`,
+          { localOrigin: contextGraphId },
           () => originPersistence.recordLocalOrigin({
             contextGraphId,
             source,

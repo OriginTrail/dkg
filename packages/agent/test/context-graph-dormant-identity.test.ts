@@ -99,7 +99,7 @@ async function cold(rows: ContextGraphSubscriptionRecord[] = [durable()], seedDo
   const drain = async () => {
     for (const id of [LOCAL, HASH]) await state.contextGraphPersistence.enqueueSubscription(id, async () => undefined);
     await state.contextGraphPersistence.enqueueMembership(
-      memberKey(LOCAL, 'node', agent.peerId), async () => undefined,
+      { contextGraphId: LOCAL, principalType: 'node', principalId: agent.peerId }, async () => undefined,
     );
   };
   const seedMember = async () => {
