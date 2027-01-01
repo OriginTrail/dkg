@@ -441,6 +441,33 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it('keeps a sibling UAL and its children through restored cleanup and a retry', async () => {
+    vi.useFakeTimers();
+    const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [] });
+    let rows = [entry];
+    const journal = memoryPublishJournal({ load: async () => rows, save: async next => { rows = next; } });
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled', journal });
+    const graph = new GraphManager(store).metaGraphUri(entry.contextGraphId);
+    const row = (subject: string) => ({ subject, predicate: 'urn:metadata', object: '"saved"', graph });
+    const prefix = store.deleteBySubjectPrefix.bind(store);
+    vi.spyOn(store, 'deleteBySubjectPrefix').mockImplementationOnce(async (...args) => {
+      await prefix(...args);
+      throw new Error('response lost');
+    });
+    try {
+      await store.insert([row(ual), row(ual + '/1')]);
+      expect(await handler.restorePendingPublishes()).toBe(1);
+      await vi.advanceTimersByTimeAsync(10);
+      expect(rows[0]?.cleanupStarted).toBe(true);
+      await store.insert([row(ual + '0'), row(ual + '0/1')]);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(rows).toEqual([]);
+      const reply = await store.query(`SELECT ?s WHERE { GRAPH <${graph}> { ?s <urn:metadata> "saved" } } ORDER BY ?s`);
+      expect(reply).toMatchObject({ bindings: [{ s: ual + '0' }, { s: ual + '0/1' }] });
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it.each(['legacy', 'graph'] as const)('retains overdue %s cleanup across disabled-recovery shutdown and restart', async kind => {
     vi.useFakeTimers();
     const entry = journalEntry({ createdAt: Date.now() - 7_200_000, awaitingConfirmationRecovery: true,

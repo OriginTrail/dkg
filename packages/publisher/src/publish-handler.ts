@@ -807,8 +807,10 @@ export class PublishHandler {
           await this.store.deleteBySubjectPrefix(dataGraph, rootEntity + '/.well-known/genid/');
         }
       }
-      await this.store.deleteBySubjectPrefix(metaGraph, ual);
-      await this.store.delete([getTentativeStatusQuad(ual, pending.contextGraphId)]);
+      // A raw UAL prefix would let a retry for /1 erase a later /10.
+      // Legacy asset rows use a slash-delimited child namespace.
+      if (!pending.graphScoped) await this.store.deleteBySubjectPrefix(metaGraph, ual + '/');
+      await deleteByPatternWithoutCount(this.store, { graph: metaGraph, subject: ual });
       this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
     } catch (err) {
       this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
