@@ -902,18 +902,13 @@ describe('legacy published presence', () => {
     chain.root = computeFlatKCRootV10([ROWS[1]!], []);
     await store.update(`INSERT DATA { ${copy(ROWS[0]!)} }`);
     const query = store.query.bind(store);
-    if (operation === 'reconcile') {
-      const target = handler();
-      // The old copy is complete, but its payload cannot establish the new chain root.
-      await expect(reconcile(target)).resolves.toBe('no-swm');
-      await store.update(`DELETE { ${copy(ROWS[0]!)} } INSERT { ${copy(ROWS[1]!)} } WHERE {}`);
-      await expect(reconcile(target)).resolves.toBe('already-confirmed');
-      return;
-    }
     let replaced = false;
     vi.spyOn(store, 'query').mockImplementation(async (sparql, opts) => {
       const result = await query(sparql, opts);
-      if (!replaced && sparql.includes(UAL) && sparql.includes(DKG + 'rootEntity')) {
+      const snapshot = operation === 'reconcile'
+        ? opts?.source === 'agent.finalization.legacyPrivateMembers' && sparql.includes('BIND("child" AS ?kind)')
+        : sparql.includes(UAL) && sparql.includes(DKG + 'rootEntity');
+      if (!replaced && snapshot) {
         replaced = true;
         // Replace membership and payload together. A second read of the old
         // root would now see no data, even though both copies are complete.
@@ -922,9 +917,15 @@ describe('legacy published presence', () => {
       return result;
     });
     const target = handler();
-    for (let visit = 0; visit < 2; visit++) {
-      await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+    if (operation === 'reconcile') {
+      await expect(reconcile(target)).resolves.toBe('no-swm');
       expect(replaced).toBe(true);
+      await expect(reconcile(target)).resolves.toBe('already-confirmed');
+    } else {
+      for (let visit = 0; visit < 2; visit++) {
+        await expect(classify(target)).resolves.toEqual({ kind: 'confirmed-vm', layout: 'legacy' });
+        expect(replaced).toBe(true);
+      }
     }
     expect(await query(`ASK { ${copy(ROWS[0]!)} }`)).toEqual({ type: 'boolean', value: false });
     expect(await query(`ASK { ${copy(ROWS[1]!)} }`)).toEqual({ type: 'boolean', value: true });

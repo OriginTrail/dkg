@@ -420,8 +420,7 @@ export async function readLegacyPublication(store: TripleStore, asset: Asset): P
   const next = await legacyRoute(store, asset);
   if (!('route' in next)) return next;
   const { share } = next.route;
-  const reader = memberReader(store, next.route, asset.ual);
-  const evidence = next.evidence ?? await reader.readPublic();
+  const evidence = next.evidence ?? await memberReader(store, next.route, asset.ual).readPublic();
   if ('status' in evidence) return evidence;
   // One statement per linked subject suffices only for local discovery.
   // A supplied root can detect a missing second predicate or descendant.
@@ -433,6 +432,6 @@ export async function readLegacyPublication(store: TripleStore, asset: Asset): P
   };
   return {
     status: 'check-members', share, requireCommitment,
-    readSnapshot: scope => reader.readSnapshot(includeNeighborAnchors, scope),
+    readSnapshot: scope => memberReader(store, next.route, asset.ual).readSnapshot(includeNeighborAnchors, scope),
   };
 }
