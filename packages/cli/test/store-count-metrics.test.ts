@@ -19,9 +19,14 @@ it.each(['blazegraph', 'sparql-http'])('omits unavailable counts without probing
 });
 
 it.each([undefined, 'oxigraph-worker'])('keeps the exact local snapshot on %s', async backend => {
-  const query = vi.fn(async () => countRow('7'));
-  expect(await storeCountMetricsForBackend(backend, { query }).getStoreCountSnapshot()).toMatchObject({ totalTriples: 7 });
+  const agent = {
+    count: '7',
+    async query() { return countRow(this.count); },
+  };
+  const query = vi.spyOn(agent, 'query');
+  expect(await storeCountMetricsForBackend(backend, agent).getStoreCountSnapshot()).toMatchObject({ totalTriples: 7 });
   expect(query).toHaveBeenCalledOnce();
+  expect(query.mock.contexts[0]).toBe(agent);
 });
 
 const COLLECTOR_CACHE_TTL_MS = 30_000;

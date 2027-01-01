@@ -104,10 +104,7 @@ export function storeCountMetricsForBackend(backend: string | undefined, agent: 
   if (isExternalBackend(backend)) return { getStoreCountSnapshot: async () => null };
   // Keep the agent as the receiver. Embedded queries use the agent's
   // authorization, accounting and background read options.
-  const read: MetricsCountQuery = (sparql, options) => {
-    return agent.query(sparql, options);
-  };
-  return createStoreCountMetrics(read);
+  return createStoreCountMetrics(agent.query.bind(agent));
 }
 
 interface ReconciledStoreCountSnapshot {
