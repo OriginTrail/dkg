@@ -13,9 +13,9 @@ import { validateSemanticRuntimeSettings } from './semantic-runtime-settings.js'
  */
 export function startDaemonSemanticRuntime(
   config: SemanticRuntimeConfig | undefined,
-  deps: Omit<ConfiguredSemanticRuntimeDeps, 'activate'>,
+  deps: ConfiguredSemanticRuntimeDeps,
 ): Promise<ConfiguredSemanticRuntimeService | null> {
-  return startConfiguredSemanticRuntime(config, { ...deps, activate: false });
+  return startConfiguredSemanticRuntime(config, deps);
 }
 
 export async function startConfiguredSemanticRuntime(
@@ -26,7 +26,7 @@ export async function startConfiguredSemanticRuntime(
   const previouslyEnabled = config.enabled;
   const fileBindings = config.programBindings;
   const fileRoutes = config.programRoutes;
-  if (config.enabled !== true && !deps.activate
+  if (config.enabled !== true
     && !(deps.dataDirectory && existsSync(join(deps.dataDirectory, RUNTIME_DATABASE_FILENAME)))) return null;
   // Validate service settings now; the configuration manager validates authority
   // after durable overrides/tombstones have been merged with file defaults.
@@ -36,7 +36,7 @@ export async function startConfiguredSemanticRuntime(
   let host: SemanticRuntimeHost;
   let configuration: SemanticProgramConfiguration;
   try {
-    if (config.enabled !== true && !deps.activate && store.programConfigurationRecords().length === 0) { store.close(); return null; }
+    if (config.enabled !== true && store.programConfigurationRecords().length === 0) { store.close(); return null; }
     configuration = new SemanticProgramConfiguration(store, config);
     config.enabled = true;
     host = await (deps.start ?? startSemanticRuntimeHost)({ config, log: deps.log });

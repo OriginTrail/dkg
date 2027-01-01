@@ -58,14 +58,14 @@ export async function cleanupRuntimeFixtures() {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 }
 type Identity = 'owner' | 'operator' | 'member' | 'caller' | 'anonymous' | 'disabled-anonymous';
-type Node = { agent: any; config: { semanticRuntime: SemanticRuntimeConfig }; runtime: ConfiguredSemanticRuntimeService | null; dir: string; localLlmProvider?: LocalLlmProgramProvider; boot(activate?: boolean): Promise<ConfiguredSemanticRuntimeService | null> };
+type Node = { agent: any; config: { semanticRuntime: SemanticRuntimeConfig }; runtime: ConfiguredSemanticRuntimeService | null; dir: string; localLlmProvider?: LocalLlmProgramProvider; boot(): Promise<ConfiguredSemanticRuntimeService | null> };
 
 function node(agent: any, configured: SemanticRuntimeConfig = {}): Node {
   const dir = mkdtempSync(join(tmpdir(), 'program-api-')); dirs.push(dir);
   const n: Node = { agent, dir, config: { semanticRuntime: { watchdogMs: 1000, startupTimeoutMs: 30_000, ...configured } }, runtime: null,
-    async boot(activate = false) {
+    async boot() {
       if (n.runtime) return n.runtime;
-      n.runtime = await startConfiguredSemanticRuntime(n.config.semanticRuntime, { dataDirectory: dir, log: vi.fn(), activate, localLlmProvider: n.localLlmProvider });
+      n.runtime = await startConfiguredSemanticRuntime(n.config.semanticRuntime, { dataDirectory: dir, log: vi.fn(), localLlmProvider: n.localLlmProvider });
       if (n.runtime) { runtimes.add(n.runtime); registerSemanticRuntimeInboxSkill(agent, n.runtime, n.config.semanticRuntime, undefined); }
       return n.runtime;
     } };
@@ -115,7 +115,7 @@ async function request(n: Node, identity: Identity, method: string, path: string
   await handler({ req, res, path: url.pathname, url, agent: n.agent, config: n.config,
     actor: createRequestActor(auth, () => owner), authentication: auth, requestAgentAddress: owner,
     tracker: { start: vi.fn(), startPhase: vi.fn(), completePhase: vi.fn(), complete: vi.fn(), fail: vi.fn(), cancel: vi.fn() },
-    semanticRuntimeHost: n.runtime, ensureSemanticRuntime: () => n.boot(true),
+    semanticRuntimeHost: n.runtime, ensureSemanticRuntime: () => n.boot(),
   } as any);
   return { status: res.statusCode as number, body: res.body as any };
 }
@@ -171,7 +171,7 @@ async function fixture() {
     await store.insert((content.get(name) ?? []).map(q => ({ ...q, graph: q.graph.replace('_working_memory', '_verifiable_memory') })));
     return { status: 'confirmed', ual: receiptUal(name) };
   });
-  const target = node(agent);
+  const target = node(agent, { enabled: true });
   const senderAgent: any = {
     peerId: 'peer-client', registerSkill: vi.fn(), resolveLocalAgentAddress: (address: string) => address,
     getCustodialAgentPrivateKey: (address: string) => address === caller ? callerKey : undefined,
@@ -180,7 +180,7 @@ async function fixture() {
       return inbox({ inputData: data }, 'peer-client');
     }),
   };
-  const client = node(senderAgent);
+  const client = node(senderAgent, { enabled: true });
   const upload = async (text = source, tools = [tool]) => {
     if (uploaded.length) await store.delete(uploaded);
     const g = `did:dkg:context-graph:${sourceGraph}/_shared_memory/${author}/1`;
@@ -224,7 +224,7 @@ async function toolFixture(text: string, permissions: any = { graphId: graph, sp
   const program = await manager.programs.upload({ graphId: sourceGraph, language: 'typescript-v1', requiredTools: tools,
     requestedPermissions: permissions, source: text });
   f.target.localLlmProvider = localLlmProvider;
-  await f.target.boot(true);
+  await f.target.boot();
   const operation = { graphId: graph, operationIri: 'urn:test:direct-tool' };
   const approve = (overrides: any = {}) => manager.programs.approve({ ...permissions, ...operation, program,
     allowedCallers: [caller], typescript: { children: [] }, ...overrides });
