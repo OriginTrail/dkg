@@ -26,18 +26,21 @@ export function optionalGraphScenarios(
     const store = open();
     const g = 'urn:path:' + crypto.randomUUID();
     const graphs = [g, g + ':2'];
+    const large = [...graphs, ...Array.from({ length: 129 }, (_, i) => g + ':empty:' + i)];
     const step = { subject: 'urn:b', predicate: 'urn:q', object: 'urn:c' };
     const query = scope('SELECT ?y WHERE { VALUES ?x { <urn:a> } OPTIONAL { ?x (<urn:p>/<urn:q>)+ ?y } }');
-    const run = async () => {
-      const result = await store.query(ready(rewriteGraphSet(query, graphs, 'values-union', 'blazegraph')));
+    const run = async (admitted = graphs) => {
+      const result = await store.query(ready(rewriteGraphSet(query, admitted, 'values-union', 'blazegraph')));
       if (result.type !== 'bindings') throw new Error('expected rows');
       return result.bindings;
     };
     try {
       await store.insert([{ graph: g, subject: 'urn:a', predicate: 'urn:p', object: 'urn:b' }, { graph: g + ':2', ...step }]);
       expect(await run()).toStrictEqual([{}]);
+      expect(await run(large)).toStrictEqual([{}]);
       await store.insert([{ graph: g, ...step }]);
       expect(await run()).toStrictEqual([{ y: 'urn:c' }]);
+      expect(await run(large)).toStrictEqual([{ y: 'urn:c' }]);
     } finally { for (const graph of graphs) await store.dropGraph(graph); await store.close(); }
   });
 
@@ -59,6 +62,15 @@ export function optionalGraphScenarios(
       withGraphs(async (prefix, run) => {
         const result = await run(`SELECT ?s WHERE { OPTIONAL { ?s <urn:p> ?v FILTER(?v = "v") ${dot} ?s <urn:q> ?w } }`);
         expect(result).toMatchObject({ bindings: [{ s: prefix + '1' }] });
+      }));
+
+    it('evaluates a shared sibling key locally only when its triple must bind it', () =>
+      withGraphs(async (prefix, run) => {
+        const rows = await run(`SELECT ?s ?v WHERE { OPTIONAL { ?s <urn:p> ?x }
+          OPTIONAL { ?s <urn:q> ?v FILTER(isIRI(?s)) } } ORDER BY ?s`);
+        expect(rows).toMatchObject({ bindings: [{ s: prefix + '1', v: '"ok"' }, { s: prefix + '2', v: '"ok"' }] });
+        expect(() => run(`SELECT ?s WHERE { OPTIONAL { ?s <urn:p> ?x }
+          OPTIONAL { ?a <urn:q> ?v OPTIONAL { ?s <urn:missing> ?o } FILTER(isIRI(?s)) } }`)).toThrow(/fully bound VALUES/);
       }));
 
     it('keeps nested filters independent of outer keys and nested matches on the same graph', () =>

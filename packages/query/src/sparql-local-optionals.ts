@@ -82,13 +82,13 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
   for (const { open, close, firstSeen, valuesEnd, correlated } of ranges) {
     const plan = optionalBody(scope, open, close);
     if (!plan) continue;
-    const { inner, body, variables, filters, filterVars, end } = plan;
+    const { inner, body, variables, mandatory, filters, filterVars, end } = plan;
     let bindings = '';
     const local = new Set(variables);
     const where = scope.where!;
     // Mention in a nested OPTIONAL does not guarantee binding on the right.
     const preceding = (v: string) => (firstSeen.get(v) ?? open) < open;
-    const outer = [...filterVars].filter(v => preceding(v) || !variables.has(v));
+    const outer = [...filterVars].filter(v => !mandatory.has(v) && (preceding(v) || !variables.has(v)));
     if (outer.length) {
       // Blazegraph evaluates filters on the right before joining the left.
       // Carry distinct keys into that evaluation, preserving left duplicates
@@ -135,6 +135,7 @@ function optionalBody(scope: PreparedSparqlQuery, open: number, close: number) {
   const filters: string[] = [];
   const filterVars = new Set<string>();
   const variables = new Set<string>();
+  const mandatory = new Set<string>();
   let start = tokens[open]!.end, body = '', depth = 0, previous = open;
   for (let i = open + 1; i < close; i++) {
     const token = tokens[i]!;
@@ -170,10 +171,17 @@ function optionalBody(scope: PreparedSparqlQuery, open: number, close: number) {
       const end = readFilterExpressionEnd(scope, i);
       if (end > i && end < close) { i = end; continue; }
     }
-    if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
+    if (token.kind === 'variable') {
+      const name = '?' + token.logicalValue.slice(1);
+      variables.add(name);
+      // Only unconditional triple terms guarantee a local filter input.
+      // Nested groups, BIND expressions and VALUES (possibly UNDEF) do not.
+      if (depth === 0 && scope.structure.parentheses.depthBefore[i] === scope.structure.parentheses.depthBefore[open]
+        && !isSparqlKeyword(tokens, i - 1, 'VALUES')) mandatory.add(name);
+    }
   }
   const end = tokens[close]!.start;
   body += scope.source.slice(start, end);
   const inner = transitionGraphScope(scope, `SELECT * WHERE { ${body} }`);
-  return hasTopLevelDefaultGraphPattern(inner) ? { inner, body, variables, filters, filterVars, end } : undefined;
+  return hasTopLevelDefaultGraphPattern(inner) ? { inner, body, variables, mandatory, filters, filterVars, end } : undefined;
 }
