@@ -16,6 +16,7 @@ export function assertManagedOxigraphSparqlResponseComplete(
   throw new StoreOperationTimeoutError({
     backend: 'oxigraph-server',
     operation,
+    deadlineExceeded: true,
     message: `Managed Oxigraph ${operation} exceeded its server-side query deadline`,
   });
 }
