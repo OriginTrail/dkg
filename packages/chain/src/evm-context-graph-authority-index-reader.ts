@@ -594,6 +594,7 @@ export function createEvmContextGraphAuthorityIndexRevisionReaderV1(
           })).anchor;
           if (anchor === undefined) break;
           try {
+            assertBindingCurrent();
             const logged = await readEvmContextGraphAuthorityIndexProjectionV1(
               { ...readInput, finalized: anchor.finalized, logSource: { anchor, source } },
               (scan) => project(scan, {

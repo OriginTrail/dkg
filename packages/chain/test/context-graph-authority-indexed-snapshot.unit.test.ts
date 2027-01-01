@@ -312,10 +312,15 @@ function makeIndexedAuthorityAdapter(
     holdBlockRead: scenario.holdBlockRead,
     holdHeadRead: scenario.holdHeadRead,
     rotateStorage: (movedTo) => {
-      const previous = adapter.contracts.contextGraphStorage;
-      adapter.contracts.contextGraphStorage = {
-        connect: () => ({ ...previous.connect(), getAddress: async () => movedTo }),
-        getAddress: async () => movedTo,
+      // Preserve the retired handle until the next call to production init().
+      // Only the Hub resolution step is simulated.
+      delete adapter.init;
+      adapter.initContracts = async () => {
+        adapter.contracts.contextGraphStorage = {
+          connect: () => ({ ...contract, getAddress: async () => movedTo }),
+          getAddress: async () => movedTo,
+        };
+        adapter.initialized = true;
       };
       adapter.finalizeKnownHubRotation();
     },
@@ -460,6 +465,36 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     });
     expect(rotated).toBe(true);
     expect(addresses).toContain(movedTo);
+  });
+
+  it('restarts when the provider returns a successful projection just as the binding rotates', async () => {
+    const authorityIndexStore = new MemoryAuthorityIndexStore();
+    const harness = makeIndexedAuthorityAdapter({ authorityIndexStore });
+    const movedTo = `0x${'99'.repeat(20)}`;
+    const adapter = harness.adapter as any;
+    const original = adapter.readTipProvider;
+    const { getLogs } = harness.provider;
+    const addresses: string[] = [];
+    harness.provider.getLogs = filter => {
+      addresses.push(filter.address);
+      return getLogs({ ...filter, address: GOVERNANCE });
+    };
+    let rotated = false;
+    adapter.readTipProvider = async (...args: unknown[]) => {
+      const value = await original(...args);
+      if (!rotated) {
+        rotated = true;
+        // The fixture has one slot, unlike production's per-contract store.
+        // The replacement contract begins with an empty durable checkpoint.
+        authorityIndexStore.record = undefined;
+        harness.rotateStorage(movedTo);
+      }
+      return value;
+    };
+    await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
+      contextGraphId: '9', governanceContract: movedTo,
+    });
+    expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
   });
 
   it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
