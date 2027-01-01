@@ -49,7 +49,7 @@ function checkout(t, answers) {
   answer({ ...CONTROL, ...answers });
   const calls = () => { const text = fs.readFileSync(path.join(root, 'calls'), 'utf8').trim().split('\n'); fs.rmSync(path.join(root, 'calls')); return text; };
   const run = async (names, known = { red: {} }, kept = []) => {
-    await runFiles({ files: names.map((name) => ({ file: `packages/query/${name}`, config: 'vitest.config.ts', seconds: 1 })), known, server: 'http://127.0.0.1:1/bigdata',
+    await runFiles({ files: names.map((name) => ({ file: `packages/query/${name}`, config: 'vitest.config.ts', seconds: name === 'long' ? 200 : 1 })), known, server: 'http://127.0.0.1:1/bigdata',
       root, work: path.join(root, 'work'), minutes: 5, keep: (result) => { kept.push(structuredClone(result)); }, log() {} });
     return kept.at(-1);
   };
@@ -96,14 +96,17 @@ test('what a try shows is kept before the next one starts', async (t) => {
 });
 
 test('when the time is over, nothing new starts, and what there is stays', async (t) => {
-  const { calls, run } = checkout(t, { 'new on blazegraph': [{ x: 'Error: no' }], 'good on blazegraph': [{ x: '' }] });
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-  // The five minutes are over as soon as the first results are there, so the new failure gets no second try.
-  const kept = [];
-  kept.push = (one) => { if (one.files['packages/query/new']?.first) t.mock.timers.tick(300_000); return Array.prototype.push.call(kept, one); };
-  const { files } = await run(['new', 'good'], undefined, kept);
-  assert.deepEqual(Object.values(files).map(({ first, second }) => [first.red, second]), [[{ x: 'Error: no' }, undefined], [{}, undefined]]);
-  assert.deepEqual(calls(), [...CONTROLS, 'new + good on blazegraph']);
+  // `gone` ends the process of its batch, so both are tried alone, and the long file comes after them. The five minutes are
+  // over as soon as this try of the new failure is there.
+  for (const [last, others, tries] of [['first', [], [1, 0, 0]], ['second', ['gone on blazegraph', 'long on blazegraph', 'new on blazegraph'], [2, 0, 1]]]) {
+    const { calls, run } = checkout(t, { 'new on blazegraph': [{ x: 'Error: no' }], 'long on blazegraph': [{ x: '' }] });
+    const kept = [];
+    kept.push = (one) => { if (one.files['packages/query/new']?.[last]) t.mock.timers.tick(300_000); return Array.prototype.push.call(kept, one); };
+    const { files } = await run(['new', 'gone', 'long'], undefined, kept);
+    assert.deepEqual(calls(), [...CONTROLS, 'new + gone on blazegraph', 'new on blazegraph', ...others]);
+    assert.deepEqual(Object.values(files).map(({ first, second, oxigraph }) => [first, second, oxigraph].filter(Boolean).length), tries);
+  }
 });
 
 test('no file starts when the control does not behave on one of the stores, and no result of an earlier run in the same folder counts', async (t) => {
