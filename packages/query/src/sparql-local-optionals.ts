@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: Apache-2.0
+import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
+import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
+import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
+import { afterValuesTable } from './sparql-graph-block.js';
+import { readFilterExpressionEnd } from './sparql-expression-readers.js';
+import { createVariableAllocator } from './sparql-rewrite-names.js';
+import { createGraphAccess } from './sparql-graph-access.js';
+import { transitionGraphScope } from './sparql-query-transition.js';
+import { ScopedQueryViolationError } from './scoped-query-error.js';
+
+export type OptionalRange = readonly [number, number];
+
+function isSymbol(token: SparqlLexicalToken | undefined, value: string): boolean {
+  return token?.kind === 'symbol' && token.logicalValue === value;
+}
+
+// A graph iterator multiplies solutions that did not require a graph in the
+// first place. Use the scoped FROM dataset for these outer groups instead.
+export function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | null {
+  const ranges: OptionalRange[] = [];
+  const { where, prepared: { tokens } } = scope;
+  if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return null;
+  let i = where.openingTokenIndex + 1;
+  while (i < where.closingTokenIndex) {
+    if (isSymbol(tokens[i], '.')) { i++; continue; }
+    if (isSparqlKeyword(tokens, i, 'VALUES')) {
+      i = afterValuesTable(tokens, i + 1, scope.structure.parentheses.matchingTokenIndexes, scope.structure.braces.matchingTokenIndexes);
+      if (i < 0) return null;
+      continue;
+    }
+    if (!isSparqlKeyword(tokens, i, 'OPTIONAL')) return null;
+    i++;
+    if (!isSymbol(tokens[i], '{')) return null;
+    const end = scope.structure.braces.matchingTokenIndexes[i] ?? -1;
+    if (end <= i) return null;
+    ranges.push([i, end]);
+    i = end + 1;
+  }
+  return ranges;
+}
+
+// Evaluate each OPTIONAL's right side per admitted graph. Wrapping the
+// entire query duplicates an unmatched left row. Using the merged default
+// graph inside it would join triples belonging to different assets.
+export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], ranges: readonly OptionalRange[], distinct: boolean): PreparedSparqlQuery {
+  const { tokens } = scope.prepared;
+  const allocate = createVariableAllocator(scope);
+  const access = createGraphAccess('values', [...new Set(graphs)], allocate, 'blazegraph');
+  let result = '', cursor = 0;
+  for (const [open, close] of ranges) {
+    const filters: string[] = [];
+    const filterVars = new Set<string>();
+    const variables = new Set<string>();
+    let start = tokens[open]!.end, body = '', depth = 0;
+    for (let i = open + 1; i < close; i++) {
+      const token = tokens[i]!;
+      if (isSparqlKeyword(tokens, i, 'SELECT')) {
+        throw new ScopedQueryViolationError('Blazegraph cannot scope a SELECT inside this OPTIONAL. Move SELECT outside OPTIONAL.');
+      }
+      if (isSymbol(token, '{')) depth++;
+      if (isSymbol(token, '}')) depth--;
+      // Separate the left join condition from the graph-local triples.
+      if (!depth && isSparqlKeyword(tokens, i, 'FILTER')) {
+        const end = readFilterExpressionEnd(scope, i);
+        if (end <= i || end >= close || tokens.slice(i, end).some(t => isSymbol(t, '{'))) {
+          throw new ScopedQueryViolationError('Blazegraph cannot scope a graph expression in an OPTIONAL filter.');
+        }
+        body += scope.source.slice(start, token.start) + ' ';
+        filters.push(scope.source.slice(token.start, tokens[end]!.end));
+        for (const term of tokens.slice(i, end)) {
+          if (term.kind === 'variable') filterVars.add('?' + term.logicalValue.slice(1));
+        }
+        if (isSymbol(tokens[end + 1], '.')) i = end + 1;
+        else i = end;
+        start = tokens[i]!.end;
+        continue;
+      }
+      if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
+    }
+    const end = tokens[close]!.start;
+    body += scope.source.slice(start, end);
+    const inner = transitionGraphScope(scope, `SELECT * WHERE { ${body} }`);
+    if (!hasTopLevelDefaultGraphPattern(inner)) continue;
+    let bindings = '';
+    const local = new Set(variables);
+    const where = scope.where!;
+    const left = tokens.slice(where.openingTokenIndex + 1, open - 1);
+    const keys = new Set(left.filter(t => t.kind === 'variable').map(t => '?' + t.logicalValue.slice(1)));
+    // Mention in a nested OPTIONAL does not guarantee binding on the right.
+    const outer = [...filterVars].filter(v => keys.has(v) || !variables.has(v));
+    if (outer.length) {
+      // Blazegraph evaluates filters on the right before joining the left.
+      // Carry distinct keys into that evaluation, preserving left duplicates
+      // only at the outer join. Never guess at unbound or optional keys.
+      if (left.some((_t, i) => isSparqlKeyword(left, i, 'OPTIONAL') || isSparqlKeyword(left, i, 'UNDEF'))
+        || outer.some(v => !keys.has(v))) {
+        throw new ScopedQueryViolationError('Use fully bound VALUES before a correlated OPTIONAL filter on Blazegraph.');
+      }
+      const values = scope.source.slice(where.openEnd, tokens[open - 1]!.start);
+      bindings = `{ SELECT DISTINCT ${outer.join(' ')} WHERE { ${values} } }`;
+      outer.forEach(v => variables.add(v));
+    }
+    if (!variables.size) continue;
+    // Only eliminate graph copies when equal bindings are a single match.
+    // A private branch number keeps otherwise equal UNION rows apart.
+    const deduplicate = distinct && equalRowsAreOneMatch(inner);
+    const numbered = deduplicate ? numberUnionBranches(inner, allocate) : undefined;
+    const hidden = numbered?.variables ?? [];
+    const read = access.candidate(hidden.length ? `{ ${numbered!.pattern} }` : body, allocate('__dkgOptionalGraph'));
+    // Keep a nested optional independent of outer key bindings until its own left join completes.
+    const scopedRead = outer.some(v => local.has(v))
+      ? `{ SELECT ${[...local, ...hidden].join(' ')} WHERE { ${read} } }` : read;
+    const visible = [...variables].join(' ');
+    const query = `SELECT ${deduplicate ? 'DISTINCT ' : ''}${[visible, ...hidden].join(' ')} WHERE { ${scopedRead} ${bindings} ${filters.join(' ')} }`;
+    result += scope.source.slice(cursor, tokens[open]!.end)
+      + (hidden.length ? ` SELECT ${visible} WHERE { { ${query} } } ` : ` ${query} `);
+    cursor = end;
+  }
+  return cursor ? transitionGraphScope(scope, result + scope.source.slice(cursor)) : scope;
+}

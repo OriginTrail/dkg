@@ -1,4 +1,3 @@
-import { readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { assertSafeIri } from '@origintrail-official/dkg-core';
 import {
   isSparqlKeyword,
@@ -6,9 +5,8 @@ import {
   type SparqlLexicalToken,
 } from '@origintrail-official/dkg-rdf-utils/sparql';
 import type { SparqlEngineFamily } from '@origintrail-official/dkg-storage';
-import { afterValuesTable, holdsSubquery } from './sparql-graph-block.js';
-import { createVariableAllocator } from './sparql-rewrite-names.js';
-import { createGraphAccess } from './sparql-graph-access.js';
+import { singleEvaluation, localOptionals, type OptionalRange } from './sparql-local-optionals.js';
+import { holdsSubquery } from './sparql-graph-block.js';
 import type { GraphAccessMode } from './sparql-graph-access.js';
 import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import {
@@ -39,17 +37,14 @@ export function graphDatasetRewriteReady(value: PreparedSparqlQuery, graphs: rea
 }
 
 /** Complete policy for graph access, dataset scope, and ordered transformations. */
-type OptionalRange = readonly [number, number];
-
 export interface GraphDatasetPlan {
-  readonly optionalRanges?: readonly OptionalRange[];
+  readonly pattern: 'rewrite' | 'preserve' | readonly OptionalRange[];
   readonly graphAccess: GraphAccessMode;
   /**
    * Every scoped read carries its dataset: FROM sets the default graph and FROM
    * NAMED the named graphs to the read's graphs.
    */
   readonly datasetClauses: readonly ('FROM' | 'FROM NAMED')[];
-  readonly preservePattern: boolean;
   readonly bindCallerGraphs: boolean;
   readonly wrapDescriptionPattern: boolean;
 }
@@ -152,102 +147,6 @@ export function readsNeedGraphList(scope: PreparedSparqlQuery): boolean {
   return scope.hasGraphClause && hasCallerGraphExpressionAssignments(scope);
 }
 
-// A graph iterator multiplies solutions that did not require a graph in the
-// first place. Use the scoped FROM dataset for these outer groups instead.
-function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | null {
-  const ranges: OptionalRange[] = [];
-  const { where, prepared: { tokens } } = scope;
-  if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return null;
-  let i = where.openingTokenIndex + 1;
-  while (i < where.closingTokenIndex) {
-    if (isSymbol(tokens[i], '.')) { i++; continue; }
-    if (isSparqlKeyword(tokens, i, 'VALUES')) {
-      i = afterValuesTable(tokens, i + 1, scope.structure.parentheses.matchingTokenIndexes, scope.structure.braces.matchingTokenIndexes);
-      if (i < 0) return null;
-      continue;
-    }
-    if (!isSparqlKeyword(tokens, i, 'OPTIONAL')) return null;
-    i++;
-    if (!isSymbol(tokens[i], '{')) return null;
-    const end = scope.structure.braces.matchingTokenIndexes[i] ?? -1;
-    if (end <= i) return null;
-    ranges.push([i, end]);
-    i = end + 1;
-  }
-  return ranges;
-}
-
-// Evaluate each OPTIONAL's right side per admitted graph. Wrapping the
-// entire query duplicates an unmatched left row. Using the merged default
-// graph inside it would join triples belonging to different assets.
-function localOptionals(scope: PreparedSparqlQuery, graphs: readonly string[], ranges: readonly OptionalRange[], distinct: boolean): PreparedSparqlQuery {
-  const { tokens } = scope.prepared;
-  const allocate = createVariableAllocator(scope);
-  const access = createGraphAccess('values', [...new Set(graphs)], allocate, 'blazegraph');
-  let result = '', cursor = 0;
-  for (const [open, close] of ranges) {
-    const filters: string[] = [];
-    const filterVars = new Set<string>();
-    const variables = new Set<string>();
-    let start = tokens[open]!.end, body = '', depth = 0;
-    for (let i = open + 1; i < close; i++) {
-      const token = tokens[i]!;
-      if (isSparqlKeyword(tokens, i, 'SELECT')) {
-        throw new ScopedQueryViolationError('Blazegraph cannot scope a SELECT inside this OPTIONAL. Move SELECT outside OPTIONAL.');
-      }
-      if (isSymbol(token, '{')) depth++;
-      if (isSymbol(token, '}')) depth--;
-      // Separate the left join condition from the graph-local triples.
-      if (!depth && isSparqlKeyword(tokens, i, 'FILTER')) {
-        const end = readFilterExpressionEnd(scope, i);
-        if (end <= i || end >= close || tokens.slice(i, end).some(t => isSymbol(t, '{'))) {
-          throw new ScopedQueryViolationError('Blazegraph cannot scope a graph expression in an OPTIONAL filter.');
-        }
-        body += scope.source.slice(start, token.start) + ' ';
-        filters.push(scope.source.slice(token.start, tokens[end]!.end));
-        for (const term of tokens.slice(i, end)) {
-          if (term.kind === 'variable') filterVars.add('?' + term.logicalValue.slice(1));
-        }
-        if (isSymbol(tokens[end + 1], '.')) i = end + 1;
-        else i = end;
-        start = tokens[i]!.end;
-        continue;
-      }
-      if (token.kind === 'variable') variables.add('?' + token.logicalValue.slice(1));
-    }
-    const end = tokens[close]!.start;
-    body += scope.source.slice(start, end);
-    let bindings = '';
-    const local = new Set(variables);
-    const where = scope.where!;
-    const left = tokens.slice(where.openingTokenIndex + 1, open - 1);
-    const keys = new Set(left.filter(t => t.kind === 'variable').map(t => '?' + t.logicalValue.slice(1)));
-    // Mention in a nested OPTIONAL does not guarantee binding on the right.
-    const outer = [...filterVars].filter(v => keys.has(v) || !variables.has(v));
-    if (outer.length) {
-      // Blazegraph evaluates filters on the right before joining the left.
-      // Carry distinct keys into that evaluation, preserving left duplicates
-      // only at the outer join. Never guess at unbound or optional keys.
-      if (left.some((_t, i) => isSparqlKeyword(left, i, 'OPTIONAL') || isSparqlKeyword(left, i, 'UNDEF'))
-        || outer.some(v => !keys.has(v))) {
-        throw new ScopedQueryViolationError('Use fully bound VALUES before a correlated OPTIONAL filter on Blazegraph.');
-      }
-      const values = scope.source.slice(where.openEnd, tokens[open - 1]!.start);
-      bindings = `{ SELECT DISTINCT ${outer.join(' ')} WHERE { ${values} } }`;
-      outer.forEach(v => variables.add(v));
-    }
-    if (!variables.size) continue;
-    const read = access.candidate(body, allocate('__dkgOptionalGraph'));
-    // Keep a nested optional independent of outer key bindings until its own left join completes.
-    const scopedRead = outer.some(v => local.has(v))
-      ? `{ SELECT ${[...local].join(' ')} WHERE { ${read} } }` : read;
-    result += scope.source.slice(cursor, tokens[open]!.end)
-      + ` SELECT ${distinct ? 'DISTINCT ' : ''}${[...variables].join(' ')} WHERE { ${scopedRead} ${bindings} ${filters.join(' ')} } `;
-    cursor = end;
-  }
-  return cursor ? transitionGraphScope(scope, result + scope.source.slice(cursor)) : scope;
-}
-
 function checkGraphSubqueries(scope: PreparedSparqlQuery): void {
   for (const target of scope.graphTargets) {
     if (target.kind !== 'variable') continue;
@@ -287,8 +186,8 @@ export function planGraphDataset(
     graphAccess,
     datasetClauses: graphlessDescription ? ['FROM']
       : !oxigraph || readsDefaultGraph ? ['FROM', 'FROM NAMED'] : ['FROM NAMED'],
-    preservePattern: graphlessDescription || scope.readsOnlyDeclaredNamedSet || optionalRanges !== null,
-    ...(optionalRanges ? { optionalRanges } : {}),
+    pattern: optionalRanges?.length ? optionalRanges
+      : graphlessDescription || scope.readsOnlyDeclaredNamedSet || optionalRanges !== null ? 'preserve' : 'rewrite',
     // Oxigraph repeats the rows of a GRAPH ?var block that assigns ?var a constant, at any
     // depth, once per graph it iterates; a constant branch per graph keeps one row per match.
     bindCallerGraphs: !scopedDescription && (oxigraph || graphAccess === 'dataset') && needsCallerGraphBinding(scope, engine),
@@ -347,8 +246,8 @@ export function applyGraphDataset<Reason extends string>(
     throw new ScopedQueryViolationError('the query would read a graph in a read-graph partition');
   }
   const plan = planGraphDataset(scope, engine);
-  const preserved = plan.optionalRanges?.length ? localOptionals(scope, graphs, plan.optionalRanges, distinctOptionals) : scope;
-  const result = plan.preservePattern ? sparqlRewriteReady(preserved) : rewrite(plan.graphAccess);
+  const result = plan.pattern === 'rewrite' ? rewrite(plan.graphAccess)
+    : sparqlRewriteReady(plan.pattern === 'preserve' ? scope : localOptionals(scope, graphs, plan.pattern, distinctOptionals));
   if (result.kind !== 'ready') return result;
   let rewritten = result.value;
   // On Oxigraph a constant graph assignment over more graphs than the branches allow keeps
