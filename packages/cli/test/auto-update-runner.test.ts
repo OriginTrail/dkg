@@ -158,10 +158,11 @@ describe('createNpmUpdateRunCheck — persisted rollout deadline', () => {
     channel?: string,
     nodeRole: 'edge' | 'core' = 'core',
     onRestart: () => Promise<void> = async () => {},
+    lastUpdateCheck = freshLastCheck(),
   ) {
     return createNpmUpdateRunCheck({
       log: (m) => fixture.logs.push(m),
-      lastUpdateCheck: freshLastCheck(),
+      lastUpdateCheck,
       allowPrerelease: false,
       channel,
       autoApply: { gate: fixture.gate, nodeRole, onRestart },
@@ -197,11 +198,23 @@ describe('createNpmUpdateRunCheck — persisted rollout deadline', () => {
   it('checks the new target again after hold-off and defers on malformed rollback state', async () => {
     io.registry = [{ latest: '9.1.1' }, { latest: '9.1.0' }];
     io.rollback = '9.1.0';
-    await npmRunCheck(gateFixture())();
+    const status = freshLastCheck();
+    await npmRunCheck(gateFixture(), undefined, 'core', undefined, status)();
+    expect(status).toMatchObject({ latestVersion: '9.1.0', skippedRollbackVersion: '9.1.0' });
     expect(installers.npmCore).not.toHaveBeenCalled();
-    io.rollback = 'corrupt';
-    await npmRunCheck(gateFixture())();
+  });
+
+  it('preserves the deadline when a rollback marker becomes unreadable during hold', async () => {
+    const fixture = gateFixture();
+    fixture.sleep.mockImplementationOnce(async () => { io.rollback = 'corrupt'; });
+    await npmRunCheck(fixture)();
+    expect(fixture.store.record).toEqual({ target: '9.1.0', deadlineEpochMs: 301_000 });
+    expect(fixture.logs.join(' ')).toContain('cannot check the rollback marker');
     expect(installers.npmCore).not.toHaveBeenCalled();
+    io.rollback = undefined;
+    await npmRunCheck(fixture)();
+    expect(installers.npmCore).toHaveBeenCalledOnce();
+    expect(fixture.rng).toHaveBeenCalledOnce();
   });
 
   it('keys the deadline by the detected version and keeps it across a restart mid-hold', async () => {

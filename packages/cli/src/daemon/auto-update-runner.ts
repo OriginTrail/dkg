@@ -153,7 +153,7 @@ export function createNpmUpdateRunCheck(deps: NpmUpdateRunCheckDeps): () => Prom
       'Auto-update (npm): re-check after the hold-off failed; not applying — the rollout deadline is kept and the next poll retries.',
     // Re-resolve the channel target AFTER the hold-off so a version withdrawn /
     // rolled back during the wait is not installed; a newer one is applied.
-    revalidate: async () => eligible(await resolveCurrentNpmTarget(deps.log, deps.allowPrerelease, deps.channel)),
+    revalidate: check,
     apply: async (version) => {
       // OT-RFC-41 Bundle B1b: Edge → npm install -g, Core → slot install.
       const status = autoApply.nodeRole === 'edge'
