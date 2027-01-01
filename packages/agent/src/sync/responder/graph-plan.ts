@@ -2095,17 +2095,27 @@ async function readFreshSwmMetaSubjectWindowRows(
 ): Promise<SyncRow[]> {
   const rows: SyncRow[] = [];
   for (const chunk of chunkValues(subjects, FRESH_SWM_META_PLAN_SUBJECT_CHUNK)) {
+    // Subject counts were observed during discovery. A subject can grow
+    // between reads. Bound the SELECT itself and keep one overflow witness
+    // so a truncated result can never look like the original snapshot.
+    const expected = chunk.reduce((count, entry) => count + entry.rowCount, 0);
     const res = await store.query(`
       SELECT ?s ?p ?o WHERE {
         VALUES ?s { ${subjectValues(chunk.map((entry) => entry.subject))} }
         GRAPH <${assertSafeIri(graph)}> { ?s ?p ?o }
-      }
+      } LIMIT ${expected + 1}
     `, {
       ...syncResponderStoreOptions(signal, 'sync.responder.readFreshSwmMetaSubjectRows'),
       maxResponseBytes: snapshotResponseByteLimit(
         SYNC_RESPONDER_SNAPSHOT_BUILD_MAX_BYTES_ESTIMATE,
       ),
     });
+    if (res.type === 'bindings' && res.bindings.length > expected) {
+      throw new SyncPlanChangedError(
+        `Shared-memory meta sync plan changed while reading ${graph}: expected ${expected} rows, found at least ${res.bindings.length}`,
+        { graph, expected, found: res.bindings.length },
+      );
+    }
     const rowsBySubject = new Map<string, SyncRow[]>();
     if (res.type === 'bindings') {
       for (const row of res.bindings) {
