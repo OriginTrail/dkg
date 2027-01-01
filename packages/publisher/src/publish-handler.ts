@@ -755,6 +755,7 @@ export class PublishHandler {
       this.log.info(ctx, `Tentative publish expired, data removed: ${ual}`);
     } catch (err) {
       this.log.error(ctx, `Failed to clean up expired publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     }
   }
 
@@ -805,6 +806,7 @@ export class PublishHandler {
       this.log.info(ctx, `Restored tentative publish expired, data removed: ${ual} (${pending.rootEntities.length} root entities)`);
     } catch (err) {
       this.log.error(ctx, `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
     }
   }
 

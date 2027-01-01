@@ -151,6 +151,41 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
+  it.each([false, true])('journals expiry until storage deletion succeeds (restart %s)', async restart => {
+    vi.useFakeTimers();
+    const store = new OxigraphStore();
+    let rows: JournalEntry[] = [];
+    const journal = memoryPublishJournal({
+      load: async () => rows, save: async (next: JournalEntry[]) => { rows = next; },
+    });
+    const create = () => new PublishHandler(store, new TypedEventBus(), { journal, confirmationRecovery: 'disabled' });
+    let handler = create();
+    const exists = () => store.query('ASK { GRAPH ?g { <urn:expiry> <urn:p> "retained" } }');
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rows).toHaveLength(1);
+      const failure = vi.spyOn(store, 'delete').mockRejectedValueOnce(new Error('store busy'));
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(failure).toHaveBeenCalledOnce();
+      expect(rows).toHaveLength(1);
+      expect(handler.hasPendingPublishes).toBe(true);
+      await expect(exists()).resolves.toMatchObject({ value: true });
+      if (restart) {
+        await pendingRegistry(handler).pauseExpiry();
+        handler = create();
+        expect(await handler.restorePendingPublishes()).toBe(1);
+      } else {
+        await vi.advanceTimersByTimeAsync(29_990);
+        expect(failure).toHaveBeenCalledOnce();
+      }
+      await vi.advanceTimersByTimeAsync(15);
+      await expect(exists()).resolves.toMatchObject({ value: false });
+      expect(handler.hasPendingPublishes).toBe(false);
+      expect(rows).toEqual([]);
+    } finally { await pendingRegistry(handler).pauseExpiry(); await store.close(); }
+  });
+
   it('settles old expiry before admitting a replacement UAL', async () => {
     vi.useFakeTimers();
     const store = new OxigraphStore();
@@ -483,7 +518,7 @@ describe('default pending publish recovery and expiry', () => {
     } finally { await owner.stop(); await store.close(); }
   });
 
-  it.each(['cleanup', 'journal'] as const)('stop drains both active cleanup and journal writes when %s releases first', async first => {
+  it('stop drains cleanup before the journal can forget the publish, then waits for the journal', async () => {
     vi.useFakeTimers();
     const cleanup = gate(); const journal = gate(); const cleanupEntered = gate(); const journalEntered = gate();
     let blockJournal = false;
@@ -504,13 +539,17 @@ describe('default pending publish recovery and expiry', () => {
         cleanupEntered.release(); await cleanup.promise; return query(...args);
       });
       await vi.advanceTimersByTimeAsync(3_600_001);
-      await Promise.all([cleanupEntered.promise, journalEntered.promise]);
+      await cleanupEntered.promise;
+      expect(handler.hasPendingPublishes).toBe(true);
+      expect(rows).toHaveLength(1);
       let stopped = false;
       stopping = owner.stop().then(() => { stopped = true; });
       await vi.advanceTimersByTimeAsync(1); expect(stopped).toBe(false);
-      (first === 'cleanup' ? cleanup : journal).release();
+      cleanup.release();
+      await journalEntered.promise;
+      expect(rows).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1); expect(stopped).toBe(false);
-      (first === 'cleanup' ? journal : cleanup).release();
+      journal.release();
       await stopping;
       expect(stopped).toBe(true); expect(rows).toEqual([]); expect(vi.getTimerCount()).toBe(0);
     } finally { cleanup.release(); journal.release(); await stopping; await owner.stop(); await store.close(); }

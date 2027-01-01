@@ -40,6 +40,7 @@ const TENTATIVE_TIMEOUT_MS = 60 * 60 * 1000;
 interface PendingExpiry {
   expire(): Promise<void>;
   readonly dueAt: number;
+  retryAfter?: number;
   timer?: ReturnType<typeof setTimeout>;
   running: boolean;
   cancelled: boolean;
@@ -120,8 +121,15 @@ export class PendingPublishRegistry {
       const running = withKeyedLocks(this.admissionLocks, [ual], async () => {
         // Admission may have replaced this UAL while expiry waited for its gate.
         if (this.paused || expiry.cancelled || this.entries.get(ual) !== record || this.protected(record)) return;
-        this.remove(ual);
-        await expiry.expire();
+        try {
+          await expiry.expire();
+        } catch (error) {
+          // Keep the original journal deadline for a restart, and avoid a hot
+          // timer loop while this process waits for the store to recover.
+          expiry.retryAfter = Date.now() + 30_000;
+          throw error;
+        }
+        if (this.entries.get(ual) === record) this.remove(ual);
       });
       this.activeExpirations.add(running);
       void running.finally(() => {
@@ -129,7 +137,7 @@ export class PendingPublishRegistry {
         this.activeExpirations.delete(running);
         if (this.entries.get(ual) === record) this.arm(ual, record);
       }).catch(() => {});
-    }, Math.max(1, expiry.dueAt - Date.now()));
+    }, Math.max(1, (expiry.retryAfter ?? expiry.dueAt) - Date.now()));
   }
   async pauseExpiry(): Promise<void> {
     this.paused = true;
