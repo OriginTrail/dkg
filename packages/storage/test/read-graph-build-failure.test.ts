@@ -339,13 +339,16 @@ describe('a read-graph build that fails says where', () => {
     });
   });
 
-  it('uses one scoped Blazegraph query even when the full store inventory is too large', async () => {
-    const { fixture, vm, wholeVm } = await open();
+  it.each([false, true])('uses one scoped Blazegraph query even when the full store inventory is too large (wrapped=%s)', async wrapped => {
+    const { fixture, vm, wholeVm, extra } = await open();
     const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
     const backend = new BlazegraphStore('http://blazegraph.invalid/sparql');
     const inventory = vi.spyOn(backend, 'readGraphInventory').mockRejectedValue(new Error('too large'));
-    const query = vi.spyOn(backend, 'query').mockResolvedValue({ type: 'bindings', bindings: [] });
-    await listReadGraphMemberGraphs(backend, wholeVm, membership, {});
+    const query = vi.spyOn(backend, 'query').mockResolvedValue({ type: 'bindings', bindings: [{ g: extra[0]! }] });
+    const store = wrapped ? guardReadGraphPartition(backend) : backend;
+    expect(store.readGraphInventory).toBeDefined();
+    const { listed } = await listReadGraphMemberGraphs(store, wholeVm, membership, {});
+    expect(listed).toEqual([extra[0]]);
     expect(inventory).not.toHaveBeenCalled();
     expect(query).toHaveBeenCalledTimes(1);
     expect(query.mock.calls[0]![0]).toContain('INCLUDE %names');

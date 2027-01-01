@@ -349,6 +349,11 @@ async function storedMemberGraphs(context: CheckRead, query: string): Promise<st
   return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.membership, graph)).sort(compareCodePoint);
 }
 
+export function needsContextListing(store: TripleStore): boolean {
+  // Blazegraph filters the full catalog client-side, even behind wrappers.
+  return isBlazegraph(store) || (!store.readGraphInventory && !store.listGraphsByPrefix);
+}
+
 /**
  * The query that lists the context graph's graphs that hold a quad: its root
  * graph and the graphs under `root/`, not those of a context graph whose ID
@@ -451,7 +456,7 @@ function countOf(value: string | undefined): number {
   return Number(match[1]);
 }
 
-export function isBlazegraph(target: TripleStore): boolean {
+function isBlazegraph(target: TripleStore): boolean {
   return findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
 }
 
