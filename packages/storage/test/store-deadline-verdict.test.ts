@@ -31,3 +31,13 @@ it('validates structural deadline metadata and retains legacy timer evidence', (
   }
   expect(isStoreOperationTimeoutError({ ...legacy, deadlineExceeded: 'false' })).toBe(false);
 });
+
+it('retains default deadline evidence when the message or prototype is lost', () => {
+  const base = { backend: 'blazegraph', operation: 'query' };
+  const implicit = new StoreOperationTimeoutError(base);
+  const explicit = new StoreOperationTimeoutError({ ...base, message: implicit.message });
+  for (const error of [implicit, explicit]) {
+    expect(didStoreOperationReachDeadline(error)).toBe(true);
+    expect(didStoreOperationReachDeadline({ ...error })).toBe(true);
+  }
+});

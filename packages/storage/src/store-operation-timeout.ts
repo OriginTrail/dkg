@@ -72,10 +72,12 @@ export class StoreOperationTimeoutError extends Error implements StoreOperationT
     this.operation = options.operation;
     this.storeOperation = options.storeOperation
       ?? (isStoreOperation(options.operation) ? options.operation : undefined);
-    this.deadlineExceeded = options.outcome === 'not_started' ? false
-      : options.deadlineExceeded ?? (options.message === undefined ? true : undefined);
     this.timeoutMs = options.timeoutMs;
     this.outcome = options.outcome ?? 'indeterminate';
+    this.deadlineExceeded = didStoreOperationReachDeadline({
+      code: this.code, message: this.message, outcome: this.outcome,
+      timeoutMs: this.timeoutMs, deadlineExceeded: options.deadlineExceeded,
+    });
   }
 }
 
