@@ -180,10 +180,8 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
     const selected = event.kind === 'connection-open' ? active
       : active.includes(event.contextGraphId) ? [event.contextGraphId] : [];
     if (selected.length === 0) return null;
-    const reservations = this.#reserveSelected(peerId, selected, event.kind === 'connection-open', nowMs);
-    // One trigger per selected event, including debounce. Deferred overflow
-    // sweeps are internal retries, not new connection or activation events.
-    this.#byPeer.get(peerId)?.minute.add(event.kind === 'connection-open' ? 'connectionOpen' : 'graphActivation', nowMs);
+    const trigger = event.kind === 'connection-open' ? 'connectionOpen' : 'graphActivation';
+    const reservations = this.#reserveSelected(peerId, selected, trigger, nowMs);
     if (reservations === null) {
       this.#suppressed++;
       const key = event.kind === 'connection-open' ? null : event.contextGraphId;
@@ -216,7 +214,8 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
   }
 
   /** Synchronous reservation mutation; callers own admission and worker notification. */
-  #reserveSelected(peerId: string, selected: readonly string[], connectionOpen: boolean, nowMs: number): Rfc64CatalogReplayScopeAdmissionV1[] | null {
+  #reserveSelected(peerId: string, selected: readonly string[],
+    trigger: 'connectionOpen' | 'graphActivation', nowMs: number, deferred = false): Rfc64CatalogReplayScopeAdmissionV1[] | null {
     let peer = this.#byPeer.get(peerId);
     if (peer === undefined) {
       if (this.#byPeer.size >= this.#maxPeers) {
@@ -232,7 +231,10 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
       this.#byPeer.set(peerId, peer);
     }
     peer.lastUsedAt = nowMs;
-    if (connectionOpen && !peer.connected) {
+    // Charge one selected event per peer, even on debounce. Sweeping
+    // deferred scopes is internal work, not a new external trigger.
+    if (!deferred) peer.minute.add(trigger, nowMs);
+    if (trigger === 'connectionOpen' && !peer.connected) {
       peer.connected = true; peer.connectionGeneration++;
     }
     const reservations: Rfc64CatalogReplayScopeAdmissionV1[] = [];
@@ -295,7 +297,8 @@ export class Rfc64CatalogReplayConnectionRuntimeV1 {
         if (cursor.after !== undefined && peerId <= cursor.after) continue;
         const missing = (graph === null ? [...selected] : [graph]).filter(id => !this.#byPeer.get(peerId)?.scopes.has(id));
         if (missing.length > 0) {
-          const reservations = this.#reserveSelected(peerId, missing, graph === null, Date.now());
+          const reservations = this.#reserveSelected(peerId, missing,
+            graph === null ? 'connectionOpen' : 'graphActivation', Date.now(), true);
           if (reservations === null) return;
           for (const reservation of reservations) reservation.admit();
         }

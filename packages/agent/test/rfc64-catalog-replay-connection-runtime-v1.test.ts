@@ -323,6 +323,8 @@ describe('catalog reconnect work ownership', () => {
     await vi.advanceTimersByTimeAsync(100);
     expect(seen.size).toBe(257);
     expect(runtime.status().pendingScopes).toBe(0);
+    expect(runtime.status().peers.find(p => p.peerIdSuffix === 'peer')?.triggersLastMinute)
+      .toEqual({ connectionOpen: 1, graphActivation: 0 });
   });
 
   it('retains an exact activation while all 256 scope leases await network admission', async () => {
