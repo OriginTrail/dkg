@@ -383,7 +383,8 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
       { storeOperation: operation },
     );
     return scheduled.catch(error => {
-      if (error instanceof StoreOperationTimeoutError && error.outcome !== 'not_started') {
+      if (error instanceof StoreOperationTimeoutError && error.outcome !== 'not_started'
+        && error === deadline.signal.reason && error !== options?.signal?.reason) {
         recordBlazegraphTimeout(this, source);
       }
       throw error;

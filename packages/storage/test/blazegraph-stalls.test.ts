@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from 'vitest';
 import { blazegraphStall, recordBlazegraphTimeout } from '../src/adapters/blazegraph-stalls.js';
+import { StoreOperationTimeoutError } from '../src/store-operation-timeout.js';
 import { StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 
@@ -65,6 +66,15 @@ it('does not count queued cancellations as another backend timeout source', asyn
     const cancelled = store.query('ASK { ?s ?p ?o }', { source: 'cancelled', signal: caller.signal });
     caller.abort(new Error('withdrawn'));
     await expect(cancelled).rejects.toThrow('withdrawn');
+    const upstream = new AbortController();
+    const queued = store.query('ASK { ?s ?p ?o }', { source: 'upstream', signal: upstream.signal });
+    const reason = new StoreOperationTimeoutError({
+      backend: 'blazegraph', operation: 'query', timeoutMs: 100, outcome: 'indeterminate',
+    });
+    upstream.abort(reason);
+    await expect(queued).rejects.toMatchObject({
+      code: reason.code, message: reason.message, timeoutMs: reason.timeoutMs, outcome: reason.outcome,
+    });
     const expired = store.query('ASK { ?s ?p ?o }', { source: 'queued' }).catch(error => error);
     await vi.advanceTimersByTimeAsync(20);
     expect(await expired).toMatchObject({ outcome: 'not_started' });
