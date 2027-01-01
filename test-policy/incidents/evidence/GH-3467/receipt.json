@@ -2,14 +2,14 @@
   "schemaVersion": 1,
   "id": "GH-3467",
   "method": "guard-mutation",
-  "sourceCommit": "5e5245cdb62a73f4bdee2321cf60b8cb23840241",
+  "sourceCommit": "7d811181c978c84de2858a3f3d9d35ef05890ed0",
   "production": {
     "file": "packages/agent/src/dkg-agent-rfc64-seed-fetch.ts",
-    "sha256": "af36ba39195be3919c544d8285c36b24aee08ee885dae8f4a9d181ce0f543db6"
+    "sha256": "72eba22a4a16843bcc0174777d0f5c77c061b37aef9956acd18cba581db7f2d9"
   },
   "test": {
     "file": "packages/agent/test/rfc64-unregistered-seed-fetch-agent.test.ts",
-    "sha256": "c265ddcd087880876eac59f6848a17e6b97f02e0d2dc414b048b57d8aaeb635e",
+    "sha256": "755939f1c4c983efcdcc55b683c514a4c6c5bcbb302ee2f92d474f2e5d540833",
     "fullName": "Rfc64SeedFetchMethods replica peer selection reserves window slots for non-core peers so a lone edge author is asked in the first window"
   },
   "mutation": {
@@ -18,10 +18,10 @@
   },
   "red": {
     "file": "test-policy/incidents/evidence/GH-3467/red.json",
-    "sha256": "672a704ea1973847a72fb5bb93055856e83a88f1443ec886f91a8259675c33c2"
+    "sha256": "c2144bc74c861b340e4dcda6043b412334b7d44f61029aebbd7457a34021766f"
   },
   "green": {
     "file": "test-policy/incidents/evidence/GH-3467/green.json",
-    "sha256": "6e104a58c009839c52b8cc9f7498d4221742f0859d0002fe8948dac95c5a1bd7"
+    "sha256": "ace1b134059c918f92b032e4d89940c40de70ddadfe29de6e8cd8b2a783005c8"
   }
 }

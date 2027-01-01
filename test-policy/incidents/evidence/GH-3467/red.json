@@ -10,12 +10,17 @@
     "vitest.unit.config.ts",
     "test/rfc64-unregistered-seed-fetch-agent.test.ts",
     "-t",
-    "reserves\\ window\\ slots\\ for\\ non\\-core\\ peers\\ so\\ a\\ lone\\ edge\\ author\\ is\\ asked\\ in\\ the\\ first\\ window",
+    "Rfc64SeedFetchMethods\\ replica\\ peer\\ selection\\ reserves\\ window\\ slots\\ for\\ non\\-core\\ peers\\ so\\ a\\ lone\\ edge\\ author\\ is\\ asked\\ in\\ the\\ first\\ window",
     "--reporter=json",
     "--outputFile=<report>"
   ],
   "exitCode": 1,
-  "rawReportSha256": "d8283ce6786cff3f01c889c174dec75f56afc16a9864d83bf747ca95897eb372",
+  "rawReportSha256": "b0224bfad9e4e588b358b94465cb466ffe0ebe1f283a1461b83c450b2543396b",
+  "retainedReport": {
+    "file": "test-policy/incidents/evidence/GH-3467/red-report.json",
+    "sha256": "d83f144dd4f718804b6386053360a4518fed5f11e039ff3feb2b83e456516f39",
+    "normalization": "checkout and linked dependency roots replaced with <checkout>; JSON formatted"
+  },
   "assertions": [
     {
       "ancestorTitles": [
@@ -24,7 +29,7 @@
       "fullName": "Rfc64SeedFetchMethods replica peer selection reserves window slots for non-core peers so a lone edge author is asked in the first window",
       "status": "failed",
       "title": "reserves window slots for non-core peers so a lone edge author is asked in the first window",
-      "duration": 7.476292000000285,
+      "duration": 296.02416699999594,
       "failureMessages": [
         "AssertionError: expected 'peer-core-7' to be 'peer-edge-author' // Object.is equality\n    at <checkout>/packages/agent/test/rfc64-unregistered-seed-fetch-agent.test.ts:488:26\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:302:11\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:1903:26\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:2326:20\n    at new Promise (<anonymous>)\n    at runWithCancel (file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:2323:10)\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:2305:20\n    at new Promise (<anonymous>)\n    at runWithTimeout (file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:2272:10)\n    at file://<checkout>/node_modules/.pnpm/@vitest+runner@4.1.12/node_modules/@vitest/runner/dist/chunk-artifact.js:2956:64"
       ],

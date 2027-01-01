@@ -1,0 +1,316 @@
+{
+  "numTotalTestSuites": 4,
+  "numPassedTestSuites": 4,
+  "numFailedTestSuites": 0,
+  "numPendingTestSuites": 0,
+  "numTotalTests": 25,
+  "numPassedTests": 1,
+  "numFailedTests": 0,
+  "numPendingTests": 24,
+  "numTodoTests": 0,
+  "snapshot": {
+    "added": 0,
+    "failure": false,
+    "filesAdded": 0,
+    "filesRemoved": 0,
+    "filesRemovedList": [],
+    "filesUnmatched": 0,
+    "filesUpdated": 0,
+    "matched": 0,
+    "total": 0,
+    "unchecked": 0,
+    "uncheckedKeysByFile": [],
+    "unmatched": 0,
+    "updated": 0,
+    "didUpdate": false
+  },
+  "startTime": 1798832449900,
+  "success": true,
+  "testResults": [
+    {
+      "assertionResults": [
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback serves the ontology copy of a locally created graph once and writes it through",
+          "status": "skipped",
+          "title": "serves the ontology copy of a locally created graph once and writes it through",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback runs the ontology read once for an absent scope across consecutive and concurrent queries",
+          "status": "skipped",
+          "title": "runs the ontology read once for an absent scope across consecutive and concurrent queries",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback never consults the ontology for a graph this node neither created, subscribes to nor hosts",
+          "status": "skipped",
+          "title": "never consults the ontology for a graph this node neither created, subscribes to nor hosts",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback serves nothing for conflicting generations or an over-bound row set, and only the valid seed beside attacker rows",
+          "status": "skipped",
+          "title": "serves nothing for conflicting generations or an over-bound row set, and only the valid seed beside attacker rows",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback skips literals that are not canonical bounded base64url and still serves the one valid row",
+          "status": "skipped",
+          "title": "skips literals that are not canonical bounded base64url and still serves the one valid row",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback contains a failing write-through at debug, attempts it once, and still serves the compat copy",
+          "status": "skipped",
+          "title": "contains a failing write-through at debug, attempts it once, and still serves the compat copy",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback bounds the negative cache and evicts the oldest remembered absence first",
+          "status": "skipped",
+          "title": "bounds the negative cache and evicts the oldest remembered absence first",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods provider-side compat fallback"
+          ],
+          "fullName": "Rfc64SeedFetchMethods provider-side compat fallback surfaces the requester abort after the shared read settles and prefers a keyed hit over the ontology",
+          "status": "skipped",
+          "title": "surfaces the requester abort after the shared read settles and prefers a keyed hit over the ontology",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection drops self and rejected peers, dedupes, orders cores first, and caps the fan-out",
+          "status": "skipped",
+          "title": "drops self and rejected peers, dedupes, orders cores first, and caps the fan-out",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection reorders seed fetch peers when shared P2P role evidence changes",
+          "status": "skipped",
+          "title": "reorders seed fetch peers when shared P2P role evidence changes",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection reserves window slots for non-core peers so a lone edge author is asked in the first window",
+          "status": "passed",
+          "title": "reserves window slots for non-core peers so a lone edge author is asked in the first window",
+          "duration": 17.228541999997105,
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection rotates each group window across attempts for one scope, keeping the cap and the edge slot",
+          "status": "skipped",
+          "title": "rotates each group window across attempts for one scope, keeping the cap and the edge slot",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection rotates a smaller window the same way, keeping a slot for a peer that is not a core",
+          "status": "skipped",
+          "title": "rotates a smaller window the same way, keeping a slot for a peer that is not a core",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection leaves one slot of a window that provider hints would fill, and rotates the hints",
+          "status": "skipped",
+          "title": "leaves one slot of a window that provider hints would fill, and rotates the hints",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection asks connected configured complete providers first and ignores absent or rejected pins",
+          "status": "skipped",
+          "title": "asks connected configured complete providers first and ignores absent or rejected pins",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica peer selection"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica peer selection keeps every connected peer without an admission coordinator and yields nothing without libp2p",
+          "status": "skipped",
+          "title": "keeps every connected peer without an admission coordinator and yields nothing without libp2p",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes resolves the exact (network, graph) scope only for wallet-namespaced graphs on a trusted network",
+          "status": "skipped",
+          "title": "resolves the exact (network, graph) scope only for wallet-namespaced graphs on a trusted network",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes short-circuits before any network I/O when dormant, non-wallet, already present, or peerless",
+          "status": "skipped",
+          "title": "short-circuits before any network I/O when dormant, non-wallet, already present, or peerless",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes reports not-found on a miss and persists exactly the verified bytes on a hit",
+          "status": "skipped",
+          "title": "reports not-found on a miss and persists exactly the verified bytes on a hit",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes leads every later window for a scope with the peer that served its seed",
+          "status": "skipped",
+          "title": "leads every later window for a scope with the peer that served its seed",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes gives a configured complete provider precedence over the seed source and never lists it twice",
+          "status": "skipped",
+          "title": "gives a configured complete provider precedence over the seed source and never lists it twice",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes bounds the remembered seed sources and forgets the oldest scope first",
+          "status": "skipped",
+          "title": "bounds the remembered seed sources and forgets the oldest scope first",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes asks the next windows before a miss, so an author that sorts after the non-core slots is reached at once",
+          "status": "skipped",
+          "title": "asks the next windows before a miss, so an author that sorts after the non-core slots is reached at once",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes asks each connected peer once and at most the fetch bound of peers before it reports a miss",
+          "status": "skipped",
+          "title": "asks each connected peer once and at most the fetch bound of peers before it reports a miss",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        },
+        {
+          "ancestorTitles": [
+            "Rfc64SeedFetchMethods replica fetch outcomes"
+          ],
+          "fullName": "Rfc64SeedFetchMethods replica fetch outcomes starts no window once the fan-out budget is spent",
+          "status": "skipped",
+          "title": "starts no window once the fan-out budget is spent",
+          "failureMessages": [],
+          "meta": {},
+          "tags": []
+        }
+      ],
+      "startTime": 1798832495198,
+      "endTime": 1798832495215.2285,
+      "status": "passed",
+      "message": "",
+      "name": "<checkout>/packages/agent/test/rfc64-unregistered-seed-fetch-agent.test.ts"
+    }
+  ]
+}

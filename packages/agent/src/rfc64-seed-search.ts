@@ -48,7 +48,7 @@ export interface SeedSearchInput<Fetched> {
   /** How many connected peers the round may ask. */
   readonly maxPeers: number;
   /** Ask these connected peers; null when none gave a valid answer. `once`: a single attempt per peer. */
-  readonly fetch: (peerIds: readonly string[], options: { readonly signal?: AbortSignal; readonly once: boolean }) => Promise<Fetched | null>;
+  readonly fetch: (peerIds: readonly string[], options: { readonly signal?: AbortSignal; readonly once: boolean; readonly onDispatch: (peerId: string) => void }) => Promise<Fetched | null>;
   /** Keep the first valid answer. Called at most once. */
   readonly store: (fetched: Fetched) => Promise<void>;
   readonly signal?: AbortSignal;
@@ -56,7 +56,7 @@ export interface SeedSearchInput<Fetched> {
 
 export interface SeedSearchResult {
   readonly outcome: 'fetched' | 'no-connected-peers' | 'not-found' | OwnerSearchMiss;
-  /** How many connected peers the round asked. */
+  /** How many distinct peers the round and the owner search actually contacted. */
   readonly askedPeers: number;
 }
 
@@ -83,13 +83,14 @@ export async function searchSeed<Fetched>(agent: DKGAgent, input: SeedSearchInpu
     input.signal?.throwIfAborted();
   }
   const leading = known;
-  /** The peers the round asked, and those the owner search asked. */
-  const asked = new Set<string>();
-  const askedAsOwner = new Set<string>();
-
+  // Reserve before awaiting transport so late owner discovery cannot duplicate the round.
+  const reserved = new Set<string>();
+  // Only peers that actually reached the router count toward the diagnostic.
+  const dispatched = new Set<string>();
+  const onDispatch = (peerId: string) => { dispatched.add(peerId); };
   let stored: Promise<void> | undefined;
   const ask = async (peerIds: readonly string[], once = false): Promise<boolean> => {
-    const fetched = await input.fetch(peerIds, { ...(signal === undefined ? {} : { signal }), once });
+    const fetched = await input.fetch(peerIds, { ...(signal === undefined ? {} : { signal }), once, onDispatch });
     if (fetched === null) return false;
     stored ??= input.store(fetched).catch((error: unknown) => {
       stop.abort(error);
@@ -102,33 +103,33 @@ export async function searchSeed<Fetched>(agent: DKGAgent, input: SeedSearchInpu
   try {
     const startedAt = Date.now();
     const round = askConnectedPeers(agent, {
-      contextGraphId: input.contextGraphId, maxPeers: input.maxPeers, listed: leading ?? [], asked, askedAsOwner, ask,
+      contextGraphId: input.contextGraphId, maxPeers: input.maxPeers, listed: leading ?? [], reserved, ask,
     });
     if (ownerAddress === undefined || listing === undefined) {
-      const outcome = await round ? 'fetched' : asked.size === 0 ? 'no-connected-peers' : 'not-found';
-      return { outcome, askedPeers: asked.size };
+      const outcome = await round ? 'fetched' : reserved.size === 0 ? 'no-connected-peers' : 'not-found';
+      return { outcome, askedPeers: dispatched.size };
     }
     const askOwner = async (listed: readonly string[]): Promise<'fetched' | OwnerSearchMiss> => {
       if (leading === undefined) {
-        const connected = connectedOwnerNodes(agent, listed).filter((peerId) => !asked.has(peerId));
-        for (const peerId of connected) askedAsOwner.add(peerId);
+        const connected = connectedOwnerNodes(agent, listed).filter((peerId) => !reserved.has(peerId));
+        for (const peerId of connected) reserved.add(peerId);
         if (connected.length > 0 && await ask(connected)) return 'fetched';
       }
       return askOwnerBesideRound(agent, { round, startedAt, listed }, () => askOwnerNodesForSeed(agent, {
         contextGraphId: input.contextGraphId,
         ownerAddress,
         listed,
-        asked: { has: (peerId) => asked.has(peerId) || askedAsOwner.has(peerId) },
+        asked: reserved,
         ask: async (peerId) => {
-          if (asked.has(peerId)) return false;
-          askedAsOwner.add(peerId);
+          if (reserved.has(peerId)) return false;
+          reserved.add(peerId);
           return ask([peerId]);
         },
         signal,
       }));
     };
     const owner = listing.then(askOwner);
-    return { outcome: await firstAnswer(round, owner), askedPeers: asked.size };
+    return { outcome: await firstAnswer(round, owner), askedPeers: dispatched.size };
   } finally {
     stop.abort();
   }
@@ -175,8 +176,7 @@ interface PeerRound {
   readonly maxPeers: number;
   /** The owner's nodes that the agent registry lists, as far as it has answered. */
   readonly listed: readonly string[];
-  readonly asked: Set<string>;
-  readonly askedAsOwner: ReadonlySet<string>;
+  readonly reserved: Set<string>;
   readonly ask: (peerIds: readonly string[], once?: boolean) => Promise<boolean>;
 }
 
@@ -192,9 +192,9 @@ async function askConnectedPeers(agent: DKGAgent, round: PeerRound): Promise<boo
     for (const peerId of peerIds) (await lacksSeedProtocol(agent, peerId) ? setAside : ready).push(peerId);
   };
   const next = (queue: string[]): string[] => {
-    const window = queue.filter((peerId) => !round.askedAsOwner.has(peerId)).slice(0, RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1);
-    for (const peerId of window) round.asked.add(peerId);
-    queue.splice(0, queue.length, ...queue.filter((peerId) => !round.asked.has(peerId) && !round.askedAsOwner.has(peerId)));
+    const window = queue.filter((peerId) => !round.reserved.has(peerId)).slice(0, RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1);
+    for (const peerId of window) round.reserved.add(peerId);
+    queue.splice(0, queue.length, ...queue.filter((peerId) => !round.reserved.has(peerId)));
     return window;
   };
 
@@ -205,7 +205,7 @@ async function askConnectedPeers(agent: DKGAgent, round: PeerRound): Promise<boo
       before = setAside.length;
       if (seen.size >= round.maxPeers) break;
       await add(agent.resolveRfc64UnregisteredAuthoritySeedPeersV1({ contextGraphId: round.contextGraphId })
-        .filter((peerId) => !seen.has(peerId) && !round.askedAsOwner.has(peerId))
+        .filter((peerId) => !seen.has(peerId) && !round.reserved.has(peerId))
         .slice(0, round.maxPeers - seen.size));
       // A window that peers were taken out of is filled up from the next one.
     } while (setAside.length > before && ready.length < RFC64_UNREGISTERED_AUTHORITY_MAX_FANOUT_PEERS_V1);
