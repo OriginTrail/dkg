@@ -16,9 +16,9 @@ share_shape() {
   started="$(date +%s)"; job=""
   while :; do
     answer="$(api "$author" POST "/api/knowledge-assets/$name/swm/share-async" "$body")"; code="$(code_of "$answer")"
-    case "$code:$(field "$(body_of "$answer")" admissionOutcome)" in
-      200:*|503:indeterminate) job="$(field "$(body_of "$answer")" jobId)"; break ;;
-      409:*) job="$(field "$(body_of "$answer")" existingJobId)"; break ;;
+    case "$code:$(shapes admission "$code" "$(body_of "$answer")")" in
+      200:admitted|503:indeterminate) job="$(field "$(body_of "$answer")" jobId)"; break ;;
+      409:admitted) job="$(field "$(body_of "$answer")" existingJobId)"; break ;;
       503:not_admitted) [ $(( $(date +%s) - started )) -lt "$JOB_SECS" ] || break; sleep 2 ;;
       *) break ;;
     esac

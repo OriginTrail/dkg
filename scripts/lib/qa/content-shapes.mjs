@@ -25,6 +25,7 @@
 //       sub-graph the asset was shared into; its assets live in graphs below it.
 //       Exit 0 present, 1 absent or partial (ask again), 4 present with another value.
 
+import { shareAdmission } from './share-admission.mjs';
 import { tsImport } from 'tsx/esm/api';
 import { startedDirectly } from '../started-directly.mjs';
 
@@ -104,16 +105,17 @@ export function assetBody(key, contextGraphId, name, subject, subGraphName) {
 export function literalOf(cell) {
   if (cell !== null && typeof cell === 'object') {
     if (typeof cell.value !== 'string' || cell.type === 'uri' || cell.type === 'bnode') return null;
-    const language = cell['xml:lang'] || cell.lang;
-    if (language) return { value: cell.value, language, datatype: null };
-    const datatype = cell.datatype === XSD + 'string' ? null : cell.datatype;
-    return { value: cell.value, datatype: typeof datatype === 'string' ? datatype : null };
+    return normalized(cell.value, cell['xml:lang'] || cell.lang, cell.datatype);
   }
   if (typeof cell !== 'string' || cell[0] !== '"') return null;
   const term = parseStoreLiteralTerm(cell, { combineSurrogatePairs: true });
   if (!term) return null;
-  if (term.kind === 'language') return { value: term.value, language: term.language, datatype: null };
-  return { value: term.value, datatype: term.kind === 'typed' && term.datatype !== XSD + 'string' ? term.datatype : null };
+  return normalized(term.value, term.kind === 'language' && term.language, term.kind === 'typed' && term.datatype);
+}
+
+function normalized(value, language, datatype) {
+  if (language) return { value, language, datatype: null };
+  return { value, datatype: typeof datatype === 'string' && datatype !== XSD + 'string' ? datatype : null };
 }
 
 function durationSeconds(lexical) {
@@ -185,6 +187,11 @@ function main(argv) {
   const [command, ...args] = argv;
   if (command === 'list') return SHAPES.forEach(s => console.log(s.key));
   if (command === 'describe') return console.log(shape(args[0]).what);
+  if (command === 'admission') {
+    let json;
+    try { json = JSON.parse(args[1]); } catch { json = null; }
+    return console.log(shareAdmission({ status: Number(args[0]), json }) ?? 'refused');
+  }
   if (command === 'body') {
     const [key, contextGraphId, name, subject, subGraphName] = args;
     if (!key || !contextGraphId || !name || !subject) throw new Error('usage: body <key> <contextGraphId> <name> <subject> [subGraphName]');

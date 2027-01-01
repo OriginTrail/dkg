@@ -171,6 +171,7 @@ test('store cells keep raw controls, surrogate pairs, and text datatype semantic
     assert.deepEqual(literalOf(`"${value}"`), { value, datatype: null });
   }
   assert.deepEqual(literalOf(`"${BS}uD83D${BS}uDE00"`), { value: String.fromCodePoint(0x1f600), datatype: null });
+  for (const code of ['uD83D', 'uDE00']) assert.equal(literalOf(`"${BS}${code}"`), null);
   assert.equal(literalOf(`"${BS}U00110000"`), null);
   const value = 'first plain asset';
   const check = o => checkRows('plain', rowsOf('plain', ROOT).map(row => ({ ...row, o })), ROOT).verdict;
@@ -186,16 +187,27 @@ test('store cells reject bare datatypes and raw line breaks', () => {
   }
 });
 
-function runWorkflow(failure, admissions = ['200:accepted:job'], receiver = ['changed']) {
-  const graph = 'did:dkg:context-graph:cg/_shared_memory';
+function runWorkflow(failure, admissions = ['200:accepted:job'], receiver = ['changed'], sub = '') {
+  const graph = `did:dkg:context-graph:cg/${sub ? sub + '/' : ''}_shared_memory`;
   const here = fileURLToPath(new URL('./fixtures', import.meta.url));
   const right = rowsOf('plain', graph);
   const responses = { ready: right, missing: [], changed: right.map(row => ({ ...row, o: '"changed"' })) };
-  return spawnSync('bash', [`${here}/content-shapes-workflow.sh`], { encoding: 'utf8', env: {
-    ...process.env, ADMISSIONS: admissions.join('\n'), HERE: here, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
+  return spawnSync('bash', [`${here}/content-shapes-workflow.bash`], { encoding: 'utf8', env: {
+    ...process.env, SUB: sub, ADMISSIONS: admissions.join('\n'), HERE: here, CLI: cli, END_STATE: failure ? 'failed' : 'succeeded',
     RIGHT: JSON.stringify(right), RECEIVER: receiver.map(key => JSON.stringify(responses[key])).join('\n'),
   } });
 }
+
+test('the creation, share and query use the same sub-graph and asset', () => {
+  const result = runWorkflow(false, undefined, ['ready'], 'shapes');
+  assert.equal(result.status, 0, result.stderr);
+  const [asset, share] = result.stderr.split('\n').filter(line => line.startsWith('body ')).map(line => JSON.parse(line.slice(5)));
+  assert.equal(asset.subGraphName, 'shapes');
+  assert.deepEqual(share, { contextGraphId: 'cg', subGraphName: 'shapes', entities: 'all' });
+  assert.ok(result.stderr.includes(`<${asset.quads[0].subject}>`));
+  assert.match(result.stderr, /query .*"contextGraphId":"cg","includeContextGraphPartitions":true/);
+  assert.doesNotMatch(result.stdout, /BAD/);
+});
 
 test('retries only the missing receiver and reports success after arrival', () => {
   const result = runWorkflow(false, undefined, ['missing', 'ready']);
