@@ -182,9 +182,13 @@ export class PendingPublishRegistry {
     for (const [ual, record] of this.entries) yield [ual, record.pending];
   }
   confirm(ual: string, promote: (pending: PendingPublish) => Promise<boolean>): Promise<boolean> {
+    return this.confirmCandidate(ual, undefined, promote).then(result => result ?? false);
+  }
+  /** Undefined means a stale candidate. A failed verification is definitive. */
+  confirmCandidate(ual: string, expected: PendingPublish | undefined, promote: (pending: PendingPublish) => Promise<boolean>): Promise<boolean | undefined> {
     return withKeyedLocks(this.admissionLocks, [ual], async () => {
       const pending = this.get(ual);
-      if (!pending || pending.cleanupStarted) return false;
+      if (!pending || pending.cleanupStarted || (expected && pending !== expected)) return undefined;
       return promote(pending);
     });
   }

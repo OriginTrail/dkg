@@ -442,6 +442,39 @@ describe('default pending publish recovery and expiry', () => {
     } finally { writing.release(); await initializing; await handler.pausePendingExpiry(); await store.close(); }
   });
 
+  it('skips a stale UAL reference but stops on a live verification failure', async () => {
+    const store = new OxigraphStore();
+    const handler = new PublishHandler(store, new TypedEventBus(), { confirmationRecovery: 'disabled' });
+    const registry = pendingRegistry(handler);
+    try {
+      expect(decodePublishAck(await handler.handler(publish, publishPeer('first'))).accepted).toBe(true);
+      const first = registry.get(ual)!;
+      const replaced = { ...first };
+      const entered = gate(), release = gate();
+      const replace = registry.admit(ual, async accept => {
+        entered.release();
+        await release.promise;
+        accept(replaced, async () => {});
+      }, first);
+      await entered.promise;
+      const promote = vi.fn(async () => true);
+      const waiting = registry.confirmCandidate(ual, first, promote);
+      release.release();
+      await replace;
+      expect(await waiting).toBeUndefined();
+      expect(promote).not.toHaveBeenCalled();
+      const second = `did:dkg:mock:0/${author}/2`;
+      await registry.admit(second, async accept => accept({
+        ...first, ual: second, expectedStartKAId: 2n, expectedEndKAId: 2n,
+      }, async () => {}), first);
+      expect(await handler.confirmByMerkleRoot(root, {
+        publisherAddress: author, startKAId: 2n, endKAId: 2n, chainId: 'mock:0',
+      })).toBe(false);
+      expect(registry.get(ual)).toBe(replaced);
+      expect(registry.has(second)).toBe(true);
+    } finally { await handler.pausePendingExpiry(); await store.close(); }
+  });
+
   it.each([false, true])('keeps the later root match available after cleanup starts (restart=%s)', async restart => {
     vi.useFakeTimers();
     const blocked = gate(), writing = gate();
@@ -565,7 +598,7 @@ describe('default pending publish recovery and expiry', () => {
     } finally { blocked.release(); await handler.pausePendingExpiry(); await store.close(); }
   });
 
-  it('preserves a newer tentative update when a failed SWM drop is retried', async () => {
+  it.each([true, false])('retries failed SWM cleanup under the version lock (replaced=%s)', async replaced => {
     vi.useFakeTimers();
     const entry = journalEntry({ ual, createdAt: Date.now() - 7_200_000, rootEntities: [],
       contentScopeVersion: GRAPH_KA_CONTENT_SCOPE_VERSION, assertionVersion: '1' });
@@ -580,11 +613,20 @@ describe('default pending publish recovery and expiry', () => {
     const drop = store.dropGraph.bind(store);
     const spy = vi.spyOn(store, 'dropGraph').mockImplementationOnce(drop).mockRejectedValueOnce(new Error('SWM busy'));
     try {
-      await store.insert([version('1')]);
+      await store.insert([version('1'), ...graphs.map(graph => ({ graph, subject: ual, predicate: 'urn:p', object: '"original"' }))]);
       expect(await handler.restorePendingPublishes()).toBe(1);
       await vi.advanceTimersByTimeAsync(10);
       expect(rows[0]?.cleanupStarted).toBe(true);
       expect(spy.mock.calls.map(([graph]) => graph)).toEqual(graphs);
+      if (!replaced) {
+        const exists = (graph: string) => store.query(`ASK { GRAPH <${graph}> { <${ual}> ?p ?o } }`);
+        await expect(exists(graphs[1]!)).resolves.toMatchObject({ value: true });
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect(spy.mock.calls.map(([graph]) => graph)).toEqual([...graphs, ...graphs]);
+        for (const graph of [...graphs, meta]) await expect(exists(graph)).resolves.toMatchObject({ value: false });
+        expect(rows).toEqual([]);
+        return;
+      }
       await withMaterializationLock(meta, ual, async () => {
         await vi.advanceTimersByTimeAsync(30_001);
         expect(spy).toHaveBeenCalledTimes(2);

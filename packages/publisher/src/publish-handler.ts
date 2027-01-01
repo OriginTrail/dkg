@@ -1,4 +1,4 @@
-import { readCurrentAssertionVersion } from './materialization-assertion-version.js';
+import { cleanupRestoredPublish } from './restored-publish-cleanup.js';
 import { PendingPublishRegistry, type PendingConfirmationRecoveryPolicy, type AcceptPendingPublish, type PendingPublish } from './pending-publish.js';
 import { resolvePublishConfirmationBound } from './publish-confirmation-bound.js';
 import { hasValidGraphScopedContent, isGraphPublishAccessPolicy, resolveGraphPublishAccess } from './graph-publish-envelope.js';
@@ -227,10 +227,9 @@ export class PublishHandler {
     const merkleHex = ethers.hexlify(merkleRoot);
     for (const [ual, pending] of this.pendingPublishes) {
       if (!pending.cleanupStarted && ethers.hexlify(pending.expectedMerkleRoot) === merkleHex) {
-        const confirmed = await this.confirmPublish(ual, { ...onChainData, merkleRoot }, ctx);
-        // The candidate may have expired while we waited for its UAL.
-        // A live candidate's failed verification is still definitive.
-        if (confirmed || (this.pendingPublishes.get(ual) === pending && !pending.cleanupStarted)) return confirmed;
+        const confirmed = await this.pendingPublishes.confirmCandidate(ual, pending, candidate =>
+          this.promotePending(candidate, { ...onChainData, merkleRoot }, ctx));
+        if (confirmed !== undefined) return confirmed;
       }
     }
     return false;
@@ -788,44 +787,12 @@ export class PublishHandler {
   }
 
   private async expireRestoredPublish(pending: PendingPublish): Promise<void> {
-    const { ual, graphScoped, contextGraphId } = pending;
-    const meta = this.graphManager.metaGraphUri(contextGraphId);
     try {
-      if (graphScoped) {
-        await withMaterializationLock(meta, ual, async () => {
-          if (await this.isPublishConfirmed(ual, contextGraphId)) return;
-          const current = await readCurrentAssertionVersion(this.store, meta, ual);
-          if (current !== undefined && current !== BigInt(graphScoped.assertionVersion)) return;
-          await this.store.dropGraph(graphScoped.vmGraph);
-          await this.store.dropGraph(graphScoped.swmGraph);
-          await deleteByPatternWithoutCount(this.store, { graph: meta, subject: ual });
-        });
-      } else {
-        await this.expireRestoredLegacy(pending, meta);
-      }
+      await cleanupRestoredPublish(this.store, this.graphManager, this.isPublishConfirmed.bind(this), pending);
     } catch (err) {
-      this.log.error(createOperationContext('publish'), `Failed to clean up expired restored publish: ${ual} — ${err instanceof Error ? err.message : String(err)}`);
+      this.log.error(createOperationContext('publish'), `Failed to clean up expired restored publish: ${pending.ual} — ${err instanceof Error ? err.message : String(err)}`);
       throw err;
     }
-  }
-
-  private async expireRestoredLegacy({ ual, contextGraphId, rootEntities }: PendingPublish, meta: string): Promise<void> {
-    if (await this.isPublishConfirmed(ual, contextGraphId)) return;
-    const graph = this.graphManager.dataGraphUri(contextGraphId);
-    // Admission shares the registry's per-context root locks. A newer owner
-    // may already be confirmed (and gone from memory) when a retry starts.
-    for (const root of rootEntities) {
-      const owners = await this.store.query(`SELECT ?owner WHERE { GRAPH <${assertSafeIri(meta)}> {
-        ?owner <http://dkg.io/ontology/rootEntity> <${assertSafeIri(root)}> .
-        FILTER(?owner != <${assertSafeIri(ual)}> && !STRSTARTS(STR(?owner), CONCAT(STR(<${assertSafeIri(ual)}>), "/")))
-      } } LIMIT 1`);
-      if (owners.type !== 'bindings') throw new Error('Missing root ownership result');
-      if (owners.bindings.length) continue;
-      await deleteByPatternWithoutCount(this.store, { graph, subject: root });
-      await this.store.deleteBySubjectPrefix(graph, root + '/.well-known/genid/');
-    }
-    await this.store.deleteBySubjectPrefix(meta, ual + '/');
-    await deleteByPatternWithoutCount(this.store, { graph: meta, subject: ual });
   }
 
   private async isPublishConfirmed(ual: string, contextGraphId: string): Promise<boolean> {
