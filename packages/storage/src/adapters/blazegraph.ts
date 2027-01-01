@@ -20,6 +20,7 @@ import type {
   ConstructResult,
 } from '../triple-store.js';
 import { registerTripleStoreAdapter } from '../triple-store.js';
+import { readCompleteBlazegraphResult } from './blazegraph-required-bindings.js';
 import { decodeSparqlJsonQueryResult } from '../sparql-json-query-result.js';
 import { quadToBlazegraphNQuad } from './blazegraph-nquads.js';
 import { SPARQL_QUERY_CONTENT_TYPE, SPARQL_UPDATE_CONTENT_TYPE } from './sparql-content-types.js';
@@ -680,26 +681,19 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
         return this.queryConstruct(trimmed, deadline, options);
       }
 
-      // Direct POST (W3C SPARQL 1.1 Protocol): send the query as the raw
-      // request body with `application/sparql-query` rather than URL-encoded
-      // form data. Form-encoded bodies (`query=...`) are parsed by Jetty's
-      // form handler, which caps at `maxFormContentSize` (~200 KB by default
-      // on stock Blazegraph) and rejects larger payloads with HTTP 400
-      // "Unable to parse form content". The direct-POST body is not form
-      // parsed, so large queries (e.g. CONSTRUCT/VALUES) are not capped.
-      // SPARQL_QUERY_CONTENT_TYPE carries charset=utf-8 (see sparql-content-types.ts).
-      const res = await this.postReadQuery(
-        trimmed,
-        'application/sparql-results+json',
-        deadline,
-        options?.maxResponseBytes,
-        'query',
-      );
-
-      const text = options?.maxResponseBytes === undefined
-        ? await deadline.waitFor(res.text())
-        : await deadline.waitFor(readResponseTextBounded(res, options.maxResponseBytes));
-      return decodeSparqlJsonQueryResult(text, isAsk ? 'ask' : 'select');
+      // Raw POST bypasses Jetty's form size limit. Keep any retry in this
+      // admission and under the same absolute deadline as the first read.
+      const read = async () => {
+        const res = await this.postReadQuery(
+          trimmed, 'application/sparql-results+json', deadline, options?.maxResponseBytes, 'query',
+        );
+        const text = options?.maxResponseBytes === undefined
+          ? await deadline.waitFor(res.text())
+          : await deadline.waitFor(readResponseTextBounded(res, options.maxResponseBytes));
+        return decodeSparqlJsonQueryResult(text, isAsk ? 'ask' : 'select');
+      };
+      return operation.kind === 'read' && operation.form === 'SELECT'
+        ? readCompleteBlazegraphResult(trimmed, read) : read();
       },
     );
     return operation.kind === 'read' && (storeOperation === undefined || isReadOnlyStoreOperation(storeOperation)) ? classifyStoreReadTransport(result) : result;
