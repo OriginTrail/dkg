@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSparqlKeyword, type PreparedSparqlQuery, type SparqlLexicalToken } from '@origintrail-official/dkg-rdf-utils/sparql';
 import { equalRowsAreOneMatch, numberUnionBranches } from './sparql-dedup-pattern.js';
-import { hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
+import { projectsEveryVariable } from './sparql-dedup-graph-pattern.js';
+import { hasOuterDefaultGraphPattern, hasTopLevelDefaultGraphPattern } from './sparql-default-graph-pattern.js';
 import { afterValuesTable } from './sparql-graph-block.js';
 import { readFilterExpressionEnd } from './sparql-expression-readers.js';
 import { createVariableAllocator } from './sparql-rewrite-names.js';
@@ -9,7 +10,13 @@ import { createGraphAccess } from './sparql-graph-access.js';
 import { transitionGraphScope } from './sparql-query-transition.js';
 import { ScopedQueryViolationError } from './scoped-query-error.js';
 
-export type OptionalRange = readonly [number, number];
+export interface OptionalRange {
+  open: number;
+  close: number;
+  keys: ReadonlySet<string>;
+  valuesEnd: number;
+  correlated: boolean;
+}
 
 function isSymbol(token: SparqlLexicalToken | undefined, value: string): boolean {
   return token?.kind === 'symbol' && token.logicalValue === value;
@@ -21,12 +28,20 @@ export function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | 
   const ranges: OptionalRange[] = [];
   const { where, prepared: { tokens } } = scope;
   if (!where || scope.hasGraphClause || scope.operation !== 'SELECT') return null;
+  const keys = new Set<string>();
+  let correlated = true;
   let i = where.openingTokenIndex + 1;
   while (i < where.closingTokenIndex) {
     if (isSymbol(tokens[i], '.')) { i++; continue; }
     if (isSparqlKeyword(tokens, i, 'VALUES')) {
+      const start = i;
       i = afterValuesTable(tokens, i + 1, scope.structure.parentheses.matchingTokenIndexes, scope.structure.braces.matchingTokenIndexes);
       if (i < 0) return null;
+      for (let j = start; j < i; j++) {
+        const t = tokens[j]!;
+        if (t.kind === 'variable') keys.add('?' + t.logicalValue.slice(1));
+        if (isSparqlKeyword(tokens, j, 'UNDEF')) correlated = false;
+      }
       continue;
     }
     if (!isSparqlKeyword(tokens, i, 'OPTIONAL')) return null;
@@ -34,8 +49,16 @@ export function singleEvaluation(scope: PreparedSparqlQuery): OptionalRange[] | 
     if (!isSymbol(tokens[i], '{')) return null;
     const end = scope.structure.braces.matchingTokenIndexes[i] ?? -1;
     if (end <= i) return null;
-    ranges.push([i, end]);
+    ranges.push({ open: i, close: end, keys: new Set(keys), valuesEnd: tokens[i - 1]!.start, correlated });
+    correlated = false;
+    for (let j = i + 1; j < end; j++) {
+      const t = tokens[j]!;
+      if (t.kind === 'variable') keys.add('?' + t.logicalValue.slice(1));
+    }
     i = end + 1;
+  }
+  if (hasOuterDefaultGraphPattern(scope)) {
+    throw new ScopedQueryViolationError('Blazegraph cannot isolate a projected or ordered graph expression over VALUES or OPTIONAL. Use an explicit GRAPH.');
   }
   return ranges;
 }
@@ -48,7 +71,7 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
   const allocate = createVariableAllocator(scope);
   const access = createGraphAccess('values', [...new Set(graphs)], allocate, 'blazegraph');
   let result = '', cursor = 0;
-  for (const [open, close] of ranges) {
+  for (const { open, close, keys, valuesEnd, correlated } of ranges) {
     const filters: string[] = [];
     const filterVars = new Set<string>();
     const variables = new Set<string>();
@@ -85,23 +108,27 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     let bindings = '';
     const local = new Set(variables);
     const where = scope.where!;
-    const left = tokens.slice(where.openingTokenIndex + 1, open - 1);
-    const keys = new Set(left.filter(t => t.kind === 'variable').map(t => '?' + t.logicalValue.slice(1)));
     // Mention in a nested OPTIONAL does not guarantee binding on the right.
     const outer = [...filterVars].filter(v => keys.has(v) || !variables.has(v));
     if (outer.length) {
       // Blazegraph evaluates filters on the right before joining the left.
       // Carry distinct keys into that evaluation, preserving left duplicates
       // only at the outer join. Never guess at unbound or optional keys.
-      if (left.some((_t, i) => isSparqlKeyword(left, i, 'OPTIONAL') || isSparqlKeyword(left, i, 'UNDEF'))
-        || outer.some(v => !keys.has(v))) {
+      if (!correlated || outer.some(v => !keys.has(v))) {
         throw new ScopedQueryViolationError('Use fully bound VALUES before a correlated OPTIONAL filter on Blazegraph.');
       }
-      const values = scope.source.slice(where.openEnd, tokens[open - 1]!.start);
+      const values = scope.source.slice(where.openEnd, valuesEnd);
       bindings = `{ SELECT DISTINCT ${outer.join(' ')} WHERE { ${values} } }`;
       outer.forEach(v => variables.add(v));
     }
-    if (!variables.size) continue;
+    // Ground matches also carry multiplicity. Keep a private projection
+    // variable unbound for wildcard queries so it never leaks to callers.
+    let witness = '';
+    if (!variables.size) {
+      const match = allocate('__dkgOptionalMatch');
+      variables.add(match);
+      if (!projectsEveryVariable(scope)) witness = ` BIND(true AS ${match})`;
+    }
     // Only eliminate graph copies when equal bindings are a single match.
     // A private branch number keeps otherwise equal UNION rows apart.
     const deduplicate = distinct && equalRowsAreOneMatch(inner);
@@ -112,7 +139,7 @@ export function localOptionals(scope: PreparedSparqlQuery, graphs: readonly stri
     const scopedRead = outer.some(v => local.has(v))
       ? `{ SELECT ${[...local, ...hidden].join(' ')} WHERE { ${read} } }` : read;
     const visible = [...variables].join(' ');
-    const query = `SELECT ${deduplicate ? 'DISTINCT ' : ''}${[visible, ...hidden].join(' ')} WHERE { ${scopedRead} ${bindings} ${filters.join(' ')} }`;
+    const query = `SELECT ${deduplicate ? 'DISTINCT ' : ''}${[visible, ...hidden].join(' ')} WHERE { ${scopedRead}${witness} ${bindings} ${filters.join(' ')} }`;
     result += scope.source.slice(cursor, tokens[open]!.end)
       + (hidden.length ? ` SELECT ${visible} WHERE { { ${query} } } ` : ` ${query} `);
     cursor = end;

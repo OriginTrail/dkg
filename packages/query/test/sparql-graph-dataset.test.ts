@@ -331,6 +331,13 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       .toThrow(/OPTIONAL/);
   });
 
+  it.each([
+    'SELECT (EXISTS { ?s <urn:p> ?x . ?x <urn:q> ?y } AS ?e) WHERE { VALUES ?s { <urn:a> } }',
+    'SELECT ?s WHERE { OPTIONAL { ?s ?p ?o } } ORDER BY EXISTS { ?s <urn:q> ?x }',
+  ])('refuses outer graph expressions that would read a merged dataset in %s', query => {
+    expect(() => rewriteGraphSet(scope(query), ['urn:g', 'urn:h'], 'values-union', 'blazegraph')).toThrow(/explicit GRAPH/);
+  });
+
   it('evaluates VALUES and an outer optional once over only the admitted dataset', async () => {
     const endpoint = process.env.BLAZEGRAPH_TEST_URL;
     const store = endpoint ? new BlazegraphStore(endpoint) : new OxigraphStore();
@@ -356,7 +363,17 @@ describe('rewriteGraphSet with a known and an unknown engine', () => {
       expect(await nested()).toMatchObject({ bindings: [{ s: prefix + '1' }] });
       const common = { subject: prefix + 'shared', predicate: 'urn:common', object: '"v"' };
       await store.insert([1, 2].map(n => ({ ...common, graph: prefix + n })));
+      const siblings = await run(`SELECT ?first ?second WHERE { VALUES ?key { 1 }
+        OPTIONAL { <${prefix}1> <urn:p> ?first } OPTIONAL { <${prefix}2> <urn:p> ?second } }`);
+      expect(siblings).toMatchObject({ bindings: [{ first: '"v"', second: '"v"' }] });
       for (const policy of ['deduplicated-values-union', 'distinct-values-union', 'values-union'] as const) {
+        for (const n of [0, 1, 2]) {
+          const fixed = scope(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { <${prefix}shared> <urn:common> "v" } }`);
+          const graphs = [...allowed.slice(0, n), allowed[2]!];
+          const result = await store.query(ready(rewriteGraphSet(fixed, graphs, policy, 'blazegraph')));
+          if (result.type !== 'bindings') throw new Error('expected count');
+          expect(result.bindings[0]?.n).toMatch(policy === 'values-union' && n === 2 ? /^"?2(?:$|")/ : /^"?1(?:$|")/);
+        }
         for (const body of ['VALUES ?x { 1 2 }', '{ ?s <urn:common> ?v } UNION { ?s <urn:common> ?v }']) {
           const query = scope(`SELECT (COUNT(*) AS ?n) WHERE { OPTIONAL { ${body} } }`);
           const output = await store.query(ready(rewriteGraphSet(query, allowed, policy, 'blazegraph')));

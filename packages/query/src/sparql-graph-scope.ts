@@ -275,6 +275,7 @@ export function rewriteGraphSet(
   engine: SparqlEngineFamily | null = null,
 ): GraphDatasetRewriteResult<GraphScopeUnsupportedReason> {
   if ('kind' in graphUris) return applyEmptyGraphDataset(scope, graphUris.absentGraph);
+  const deduplicate = policy === 'deduplicated-values-union' || policy === 'distinct-values-union';
   return applyGraphDataset(scope, graphUris, engine, (graphAccess) => {
     const allocate = createVariableAllocator(scope);
     const access = createGraphAccess(graphAccess, [...new Set(graphUris)], allocate, engine);
@@ -304,7 +305,7 @@ export function rewriteGraphSet(
       : hasRepeatedCompoundPath(scope) && !hasNestedSelect(scope) && new Set(graphUris).size <= MAX_CALLER_GRAPH_BRANCHES)) {
       strategies.unshift((input, graphs) => wrapWithGraphUnion(input, [...new Set(graphs)], alternatives ? { empty } : undefined));
     }
-    if (policy === 'deduplicated-values-union' || policy === 'distinct-values-union') {
+    if (deduplicate) {
       strategies.unshift((input, graphs) => wrapWithDeduplicatedGraphSelection(input, graphs, access, allocate));
     }
     let last = unsupported('strategy-rejected');
@@ -314,7 +315,7 @@ export function rewriteGraphSet(
       last = result;
     }
     return last;
-  }, policy === 'deduplicated-values-union' || policy === 'distinct-values-union');
+  }, deduplicate);
 }
 
 /** Scope a read to one graph on a store with this engine. */
