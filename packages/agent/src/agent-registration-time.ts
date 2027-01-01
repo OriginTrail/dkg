@@ -105,7 +105,8 @@ export async function planAgentRegistrationTimes(
   const remove: Quad[] = [];
   for (const [subject, update] of updates) {
     const plan = planRegistrationWrites(subject, held.get(subject) ?? [], update, nowMs);
-    if (plan.insert) insert.push(plan.insert);
+    if (!plan) continue;
+    if (plan.needsInsert) insert.push(plan.kept);
     for (const row of plan.remove) remove.push(row);
   }
   return { insert, remove };
@@ -114,12 +115,12 @@ export async function planAgentRegistrationTimes(
 /** Return the survivor even when it already exists and needs no insertion. */
 export function planRegistrationWrites(
   subject: string, held: readonly Quad[], update: readonly Quad[], nowMs: number,
-): { kept?: Quad; insert?: Quad; remove: Quad[] } {
+): { kept: Quad; needsInsert: boolean; remove: Quad[] } | undefined {
   const kept = earliestRegistrationQuad(subject, [...held, ...update].map(timeOf), nowMs);
-  if (!kept) return { remove: [] };
+  if (!kept) return undefined;
   // A SPARQL endpoint deletes a blank node as a pattern, which would take the kept time with it.
   const remove = held.filter(quad => quad.object !== kept.object && !quad.object.startsWith('_:'));
-  return held.some(quad => quad.object === kept.object) ? { kept, remove } : { kept, insert: kept, remove };
+  return { kept, needsInsert: !held.some(quad => quad.object === kept.object), remove };
 }
 
 /**

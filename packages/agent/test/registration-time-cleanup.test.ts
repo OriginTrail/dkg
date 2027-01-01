@@ -151,7 +151,9 @@ it('retries a failed offline registration cleanup on the next profile heartbeat'
     intervals.mockRestore();
     const past = Date.now() - first - 60_000;
     const rows = [time(past, 'offline'), time(past + 1, 'offline')];
-    await db.insert(rows);
+    // An earlier full page separates the successful retry from the offline subject.
+    const earlier = Array.from({ length: 1024 }, (_, index) => time(past, `early-${index}`));
+    await db.insert([...earlier, ...rows]);
     const read = db.query.bind(db);
     let attempts = 0;
     vi.spyOn(db, 'query').mockImplementation(async (query, options) => {
@@ -168,9 +170,12 @@ it('retries a failed offline registration cleanup on the next profile heartbeat'
     tick();
     await vi.waitFor(() => expect(attempts).toBe(1));
     expect(await times()).toEqual(rows.map(row => row.object));
-    tick();
+    await tick();
+    await vi.waitFor(() => expect(attempts).toBe(2));
+    expect(await times()).toEqual(rows.map(row => row.object));
+    await tick();
     await vi.waitFor(async () => expect(await times()).toEqual([rows[0]!.object]));
-    expect(attempts).toBe(2);
+    expect(attempts).toBe(3);
   } finally {
     intervals.mockRestore();
     await agent.stop();

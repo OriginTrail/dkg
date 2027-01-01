@@ -12,6 +12,30 @@ const predicate = DKG_ONTOLOGY.PROV_AT_TIME;
 type Probe = { phase: 'probe'; subject: string; previous?: string; after?: string };
 type Cursor = { phase: 'scan'; after?: string; anchor?: Quad } | Probe | { phase: 'finished' };
 
+type Page =
+  | { kind: 'complete'; groups: Map<string, Quad[]>; next: Cursor }
+  | { kind: 'oversized'; subject: string; rows: Quad[] };
+
+function classifyPage(bindings: readonly { s?: string; o?: string }[]): Page {
+  const boundary = bindings[PAGE]?.s;
+  const oversized = boundary !== undefined && boundary === bindings[0]?.s;
+  const groups = new Map<string, Quad[]>();
+  let last: string | undefined;
+  for (const { s: subject, o: object } of bindings) {
+    if (!subject || !object) throw new Error('Incomplete registration time binding');
+    if (!oversized && subject === boundary) break;
+    last = subject;
+    const quad = { graph: AGENT_REGISTRY_GRAPH, subject, predicate, object };
+    if (!isAgentRegistrationTime(quad)) continue;
+    const rows = groups.get(subject) ?? [];
+    rows.push(quad);
+    groups.set(subject, rows);
+  }
+  if (oversized && groups.size) return { kind: 'oversized', subject: boundary, rows: groups.get(boundary)! };
+  const next: Cursor = boundary === undefined ? { phase: 'finished' } : { phase: 'scan', after: last };
+  return { kind: 'complete', groups, next };
+}
+
 /**
  * Retire old heartbeat times even for agents that never sync again. One
  * bounded page per maintenance tick. The cursor is only an optimization.
@@ -72,42 +96,35 @@ export class RegistrationTimeCleanup {
         } ORDER BY STR(?s) LIMIT ${PAGE + 1}
       `, options);
       if (answer.type !== 'bindings') throw new Error('Expected registration time bindings');
-      const more = answer.bindings.length > PAGE;
-      const first = answer.bindings[0]?.s;
-      const boundary = more ? answer.bindings[PAGE]!.s : undefined;
-      const split = more && first === boundary;
-      let lastSubject: string | undefined;
-      const groups = new Map<string, Quad[]>();
-      for (const { s: subject, o: object } of answer.bindings) {
-        if (!subject || !object) throw new Error('Incomplete registration time binding');
-        if (!split && subject === boundary) break;
-        lastSubject = subject;
-        const quad = { graph: AGENT_REGISTRY_GRAPH, subject, predicate, object };
-        if (!isAgentRegistrationTime(quad)) continue;
-        const held = groups.get(subject) ?? [];
-        held.push(quad);
-        groups.set(subject, held);
-      }
+      const page = classifyPage(answer.bindings);
       const insert: Quad[] = [];
       const remove: Quad[] = [];
-      let anchor: Quad | undefined;
-      for (const [subject, held] of groups) {
-        const previous = split && cursor.anchor?.subject === subject ? [cursor.anchor] : [];
-        const plan = planRegistrationWrites(subject, held, previous, now);
-        if (plan.insert) insert.push(plan.insert);
+      let next: Cursor;
+      if (page.kind === 'oversized') {
+        const { subject, rows } = page;
+        const previous = cursor.anchor?.subject === subject ? [cursor.anchor] : [];
+        const plan = planRegistrationWrites(subject, rows, previous, now);
+        if (!plan) {
+          this.cursor = { phase: 'probe', subject, previous: cursor.after };
+          return 0;
+        }
+        if (plan.needsInsert) insert.push(plan.kept);
         remove.push(...plan.remove);
-        if (split) anchor = plan.kept;
+        next = { phase: 'scan', after: cursor.after, anchor: plan.kept };
+      } else {
+        for (const [subject, rows] of page.groups) {
+          const plan = planRegistrationWrites(subject, rows, [], now);
+          if (!plan) continue;
+          if (plan.needsInsert) insert.push(plan.kept);
+          remove.push(...plan.remove);
+        }
+        next = page.next;
       }
       // Insert the canonical survivor first. Exact deletes can then be
       // retried after any partial failure without losing the earliest value.
       if (insert.length) await store.insert(insert, options);
       if (remove.length) await store.delete(remove, options);
-      if (!more) this.cursor = { phase: 'finished' };
-      else if (!split || !groups.size) this.cursor = { phase: 'scan', after: lastSubject };
-      else if (!remove.length) this.cursor = { phase: 'probe', subject: first!, previous: cursor.after };
-      // Keep the survivor across split pages, even if unordered results
-      // put its stored copy outside the next page.
-      else this.cursor = { phase: 'scan', after: cursor.after, anchor };
+      this.cursor = next;
       return remove.length;
     });
   }
