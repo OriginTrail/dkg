@@ -13,6 +13,18 @@ import {
   readPreservedContextGraphCoreHosting,
 } from './context-graph-subscription-policy.js';
 
+interface RevisionState {
+  latest: number;
+  applied: number;
+  canceled: number;
+  pending: Set<number>;
+}
+
+/** The caller has already normalized the principal for the membership store. */
+export function membershipLaneKey(graph: string, type: string, principal: string): string {
+  return `${graph}\0${type}\0${principal}`;
+}
+
 /**
  * One owner for durable graph intent. Existing membership coalescing lanes and
  * strict subscription lanes retain their bounds and physical write ordering.
@@ -24,20 +36,24 @@ import {
 export class ContextGraphPersistenceCoordinator {
   private readonly membership = new ContextGraphMembershipPersistScheduler();
   private readonly subscription = new ContextGraphSubscriptionPersistScheduler();
-  private readonly revisions = new Map<string, number>();
-  private readonly appliedRevisions = new Map<string, number>();
-  private readonly canceledRevisions = new Map<string, number>();
-  private readonly pendingRevisions = new Map<string, Set<number>>();
+  private readonly revisions = new Map<string, RevisionState>();
 
   constructor(private readonly retainRevision: (id: string) => boolean) {}
 
-  revision(id: string): number | undefined { return this.revisions.get(id); }
-  revisionIds(): readonly string[] {
-    return [...new Set([...this.revisions.keys(), ...this.appliedRevisions.keys(),
-      ...this.canceledRevisions.keys(), ...this.pendingRevisions.keys()])];
+  private state(id: string): RevisionState {
+    let current = this.revisions.get(id);
+    if (!current) {
+      current = { latest: 0, applied: 0, canceled: 0, pending: new Set<number>() };
+      this.revisions.set(id, current);
+    }
+    return current;
   }
+
+  revision(id: string): number | undefined { return this.revisions.get(id)?.latest; }
+  revisionIds(): readonly string[] { return [...this.revisions.keys()]; }
+  hasRevisionState(id: string): boolean { return this.revisions.has(id); }
   pendingSubscriptionRevisions(id: string): readonly number[] {
-    return [...(this.pendingRevisions.get(id) ?? [])];
+    return [...(this.revisions.get(id)?.pending ?? [])];
   }
 
   hasSubscriptionLane(id: string): boolean { return this.subscription.hasLane(id); }
@@ -66,21 +82,20 @@ export class ContextGraphPersistenceCoordinator {
       current(): { subscription: ContextGraphSub | undefined; syncScoped: boolean; generationCurrent: boolean };
       afterWrite(persistence: ReturnType<typeof projectContextGraphSubscriptionPersistence>, targetCurrent: () => boolean): Promise<void>;
     },
-  ): Promise<{ persisted?: ContextGraphSubscriptionRecord } | undefined> {
+  ): Promise<void> {
     if (this.projectSubscription(input).action === 'skip') {
       this.clearRevisionIfIdle(input.contextGraphId);
       return;
     }
     const revision = options.revision ?? this.revision(input.contextGraphId);
-    const targetCurrent = () => {
-      const current = options.current();
+    const targetCurrent = (current: ReturnType<typeof options.current>) => {
       return current.generationCurrent && isContextGraphSubscriptionPersistenceTargetCurrent(
         options.captured, input, current.subscription,
-        { revision, pendingRevisions: this.pendingRevisions.get(input.contextGraphId), syncScoped: current.syncScoped },
+        { revision, pendingRevisions: this.revisions.get(input.contextGraphId)?.pending, syncScoped: current.syncScoped },
       );
     };
     this.beginRevision(input.contextGraphId, options.revision);
-    let outcome: { persisted?: ContextGraphSubscriptionRecord } | undefined;
+    let completed: ReturnType<typeof projectContextGraphSubscriptionPersistence> | undefined;
     try {
       await this.enqueueSubscription(input.contextGraphId, async () => {
         const persistence = input.subscription?.coreHosted === true
@@ -89,16 +104,15 @@ export class ContextGraphPersistenceCoordinator {
         if (persistence.action === 'skip') return;
         const current = options.current();
         const retired = persistence.action === 'delete' && current.subscription === undefined;
-        if (!retired && !targetCurrent()) return;
+        if (!retired && !targetCurrent(current)) return;
         if (persistence.action === 'delete') await store.delete(input.contextGraphId);
         else await store.save(persistence.record);
-        await options.afterWrite(persistence, targetCurrent);
-        outcome = persistence.action === 'save' ? { persisted: persistence.record } : {};
+        await options.afterWrite(persistence, () => targetCurrent(options.current()));
+        completed = persistence;
       });
-      if (outcome && options.acknowledge && this.claimRevision(input.contextGraphId, options.revision)) {
-        options.acknowledge(outcome.persisted);
+      if (completed && options.acknowledge && this.claimRevision(input.contextGraphId, options.revision)) {
+        options.acknowledge(completed.action === 'save' ? completed.record : undefined);
       }
-      return outcome;
     } finally {
       this.finishRevision(input.contextGraphId, options.revision);
     }
@@ -142,7 +156,7 @@ export class ContextGraphPersistenceCoordinator {
     subscription: Parameters<typeof projectJoinApprovalSubscriptionRecord>[1];
   }): Promise<void> {
     const { contextGraphId, subscription, membership, ...transaction } = input;
-    const key = `${contextGraphId}\0${membership.principalType}\0${membership.principalId}`;
+    const key = membershipLaneKey(contextGraphId, membership.principalType, membership.principalId);
     await this.enqueueMembership(key, () => this.enqueueSubscription(contextGraphId, () =>
       persistJoinApprovalTransaction({ ...transaction, membership,
         subscriptionRecord: projectJoinApprovalSubscriptionRecord(contextGraphId, subscription) }),
@@ -150,9 +164,7 @@ export class ContextGraphPersistenceCoordinator {
   }
 
   nextRevision(contextGraphId: string): number {
-    const revision = (this.revisions.get(contextGraphId) ?? 0) + 1;
-    this.revisions.set(contextGraphId, revision);
-    return revision;
+    return ++this.state(contextGraphId).latest;
   }
 
   cancelRevisions(contextGraphId: string, hasStore: boolean): void {
@@ -160,28 +172,20 @@ export class ContextGraphPersistenceCoordinator {
       this.clearRevisionIfIdle(contextGraphId);
       return;
     }
-    const revision = this.nextRevision(contextGraphId);
-    this.canceledRevisions.set(contextGraphId, revision);
+    const state = this.state(contextGraphId);
+    state.canceled = ++state.latest;
   }
 
   claimRevision(contextGraphId: string, revision?: number): boolean {
     if (revision == null) return false;
-    const canceledRevision = this.canceledRevisions.get(contextGraphId) ?? 0;
-    if (revision <= canceledRevision) return false;
-    const appliedRevision = this.appliedRevisions.get(contextGraphId) ?? 0;
-    if (revision <= appliedRevision) return false;
-    this.appliedRevisions.set(contextGraphId, revision);
+    const state = this.state(contextGraphId);
+    if (revision <= state.canceled || revision <= state.applied) return false;
+    state.applied = revision;
     return true;
   }
 
   private beginRevision(contextGraphId: string, revision?: number): void {
-    if (revision == null) return;
-    let pending = this.pendingRevisions.get(contextGraphId);
-    if (!pending) {
-      pending = new Set<number>();
-      this.pendingRevisions.set(contextGraphId, pending);
-    }
-    pending.add(revision);
+    if (revision != null) this.state(contextGraphId).pending.add(revision);
   }
 
   enqueueSubscription(
@@ -190,7 +194,7 @@ export class ContextGraphPersistenceCoordinator {
   ): Promise<void> {
     // The scheduler owns per-context-graph ordering, strict non-coalescing,
     // write-start timing (a microtask after admission), shutdown drain and
-    // bounds; the revision maps below stay the cancel/supersede layer on top of
+    // bounds; the revision state stay the cancel/supersede layer on top of
     // it. The returned promise rejects when the write (or admission) fails, so
     // an awaiting caller sees the failure. The lane keeps draining, so a failed
     // write does not stall the next one for this context graph.
@@ -213,21 +217,15 @@ export class ContextGraphPersistenceCoordinator {
 
   private finishRevision(contextGraphId: string, revision?: number): void {
     if (revision == null) return;
-    const pending = this.pendingRevisions.get(contextGraphId);
-    pending?.delete(revision);
-    if (pending && pending.size > 0) return;
-    this.pendingRevisions.delete(contextGraphId);
+    this.revisions.get(contextGraphId)?.pending.delete(revision);
     this.clearRevisionIfIdle(contextGraphId);
   }
 
   clearRevisionIfIdle(contextGraphId: string): void {
-    if ((this.pendingRevisions.get(contextGraphId)?.size ?? 0) > 0) return;
+    if ((this.revisions.get(contextGraphId)?.pending.size ?? 0) > 0) return;
     if (this.subscription.hasLane(contextGraphId)) return;
     if (this.retainRevision(contextGraphId)) return;
-    this.pendingRevisions.delete(contextGraphId);
     this.revisions.delete(contextGraphId);
-    this.appliedRevisions.delete(contextGraphId);
-    this.canceledRevisions.delete(contextGraphId);
   }
 
 }

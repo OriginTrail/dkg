@@ -178,10 +178,10 @@ describe('contextGraphPersistence.enqueueSubscription', () => {
     held.open();
     await first;
     // The first write left the lane busy, so idle cleanup must not run yet.
-    expect(agent.contextGraphPersistence.revisionIds().includes('cg')).toBe(true);
+    expect(agent.contextGraphPersistence.hasRevisionState('cg')).toBe(true);
     await second;
     await flush();
-    expect(agent.contextGraphPersistence.revisionIds().includes('cg')).toBe(false);
+    expect(agent.contextGraphPersistence.hasRevisionState('cg')).toBe(false);
   });
 
   it('rejects with the closed error after the subscription queue is closed', async () => {
@@ -423,6 +423,59 @@ describe('persistJoinApprovalStateStrict nesting', () => {
     expect(later).toHaveBeenCalledOnce();
     expect(membershipSaves).toHaveLength(2);
     expect(subscriptionSaves.map(row => row.id)).toEqual(['other-cg', 'join-cg']);
+  });
+
+  it('compensates a failed approval before a queued removal of that same member', async () => {
+    const { agent, membership } = joinAgent();
+    const held = gate(), entered = gate();
+    const order: string[] = [];
+    let present = true;
+    const store = agent.config.contextGraphMembershipStore;
+    store.loadAll = async () => [membership];
+    store.upsert = async () => { order.push('upsert'); present = true; };
+    store.delete = async () => { order.push('remove'); present = false; };
+    agent.scheduleRfc64CatalogResponsibilityReconciliationV1 = vi.fn();
+    agent.config.contextGraphSubscriptionStore.save = async () => {
+      entered.open();
+      await held.promise;
+      throw new Error('subscription failed');
+    };
+    const join = agent.persistJoinApprovalStateStrict('join-cg', membership, sub());
+    await entered.promise;
+    agent.deleteContextGraphMember('join-cg', 'node', 'peer-1');
+    await flush();
+    expect(order).toEqual(['upsert']);
+    held.open();
+    await expect(join).rejects.toThrow(/subscription failed/);
+    await agent.contextGraphPersistence.closeMembershipAndDrain();
+    expect(order).toEqual(['upsert', 'upsert', 'remove']);
+    expect(present).toBe(false);
+  });
+
+  it('does not coalesce a waiting approval into a background update for the same peer', async () => {
+    const { agent, membership, membershipSaves, subscriptionSaves } = joinAgent();
+    const held = gate(), entered = gate();
+    const blocker = agent.contextGraphPersistence.enqueueMembership('join-cg\0node\0peer-1', async () => {
+      entered.open();
+      await held.promise;
+    }, { strict: true });
+    await entered.promise;
+    const join = agent.persistJoinApprovalStateStrict('join-cg', membership, sub());
+    const update = agent.upsertContextGraphMember(membership, { reconcile: false });
+    await flush();
+    expect(membershipSaves).toHaveLength(0);
+    const counts: number[] = [];
+    const store = agent.config.contextGraphMembershipStore;
+    const save = store.upsert;
+    store.upsert = async (record: ContextGraphMembershipRecord) => {
+      counts.push(subscriptionSaves.length);
+      await save(record);
+    };
+    held.open();
+    await Promise.all([blocker, join, update]);
+    expect(counts).toEqual([0, 1]);
+    expect(membershipSaves).toHaveLength(2);
+    expect(subscriptionSaves).toHaveLength(1);
   });
 
   it('queues the nested subscription write behind an earlier subscription write for that graph', async () => {

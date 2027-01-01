@@ -1,3 +1,4 @@
+import { membershipLaneKey } from './context-graph-persistence-coordinator.js';
 import { captureCatalogSelection } from './internal/catalog-selection-transition.js';
 import { catchupPeerVerdict, classifyCatchupPlane } from './sync/catchup-proof.js';
 import { SwmCatchupRounds } from './sync/swm-catchup-rounds.js';
@@ -8023,7 +8024,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
         syncScoped: (this.config.syncContextGraphs ?? []).includes(contextGraphId),
       }),
       afterWrite: (persistence, targetCurrent) => this.retirePersistedContextGraphNamePredecessors(input, persistence, targetCurrent, options?.retiredNamePredecessor),
-    }).then(() => undefined).catch((err) => {
+    }).catch((err) => {
       this.log.warn(createOperationContext('system'),
         `Failed to persist context-graph subscription for "${contextGraphId}": ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -8205,7 +8206,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       ...record,
       principalId: this.normalizeMembershipPrincipal(record.principalType, record.principalId),
     };
-    const key = `${normalizedRecord.contextGraphId}\0${normalizedRecord.principalType}\0${normalizedRecord.principalId}`;
+    const key = membershipLaneKey(normalizedRecord.contextGraphId, normalizedRecord.principalType, normalizedRecord.principalId);
     const write = this.contextGraphPersistence.enqueueMembership(
       key,
       () => store.upsert({ ...normalizedRecord, updatedAt: Date.now() }),
@@ -8289,7 +8290,7 @@ export class LifecycleSyncMethods extends DKGAgentBase {
       return;
     }
     const normalizedPrincipalId = this.normalizeMembershipPrincipal(principalType, principalId);
-    const key = `${contextGraphId}\0${principalType}\0${normalizedPrincipalId}`;
+    const key = membershipLaneKey(contextGraphId, principalType, normalizedPrincipalId);
     void this.contextGraphPersistence.enqueueMembership(
       key,
       () => store.delete(contextGraphId, principalType, normalizedPrincipalId),
