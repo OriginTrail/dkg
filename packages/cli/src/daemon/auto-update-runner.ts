@@ -28,7 +28,7 @@ import {
 import type { UpdateCheckOutcome, UpdateHoldoffGate } from './auto-update-holdoff-gate.js';
 import { rolledBackVersion } from '../update/rollback-avoidance.js';
 import type { LastUpdateCheck } from './state.js';
-import type { ResolvedAutoUpdateConfig } from '../config.js';
+import { dkgDir, type ResolvedAutoUpdateConfig } from '../config.js';
 
 /** An npm version check as a gate outcome. `no-target` is definitive: the
  *  channel has nothing to install until a release is published to it. */
@@ -59,20 +59,7 @@ export function gitCheckOutcome(status: CommitCheckStatus): UpdateCheckOutcome {
   return { status: 'failed' };
 }
 
-/**
- * Re-check the npm channel target after the hold-off. Private to the runner — an
- * adapter over the already-public `checkForNpmVersionUpdate`, not part of the
- * daemon's API.
- */
-export async function resolveCurrentNpmTarget(
-  log: (msg: string) => void,
-  allowPrerelease: boolean,
-  channel?: string,
-): Promise<UpdateCheckOutcome> {
-  return npmCheckOutcome(await checkForNpmVersionUpdate(log, allowPrerelease, channel));
-}
-
-/** Git counterpart to {@link resolveCurrentNpmTarget}: re-check the ref tip. Runner-private. */
+/** Re-check the Git ref tip after the hold. Runner-private. */
 export async function resolveCurrentGitTarget(
   au: ResolvedAutoUpdateConfig,
   log: (msg: string) => void,
@@ -109,7 +96,7 @@ export function createNpmUpdateRunCheck(deps: NpmUpdateRunCheckDeps): () => Prom
     delete deps.lastUpdateCheck.skippedRollbackVersion;
     if (outcome.status !== 'available') return outcome;
     try {
-      if (outcome.target !== await rolledBackVersion()) return outcome;
+      if (outcome.target !== await rolledBackVersion(dkgDir())) return outcome;
       deps.lastUpdateCheck.skippedRollbackVersion = outcome.target;
       deps.log(`Auto-update (npm): skipping ${outcome.target} after manual rollback.`);
       return { status: 'none' };

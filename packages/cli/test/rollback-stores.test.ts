@@ -144,8 +144,8 @@ function confirmedPlacementCount(): number {
   }
 }
 
-async function writeTargetSlot(version: string): Promise<void> {
-  const cli = join(wiring.root, 'releases', 'b', 'packages', 'cli');
+async function writeTargetSlot(version: string, slot = 'b'): Promise<void> {
+  const cli = join(wiring.root, 'releases', slot, 'packages', 'cli');
   await mkdir(join(cli, 'dist'), { recursive: true });
   await writeFile(join(cli, 'dist', 'cli.js'), '');
   await writeFile(join(cli, 'package.json'), JSON.stringify({ version }));
@@ -189,6 +189,32 @@ afterEach(async () => {
 });
 
 describe('dkg rollback readies the local stores for the target version', () => {
+  const marker = () => join(wiring.root, 'rolled-back-npm-version');
+  it.each(['10.0.26', '10.0.27'])('records only the departed Core slot, active version %s', async active => {
+    await writeTargetSlot(active, 'a');
+    await writeTargetSlot('10.0.26');
+    expect(await rollback()).toBeUndefined();
+    if (active === '10.0.26') expect(existsSync(marker())).toBe(false);
+    else expect(await readFile(marker(), 'utf8')).toBe(active);
+  });
+
+  it.each(['updated', 'failed'])('records the Edge version only for a successful activation (%s)', async result => {
+    wiring.role = 'edge';
+    wiring.install = result;
+    await writeFile(join(wiring.root, 'previous-version'), '10.0.25');
+    expect(await rollback()).toBe(result === 'updated' ? undefined : 1);
+    if (result === 'updated') expect(await readFile(marker(), 'utf8')).toBe(wiring.current);
+    else expect(existsSync(marker())).toBe(false);
+  });
+
+  it('keeps the marker untouched when Core cannot stop', async () => {
+    await writeTargetSlot('10.0.27', 'a');
+    await writeTargetSlot('10.0.26');
+    wiring.stops = false;
+    expect(await rollback()).toBe(1);
+    expect(existsSync(marker())).toBe(false);
+  });
+
   it.each([
     ['edge-missing', 'No rollback target recorded'],
     ['edge-empty', 'previous-version is empty'],

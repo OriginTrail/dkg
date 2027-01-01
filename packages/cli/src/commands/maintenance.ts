@@ -1,5 +1,5 @@
 import { rememberRollback } from '../update/rollback-avoidance.js';
-import { readRollbackTarget } from '../update/rollback-target.js';
+import { readRollbackTarget, readSlotRelease } from '../update/rollback-target.js';
 import { Command } from 'commander';
 import { existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
@@ -24,7 +24,7 @@ import {
   readApiPort, dkgDir, logPath, ensureDkgDir, removeApiPort,
   apiPortPath,
   resolveChainConfig,
-  swapSlot,
+  swapSlot, releasesDir, slotEntryPoint,
   isStandaloneInstall, repoDir, isDkgMonorepo,
   resolveContextGraphs, resolveNetworkDefaultContextGraphs,
   readNodeRoleFromConfigSync,
@@ -208,7 +208,7 @@ program
         );
         process.exit(1);
       }
-      await rememberRollback(currentVersion, console.warn);
+      await rememberRollback(dkgDir(), currentVersion, console.warn);
       console.log(`Rolled back to ${targetVersion}. Run "dkg start" to start with the rolled-back version.`);
       return;
     }
@@ -222,7 +222,10 @@ program
 
     const targetVersion = selected.version;
     if (!await checkRollbackStores(dkgDir(), targetVersion, currentVersion)) process.exit(1);
-    // A Core activates the rollback target by switching its blue-green slot.
+    // The CLI may itself run from the inactive slot. Snapshot the slot
+    // being left before the swap so the next update skips the right build.
+    const activeEntry = slotEntryPoint(join(releasesDir(), target === 'b' ? 'a' : 'b'));
+    const departed = activeEntry ? readSlotRelease(activeEntry).version : null;
     if (!await executeRollbackActivation(() => swapSlot(target), {
       stopDaemon: stopDaemonIfRunning,
       prepareStores: () => prepareRollbackStores(dkgDir(), targetVersion, currentVersion),
@@ -230,7 +233,8 @@ program
     })) {
       process.exit(1);
     }
-    if (targetVersion !== currentVersion) await rememberRollback(currentVersion, console.warn);
+    if (departed && targetVersion !== departed) await rememberRollback(dkgDir(), departed, console.warn);
+    else if (!departed) console.warn('Cannot read the departing slot version. Check automatic updates before restarting.');
     const commitFile = join(dkgDir(), '.current-commit');
     const versionFile = join(dkgDir(), '.current-version');
     if (existsSync(join(targetDir, '.git'))) {
