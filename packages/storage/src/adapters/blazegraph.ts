@@ -393,17 +393,17 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
 
   async insert(quads: DKGQuad[], options?: QueryOptions): Promise<void> {
     if (quads.length === 0) return;
-    // The N-Quads body bypasses the SPARQL builders, and Blazegraph stores an
-    // RFC 3987-invalid IRI verbatim: every term is checked before admission.
-    checkBlazegraphObjects(quads);
-    statements.checkIris.insert(quads);
+    // N-Quads bypasses the SPARQL builders. Check before and after queuing.
+    const validate = () => {
+      checkBlazegraphObjects(quads);
+      statements.checkIris.insert(quads);
+    };
+    validate();
     await this.runStoreWork('insert', {
       ...options,
       source: options?.source ?? 'blazegraph.insert',
     }, async (deadline) => {
-      // The caller retains the input while the scheduler queues this operation.
-      checkBlazegraphObjects(quads);
-      statements.checkIris.insert(quads);
+      validate();
       assertQuadLiteralsMutf8Safe(quads, {
         maxBytes: JAVA_WRITE_UTF_MAX_BYTES,
         label: 'BlazegraphStore.insert',
@@ -489,7 +489,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     quads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
-    checkBlazegraphObjects(quads);
     const plan = prepareAtomicGraphReplace('blazegraph', graphUri, quads);
     try {
       await this.sparqlUpdate(
@@ -510,11 +509,13 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async replaceAssetGroup(assets: readonly AtomicAssetReplacement[], options?: QueryOptions): Promise<void> {
-    for (const a of assets) checkBlazegraphObjects(a.graphQuads, a.metadataQuads);
-    statements.checkIris.replaceAssetGroup(assets);
-    await this.withStoreAdmission('replaceAssetGroup', options, async deadline => {
+    const validate = () => {
       for (const a of assets) checkBlazegraphObjects(a.graphQuads, a.metadataQuads);
       statements.checkIris.replaceAssetGroup(assets);
+    };
+    validate();
+    await this.withStoreAdmission('replaceAssetGroup', options, async deadline => {
+      validate();
       // Choose the write strategy after admission. Receipt confirmation ends
       // publication; reclamation drains under the same physical scheduler slot.
       const bulk = buildBulkAssetGroupPlan(assets);
@@ -554,7 +555,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     metadataQuads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
-    checkBlazegraphObjects(graphQuads, metadataQuads);
     const plan = prepareAtomicGraphAndSubjectReplace(
       'blazegraph', graphUri, graphQuads, metaGraphUri, metadataSubject, metadataQuads,
     );
@@ -583,7 +583,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     // Blazegraph runs one UPDATE request (DELETE WHERE + INSERT DATA) as a single
     // transaction, so the subject is replaced atomically. No staging/cleanup: a
     // failed request commits nothing.
-    checkBlazegraphObjects(quads);
     const update = prepareAtomicSubjectReplace('blazegraph', graphUri, subject, quads);
     await this.sparqlUpdate(
       withReadGraphOperations(update, options),
@@ -599,7 +598,6 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     insertQuads: DKGQuad[],
     options?: QueryOptions,
   ): Promise<void> {
-    checkBlazegraphObjects(replacementQuads, insertQuads);
     const update = prepareAtomicSubjectAndInsert(
       'blazegraph', graphUri, subject, replacementQuads, insertQuads,
     );

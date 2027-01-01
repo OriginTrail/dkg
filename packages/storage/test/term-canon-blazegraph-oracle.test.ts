@@ -96,6 +96,30 @@ async function expectCrossBackendLeafAgreement(objects: string[]): Promise<void>
   expect(mismatches.length).toBe(0);
 }
 
+const lossy = [
+    ['-0004-03-01T00:01:00+04:00', 'dateTime'], ['-0004-03-01+14:00', 'date'],
+    ['--02-29', 'gMonthDay'], ['0009223372036854775808', 'integer'],
+    ['0170141183460469231732', 'decimal'], ['2026-06-29T12:00:00+05:60', 'dateTime'],
+    ['-0004-02-29T00:01:00+04:00', 'dateTime'], ['-0004-02-29+14:00', 'date'],
+    ['-0004-02-29', 'date'], ['1234567890-01-01', 'date'],
+  ];
+
+it.each(lossy)('blocks a lossy %s on insert before transport', async (value, kind) => {
+  const store = new BlazegraphStore('http://127.0.0.1:1/sparql');
+  try {
+    await expect(store.insert([{ graph: G, subject: 'urn:asset', predicate: 'urn:test', object: lit(value, kind) }])).rejects.toThrow(RangeError);
+  } finally { await store.close(); }
+});
+
+it.each([
+  ['--02-29oops', 'gMonthDay'], ['oops+05:60', 'dateTime'],
+  ['+oops', 'decimal'], ['00e3', 'integer'], ['+1.2e0', 'decimal'],
+])('does not reject preserved source spelling %s', (v, dt) => {
+  expect(() => checkBlazegraphObjects([{
+    graph: G, subject: 'urn:asset', predicate: 'urn:test', object: lit(v, dt),
+  }])).not.toThrow();
+});
+
 describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ blazegraph leaf agreement (#1386)', () => {
   beforeAll(async () => {
     blaze = new BlazegraphStore(BLAZEGRAPH_URL as string);
@@ -107,12 +131,7 @@ describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ 
     if (blaze) await blaze.dropGraph(G).catch(() => {});
   });
 
-  it.each([
-    ['--02-29', 'gMonthDay'], ['0009223372036854775808', 'integer'],
-    ['0170141183460469231732', 'decimal'], ['2026-06-29T12:00:00+05:60', 'dateTime'],
-    ['-0004-02-29T00:01:00+04:00', 'dateTime'], ['-0004-02-29+14:00', 'date'],
-    ['-0004-02-29', 'date'], ['1234567890-01-01', 'date'],
-  ])('refuses lossy %s before storing any part of the asset', async (v, dt) => {
+  it.each(lossy)('refuses lossy %s before storing any part of the asset', async (v, dt) => {
     const graph = G + ':lossy:' + graphSeq++;
     const object = lit(v, dt);
     const safe = lit('1', 'integer');
@@ -123,13 +142,8 @@ describe.skipIf(!BLAZEGRAPH_URL)('term-canon cross-backend oracle: oxigraph ⇄ 
     } finally { await oxi.dropGraph(graph); await blaze.dropGraph(graph); }
   });
 
-  it.each([
-    ['-0004-03-01T00:01:00+04:00', 'dateTime'], ['-0004-03-01+14:00', 'date'],
-    ['+oops', 'decimal'], ['00e3', 'integer'], ['+1.2e0', 'decimal'],
-  ])('does not reject preserved source spelling %s', (v, dt) => {
-    expect(() => checkBlazegraphObjects([{
-      graph: G, subject: 'urn:asset', predicate: 'urn:test', object: lit(v, dt),
-    }])).not.toThrow();
+  it('retains leaf agreement across calendar rollover', async () => {
+    await expectCrossBackendLeafAgreement([lit('-0004-03-02T00:01:00+04:00', 'dateTime'), lit('-0004-03-02+14:00', 'date')]);
   });
 
   it('xsd:string elision', async () => {

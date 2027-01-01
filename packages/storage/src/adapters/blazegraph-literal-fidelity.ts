@@ -17,9 +17,14 @@ export function checkBlazegraphObjects(...groups: ReadonlyArray<readonly Quad[]>
     const value = raw ? decodeRdfLiteralBody(raw.body) : match[1]!;
     if (value === null) continue;
     let reason: string | undefined;
-    if (kind === 'gMonthDay' && value.startsWith('--02-29')) reason = 'February 29 is stored as March 1';
+    if (kind === 'gMonthDay' && /^--02-29(?:Z|[+-]\d\d:\d\d)?$/.test(value)) reason = 'February 29 is stored as March 1';
     if (kind === 'date' || kind === 'dateTime') {
-      if (/^-?\d{10,}-|^-\d+-02-29/.test(value)) reason = 'unsupported calendar date';
+      const calendar = kind === 'date'
+        ? /^-?\d{4,}-\d\d-\d\d(?:Z|[+-]\d\d:\d\d)?$/
+        : /^-?\d{4,}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)?$/;
+      if (!calendar.test(value)) continue;
+      // Both the lexical date and the UTC date matter for BCE leap days.
+      if (/^-?\d{10,}-|^-\d+-02-29/.test(value) || /^-\d+-02-29/.test(match[1]!)) reason = 'unsupported calendar date';
       if (/[+-]\d\d:[6-9]\d$/.test(value)) reason = 'invalid timezone minutes';
     }
     // The canonicalizer already removes padding in its numeric range.
