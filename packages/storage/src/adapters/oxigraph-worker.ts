@@ -1,3 +1,4 @@
+import { isStoreInternalLimitError, recordStoreInternalLimitError } from '../graph-catalog-internal-limit.js';
 import { storeGraphEnumerationVisibility } from '../graph-enumeration-visibility.js';
 import { serializableQueryOptions } from './serializable-query-options.js';
 import { registerStoreRecoveryGeneration, storeWorkerExecutionFailure } from '../store-recovery-generation.js';
@@ -405,7 +406,9 @@ export class OxigraphWorkerStore implements TripleStore, ReadGraphCapableAdapter
       if (!p) return;
       this.pending.delete(msg.id);
       if ('error' in msg) {
-        p.reject(deserializeWorkerErrorV1(msg.error));
+        const error = deserializeWorkerErrorV1(msg.error);
+        if (isStoreInternalLimitError(error)) recordStoreInternalLimitError(error);
+        p.reject(error);
       }
       else p.resolve(msg.result);
     });

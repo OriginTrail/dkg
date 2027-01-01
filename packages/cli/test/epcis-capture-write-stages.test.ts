@@ -3,6 +3,7 @@
  * been written, whatever kind of failure it was; `publishAsync` tells it when the writing begins. Here the route runs
  * the agent's own `publishAsync` and the real publish queue, with a failure at one step at a time.
  */
+import { Logger } from '@origintrail-official/dkg-core';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
@@ -26,7 +27,7 @@ const DOCUMENT = {
 type Step = 'graphLookup' | 'draft' | 'contentWrite' | 'finalize' | 'share' | 'publishIntent' | 'jobWrite' | 'afterJobWrite';
 
 /** Capture through the route with `failure` thrown at `step`; also returns the publish jobs that were stored. */
-async function captureFailingAt(step: Step, failure: Error, subGraphName?: string) {
+async function captureFailingAt(step: Step, failure: Error, subGraphName?: string, onEnd?: () => void) {
   let assetName = '';
   const at = <T>(here: Step, value: T) => async () => { if (step === here) throw failure; return value; };
   const inner = new OxigraphStore();
@@ -69,7 +70,7 @@ async function captureFailingAt(step: Step, failure: Error, subGraphName?: strin
   const res = Object.assign(new EventEmitter(), {
     statusCode: 0, headers: {} as Record<string, string>, body: '', writableEnded: false,
     writeHead(status: number, headers: Record<string, string>) { this.statusCode = status; this.headers = headers; return this; },
-    end(body?: string) { this.body = body ?? ''; this.writableEnded = true; return this; },
+    end(body?: string) { this.body = body ?? ''; this.writableEnded = true; onEnd?.(); return this; },
   });
   const authentication = requestAuthentication({ kind: 'agent', agentAddress: AUTHOR, token: 'token' });
   await handleEpcisRoutes({
@@ -82,6 +83,25 @@ async function captureFailingAt(step: Step, failure: Error, subGraphName?: strin
   await inner.close();
   return { status: res.statusCode, retryAfter: res.headers['Retry-After'], body: JSON.parse(res.body) as Record<string, unknown>, jobs, assetName };
 }
+
+it('logs an internal store limit once after rendering the retryable capture response', async () => {
+  const events: string[] = [];
+  Logger.setSink(record => {
+    if (record.message.includes('answered 503 STORE_INTERNAL_LIMIT')) events.push('diagnostic');
+  });
+  try {
+    const error = Object.assign(new Error('catalog limit'), {
+      code: 'STORE_INTERNAL_LIMIT', limitName: 'STORE_GRAPH_CATALOG_MAX_BYTES', limitBytes: 12, actualBytes: 17,
+    });
+    const result = await captureFailingAt('graphLookup', error, undefined, () => events.push('end'));
+    expect(result.status).toBe(503);
+    expect(result.retryAfter).toBe('1');
+    expect(result.body).toMatchObject({ error: 'EnqueueFailed', retryable: true });
+    expect(events).toEqual(['end', 'diagnostic']);
+  } finally {
+    Logger.setSink(null);
+  }
+});
 
 const FAILURES = [
   ['a busy store', new StoreSchedulerBusyError('queue_full', 'normal', 'insert')],

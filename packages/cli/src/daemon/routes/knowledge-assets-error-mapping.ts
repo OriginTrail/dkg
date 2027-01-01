@@ -2,7 +2,7 @@ import { formatPromoteMessage } from '../promote-stage-diagnostics.js';
 import { AsyncLiftJobConflictError, LiftJobPendingChainProofError, isKnowledgeAssetWorkspaceHeadCorruptError, isWorkspaceAgentEncryptionKeyMissingError, WORKSPACE_RECIPIENT_KEY_MISSING_CODE } from '@origintrail-official/dkg-publisher';
 import { CATALOG_PUBLICATION_ADMISSION_CODE, isRetryableContextGraphAuthorityUnavailableError } from '@origintrail-official/dkg-agent';
 import { classifyPromoteAdmissionError } from './promote-admission-response.js';
-import type { AssertionFailureResponse } from './assertion-failure-response.js';
+import { renderAssertionFailure, type AssertionFailureResponse } from './assertion-failure-response.js';
 import {
   RECIPIENT_AUTHORITY_SITES,
   classifyPromoteRecoveryError,
@@ -27,6 +27,7 @@ import {
   payloadTooLargeResponseBody,
   classifyReconcileUnavailable,
   classifyStoreUnavailable,
+  respondIfStoreUnavailable,
   classifyChainRpcTransportStatus,
   sanitizeRpcMessage,
 } from '../http-utils.js';
@@ -310,7 +311,7 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
   if (e?.code === "OVERSIZED_RDF_LITERAL") return { status: 400, body: oversizedRdfLiteralResponseBody(e) };
   if (isPayloadTooLargeError(e)) return { status: 413, body: payloadTooLargeResponseBody(e) };
   const store = classifyStoreUnavailable(e);
-  if (store) return { status: 503, partialDisposition: 'unavailable', body: store.body, headers: { 'Retry-After': '1' } };
+  if (store) return { ...(store.diagnostic ? { storeDiagnostic: store.diagnostic } : {}), status: 503, partialDisposition: 'unavailable', body: store.body, headers: { 'Retry-After': '1' } };
   if (e?.name === "AssertionNotPersistedError" || e?.code === "ASSERTION_NOT_PERSISTED") {
     return { status: 409, body: {
       error: e.message, code: "ASSERTION_NOT_PERSISTED", contextGraphId: e.contextGraphId,
@@ -345,17 +346,17 @@ function classifyAssertionErrorBody(e: any): AssertionFailureResponse {
  * knowledge-asset write routes answer `e` as a retryable 503, and the
  * `Retry-After` they send with it. It says nothing of what was already written.
  */
-export function classifyRetryableUnavailable(e: unknown): { headers?: Record<string, string> } | undefined {
+export function classifyRetryableUnavailable(e: unknown): Pick<AssertionFailureResponse, 'headers' | 'storeDiagnostic'> | undefined {
   if (isRetryableContextGraphAuthorityUnavailableError(e)) {
     return { headers: { 'Retry-After': PUBLISH_AUTHORITY_RETRY_AFTER_SECONDS } };
   }
-  const { status, body, headers } = classifyAssertionError(e);
-  return status === 503 && body.retryable === true ? { headers } : undefined;
+  const { status, body, headers, storeDiagnostic } = classifyAssertionError(e);
+  return status === 503 && body.retryable === true ? { headers, storeDiagnostic } : undefined;
 }
 
 export function respondAssertionError(res: RequestContext["res"], e: any, context?: PromoteRecoveryContext): void {
   const failure = classifyAssertionError(e, context);
-  jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+  renderAssertionFailure(res, failure);
 }
 
 /** Only pre-publication immutable-identity failures receive this client classification. */
@@ -392,13 +393,8 @@ export function respondAsyncVmPublishError(
   // A store read may have an indeterminate outcome while this request has
   // not created a publish job. Keep these separate; enqueue itself may
   // persist a job before throwing, so never make a no-job claim then.
-  const storeUnavailable = classifyStoreUnavailable(err);
-  if (storeUnavailable) {
-    return jsonResponse(res, 503, {
-      ...storeUnavailable.body,
-      ...noJob,
-    }, undefined, { 'Retry-After': '1' });
-  }
+  if (respondIfStoreUnavailable(res, err, (response, body, headers) =>
+    jsonResponse(response, 503, { ...body, ...noJob }, undefined, headers))) return;
   if (phase === 'pre-enqueue' && respondCatalogPublicationAdmissionError(res, err)) return;
   if (respondPublicationPricingPolicyError(res, err)) return;
   if (err instanceof AsyncLiftJobConflictError) {

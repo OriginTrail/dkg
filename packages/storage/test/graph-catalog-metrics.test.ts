@@ -1,6 +1,8 @@
+import { createSortedUniqueStringCatalog } from '@origintrail-official/dkg-core';
+import { SortedGraphCatalogProjection } from '../src/sorted-graph-catalog-projection.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { metrics as otelMetrics } from '@opentelemetry/api';
-import { Logger, rebuildMetrics, type LogRecord } from '@origintrail-official/dkg-core';
+import { captureMetrics, named } from './graph-catalog-metric-capture.js';
+import { Logger, type LogRecord } from '@origintrail-official/dkg-core';
 import {
   GraphSetIndexStore,
   OxigraphStore,
@@ -17,33 +19,19 @@ import { measureGraphCatalogBytes } from '../src/graph-catalog-response-limit.js
 import { deserializeWorkerErrorV1, serializeWorkerErrorV1 } from '../src/worker-error-protocol.js';
 import { CountingStore, q } from './graph-set-index-store-harness.js';
 
-interface Recorded { metric: string; value: number; attributes: Record<string, unknown> }
-
-/** Capture instruments by name through a stand-in meter provider. */
-async function captureMetrics(run: () => Promise<void> | void): Promise<Recorded[]> {
-  const recorded: Recorded[] = [];
-  const instrument = (metric: string) => {
-    const note = (value: number, attributes?: Record<string, unknown>) => {
-      recorded.push({ metric, value, attributes: attributes ?? {} });
-    };
-    return { add: note, record: note };
-  };
-  const meter = { createGauge: instrument, createCounter: instrument, createHistogram: instrument, createUpDownCounter: instrument };
-  otelMetrics.setGlobalMeterProvider({ getMeter: () => meter } as never);
-  rebuildMetrics();
-  try {
-    await run();
-    return recorded;
-  } finally {
-    otelMetrics.disable();
-    rebuildMetrics();
-  }
-}
-
-const named = (recorded: Recorded[], metric: string) => recorded.filter(entry => entry.metric === metric);
 const CG = 'did:dkg:context-graph:';
 
 afterEach(() => vi.unstubAllEnvs());
+
+it('reuses the measured visible catalog only while its source is current', () => {
+  const visible = new SortedGraphCatalogProjection(graph => graph !== 'hidden');
+  const source = createSortedUniqueStringCatalog(['a', 'hidden']);
+  const first = visible.project(source);
+  expect(visible.project(source)).toBe(first);
+  expect(first.materializedBytes).toBe(measureGraphCatalogBytes(['a']));
+  const refreshed = visible.project(createSortedUniqueStringCatalog(['changed', 'hidden']));
+  expect(refreshed.materializedBytes).toBe(measureGraphCatalogBytes(['changed']));
+});
 
 describe('graph catalog metrics', () => {
   it('records the size and scan time of a published catalog without a context-graph label', async () => {
@@ -127,16 +115,13 @@ describe('graph catalog metrics', () => {
       .toEqual(failures.map(([, reason]) => ({ kind: 'rebuild', reason })));
   });
 
-  it('counts each node-side limit hit once, including one raised behind the worker boundary', async () => {
-    const error = new StoreInternalLimitError(STORE_GRAPH_CATALOG_LIMIT_NAME, 1, 2);
-    const envelope = serializeWorkerErrorV1(error);
+  it('decodes worker errors without counting an operation refusal', async () => {
+    const envelope = serializeWorkerErrorV1(new StoreInternalLimitError(STORE_GRAPH_CATALOG_LIMIT_NAME, 1, 2));
     const recorded = await captureMetrics(() => {
       expect(deserializeWorkerErrorV1(envelope)).toBeInstanceOf(StoreInternalLimitError);
-      expect(deserializeWorkerErrorV1({ ...envelope, limitName: 'UNLISTED_LIMIT' } as never)).toBeInstanceOf(StoreInternalLimitError);
+      expect(deserializeWorkerErrorV1(envelope)).toBeInstanceOf(StoreInternalLimitError);
     });
-    expect(named(recorded, 'dkg.query.internal_limit_total').map(entry => entry.attributes)).toEqual([
-      { limit: STORE_GRAPH_CATALOG_LIMIT_NAME }, { limit: 'other' },
-    ]);
+    expect(named(recorded, 'dkg.query.internal_limit_total')).toEqual([]);
   });
 
   it('labels a refusal by the query package\'s catalog bound with that bound\'s name', async () => {

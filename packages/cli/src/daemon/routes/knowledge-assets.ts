@@ -1,3 +1,4 @@
+import { renderAssertionFailure } from './assertion-failure-response.js';
 import { CG_NOT_REGISTERED_CODE, PUBLISH_NOT_FULL_SHARE_CODE } from '@origintrail-official/dkg-core';
 import { admitKnowledgeAssetVmPublish, type KnowledgeAssetVmAdmissionOptions } from '../../knowledge-asset-vm-admission.js';
 import { admitShareWhileConnected } from '../share-admission-lifetime.js';
@@ -50,7 +51,6 @@ import {
   validateRequiredContextGraphId,
   respondIfReconcileUnavailable,
   respondIfStoreUnavailable,
-  classifyStoreUnavailable,
   respondIfChainRpcTransportError,
   sanitizeRpcMessage,
   resolveRequiredWriteContextGraphId,
@@ -907,23 +907,10 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         error: unknown,
         phase: 'swm-share' | 'vm-publish',
       ): boolean => {
-        const classified = classifyStoreUnavailable(error);
-        if (!classified) return false;
-        jsonResponse(
-          res,
-          503,
-          {
-            created: true,
-            ...result,
-            phase,
-            ...classified.body,
-            retryAction: 'retry_same_knowledge_asset',
-            retryKnowledgeAssetName: name,
-          },
-          undefined,
-          { 'Retry-After': '1' },
-        );
-        return true;
+        return respondIfStoreUnavailable(res, error, (response, body, headers) => {
+          jsonResponse(response, 503, { created: true, ...result, phase, ...body,
+            retryAction: 'retry_same_knowledge_asset', retryKnowledgeAssetName: name }, undefined, headers);
+        }) !== null;
       };
       if (alsoShareSwm === true) {
         try {
@@ -953,7 +940,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
           const decision = synchronousShareFailureDecision(e, { contextGraphId: resolvedContextGraphId, name, subGraphName, phase: 'swm-share' });
           if (decision.partialDisposition === 'respond') {
             const failure = decision.response;
-            return jsonResponse(res, failure.status, partialDurableShareFailure(result, failure.body, name), undefined, failure.headers);
+            return renderAssertionFailure(res, failure, partialDurableShareFailure(result, failure.body, name));
           }
           Object.assign(result, decision.recovery);
           const { code, retryable } = decision.response.body;
@@ -1303,7 +1290,7 @@ export async function handleKnowledgeAssetsRoutes(ctx: RequestContext): Promise<
         return jsonResponse(res, 200, synchronousShareSuccessBody(share));
       } catch (e: any) {
         const failure = classifySynchronousShareFailure(e, { contextGraphId, name, subGraphName, phase: 'swm-share' });
-        return jsonResponse(res, failure.status, failure.body, undefined, failure.headers);
+        return renderAssertionFailure(res, failure);
       }
     }
 

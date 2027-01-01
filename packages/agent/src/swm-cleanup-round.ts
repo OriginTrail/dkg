@@ -13,7 +13,7 @@
 import {
   Logger, contextGraphMetaUri, contextGraphWorkspaceMetaGraphUri, createOperationContext, validateSubGraphName, type OperationContext,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, type TripleStore } from '@origintrail-official/dkg-storage';
+import { GraphManager, readGraphInventoryByPrefix, type TripleStore } from '@origintrail-official/dkg-storage';
 import type { DKGAgent } from './dkg-agent.js';
 import { hasOnlyEndedPublishes, runningPublishes } from './late-publish-record.js';
 import { expiredOperationsInUse, readOpenPublishes, type OpenPublishes } from './open-publish-retention.js';
@@ -224,11 +224,6 @@ async function cleanMetaGraph(round: Round, contextGraphId: string, metaGraph: s
   }
 }
 
-async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return store.listGraphsByPrefix
-    ? store.listGraphsByPrefix(prefix)
-    : (await store.listGraphs()).filter((graph) => graph.startsWith(prefix));
-}
 
 /**
  * Enumerate every SWM meta graph of one context graph: the root
@@ -244,7 +239,7 @@ async function listSharedMemoryMetaGraphs(store: TripleStore, contextGraphId: st
   const cgPrefix = `did:dkg:context-graph:${contextGraphId}/`;
   const metaSuffix = '/_shared_memory_meta';
   const metaGraphs = [rootMetaGraph];
-  for (const graph of await listGraphsByPrefix(store, cgPrefix)) {
+  for (const graph of (await readGraphInventoryByPrefix(store, cgPrefix)).graphs) {
     if (graph === rootMetaGraph || !graph.endsWith(metaSuffix)) continue;
     const subGraphName = graph.slice(cgPrefix.length, graph.length - metaSuffix.length);
     if (!validateSubGraphName(subGraphName).valid) continue;

@@ -1,3 +1,4 @@
+import { readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 // SPDX-License-Identifier: Apache-2.0
 
 import {
@@ -475,9 +476,8 @@ export class ContextGraphMetaProjection {
     return [...ids].sort();
   }
 
-  private async listGraphsByPrefix(prefix: string, options: QueryOptions): Promise<string[]> {
-    if (this.store.listGraphsByPrefix) return this.store.listGraphsByPrefix(prefix, options);
-    return (await this.store.listGraphs(options)).filter((graphUri) => graphUri.startsWith(prefix));
+  private async listGraphsByPrefix(prefix: string, options: QueryOptions): Promise<readonly string[]> {
+    return (await readGraphInventoryByPrefix(this.store, prefix, options)).graphs;
   }
 
   /**

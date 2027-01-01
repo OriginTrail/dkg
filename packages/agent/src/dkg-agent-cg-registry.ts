@@ -1,3 +1,4 @@
+import { readGraphInventoryByPrefix } from '@origintrail-official/dkg-storage';
 // SPDX-License-Identifier: Apache-2.0
 
 /**
@@ -105,7 +106,7 @@ import {
   contextGraphOnChainIdBindingQuery,
   contextGraphMetadataHomeGraph,
 } from '@origintrail-official/dkg-core';
-import { GraphManager, PrivateContentStore, createTripleStore, deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStore, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
+import { GraphManager, PrivateContentStore, createTripleStore, deleteByPatternWithoutCount, tryUpdateWithTouchedGraphs, type TripleStoreConfig, type Quad, type LargeLiteralStorageConfig } from '@origintrail-official/dkg-storage';
 import { EVMChainAdapter, NoChainAdapter, enrichEvmError, buildKnowledgeAssetUal, CONTEXT_GRAPH_AUTHORITY_RPC_SITES as CG_AUTH_RPC_SITES, withRpcRequestContext, withRpcUsageSite, type EVMAdapterConfig, type ChainAdapter, type ContextGraphAuthorityReadOptions, type ContextGraphAuthoritySnapshot, type CreateContextGraphParams, type CreateOnChainContextGraphParams, type CreateOnChainContextGraphResult, type TxResult, type V10PublishingConvictionAccountInfo } from '@origintrail-official/dkg-chain';
 import {
   DKGPublisher, PublishHandler, SharedMemoryHandler, UpdateHandler, ChainEventPoller, AccessHandler, AccessClient,
@@ -2354,7 +2355,7 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
     for (const suffix of ['assertion', ...[MemoryLayer.WorkingMemory, MemoryLayer.SharedWorkingMemory,
       MemoryLayer.VerifiableMemory].map(memoryLayerSlug)]) {
       const prefix = `${sgBase}/${suffix}/`;
-      for (const graph of await listGraphsByPrefix(this.store, prefix)) {
+      for (const graph of (await readGraphInventoryByPrefix(this.store, prefix)).graphs) {
         if (graph.startsWith(prefix)) await this.store.dropGraph(graph);
       }
     }
@@ -2568,10 +2569,4 @@ export class ContextGraphRegistryMethods extends DKGAgentBase {
 
   // ENDORSE
 
-}
-
-async function listGraphsByPrefix(store: TripleStore, prefix: string): Promise<string[]> {
-  return store.listGraphsByPrefix
-    ? store.listGraphsByPrefix(prefix)
-    : (await store.listGraphs()).filter((graph) => graph.startsWith(prefix));
 }
