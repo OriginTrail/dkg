@@ -9,11 +9,15 @@
  * answer.
  */
 export function shareAdmission(answer) {
+  return parseShareAdmission(answer)?.admission ?? null;
+}
+
+export function parseShareAdmission(answer) {
   const body = answer.json;
-  const named = typeof body?.jobId === 'string' && body.jobId !== '';
-  if (answer.status === 200) return named ? 'admitted' : null;
-  if (answer.status === 409) return body?.existingJobId ? 'admitted' : null;
+  const jobId = answer.status === 409 ? body?.existingJobId : body?.jobId;
+  const named = typeof jobId === 'string' && jobId.trim() !== '' && !/[\r\n]/.test(jobId);
+  if (answer.status === 200 || answer.status === 409) return named ? { admission: 'admitted', jobId } : null;
   if (answer.status !== 503 || body?.code !== 'PROMOTE_ADMISSION_UNAVAILABLE' || body.retryable !== true) return null;
-  if (body.admissionOutcome === 'indeterminate') return named ? 'indeterminate' : null;
-  return body.admissionOutcome === 'not_admitted' ? 'not_admitted' : null;
+  if (body.admissionOutcome === 'indeterminate') return named ? { admission: 'indeterminate', jobId } : null;
+  return body.admissionOutcome === 'not_admitted' ? { admission: 'not_admitted' } : null;
 }

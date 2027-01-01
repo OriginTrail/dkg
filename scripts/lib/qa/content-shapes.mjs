@@ -25,7 +25,7 @@
 //       sub-graph the asset was shared into; its assets live in graphs below it.
 //       Exit 0 present, 1 absent or partial (ask again), 4 present with another value.
 
-import { shareAdmission } from './share-admission.mjs';
+import { parseShareAdmission } from './share-admission.mjs';
 import { tsImport } from 'tsx/esm/api';
 import { startedDirectly } from '../started-directly.mjs';
 
@@ -190,7 +190,8 @@ function main(argv) {
   if (command === 'admission') {
     let json;
     try { json = JSON.parse(args[1]); } catch { json = null; }
-    return console.log(shareAdmission({ status: Number(args[0]), json }) ?? 'refused');
+    const parsed = parseShareAdmission({ status: Number(args[0]), json });
+    return console.log(parsed?.jobId ? `follow:${parsed.jobId}` : parsed?.admission ?? 'refused');
   }
   if (command === 'body') {
     const [key, contextGraphId, name, subject, subGraphName] = args;

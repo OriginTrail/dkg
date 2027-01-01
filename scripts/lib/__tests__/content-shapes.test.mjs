@@ -203,6 +203,8 @@ test('the creation, share and query use the same sub-graph and asset', () => {
   assert.equal(result.status, 0, result.stderr);
   const [asset, share] = result.stderr.split('\n').filter(line => line.startsWith('body ')).map(line => JSON.parse(line.slice(5)));
   assert.equal(asset.subGraphName, 'shapes');
+  assert.ok(asset.name);
+  assert.ok(result.stderr.split('\n').includes(`share path /api/knowledge-assets/${asset.name}/swm/share-async`));
   assert.deepEqual(share, { contextGraphId: 'cg', subGraphName: 'shapes', entities: 'all' });
   assert.ok(result.stderr.includes(`<${asset.quads[0].subject}>`));
   assert.match(result.stderr, /query .*"contextGraphId":"cg","includeContextGraphPartitions":true/);

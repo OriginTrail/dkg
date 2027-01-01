@@ -16,6 +16,7 @@ api() {
   if [[ -n "$SUB" && "$2" = POST ]]; then echo "body $4" >&3; fi
   case "$3" in
     */share-async)
+      if [[ -n "$SUB" ]]; then echo "share path $3" >&3; fi
       echo 'share POST' >&3
       IFS= read -r response <&4 || { echo 'unexpected POST' >&3; exit 1; }
       IFS=: read -r code outcome job existing <<<"$response"

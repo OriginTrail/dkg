@@ -3,7 +3,7 @@
 # Print the acceptance time after a successful share, or a failure description.
 share_shape() {
   local author="$1" cg="$2" sub="$3" key="$4" name="$5" subject="$6"
-  local body answer code job state job_view started shared_at
+  local body answer code admission job state job_view started shared_at
   body="$(shapes body "$key" "$cg" "$name" "$subject" "$sub")" || { printf '%s' 'could not build the request'; return 1; }
   answer="$(api "$author" POST /api/knowledge-assets "$body")"; code="$(code_of "$answer")"
   if [ "$code" != "200" ] && [ "$code" != "201" ]; then
@@ -16,10 +16,10 @@ share_shape() {
   started="$(date +%s)"; job=""
   while :; do
     answer="$(api "$author" POST "/api/knowledge-assets/$name/swm/share-async" "$body")"; code="$(code_of "$answer")"
-    case "$code:$(shapes admission "$code" "$(body_of "$answer")")" in
-      200:admitted|503:indeterminate) job="$(field "$(body_of "$answer")" jobId)"; break ;;
-      409:admitted) job="$(field "$(body_of "$answer")" existingJobId)"; break ;;
-      503:not_admitted) [ $(( $(date +%s) - started )) -lt "$JOB_SECS" ] || break; sleep 2 ;;
+    admission="$(shapes admission "$code" "$(body_of "$answer")")"
+    case "$admission" in
+      follow:*) job="${admission#follow:}"; break ;;
+      not_admitted) [ $(( $(date +%s) - started )) -lt "$JOB_SECS" ] || break; sleep 2 ;;
       *) break ;;
     esac
   done

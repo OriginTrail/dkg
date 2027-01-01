@@ -9,7 +9,7 @@ import { retryAfterMs } from '../qa/authority-retry.mjs';
 import { foldRead, foldSubscription, freshSubscription, inScope, judgeHeld, listingObservation, pairHeld, sharedMemoryScope } from '../qa/member-sharing.mjs';
 import { parseObservation } from '../qa/query-observation.mjs';
 
-import { shareAdmission } from '../qa/share-admission.mjs';
+import { parseShareAdmission, shareAdmission } from '../qa/share-admission.mjs';
 export { shareAdmission };
 
 /** The longest wait between two sends of a share the node did not admit. */
@@ -51,9 +51,8 @@ export function createObservation(devnet, config) {
       await sleep(waitMs);
       queued = await share();
     }
-    const admission = shareAdmission(queued);
+    const { admission, jobId: job } = parseShareAdmission(queued) ?? {};
     if (admission !== 'admitted' && admission !== 'indeterminate') return { error: `the share was not accepted: ${brief(queued)}` };
-    const job = queued.json.jobId ?? queued.json.existingJobId;
     const unconfirmed = admission === 'indeterminate' ? { admission, jobId: job } : {};
     const finished = await waitFor(async () => {
       const view = await api(author, 'GET', `/api/knowledge-assets/swm/share-jobs/${encodeURIComponent(job)}`);
