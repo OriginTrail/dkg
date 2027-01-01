@@ -319,6 +319,29 @@ describe('Blazegraph streamed SELECT', () => {
     expect(seen.map((request) => request.init?.body)).toEqual([SELECT, SELECT]);
   });
 
+  it('keeps caller cancellation distinct from a deadline during a delayed cancel response', async () => {
+    vi.useFakeTimers();
+    try {
+      setFetch(request => {
+        if (request.url.includes('cancelQuery')) return new Promise<Response>(resolve => setTimeout(() => resolve(new Response('')), 50));
+        return new Promise<Response>((_, reject) => request.init?.signal?.addEventListener('abort',
+          () => reject(request.init!.signal!.reason), { once: true }));
+      });
+      const job = new AbortController();
+      const store = new BlazegraphStore(URL_BASE, { timeout: 20 });
+      const reading = store.longSelect(SELECT, { signal: job.signal, source: 'long-count' }).catch(error => error);
+      await vi.advanceTimersByTimeAsync(LONG_SELECT_TIMEOUT_MS - 1);
+      recordBlazegraphTimeout(store, 'other', Date.now() - 120_000);
+      recordBlazegraphTimeout(store, 'other', Date.now() - 60_000);
+      const reason = new Error('job cancelled');
+      job.abort(reason);
+      await vi.advanceTimersByTimeAsync(51);
+      expect(await reading).toBe(reason);
+      expect(cancels()).toHaveLength(1);
+      expect(blazegraphStall(store)).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('cancels a long SELECT when the job ends, and when its admission fails after it was sent', async () => {
     answerNone();
     const job = new AbortController();
