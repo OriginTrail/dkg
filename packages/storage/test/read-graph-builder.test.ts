@@ -11,7 +11,8 @@ import { missingReadGraphMethods } from '../src/read-graph/adapter-contract.js';
 import { withReadGraphBackgroundSlot } from '../src/read-graph/background-slot.js';
 import { guardReadGraphPartition, storeMayHoldReadGraphPartitions } from '../src/read-graph-partition-store.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
-import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
+import { checkReadGraph } from '../src/read-graph/check.js';
+import { memberGraphListingQuery } from '../src/read-graph/member-listing-query.js';
 import {
   clearUnstoredReadGraphMarks,
   noteUnstoredReadGraphMark,

@@ -60,8 +60,6 @@ import {
   type ReadGraphTarget,
 } from './statements.js';
 
-export { memberGraphListingQuery };
-
 export type ReadGraphCheckMode = 'sampled' | 'full';
 export type ReadGraphCheckOutcome = 'consistent' | 'mismatch' | 'skipped' | 'interrupted';
 /** `missing`: a member holds a triple the read graph lacks. `unheld`: the read graph holds one no member holds. */

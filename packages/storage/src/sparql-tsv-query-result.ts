@@ -58,23 +58,14 @@ export async function decodeSparqlTsvSelectResponse(
   inspectLine?: (line: string) => void,
 ): Promise<SelectResult> {
   const bindings: SelectResult['bindings'] = [];
-  const variables = await parseTsvResponse(response, options, row => bindings.push(row), inspectLine);
+  const variables = await readSparqlTsvRows(response, options, row => bindings.push(row), inspectLine);
   return Object.freeze({ type: 'bindings', bindings, variables });
 }
 
 export type SparqlRowSink = (binding: Record<string, string>) => void;
 
 /** Deliver each validated row once. The caller must discard any partial output on error. */
-export async function consumeSparqlTsvSelectResponse(
-  response: Response,
-  options: SparqlTsvResponseOptions,
-  consume: SparqlRowSink,
-  inspectLine?: (line: string) => void,
-): Promise<void> {
-  await parseTsvResponse(response, options, consume, inspectLine);
-}
-
-async function parseTsvResponse(
+export async function readSparqlTsvRows(
   response: Response,
   options: SparqlTsvResponseOptions,
   consume: SparqlRowSink,

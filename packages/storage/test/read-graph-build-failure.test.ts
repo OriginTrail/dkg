@@ -11,7 +11,8 @@ import {
   ReadGraphBuildTrace, describeReadGraphBuildFailure, readGraphBuildFailureOf, type ReadGraphBuildFailure,
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
-import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
+import { checkReadGraph } from '../src/read-graph/check.js';
+import { memberGraphListingQuery } from '../src/read-graph/member-listing-query.js';
 import { readGraphMarkJournalPath, readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
@@ -373,6 +374,37 @@ describe('a read-graph build that fails says where', () => {
       }
     } finally {
       await backend.close();
+    }
+  });
+
+  it.each(['catalog', 'prefix'] as const)('keeps a decorator’s %s override and reads its own members', async scope => {
+    const { fixture, vm, wholeVm, extra } = await open();
+    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
+    const inner = Object.assign(new OxigraphStore(), {
+      graphPrefixReadScope: scope === 'prefix' ? 'catalog' as const : 'prefix' as const,
+      readGraphInventory: vi.fn(async () => ({ graphs: [], materializedBytes: 2 })),
+    });
+    const innerQuery = vi.spyOn(inner, 'query');
+    const graphs = [extra[0]!];
+    const outer = Object.assign(guardReadGraphPartition(inner), { graphPrefixReadScope: scope });
+    const inventory = vi.spyOn(outer, 'readGraphInventory').mockResolvedValue({
+      graphs, materializedBytes: Buffer.byteLength(JSON.stringify(graphs)),
+    });
+    const query = vi.spyOn(outer, 'query').mockResolvedValue({ type: 'bindings', bindings: [{ g: graphs[0]! }] });
+    try {
+      const result = await listReadGraphMemberGraphs(outer, wholeVm, membership, {});
+      expect(result.listed).toEqual(graphs);
+      if (scope === 'catalog') {
+        expect(query.mock.calls.map(([sparql]) => sparql)).toEqual([memberGraphListingQuery(outer, fixture.root)]);
+        expect(inventory).not.toHaveBeenCalled();
+      } else {
+        expect(query).not.toHaveBeenCalled();
+        expect(inventory).toHaveBeenCalled();
+      }
+      expect(innerQuery).not.toHaveBeenCalled();
+      expect(inner.readGraphInventory).not.toHaveBeenCalled();
+    } finally {
+      await inner.close();
     }
   });
 

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
-import { consumeSparqlSelectResponse, decodeSparqlSelectResponse } from '../src/adapters/sparql-query-response.js';
-import { consumeSparqlTsvSelectResponse } from '../src/sparql-tsv-query-result.js';
+import { readSparqlSelectRows, decodeSparqlSelectResponse } from '../src/adapters/sparql-query-response.js';
+import { readSparqlTsvRows } from '../src/sparql-tsv-query-result.js';
 import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
@@ -19,13 +19,9 @@ vi.mock('../src/sparql-tsv-query-result.js', async (importOriginal) => {
   const original = await importOriginal<typeof TsvDecoding>();
   return {
     ...original,
-    consumeSparqlTsvSelectResponse: (...args: Parameters<typeof original.consumeSparqlTsvSelectResponse>) => {
+    readSparqlTsvRows: (...args: Parameters<typeof original.readSparqlTsvRows>) => {
       decodes.push(args[1]?.yieldBetweenChunks);
-      return original.consumeSparqlTsvSelectResponse(...args);
-    },
-    decodeSparqlTsvSelectResponse: (...args: Parameters<typeof original.decodeSparqlTsvSelectResponse>) => {
-      decodes.push(args[1]?.yieldBetweenChunks);
-      return original.decodeSparqlTsvSelectResponse(...args);
+      return original.readSparqlTsvRows(...args);
     },
   };
 });
@@ -118,16 +114,26 @@ describe('BlazegraphStore.listGraphs', () => {
     const response = () => format === 'tsv' ? chunked(BODY) : new Response(JSON_BODY);
     const options = { fallback: 'json', managedOxigraph: false, operation: 'listGraphs' } as const;
     const rows: Array<Record<string, string>> = [];
-    expect(await consumeSparqlSelectResponse(response(), options, row => rows.push(row))).toBeUndefined();
+    expect(await readSparqlSelectRows(response(), options, row => rows.push(row))).toEqual(['g']);
     expect(rows).toHaveLength(format === 'tsv' ? 4 : 2);
-    expect(await decodeSparqlSelectResponse(response(), options)).toMatchObject({ type: 'bindings', bindings: rows });
+    expect(await decodeSparqlSelectResponse(response(), options)).toEqual({ type: 'bindings', variables: ['g'], bindings: rows });
+  });
+
+  it('checks managed Oxigraph cancellation on both SELECT paths before parsing the error line', async () => {
+    const response = () => chunked(['?g\n<urn:keep>\n', 'The SPARQL operation has been cancelled\n']);
+    const options = { fallback: 'tsv', managedOxigraph: true, operation: 'listGraphs' } as const;
+    const consume = vi.fn();
+    const timeout = { code: 'STORE_OPERATION_TIMEOUT', backend: 'oxigraph-server', operation: 'listGraphs' };
+    await expect(readSparqlSelectRows(response(), options, consume)).rejects.toMatchObject(timeout);
+    expect(consume.mock.calls).toEqual([[{ g: 'urn:keep' }]]);
+    await expect(decodeSparqlSelectResponse(response(), options)).rejects.toMatchObject(timeout);
   });
 
   it('consumes rows before the next chunk arrives without collecting the bindings', async () => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const response = new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }));
     const consumeBinding = vi.fn();
-    const read = consumeSparqlTsvSelectResponse(response, { yieldBetweenChunks: true }, consumeBinding);
+    const read = readSparqlTsvRows(response, { yieldBetweenChunks: true }, consumeBinding);
     stream.enqueue(encoder.encode('?g\n<urn:discard>\n'));
     try {
       await vi.waitFor(() => expect(consumeBinding).toHaveBeenCalledWith({ g: 'urn:discard' }));
@@ -135,7 +141,7 @@ describe('BlazegraphStore.listGraphs', () => {
       stream.enqueue(encoder.encode('<urn:keep>\n'));
       stream.close();
     }
-    expect(await read).toBeUndefined();
+    expect(await read).toEqual(['g']);
     expect(consumeBinding.mock.calls).toEqual([[{ g: 'urn:discard' }], [{ g: 'urn:keep' }]]);
   });
 
