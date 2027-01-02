@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, describe, it, expect, vi } from 'vitest';
-import { createResponderSyncRowListMemo } from '../src/sync/responder/graph-plan.js';
+import { createResponderSyncRowListMemo, type SyncRow } from '../src/sync/responder/graph-plan.js';
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
 import { DKG_NS } from './_helpers/sync-responder.js';
 
@@ -11,12 +11,7 @@ afterEach(() => {
 describe('sync responder snapshot sessions', () => {
   it('reloads a new session after an older snapshot load is already in flight', async () => {
     const memo = createResponderSyncRowListMemo(10_000);
-    const oldLoad = Promise.withResolvers<readonly {
-      s: string;
-      p: string;
-      o: string;
-      g: string;
-    }[]>();
+    const oldLoad = Promise.withResolvers<readonly SyncRow[]>();
     let freshLoads = 0;
 
     const oldSession = memo.get('durable-meta:peer:cg', () => oldLoad.promise, {
@@ -96,12 +91,7 @@ describe('sync responder snapshot sessions', () => {
 
   it('does not reuse an older generation when the refresh waiter aborts', async () => {
     const memo = createResponderSyncRowListMemo(10_000);
-    const oldLoad = Promise.withResolvers<readonly {
-      s: string;
-      p: string;
-      o: string;
-      g: string;
-    }[]>();
+    const oldLoad = Promise.withResolvers<readonly SyncRow[]>();
     const controller = new AbortController();
     let retryLoads = 0;
 
@@ -243,12 +233,7 @@ describe('sync responder snapshot sessions', () => {
 
   it('coalesces concurrent durable row snapshot refreshes', async () => {
     const memo = createResponderSyncRowListMemo();
-    const snapshot = Promise.withResolvers<readonly {
-      s: string;
-      p: string;
-      o: string;
-      g: string;
-    }[]>();
+    const snapshot = Promise.withResolvers<readonly SyncRow[]>();
     let loads = 0;
     const loadRows = () => {
       loads++;
