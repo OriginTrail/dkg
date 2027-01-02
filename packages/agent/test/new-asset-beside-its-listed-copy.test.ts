@@ -68,14 +68,9 @@ describe('a newly published asset whose listed copy still lies in shared memory'
   beforeEach(async () => {
     const chain = chainWithAssets();
     const author = await startNode('author', chain, { nodeRole: 'core' });
-    reader = await startNode('reader', chain, {
-      beforeStart(agent) {
-        // Startup jitter and the interval both schedule a sweep directly. Only the manual
-        // pass below should be able to reconcile the asset after publication.
-        const timer = agent as unknown as { scheduleVmReconcileSweep(): void };
-        vi.spyOn(timer, 'scheduleVmReconcileSweep').mockImplementation(() => {});
-      },
-    });
+    reader = await startNode('reader', chain);
+    // Before the graph exists, disable timer admissions only. Manual dispatch still uses the real scheduler.
+    vi.spyOn(reader.agent.ensureVmReconcileScheduling(), 'scheduleSweep').mockImplementation(() => {});
     graph = `${author.address.toLowerCase()}/news`;
     const onChainId = await publicGraph(author, graph);
 
