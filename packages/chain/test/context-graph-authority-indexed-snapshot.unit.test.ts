@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import type { ContextGraphAuthorityIndexId } from '../src/chain-adapter.js';
-import { ContextGraphAuthorityIndexRetryableError } from
+import { type ContextGraphAuthorityIndex, ContextGraphAuthorityIndexRetryableError } from
   '../src/context-graph-authority-index.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
 import { getRpcFailoverStats } from '../src/rpc-failover-log.js';
@@ -70,11 +70,15 @@ interface IndexedAuthorityProvider {
 interface IndexedAuthorityHarness {
   readonly adapter: EVMChainAdapter;
   readonly evidence: IndexedAuthorityEvidence;
+  readonly index: ContextGraphAuthorityIndex;
+  readonly initialConnectedStorage: { getAddress(): Promise<string> };
   readonly provider: IndexedAuthorityProvider;
   advanceAuthorityHead(): void;
   replaceAuthorityFork(): void;
   holdBlockRead(tag: string | number): Readonly<{ entered: Promise<void>; release(): void }>;
   holdHeadRead(): Readonly<{ entered: Promise<void>; release(): void }>;
+  rotateStorage(movedTo: string): void;
+  afterNextTipRead(hook: () => void | Promise<void>): void;
   holdIndexPageRead(): Readonly<{ entered: Promise<void>; release(): void }>;
 }
 
@@ -120,7 +124,7 @@ function makeIndexedAuthorityAdapter(
     ...(options.indexTickMs === undefined ? {} : { indexTickMs: options.indexTickMs }),
   });
   adapter.initialized = true;
-  adapter.init = async () => {};
+  let storageAddress = GOVERNANCE;
   adapter.cgRegistryScanPageSize = options.authorityIndexPageSize ?? 10;
 
   const evidence: IndexedAuthorityEvidence = {
@@ -288,13 +292,28 @@ function makeIndexedAuthorityAdapter(
   adapter.contracts = {
     contextGraphStorage: { connect: () => contract, getAddress: contract.getAddress },
   };
+  // Simulate Hub resolution only. Keep the old contract handle stable until
+  // production init() asks the Hub for the replacement.
+  adapter.initContracts = async () => {
+    const bound = storageAddress;
+    adapter.contracts.contextGraphStorage = {
+      connect: () => ({ ...contract, getAddress: async () => bound }),
+      getAddress: async () => bound,
+    };
+    adapter.initialized = true;
+  };
+  let afterRead: (() => void | Promise<void>) | undefined;
   adapter.readTipProvider = async (
     _label: string,
     read: (selectedProvider: IndexedAuthorityProvider) => Promise<unknown>,
     readOptions: IndexedAuthorityEvidence['readOptions'][number],
   ) => {
     evidence.readOptions.push(readOptions);
-    return read(provider);
+    const value = await read(provider);
+    const hook = afterRead;
+    afterRead = undefined;
+    if (hook) await hook();
+    return value;
   };
   adapter.resolveContractDeployBlock = async () => ({
     fromBlock: 7,
@@ -304,12 +323,19 @@ function makeIndexedAuthorityAdapter(
 
   return {
     adapter: adapter as EVMChainAdapter,
+    index: adapter.contextGraphAuthorityIndex,
+    initialConnectedStorage: contract,
     evidence,
     provider,
     advanceAuthorityHead: scenario.advanceAuthorityHead,
     replaceAuthorityFork: scenario.replaceAuthorityFork,
     holdBlockRead: scenario.holdBlockRead,
     holdHeadRead: scenario.holdHeadRead,
+    afterNextTipRead: hook => { afterRead = hook; },
+    rotateStorage: (movedTo) => {
+      storageAddress = movedTo;
+      adapter.finalizeKnownHubRotation();
+    },
     holdIndexPageRead: () => {
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
@@ -317,6 +343,17 @@ function makeIndexedAuthorityAdapter(
       return { entered: entered.promise, release: release.resolve };
     },
   };
+}
+
+/** Record the actual address before delegating to the single-address chain fixture. */
+function trackRotationLogReads(harness: IndexedAuthorityHarness): string[] {
+  const addresses: string[] = [];
+  const { getLogs } = harness.provider;
+  harness.provider.getLogs = filter => {
+    addresses.push(filter.address);
+    return getLogs({ ...filter, address: GOVERNANCE });
+  };
+  return addresses;
 }
 
 function bindAbortableTipReader(harness: IndexedAuthorityHarness): void {
@@ -427,6 +464,77 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     expect(before).toMatchObject(failures);
   });
 
+  it('does not wait on the retired scan when storage rotates during address resolution', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    const movedTo = `0x${'99'.repeat(20)}`;
+    trackRotationLogReads(harness);
+    const waiting = vi.spyOn(harness.index, 'whenScanIdle');
+    const entered = Promise.withResolvers<void>();
+    const address = Promise.withResolvers<string>();
+    vi.spyOn(harness.initialConnectedStorage, 'getAddress').mockImplementationOnce(() => {
+      entered.resolve();
+      return address.promise;
+    });
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    await entered.promise;
+    try { harness.rotateStorage(movedTo); } finally { address.resolve(GOVERNANCE); }
+    await expect(pending).resolves.toMatchObject({ contextGraphId: '9', governanceContract: movedTo });
+    expect(waiting.mock.calls.map(([scope]) => scope)).toEqual([`${harness.adapter.deploymentId}:${movedTo}`]);
+  });
+
+  it('discards a successful old-contract read when a rotation happens during the head lookup', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    const addresses = trackRotationLogReads(harness);
+    const movedTo = `0x${'99'.repeat(20)}`;
+    bindProductionRpcTipReader(harness);
+    const gate = harness.holdHeadRead();
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    await gate.entered;
+    try { harness.rotateStorage(movedTo); } finally { gate.release(); }
+    await expect(pending).resolves.toMatchObject({
+      contextGraphId: '9', governanceContract: movedTo,
+    });
+    expect(new Set(addresses)).toEqual(new Set([movedTo]));
+  });
+
+  it('restarts when the provider returns a successful projection just as the binding rotates', async () => {
+    const authorityIndexStore = new MemoryAuthorityIndexStore();
+    const harness = makeIndexedAuthorityAdapter({ authorityIndexStore });
+    const movedTo = `0x${'99'.repeat(20)}`;
+    const addresses = trackRotationLogReads(harness);
+    harness.afterNextTipRead(() => {
+      // The fixture has one slot, unlike production's per-contract store.
+      // The replacement contract begins with an empty durable checkpoint.
+      authorityIndexStore.record = undefined;
+      harness.rotateStorage(movedTo);
+    });
+    await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
+      contextGraphId: '9', governanceContract: movedTo,
+    });
+    expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
+  });
+
+  it('discards a successful projection when the reader closes before delivery', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    const snapshots = harness.adapter.contextGraphAuthorityIndexSnapshots!;
+    // Closing also clears the index. A late check at the start of a retry would
+    // give the same error, but only after consulting the closed index again.
+    const resets = vi.spyOn(harness.index, 'resets', 'get');
+    harness.afterNextTipRead(async () => {
+      await snapshots.close();
+      resets.mockClear();
+    });
+    try {
+      await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).rejects.toMatchObject({
+        name: 'AbortError', message: 'Context Graph authority index reader is closed',
+      });
+      expect(harness.evidence.readOptions).toHaveLength(1);
+      expect(resets).not.toHaveBeenCalled();
+    } finally {
+      resets.mockRestore();
+    }
+  });
+
   it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
     const harness = makeIndexedAuthorityAdapter();
     bindProductionRpcTipReader(harness);
@@ -442,22 +550,12 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
   it.each([1, 3])('reads the new contract when the one that keeps the context graphs is replaced under a scan (%i reads)', async (reads) => {
     const harness = makeIndexedAuthorityAdapter();
     bindProductionRpcTipReader(harness);
-    const { contextGraphStorage } = (harness.adapter as any).contracts;
     const movedTo = `0x${'99'.repeat(20)}`;
-    const { getLogs } = harness.provider;
-    const addresses: string[] = [];
-    harness.provider.getLogs = async (filter) => {
-      addresses.push(filter.address);
-      return getLogs({ ...filter, address: GOVERNANCE }); // The stand-in chain knows one address.
-    };
+    const addresses = trackRotationLogReads(harness);
     const gate = harness.holdIndexPageRead();
     const pending = Promise.all(Array.from({ length: reads }, () => harness.adapter.getContextGraphAuthoritySnapshot(9n)));
     await gate.entered;
-    (harness.adapter as any).contracts.contextGraphStorage = {
-      connect: () => ({ ...contextGraphStorage.connect(), getAddress: async () => movedTo }),
-      getAddress: async () => movedTo,
-    };
-    (harness.adapter as any).finalizeKnownHubRotation();
+    harness.rotateStorage(movedTo);
     await expect(pending).resolves.toMatchObject(Array.from({ length: reads }, () => ({ contextGraphId: '9', governanceContract: movedTo })));
     expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
   });
