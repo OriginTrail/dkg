@@ -932,19 +932,27 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     expect(replication).not.toHaveBeenCalled();
   });
 
-  it('does not let a stale attempt clear a replacement lifecycle cooldown', async () => {
+  it.each([false, true])('keeps the replacement cooldown after stale cleanup (prior pause: %s)', async priorPause => {
     const peerId = '12D3KooWReplacementCooldownHolder';
     const localCgId = '0x0000000000000000000000000000000000000001/replacement-cooldown';
     const harness = await createRecoveryHarness({
       name: 'MicrobatchReplacementCooldown',
       localCgId,
       peers: [peerId],
-      targetCount: 1,
-      onFetch: () => {
-        throw new Error('stale attempt must stop before exact fetch');
-      },
+      targetCount: 3,
+      onFetch: () => 'incomplete',
     });
     agents.push(harness.agent);
+    const attempt = (ordinal: number, current = () => true) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, [harness.targets[ordinal]!], 100, current,
+    );
+    if (priorPause) {
+      await attempt(0);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual([harness.targets[0]!.ual]);
+      harness.internals.vmReconcileRotationPolicy.clear();
+    }
+    const previousOwner = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+    expect(previousOwner !== undefined).toBe(priorPause);
     let enteredProtocolWait!: () => void;
     const protocolWaitEntered = new Promise<void>((resolve) => {
       enteredProtocolWait = resolve;
@@ -960,16 +968,11 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     };
     let firstLifecycleCurrent = true;
 
-    const staleAttempt = harness.internals.recoverVmReconcileBatch(
-      localCgId,
-      1n,
-      harness.targets,
-      100,
-      () => firstLifecycleCurrent,
-    );
+    const staleAttempt = attempt(1, () => firstLifecycleCurrent);
     await protocolWaitEntered;
     const staleOwner = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
     expect(staleOwner).toBeDefined();
+    expect(staleOwner).not.toBe(previousOwner);
 
     firstLifecycleCurrent = false;
     harness.internals.clearVmReconcileActiveFetchCooldown(localCgId);
@@ -984,7 +987,11 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     const result = await staleAttempt;
 
     expect(result.attemptedOrdinals).toEqual([]);
-    expect(harness.fetched).toEqual([]);
+    // Restoring the first lifecycle's scoped pause would incorrectly admit ordinal 2.
+    await expect(attempt(2)).resolves.toMatchObject({
+      attemptedOrdinals: [], continuationOrdinal: 2, cooldownOnly: true,
+    });
+    expect(harness.fetched).toHaveLength(priorPause ? 1 : 0);
     expect(harness.internals.readVmReconcileActiveFetchCooldown(localCgId))
       .toEqual({ owner: replacementOwner, startedAt: replacementTimestamp });
   });
