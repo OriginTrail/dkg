@@ -4,6 +4,7 @@ import {
   createResponderSyncRowListMemo,
   readDurableMetaPage,
   SyncRowSnapshotLimitError,
+  type SyncRow,
   type SyncRowListMemo,
 } from '../src/sync/responder/graph-plan.js';
 import {
@@ -32,16 +33,6 @@ import { DKG_NS } from './_helpers/sync-responder.js';
 // out of sync-responder-concurrent-interleaving.test.ts (which now holds only
 // handler-level pagination/interleaving scenarios) so cache/budget behaviour
 // lives next to its abstraction.
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
 
 afterEach(() => {
   vi.useRealTimers();
@@ -256,12 +247,7 @@ describe('sync responder snapshot cache and budget', () => {
     // breaking sync-responder-protection's "keeps row-list cache-miss owners
     // counted until the shared snapshot settles" on the CI ordering).
     const memo = createResponderSyncRowListMemo(10_000, 1);
-    const snapshot = deferred<readonly {
-      s: string;
-      p: string;
-      o: string;
-      g: string;
-    }[]>();
+    const snapshot = Promise.withResolvers<readonly SyncRow[]>();
     const controller = new AbortController();
     let loads = 0;
     const loadRows = () => {
@@ -540,7 +526,7 @@ describe('sync responder snapshot cache and budget', () => {
         o: `"row-${index}"`,
         g: 'urn:aborted:graph',
       }));
-      const snapshot = deferred<readonly typeof rows[number][]>();
+      const snapshot = Promise.withResolvers<readonly SyncRow[]>();
       const controller = new AbortController();
       const request = memo.get(`aborted:${session}`, () => snapshot.promise, {
         signal: controller.signal,
