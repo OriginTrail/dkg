@@ -1,4 +1,4 @@
-import { memberGraphListingQuery } from '../src/read-graph/check.js';
+import { memberGraphListingQuery } from '../src/read-graph/member-listing-query.js';
 import { randomUUID } from 'node:crypto';
 import { singleAssetTransactionTests } from './_helpers/blazegraph-single-asset-integration.js';
 import { blazegraphReadGraphWriteTests } from './_helpers/blazegraph-read-graph-integration.js';

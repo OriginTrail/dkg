@@ -57,7 +57,21 @@ export async function decodeSparqlTsvSelectResponse(
   options: SparqlTsvResponseOptions = {},
   inspectLine?: (line: string) => void,
 ): Promise<SelectResult> {
-  const parser = new SparqlTsvSelectParser();
+  const bindings: SelectResult['bindings'] = [];
+  const variables = await readSparqlTsvRows(response, options, row => bindings.push(row), inspectLine);
+  return Object.freeze({ type: 'bindings', bindings, variables });
+}
+
+export type SparqlRowSink = (binding: Record<string, string>) => void;
+
+/** Deliver each validated row once. The caller must discard any partial output on error. */
+export async function readSparqlTsvRows(
+  response: Response,
+  options: SparqlTsvResponseOptions,
+  consume: SparqlRowSink,
+  inspectLine?: (line: string) => void,
+): Promise<string[]> {
+  const parser = new SparqlTsvSelectParser(consume);
   const lines = new SparqlTsvLineFramer((line) => {
     inspectLine?.(line);
     parser.consumeLine(line);
@@ -77,11 +91,12 @@ export async function decodeSparqlTsvSelectResponse(
 
 /** Decode an already-buffered TSV result; primarily useful for fixtures and benchmarks. */
 export function decodeSparqlTsvSelectResult(text: string): SelectResult {
-  const parser = new SparqlTsvSelectParser();
+  const bindings: SelectResult['bindings'] = [];
+  const parser = new SparqlTsvSelectParser(row => bindings.push(row));
   const lines = new SparqlTsvLineFramer(line => parser.consumeLine(line));
   lines.feed(text);
   lines.finish();
-  return parser.finish();
+  return Object.freeze({ type: 'bindings', bindings, variables: parser.finish() });
 }
 
 class SparqlTsvLineFramer {
@@ -133,19 +148,16 @@ class SparqlTsvLineFramer {
 }
 
 class SparqlTsvSelectParser {
+  private rowIndex = 0;
+  constructor(private readonly consume: SparqlRowSink) {}
   private variables: string[] | undefined;
-  private readonly bindings: Array<Record<string, string>> = [];
   private normalizer: TsvResultNormalizer | undefined;
 
-  finish(): SelectResult {
+  finish(): string[] {
     if (this.variables === undefined) {
       malformed('SPARQL TSV response is missing its header');
     }
-    return Object.freeze({
-      type: 'bindings',
-      bindings: this.bindings,
-      variables: this.variables,
-    }) satisfies SelectResult;
+    return this.variables;
   }
 
   consumeLine(rawLine: string): void {
@@ -154,7 +166,7 @@ class SparqlTsvSelectParser {
       this.consumeHeader(line);
       return;
     }
-    const rowIndex = this.bindings.length;
+    const rowIndex = this.rowIndex++;
     const variableCount = this.variables.length;
     // Check arity before term validation, preserving shape-error precedence.
     // No array of cells or diagnostic strings is retained on the valid path.
@@ -180,7 +192,7 @@ class SparqlTsvSelectParser {
         throw error;
       }
     }
-    this.bindings.push(binding);
+    this.consume(binding);
   }
 
   private consumeHeader(line: string): void {

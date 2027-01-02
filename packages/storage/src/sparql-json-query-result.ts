@@ -122,6 +122,9 @@ export function parseSparqlJsonResponseText(text: string): unknown {
 }
 
 /** Decode one complete successful ASK or SELECT response into the public store result. */
+export function decodeSparqlJsonQueryResult(text: string, expectedKind: 'select'): SelectResult;
+export function decodeSparqlJsonQueryResult(text: string, expectedKind: 'ask'): AskResult;
+export function decodeSparqlJsonQueryResult(text: string, expectedKind: 'ask' | 'select'): QueryResult;
 export function decodeSparqlJsonQueryResult(
   text: string,
   expectedKind: 'ask' | 'select',

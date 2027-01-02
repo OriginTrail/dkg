@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { assertMeasuredGraphCatalogWithinResponseLimit, measureGraphCatalogBytes } from './graph-catalog-response-limit.js';
+import { assertMeasuredGraphCatalogWithinResponseLimit, graphCatalogEntryBytes, GraphCatalogSize, measureGraphCatalogBytes } from './graph-catalog-response-limit.js';
 import {
   assertMeasuredGraphCatalogWithinInternalLimit,
   readCompleteGraphCatalog,
@@ -18,6 +18,29 @@ export function measureGraphInventory<T extends readonly string[]>(graphs: T): M
 export function filterGraphInventory(inventory: MeasuredGraphInventory, visible: (graph: string) => boolean): MeasuredGraphInventory<string[]> {
   return measureGraphInventory(inventory.graphs.filter(visible));
 }
+
+/** Account for every visible graph, but keep only names in the requested prefix. */
+export class StreamingGraphInventory {
+  private readonly complete = new GraphCatalogSize();
+  private readonly kept = new GraphCatalogSize();
+  private readonly graphs: string[] = [];
+
+  constructor(private readonly prefix: string | undefined) {}
+
+  consume(graph: string): void {
+    const bytes = graphCatalogEntryBytes(graph);
+    this.complete.add(bytes);
+    if (this.prefix !== undefined && !graph.startsWith(this.prefix)) return;
+    this.kept.add(bytes);
+    this.graphs.push(graph);
+  }
+
+  finish(options?: QueryOptions): MeasuredGraphInventory<string[]> {
+    assertMeasuredGraphCatalogWithinInternalLimit(this.complete.bytes);
+    return boundGraphInventory({ graphs: this.graphs, materializedBytes: this.kept.bytes }, options);
+  }
+}
+
 /** A caller's byte limit bounds only what it receives: its slice, or the complete list without a prefix. */
 export function boundGraphInventory<T extends readonly string[]>(inventory: MeasuredGraphInventory<T>, options?: QueryOptions): MeasuredGraphInventory<T> {
   if (options?.maxResponseBytes !== undefined) assertMeasuredGraphCatalogWithinResponseLimit(inventory.materializedBytes, options.maxResponseBytes);
@@ -38,6 +61,7 @@ export async function readCompleteGraphInventory(store: TripleStore, options?: Q
   assertMeasuredGraphCatalogWithinInternalLimit(complete.materializedBytes);
   return complete;
 }
+
 export async function readGraphInventoryByPrefix(store: TripleStore, prefix: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {
   if (store.readGraphInventory) return boundGraphInventory(await store.readGraphInventory(prefix, options), options);
   if (store.listGraphsByPrefix) return boundGraphInventory(measureGraphInventory(await store.listGraphsByPrefix(prefix, options)), options);

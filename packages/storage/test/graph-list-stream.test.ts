@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
+import { decodeSparqlSelectResponse, readSparqlSelectRows } from '../src/adapters/sparql-query-response.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
@@ -20,6 +21,10 @@ vi.mock('../src/sparql-tsv-query-result.js', async (importOriginal) => {
     decodeSparqlTsvSelectResponse: (...args: Parameters<typeof original.decodeSparqlTsvSelectResponse>) => {
       decodes.push(args[1]?.yieldBetweenChunks);
       return original.decodeSparqlTsvSelectResponse(...args);
+    },
+    readSparqlTsvRows: (...args: Parameters<typeof original.readSparqlTsvRows>) => {
+      decodes.push(args[1]?.yieldBetweenChunks);
+      return original.readSparqlTsvRows(...args);
     },
   };
 });
@@ -71,6 +76,80 @@ function withContentType(response: Response, contentType: string | null): Respon
 }
 
 describe('BlazegraphStore.listGraphs', () => {
+  it('filters normalized graph names while streaming and retains fresh visibility across prefix reads', async () => {
+    let calls = 0;
+    const requests = serve(() => ++calls === 1 ? chunked(BODY) : chunked(['?g\n<urn:graph-list:new>\n']));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    const graphs = [LISTED[0]!, LISTED[2]!];
+    const bytes = Buffer.byteLength(JSON.stringify(graphs));
+    expect(await store.readGraphInventory('urn:graph-list:', { maxResponseBytes: bytes }))
+      .toEqual({ graphs, materializedBytes: bytes });
+    expect((await store.readGraphInventory('urn:graph-list:')).graphs).toEqual(['urn:graph-list:new']);
+    expect(requests.map(r => r.body)).toEqual([BLAZEGRAPH_GRAPH_LIST_QUERY, BLAZEGRAPH_GRAPH_LIST_QUERY]);
+  });
+
+  it('preserves complete and caller budgets and JSON fallback when the prefix discards rows', async () => {
+    serve(() => new Response(JSON_BODY));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    expect(await store.readGraphInventory('urn:other:', { maxResponseBytes: 2 })).toEqual({ graphs: [], materializedBytes: 2 });
+    await expect(store.readGraphInventory('urn:', { maxResponseBytes: 2 })).rejects.toMatchObject({ maxBytes: 2 });
+    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
+    serve(() => chunked(BODY));
+    await expect(store.readGraphInventory('urn:other:')).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+  });
+
+  it.each(['tsv', 'json'])('hides staging graphs even when the prefix matches them (%s)', async format => {
+    serve(() => format === 'tsv' ? chunked(BODY) : new Response(JSON_BODY));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    expect(await store.readGraphInventory('urn:dkg:internal:atomic-graph-replace:', { maxResponseBytes: 2 }))
+      .toEqual({ graphs: [], materializedBytes: 2 });
+  });
+
+  it.each(['tsv', 'json'])('delivers the same ordered bindings when consuming or collecting %s', async format => {
+    const response = () => format === 'tsv' ? chunked(BODY) : new Response(JSON_BODY);
+    const options = { fallback: 'json', managedOxigraph: false, operation: 'listGraphs' } as const;
+    const rows: Array<Record<string, string>> = [];
+    expect(await readSparqlSelectRows(response(), options, row => rows.push(row))).toEqual(['g']);
+    const staged = 'urn:dkg:internal:atomic-graph-replace:staged';
+    const expected = (format === 'tsv'
+      ? ['urn:graph-list:one', 'did:dkg:context-graph:café', staged, 'urn:graph-list:smile-😀']
+      : ['urn:graph-list:one', staged]).map(g => ({ g }));
+    expect(rows).toEqual(expected);
+    expect(await decodeSparqlSelectResponse(response(), options)).toEqual({ type: 'bindings', variables: ['g'], bindings: expected });
+  });
+
+  it('checks managed Oxigraph cancellation on both SELECT paths before parsing the error line', async () => {
+    const response = () => chunked(['?g\n<urn:keep>\n', 'The SPARQL operation has been cancelled\n']);
+    const options = { fallback: 'tsv', managedOxigraph: true, operation: 'listGraphs' } as const;
+    const consume = vi.fn();
+    const timeout = { code: 'STORE_OPERATION_TIMEOUT', backend: 'oxigraph-server', operation: 'listGraphs' };
+    await expect(readSparqlSelectRows(response(), options, consume)).rejects.toMatchObject(timeout);
+    expect(consume.mock.calls).toEqual([[{ g: 'urn:keep' }]]);
+    await expect(decodeSparqlSelectResponse(response(), options)).rejects.toMatchObject(timeout);
+  });
+
+  it('checks discarded graphs before the remaining inventory arrives', async () => {
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const response = new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }));
+    serve(() => withContentType(response, GRAPH_LIST_ACCEPT));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    const visible = vi.spyOn(store, 'graphEnumerationVisibility');
+    const read = store.readGraphInventory('urn:keep');
+    stream.enqueue(encoder.encode('?g\n<urn:discard>\n'));
+    const firstRow = vi.waitFor(() => expect(visible).toHaveBeenCalledWith('urn:discard')).finally(() => {
+      stream.enqueue(encoder.encode('<urn:keep>\n'));
+      stream.close();
+    });
+    const [inventory] = await Promise.all([read, firstRow]);
+    const graphs = ['urn:keep'];
+    expect(inventory).toEqual({ graphs, materializedBytes: Buffer.byteLength(JSON.stringify(graphs)) });
+  });
+
+  it('reports the physical row number after discarded rows', async () => {
+    serve(() => chunked(['?g\n<urn:other>\n<urn:another>\n<urn:malformed>\t<urn:extra>\n']));
+    await expect(new BlazegraphStore(BLAZEGRAPH).readGraphInventory('urn:kept:')).rejects.toThrow(/row 2/);
+  });
+
   it('asks for the list one graph per line, decodes it as a stream with its escapes, and drops hidden graphs', async () => {
     const requests = serve(() => chunked(BODY));
     expect(await new BlazegraphStore(BLAZEGRAPH).listGraphs()).toEqual(LISTED);

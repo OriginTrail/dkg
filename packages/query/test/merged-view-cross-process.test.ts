@@ -12,6 +12,63 @@ import { ViewNotReadyError, type ViewReadGraphs } from '../src/view-dataset-plan
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
+
+type CatalogReader = Pick<BlazegraphStore, 'readGraphInventory'> | Pick<OxigraphStore, 'listGraphs'>;
+
+// Pause only the first complete result, after reading. Later refreshes must remain independent.
+function watchCatalog(store: CatalogReader, afterFirstRead?: () => Promise<void>) {
+  const scans = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  async function full<T>(read: () => Promise<T>): Promise<T> {
+    const pause = afterFirstRead;
+    afterFirstRead = undefined;
+    await scans();
+    const result = await read();
+    if (pause) await pause();
+    return result;
+  }
+  if ('readGraphInventory' in store) {
+    const read = store.readGraphInventory.bind(store);
+    vi.spyOn(store, 'readGraphInventory').mockImplementation((prefix, options) =>
+      prefix === undefined ? full(() => read(undefined, options)) : read(prefix, options));
+  } else {
+    const list = store.listGraphs.bind(store);
+    vi.spyOn(store, 'listGraphs').mockImplementation(options => full(() => list(options)));
+  }
+  return scans;
+}
+
+it('keeps prefix reads outside the complete-catalog count, pause and failure', async () => {
+  const store = {
+    async readGraphInventory(prefix: string | undefined) {
+      const graphs = ['urn:a', 'urn:b'].filter(g => prefix === undefined || g.startsWith(prefix));
+      return { graphs, materializedBytes: Buffer.byteLength(JSON.stringify(graphs)) };
+    },
+  };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pause = vi.fn(() => gate);
+  const scans = watchCatalog(store, pause);
+  const slice = store.readGraphInventory('urn:a');
+  let finished = false;
+  const first = store.readGraphInventory(undefined).then(result => { finished = true; return result; });
+  try {
+    expect(scans).toHaveBeenCalledTimes(1);
+    expect((await slice).graphs).toEqual(['urn:a']);
+    await vi.waitFor(() => expect(pause).toHaveBeenCalledTimes(1));
+    expect((await store.readGraphInventory(undefined)).graphs).toEqual(['urn:a', 'urn:b']);
+    expect(scans).toHaveBeenCalledTimes(2);
+    expect(finished).toBe(false);
+  } finally {
+    release();
+    await Promise.all([slice, first]);
+  }
+  expect(finished).toBe(true);
+  scans.mockRejectedValueOnce(new Error('full refresh failed'));
+  expect((await store.readGraphInventory('urn:b')).graphs).toEqual(['urn:b']);
+  await expect(store.readGraphInventory(undefined)).rejects.toThrow('full refresh failed');
+  expect(scans).toHaveBeenCalledTimes(3);
+});
+
 async function fixture() {
   const id = `cross-process-${randomUUID()}`;
   const root = `did:dkg:context-graph:${id}`;
@@ -58,7 +115,7 @@ it.each(['join', 'not-exists'])('retries a %s against fresh membership after an 
   try {
     const query = kind === 'join' ? f.query : `SELECT ?p WHERE { ?p <urn:type> <urn:Product> GRAPH ?g { ?p <urn:price> ?price } FILTER NOT EXISTS { GRAPH <${f.graph(1)}> { ?p <urn:price> ?existing } } }`;
     await f.ask(query); // Warm both the catalog and its durable-revision evidence.
-    const list = vi.spyOn(f.rawReader, 'listGraphs');
+    const list = watchCatalog(f.rawReader);
     const original = f.rawReader.query.bind(f.rawReader);
     let writes = 0;
     const read = vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
@@ -119,7 +176,7 @@ it('does not substitute a warm stale catalog when the required refresh fails', a
   try {
     await f.ask();
     await f.add(2);
-    const list = vi.spyOn(f.rawReader, 'listGraphs').mockRejectedValueOnce(new Error('required refresh unavailable'));
+    const list = watchCatalog(f.rawReader).mockRejectedValueOnce(new Error('required refresh unavailable'));
     await expect(f.ask()).rejects.toThrow('required refresh unavailable');
     expect((await f.ask()).bindings).toHaveLength(2);
     expect(list).toHaveBeenCalledTimes(2);
@@ -348,12 +405,7 @@ it('separates catalog scans across a durable membership revision while an older 
   const capturedOldScan = new Promise<void>(resolve => { captured = resolve; });
   const drains: Promise<unknown>[] = [];
   try {
-    const list = f.rawReader.listGraphs.bind(f.rawReader);
-    const scans = vi.spyOn(f.rawReader, 'listGraphs').mockImplementation(async options => {
-      const graphs = await list(options);
-      if (scans.mock.calls.length === 1) { captured(); await gate; }
-      return graphs;
-    });
+    const scans = watchCatalog(f.rawReader, () => { captured(); return gate; });
     const older = f.ask();
     drains.push(Promise.allSettled([older]));
     await capturedOldScan;

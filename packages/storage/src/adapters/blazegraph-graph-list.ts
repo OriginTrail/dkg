@@ -1,5 +1,5 @@
 import type { AdmittedReadDeadline } from '../admitted-read-cancellation.js';
-import { decodeSparqlSelectResponse } from './sparql-query-response.js';
+import { readSparqlSelectRows } from './sparql-query-response.js';
 
 /**
  * Blazegraph's complete graph list. The store answers the graph-list query in
@@ -12,15 +12,14 @@ import { decodeSparqlSelectResponse } from './sparql-query-response.js';
 export const BLAZEGRAPH_GRAPH_LIST_QUERY = 'SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }';
 export const GRAPH_LIST_ACCEPT = 'text/tab-separated-values';
 
-/** The graphs of a graph-list answer that `visible` admits, in the order the store sent them. */
+/** Hand off each validated graph name in wire order, without retaining the decoded rows. */
 export async function decodeBlazegraphGraphList(
   response: Response,
   deadline: AdmittedReadDeadline,
   maxResponseBytes: number | undefined,
-  visible: (graph: string) => boolean,
-): Promise<string[]> {
-  const result = await deadline.waitFor(decodeSparqlSelectResponse(response, {
+  consume: (graph: string) => void,
+): Promise<void> {
+  await deadline.waitFor(readSparqlSelectRows(response, {
     fallback: 'json', managedOxigraph: false, operation: 'listGraphs', maxResponseBytes,
-  }));
-  return result.type === 'bindings' ? result.bindings.map((binding) => binding.g).filter(visible) : [];
+  }, row => consume(row.g)));
 }

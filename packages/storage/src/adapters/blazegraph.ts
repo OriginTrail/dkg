@@ -54,6 +54,7 @@ import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
+import { StreamingGraphInventory } from '../graph-inventory-materialization.js';
 import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
@@ -257,8 +258,7 @@ function createStoreOperationDeadline(
  * BlazegraphStore — TripleStore adapter backed by a remote Blazegraph
  * SPARQL endpoint over HTTP.  Works with any Blazegraph 2.x instance (standalone JAR, Docker, or embedded NanoSparqlServer).
  *
- * All operations are translated to standard SPARQL 1.1 Query / Update
- * plus Blazegraph's N-Quads bulk-insert endpoint.
+ * Uses SPARQL 1.1 Query / Update and Blazegraph's N-Quads bulk-insert endpoint.
  */
 export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
   readonly sparqlEngine = 'blazegraph' as const;
@@ -270,6 +270,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return this.runStoreWork('query', options, deadline => this.queryAdmission.run(deadline, work));
   }
   readonly queryResponseLimitMode = 'pre-materialization' as const;
+  readonly graphPrefixReadScope = 'catalog' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly defaultGraphIsGraphUnion = true as const;
   readonly queryCancellation = 'interruptible' as const;
@@ -705,21 +706,12 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return operation.kind === 'read' && (storeOperation === undefined || isReadOnlyStoreOperation(storeOperation)) ? classifyStoreReadTransport(result) : result;
   }
 
-  /**
-   * Server-side query bound sent with every read. See
-   * {@link SERVER_QUERY_DEADLINE_SLACK_MS} for why this is wider than the
-   * client deadline, and by a fixed slack rather than a multiple.
-   */
+  /** The server timeout exceeds the client budget by {@link SERVER_QUERY_DEADLINE_SLACK_MS}. */
   private serverQueryDeadlineMs(): number {
     return this.operationTimeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
   }
 
-  /**
-   * Canonical request boundary for Blazegraph reads. Keeping transport and
-   * deadline setup here makes it impossible for SELECT/ASK and
-   * CONSTRUCT/DESCRIBE to drift on the server-side cancellation policy while
-   * leaving their distinct response decoding in the callers.
-   */
+  /** All read forms share transport and server cancellation policy. Callers decode the body. */
   private async postReadQuery(
     sparql: string,
     accept: string,
@@ -775,9 +767,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return { type: 'quads', quads };
   }
 
-  // -------------------------------------------------------------------
   // Graph management
-  // -------------------------------------------------------------------
 
   async hasGraph(graphUri: string, options?: QueryOptions): Promise<boolean> {
     const r = await this.runQueryPlan(statements.hasGraph(graphUri), options);
@@ -792,17 +782,29 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     await this.runUpdatePlan(statements.dropGraph(graphUri), options);
   }
 
-  async listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
-    // The complete list is node state: the internal catalog ceiling bounds the read, not a caller's limit.
-    // It is read one graph per line and decoded as a stream (blazegraph-graph-list.ts).
-    return readCompleteGraphCatalog(options, internal => classifyStoreReadTransport(this.runStoreWork('listGraphs', internal,
-      async (deadline) => decodeBlazegraphGraphList(await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT,
-        deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, this.graphEnumerationVisibility))));
+  async readGraphInventory(prefix: string | undefined, options?: TripleStoreQueryOptions) {
+    const inventory = new StreamingGraphInventory(prefix);
+    await this.readVisibleGraphs(options, graph => inventory.consume(graph));
+    return inventory.finish(options);
   }
 
-  // -------------------------------------------------------------------
+  async listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
+    const graphs: string[] = [];
+    await this.readVisibleGraphs(options, graph => graphs.push(graph));
+    return graphs;
+  }
+
+  private readVisibleGraphs(options: TripleStoreQueryOptions | undefined, consume: (graph: string) => void) {
+    return readCompleteGraphCatalog(options, internal => classifyStoreReadTransport(this.runStoreWork('listGraphs', internal,
+      async deadline => {
+        const response = await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT, deadline, internal.maxResponseBytes, 'query');
+        await decodeBlazegraphGraphList(response, deadline, internal.maxResponseBytes, graph => {
+          if (this.graphEnumerationVisibility(graph)) consume(graph);
+        });
+      })));
+  }
+
   // Counts
-  // -------------------------------------------------------------------
 
   async countQuads(graphUri?: string, options?: QueryOptions): Promise<number> {
     const r = await this.runQueryPlan(statements.countQuads(graphUri), options);
@@ -814,9 +816,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return 0;
   }
 
-  // -------------------------------------------------------------------
   // Lifecycle
-  // -------------------------------------------------------------------
 
   async close(): Promise<void> {
     // Blazegraph is an external service — nothing to close.
