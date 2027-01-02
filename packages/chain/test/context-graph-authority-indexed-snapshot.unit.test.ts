@@ -71,6 +71,7 @@ interface IndexedAuthorityHarness {
   readonly adapter: EVMChainAdapter;
   readonly evidence: IndexedAuthorityEvidence;
   readonly index: ContextGraphAuthorityIndex;
+  readonly initialConnectedStorage: { getAddress(): Promise<string> };
   readonly provider: IndexedAuthorityProvider;
   advanceAuthorityHead(): void;
   replaceAuthorityFork(): void;
@@ -323,6 +324,7 @@ function makeIndexedAuthorityAdapter(
   return {
     adapter: adapter as EVMChainAdapter,
     index: adapter.contextGraphAuthorityIndex,
+    initialConnectedStorage: contract,
     evidence,
     provider,
     advanceAuthorityHead: scenario.advanceAuthorityHead,
@@ -460,6 +462,24 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     // No endpoint failed, so none is counted as failed.
     const { servedByEndpointHost: _served, ...failures } = getRpcFailoverStats();
     expect(before).toMatchObject(failures);
+  });
+
+  it('does not wait on the retired scan when storage rotates during address resolution', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    const movedTo = `0x${'99'.repeat(20)}`;
+    trackRotationLogReads(harness);
+    const waiting = vi.spyOn(harness.index, 'whenScanIdle');
+    const entered = Promise.withResolvers<void>();
+    const address = Promise.withResolvers<string>();
+    vi.spyOn(harness.initialConnectedStorage, 'getAddress').mockImplementationOnce(() => {
+      entered.resolve();
+      return address.promise;
+    });
+    const pending = harness.adapter.getContextGraphAuthoritySnapshot(9n);
+    await entered.promise;
+    try { harness.rotateStorage(movedTo); } finally { address.resolve(GOVERNANCE); }
+    await expect(pending).resolves.toMatchObject({ contextGraphId: '9', governanceContract: movedTo });
+    expect(waiting.mock.calls.map(([scope]) => scope)).toEqual([`${harness.adapter.deploymentId}:${movedTo}`]);
   });
 
   it('discards a successful old-contract read when a rotation happens during the head lookup', async () => {
