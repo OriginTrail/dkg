@@ -1371,12 +1371,10 @@ export class DKGAgentBase {
   static readonly CONTEXT_GRAPH_SUBSCRIPTION_PERSIST_SHUTDOWN_TIMEOUT_MS = 5_000;
   /** Late exact responses must not mutate rotation state after shutdown begins. */
   protected vmReconcileRotationClosed = false;
-  /**
-   * Phase D/A4 — one owned per-CG active-fetch cooldown record. Keeping the
-   * timestamp and lifecycle owner together makes it impossible for stale
-   * cleanup to observe or leave half of the suppression state behind.
-   */
+  /** A single owner fences stale cleanup of both the graph gate and completed batch pauses. */
   protected readonly vmReconcileFetchCooldowns = new Map<string, {
+    /** Present for a completed failed batch. In-flight and overflow gates cover the whole graph. */
+    pausedOrdinals?: ReadonlyMap<number, number>;
     startedAt: number;
     owner: symbol;
   }>();

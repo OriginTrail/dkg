@@ -1,4 +1,5 @@
 import { checkResolvedName, refusesResolvedName } from './context-graph-auto-follow.js';
+import { pausedRecoveryOrdinal, extendRecoveryPauses } from './internal/vm-recovery-pauses.js';
 import { type VmRecoveryExecutionEntry, type VmRecoveryTurnDecision, type VmRecoveryRotationTarget } from './vm-recovery-rotation-policy.js';
 import type { SwmHostCatchupOptions, SwmHostCatchupResult, SwmHostCatchupEntryReport, SwmConnectedHostCatchupOptions, SwmConnectedHostCatchupResult } from './swm/host-catchup-types.js';
 // SPDX-License-Identifier: Apache-2.0
@@ -5713,10 +5714,12 @@ export class SwmHostModeMethods extends DKGAgentBase {
     );
   }
 
-  installVmReconcileActiveFetchCooldown(this: DKGAgent, localCgId: string, now: number): symbol {
+  installVmReconcileActiveFetchCooldown(
+    this: DKGAgent, localCgId: string, now: number, pausedOrdinals?: ReadonlyMap<number, number>,
+  ): symbol {
     const owner = Symbol(localCgId);
     this.vmReconcileFetchCooldowns.delete(localCgId);
-    this.vmReconcileFetchCooldowns.set(localCgId, { startedAt: now, owner });
+    this.vmReconcileFetchCooldowns.set(localCgId, { startedAt: now, owner, pausedOrdinals });
     return owner;
   }
 
@@ -6266,15 +6269,21 @@ export class SwmHostModeMethods extends DKGAgentBase {
       cooldownOnly,
     });
     let activeFetchCooldownOwner: symbol | undefined;
+    let priorPause: { startedAt: number; pausedOrdinals: ReadonlyMap<number, number> } | undefined;
+    const releaseFetch = () => {
+      if (activeFetchCooldownOwner === undefined
+        || !this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner)) return;
+      if (priorPause && Date.now() - priorPause.startedAt < DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS) {
+        this.installVmReconcileActiveFetchCooldown(localCgId, priorPause.startedAt, priorPause.pausedOrdinals);
+      }
+    };
     const staleRecovery = (): PendingOrdinalRecoveryResult => {
       // Active-fetch admission installs this cooldown before any async
       // provider or transport boundary. If the target lifecycle changes while
       // one of those boundaries is pending, the discarded attempt must not
       // delay the replacement lifecycle by a full reconcile sweep. Ownership
       // prevents a late stale attempt from clearing the replacement's token.
-      if (activeFetchCooldownOwner !== undefined) {
-        this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-      }
+      releaseFetch();
       return noRecovery();
     };
     if (!isRecoveryCurrent()) return staleRecovery();
@@ -6317,17 +6326,26 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // New assets neither wait for this cooldown nor change it (#4550): it is about those
     // that the graph has been missing for longer, and goes on for them meanwhile.
     let heldBackOrdinal: number | undefined;
+    let admittedTargets = currentTargets;
     if (this.shouldRunVmReconcileActiveFetch(localCgId)) {
       activeFetchCooldownOwner = this.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
     } else {
-      admission = this.vmReconcileRotationPolicy.beginBatch(
-        currentTargets.filter(({ ordinal }) => newOrdinals.has(ordinal)), observedCandidatePeerIds);
+      const gate = this.vmReconcileFetchCooldowns.get(localCgId);
+      if (gate?.pausedOrdinals) priorPause = { startedAt: gate.startedAt, pausedOrdinals: gate.pausedOrdinals };
+      const waits = pausedRecoveryOrdinal(priorPause?.pausedOrdinals, newOrdinals, Date.now());
+      admittedTargets = currentTargets.filter(({ ordinal }) => !waits(ordinal));
+      admission = this.vmReconcileRotationPolicy.beginBatch(admittedTargets, observedCandidatePeerIds);
       if (admission.firstEligibleOrdinal === undefined) {
         this.log.info(ctx, `VM exact fetch for "${localCgId}" skipped by per-CG cooldown`);
         return noRecovery(firstEligibleOrdinal, true);
       }
       const suppressedOrdinals = new Set(suppressedRecords.map(({ ordinal }) => ordinal));
-      heldBackOrdinal = currentTargets.find(({ ordinal }) => !newOrdinals.has(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
+      heldBackOrdinal = currentTargets.find(({ ordinal }) => waits(ordinal) && !suppressedOrdinals.has(ordinal))?.ordinal;
+      // Replace the completed gate before the first await. A fresh-only batch
+      // never takes ownership of another batch's active or completed gate.
+      if (priorPause && admittedTargets.some(({ ordinal }) => !newOrdinals.has(ordinal))) {
+        activeFetchCooldownOwner = this.installVmReconcileActiveFetchCooldown(localCgId, Date.now());
+      }
     }
 
     // Capture the authenticated join-approval hint before consulting metadata:
@@ -6518,7 +6536,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
       // first target keeps its own live read (a probe sizes its single asset itself),
       // so preparing never adds a read the unprepared path would not make. Pure
       // metadata: nothing is marked handled or attempted.
-      transportPreparation?.preparePass(currentTargets
+      transportPreparation?.preparePass(admittedTargets
         .slice(1)
         .map((candidate) => ({ kaId: candidate.kaId })));
     };
@@ -6942,9 +6960,7 @@ export class SwmHostModeMethods extends DKGAgentBase {
     // negative backoff applies exactly as before.
     if (!isRecoveryCurrent()) return staleRecovery();
     if (localAdmissionDeferred) {
-      if (activeFetchCooldownOwner !== undefined) {
-        this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-      }
+      releaseFetch();
       return {
         outcomes,
         attemptedOrdinals: [...attemptedOrdinals],
@@ -6970,15 +6986,13 @@ export class SwmHostModeMethods extends DKGAgentBase {
       || older.some((entry) => !attemptedOrdinals.has(entry.target.ordinal) || hasPeerLeftToAsk(entry) || arrived(entry.target.ordinal))
       || older.every(({ record }) => record?.inTurns) // The turns are spaced already, and a fresh asset does not wait for them.
     ) {
-      if (activeFetchCooldownOwner !== undefined) {
-        this.clearVmReconcileActiveFetchCooldown(localCgId, activeFetchCooldownOwner);
-      }
+      releaseFetch();
     } else {
-      if (
-        activeFetchCooldownOwner !== undefined
-        && this.readVmReconcileActiveFetchCooldown(localCgId)?.owner === activeFetchCooldownOwner
-      ) {
-        this.installVmReconcileActiveFetchCooldown(localCgId, Date.now());
+      const owner = activeFetchCooldownOwner;
+      if (owner !== undefined && this.readVmReconcileActiveFetchCooldown(localCgId)?.owner === owner) {
+        const at = Date.now();
+        const slots = extendRecoveryPauses(priorPause?.pausedOrdinals, older, at, DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS);
+        this.installVmReconcileActiveFetchCooldown(localCgId, at, slots);
       }
     }
     timing.finish(eligible.length, preparation ? () => preparation.stats() : undefined);

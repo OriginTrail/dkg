@@ -426,7 +426,7 @@ describe('a new asset', () => {
     expect(round.flatMap(({ ordinals }) => ordinals).sort((a, b) => a - b)).toEqual(news.map((_, index) => index + 1));
   });
 
-  it('is asked for from every peer also when the pass finds a newer one before its event, and the pause holds that one back', async () => {
+  it('is fetched alongside a newly discovered asset while an earlier miss stays paused', async () => {
     const net = await graph([
       { confirmedAt: 0, heldAt: NEVER },
       { confirmedAt: 10 * SECOND, heldAt: (peerId) => peerId === PEERS[3] ? 0 : NEVER },
@@ -436,11 +436,12 @@ describe('a new asset', () => {
     const [passes, upkeep] = [net.passes.length, net.upkeep.mock.calls.length];
     await net.runUntil(11 * SECOND);
     expect([...net.arrivedAt]).toEqual([[1, 10 * SECOND]]);
-    expect(net.questionsFor(2)).toEqual([]);
-    // The graph's own passes end as they always did, with their upkeep, and those for the new asset come after them.
-    const sources = net.passes.slice(passes).map(({ source }) => source);
-    const own = sources.indexOf('new-asset');
-    expect(sources).toEqual([...Array(own).fill('live'), ...Array(sources.length - own).fill('new-asset')]);
+    expect(net.questionsFor(0).map(({ at }) => at)).toEqual(PEERS.map(() => 0));
+    for (const ordinal of [1, 2]) {
+      expect(net.questionsFor(ordinal).map(({ peerId }) => peerId).sort()).toEqual([...PEERS].sort());
+    }
+    // The live passes completed both rounds without an extra new-asset pass.
+    expect(new Set(net.passes.slice(passes).map(({ source }) => source))).toEqual(new Set(['live']));
     expect(net.upkeep.mock.calls.length).toBe(upkeep + 1);
   });
 
@@ -569,19 +570,27 @@ describe('the older missing assets of a graph with new ones', () => {
     }
   });
 
-  it('wait for the end of the pause of their graph', async () => {
-    // With one peer to ask, the first passes end before all of them were asked for.
-    const net = await graph([...older(40), ...[10, 62].map((at) => ({ confirmedAt: at * SECOND, heldAt: 0 }))], { peers: [CURATOR] });
-    const asked = () => new Set(net.asked.flatMap(({ ordinals }) => ordinals));
+  it('keep their own pauses while later passes advance to previously untried assets', async () => {
+    // With one peer the first pass cannot ask for all 40. Two new arrivals prompt later scans.
+    const net = await graph([...older(40), ...[10, 62].map(at => ({ confirmedAt: at * SECOND, heldAt: 0 }))], { peers: [CURATOR] });
+    const olderSince = (offset: number) => net.asked.slice(offset).flatMap(({ ordinals }) => ordinals.filter(i => i < 40));
     await net.runUntil(9 * SECOND);
-    const before = asked();
-    const recover = vi.spyOn(net.h.internals, 'recoverVmReconcileBatch');
+    const first = new Set(olderSince(0));
+    expect(first.size).toBeGreaterThan(0);
+    const before = net.asked.length;
     await net.runUntil(61 * SECOND);
-    expect(asked()).toEqual(new Set([...before, 40]));
-    // The scan learns of the first one that the pause held back.
-    expect((await recover.mock.results[0]!.value).heldBackOrdinal).toBe(0);
+    const second = olderSince(before);
+    expect(second.length).toBeGreaterThan(0);
+    expect(second.filter(i => first.has(i))).toEqual([]);
+    expect(new Set(second).size).toBe(second.length);
+
+    // At 62 seconds the initial misses are eligible again, but the ones at 10 seconds are not.
+    const after = net.asked.length;
     await net.runUntil(63 * SECOND);
-    expect(asked().size).toBeGreaterThan(before.size + 2);
+    const third = olderSince(after);
+    expect(third.some(i => first.has(i))).toBe(true);
+    expect(third.filter(i => second.includes(i))).toEqual([]);
+    expect([...net.arrivedAt]).toEqual([[40, 10 * SECOND], [41, 62 * SECOND]]);
   });
 
   it.each(['live', 'manual'] as const)('do not hold the scan back when they rest by themselves (%s)', async (source) => {

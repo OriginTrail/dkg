@@ -41,22 +41,31 @@ describe('the pass after the catch-up of a joined graph', () => {
     expect(Math.max(...n.arrivals.map(({ at }) => at)) - readyAt).toBeLessThan(20_000);
   }, 60_000);
 
-  it('asks again once only, and leaves a busy peer its pause', async () => {
+  it('retries a missed asset only once on rejoin, and leaves a busy peer its pause', async () => {
     const n = await askedTooEarly();
     const { peerId, policy } = n.peerPauses;
     const now = 1_000_000;
     policy.recordSetback('joined', peerId, 'responder-busy', now);
     expect(policy.heldOff('joined', peerId, now + 1, false)).toBe(true);
+    const first = new Set(n.fetched.flatMap(({ uals }) => uals));
+    const firstPass = n.fetched.length;
     n.catchupOver('joined');
     expect(policy.heldOff('joined', peerId, now + 1, false)).toBe(true);
     policy.recordServed('joined', peerId, now + 1);
     await n.runtime.waitForIdle();
     const fetches = n.fetched.length;
-    // Nothing came, so the peer has its minute now, however often the user subscribes.
+    const retry = n.fetched.slice(firstPass).flatMap(({ uals }) => uals);
+    expect(retry.some(ual => first.has(ual))).toBe(true);
+    expect(new Set(retry).size).toBe(retry.length);
+    // Another subscribe may advance the scan, but must not ask for any missed asset again.
+    const missed = new Set(n.fetched.flatMap(({ uals }) => uals));
     n.join('joined', '1', 20);
     await n.runtime.waitForIdle();
     n.catchupOver('joined');
     await n.runtime.waitForIdle();
-    expect(n.fetched.length).toBe(fetches);
+    const next = n.fetched.slice(fetches).flatMap(({ uals }) => uals);
+    expect(next.length).toBeGreaterThan(0);
+    expect(next.filter(ual => missed.has(ual))).toEqual([]);
+    expect(new Set(next).size).toBe(next.length);
   }, 60_000);
 });

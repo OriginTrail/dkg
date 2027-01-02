@@ -332,6 +332,102 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     expect(harness.fetched[1]!.uals.length).toBeGreaterThan(1);
   });
 
+  it('lets an unrelated older asset through after a failed round without reasking for the missing one', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/disjoint-cooldown';
+    const harness = await createRecoveryHarness({
+      name: 'DisjointCooldown', localCgId, peers: ['12D3KooWBridgeCooldownHolder'], targetCount: 3,
+      onFetch: (_peer, requested, recovered) => {
+        if (requested.some(t => t.ordinal !== 1)) return 'incomplete';
+        recovered.add(1);
+        return 'found';
+      },
+    });
+    agents.push(harness.agent);
+    const attempt = (...ids: number[]) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, ids.map(id => harness.targets[id]!), 100, () => true,
+    );
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const interval = DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS;
+    try {
+      await attempt(0);
+      const prior = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      clock.mockReturnValue(start + Math.floor(interval / 2));
+      harness.internals.vmReconcileRotationPolicy.clear();
+      const successful = attempt(0, 1);
+      const active = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      expect(active).toBeDefined();
+      expect(active).not.toBe(prior);
+      await successful;
+      harness.internals.vmReconcileRotationPolicy.clear();
+      await attempt(0);
+      await attempt(2);
+      harness.internals.vmReconcileRotationPolicy.clear();
+      await attempt(0, 2);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+      clock.mockReturnValue(start + interval + 1);
+      await attempt(0, 2);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual([0, 1, 2, 0].map(i => harness.targets[i]!.ual));
+    } finally { clock.mockRestore(); }
+  });
+
+  it('owns a scoped retry across pruning of the previous deadline', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/pruned';
+    const harness = await createRecoveryHarness({
+      name: 'Pruned', localCgId, peers: ['12D3KooWBridgeCooldownHolder'], targetCount: 2,
+      onFetch: () => 'incomplete',
+    });
+    agents.push(harness.agent);
+    const attempt = (id: number) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, [harness.targets[id]!], 100, () => true,
+    );
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const interval = DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS;
+    try {
+      await attempt(0);
+      const prior = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      clock.mockReturnValue(start + interval - 1);
+      const pending = attempt(1);
+      const current = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+      expect(current).toBeDefined();
+      expect(current).not.toBe(prior);
+      clock.mockReturnValue(start + interval + 1);
+      harness.internals.pruneVmReconcileState(Date.now());
+      expect(harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner).toBe(current);
+      await Promise.all([pending, attempt(1)]);
+      harness.internals.vmReconcileRotationPolicy.clear();
+      await attempt(1);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual(harness.targets.map(t => t.ual));
+    } finally { clock.mockRestore(); }
+  });
+
+  it('retries only the first failed slice between two expiry times', async () => {
+    const localCgId = '0x0000000000000000000000000000000000000001/staggered';
+    const harness = await createRecoveryHarness({
+      name: 'Staggered', localCgId, peers: ['12D3KooWBridgeCooldownHolder'], targetCount: 2,
+      onFetch: () => 'incomplete',
+    });
+    agents.push(harness.agent);
+    const attempt = (...ids: number[]) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, ids.map(id => harness.targets[id]!), 100, () => true,
+    );
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    const interval = DKGAgentBase.VM_RECONCILE_SWEEP_INTERVAL_MS;
+    try {
+      await attempt(0);
+      clock.mockReturnValue(start + Math.floor(interval / 2));
+      await attempt(1);
+      // Isolate the slice gate from longer, independent provider backoff.
+      harness.internals.vmReconcileRotationPolicy.clear();
+      clock.mockReturnValue(start + interval + 1);
+      const mixed = await attempt(0, 1);
+      expect(mixed.heldBackOrdinal).toBe(1);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual([0, 1, 0].map(i => harness.targets[i]!.ual));
+    } finally { clock.mockRestore(); }
+  });
+
   it('does not perform optional footprint RPCs while exact recovery is cooling down', async () => {
     const holder = '12D3KooWBridgeCooldownHolder';
     const localCgId = '0x0000000000000000000000000000000000000001/host-bridge-cooldown';
@@ -836,19 +932,27 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     expect(replication).not.toHaveBeenCalled();
   });
 
-  it('does not let a stale attempt clear a replacement lifecycle cooldown', async () => {
+  it.each([false, true])('keeps the replacement cooldown after stale cleanup (prior pause: %s)', async priorPause => {
     const peerId = '12D3KooWReplacementCooldownHolder';
     const localCgId = '0x0000000000000000000000000000000000000001/replacement-cooldown';
     const harness = await createRecoveryHarness({
       name: 'MicrobatchReplacementCooldown',
       localCgId,
       peers: [peerId],
-      targetCount: 1,
-      onFetch: () => {
-        throw new Error('stale attempt must stop before exact fetch');
-      },
+      targetCount: 3,
+      onFetch: () => 'incomplete',
     });
     agents.push(harness.agent);
+    const attempt = (ordinal: number, current = () => true) => harness.internals.recoverVmReconcileBatch(
+      localCgId, 1n, [harness.targets[ordinal]!], 100, current,
+    );
+    if (priorPause) {
+      await attempt(0);
+      expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual([harness.targets[0]!.ual]);
+      harness.internals.vmReconcileRotationPolicy.clear();
+    }
+    const previousOwner = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
+    expect(previousOwner !== undefined).toBe(priorPause);
     let enteredProtocolWait!: () => void;
     const protocolWaitEntered = new Promise<void>((resolve) => {
       enteredProtocolWait = resolve;
@@ -864,16 +968,11 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     };
     let firstLifecycleCurrent = true;
 
-    const staleAttempt = harness.internals.recoverVmReconcileBatch(
-      localCgId,
-      1n,
-      harness.targets,
-      100,
-      () => firstLifecycleCurrent,
-    );
+    const staleAttempt = attempt(1, () => firstLifecycleCurrent);
     await protocolWaitEntered;
     const staleOwner = harness.internals.readVmReconcileActiveFetchCooldown(localCgId)?.owner;
     expect(staleOwner).toBeDefined();
+    expect(staleOwner).not.toBe(previousOwner);
 
     firstLifecycleCurrent = false;
     harness.internals.clearVmReconcileActiveFetchCooldown(localCgId);
@@ -888,7 +987,11 @@ describe('VM recovery microbatch host — adversarial integration', () => {
     const result = await staleAttempt;
 
     expect(result.attemptedOrdinals).toEqual([]);
-    expect(harness.fetched).toEqual([]);
+    // Restoring the first lifecycle's scoped pause would incorrectly admit ordinal 2.
+    await expect(attempt(2)).resolves.toMatchObject({
+      attemptedOrdinals: [], continuationOrdinal: 2, cooldownOnly: true,
+    });
+    expect(harness.fetched).toHaveLength(priorPause ? 1 : 0);
     expect(harness.internals.readVmReconcileActiveFetchCooldown(localCgId))
       .toEqual({ owner: replacementOwner, startedAt: replacementTimestamp });
   });
