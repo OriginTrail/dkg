@@ -342,6 +342,8 @@ export interface TripleStore {
    */
   readonly graphEnumerationVisibility?: (graph: string) => boolean;
   listGraphs(options?: QueryOptions): Promise<string[]>;
+  /** Work needed for a prefix inventory. Decorators may override their backing store's scope. */
+  readonly graphPrefixReadScope?: 'catalog' | 'prefix';
   /** Measured enumeration: the graphs returned, sized as returned; its full reads run under the internal ceiling. */
   readGraphInventory?(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory>;
   listGraphsByPrefix?(prefix: string, options?: QueryOptions): Promise<string[]>;

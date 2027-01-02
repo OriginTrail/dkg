@@ -270,6 +270,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return this.runStoreWork('query', options, deadline => this.queryAdmission.run(deadline, work));
   }
   readonly queryResponseLimitMode = 'pre-materialization' as const;
+  readonly graphPrefixReadScope = 'catalog' as const;
   readonly graphEnumerationVisibility = storeGraphEnumerationVisibility;
   readonly defaultGraphIsGraphUnion = true as const;
   readonly queryCancellation = 'interruptible' as const;

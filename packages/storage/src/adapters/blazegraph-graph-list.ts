@@ -3,7 +3,7 @@ import { graphCatalogEntryBytes, GraphCatalogSize } from '../graph-catalog-respo
 import { boundGraphInventory } from '../graph-inventory-materialization.js';
 import type { QueryOptions } from '../triple-store.js';
 import type { AdmittedReadDeadline } from '../admitted-read-cancellation.js';
-import { decodeSparqlSelectResponse } from './sparql-query-response.js';
+import { consumeSparqlSelectResponse } from './sparql-query-response.js';
 
 /**
  * Blazegraph's complete graph list. The store answers the graph-list query in
@@ -23,10 +23,9 @@ export async function decodeBlazegraphGraphList(
   maxResponseBytes: number | undefined,
   consume: (graph: string) => void,
 ): Promise<void> {
-  await deadline.waitFor(decodeSparqlSelectResponse(response, {
+  await deadline.waitFor(consumeSparqlSelectResponse(response, {
     fallback: 'json', managedOxigraph: false, operation: 'listGraphs', maxResponseBytes,
-    consumeBinding: row => consume(row.g),
-  }));
+  }, row => consume(row.g)));
 }
 
 /** Account for every visible graph, but keep only names in the requested prefix. */

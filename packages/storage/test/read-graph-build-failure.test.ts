@@ -11,7 +11,7 @@ import {
   ReadGraphBuildTrace, describeReadGraphBuildFailure, readGraphBuildFailureOf, type ReadGraphBuildFailure,
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
-import { checkReadGraph } from '../src/read-graph/check.js';
+import { checkReadGraph, memberGraphListingQuery } from '../src/read-graph/check.js';
 import { readGraphMarkJournalPath, readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
@@ -351,8 +351,29 @@ describe('a read-graph build that fails says where', () => {
     expect(listed).toEqual([extra[0]]);
     expect(inventory).not.toHaveBeenCalled();
     expect(query).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls[0]![0]).toContain('INCLUDE %names');
-    expect(query.mock.calls[0]![0]).toContain('STRSTARTS');
+    expect(query.mock.calls[0]![0]).toBe(memberGraphListingQuery(backend, fixture.root));
+  });
+
+  it.each(['catalog', 'prefix'] as const)('honors the declared cost of a wrapped %s read on other stores', async scope => {
+    const { fixture, vm, wholeVm, extra } = await open();
+    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
+    const names = [extra[0]!];
+    const readGraphInventory = vi.fn(async () => ({ graphs: names, materializedBytes: Buffer.byteLength(JSON.stringify(names)) }));
+    const backend = Object.assign(new OxigraphStore(), { graphPrefixReadScope: scope, readGraphInventory });
+    const query = vi.spyOn(backend, 'query').mockResolvedValue({ type: 'bindings', bindings: [{ g: names[0]! }] });
+    try {
+      const result = await listReadGraphMemberGraphs(guardReadGraphPartition(backend), wholeVm, membership, {});
+      expect(result.listed).toEqual(names);
+      if (scope === 'catalog') {
+        expect(query.mock.calls.map(([sparql]) => sparql)).toEqual([memberGraphListingQuery(backend, fixture.root)]);
+        expect(readGraphInventory).not.toHaveBeenCalled();
+      } else {
+        expect(query).not.toHaveBeenCalled();
+        expect(readGraphInventory).toHaveBeenCalled();
+      }
+    } finally {
+      await backend.close();
+    }
   });
 
   it('reports the smaller graph count when a second size probe times out', async () => {

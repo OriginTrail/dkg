@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
-import { decodeSparqlTsvSelectResponse } from '../src/sparql-tsv-query-result.js';
+import { consumeSparqlSelectResponse, decodeSparqlSelectResponse } from '../src/adapters/sparql-query-response.js';
+import { consumeSparqlTsvSelectResponse } from '../src/sparql-tsv-query-result.js';
 import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
@@ -18,6 +19,10 @@ vi.mock('../src/sparql-tsv-query-result.js', async (importOriginal) => {
   const original = await importOriginal<typeof TsvDecoding>();
   return {
     ...original,
+    consumeSparqlTsvSelectResponse: (...args: Parameters<typeof original.consumeSparqlTsvSelectResponse>) => {
+      decodes.push(args[1]?.yieldBetweenChunks);
+      return original.consumeSparqlTsvSelectResponse(...args);
+    },
     decodeSparqlTsvSelectResponse: (...args: Parameters<typeof original.decodeSparqlTsvSelectResponse>) => {
       decodes.push(args[1]?.yieldBetweenChunks);
       return original.decodeSparqlTsvSelectResponse(...args);
@@ -109,11 +114,20 @@ describe('BlazegraphStore.listGraphs', () => {
     expect(() => inventory.finish()).toThrow(expect.objectContaining({ code: 'STORE_INTERNAL_LIMIT' }));
   });
 
+  it.each(['tsv', 'json'])('delivers the same ordered bindings when consuming or collecting %s', async format => {
+    const response = () => format === 'tsv' ? chunked(BODY) : new Response(JSON_BODY);
+    const options = { fallback: 'json', managedOxigraph: false, operation: 'listGraphs' } as const;
+    const rows: Array<Record<string, string>> = [];
+    expect(await consumeSparqlSelectResponse(response(), options, row => rows.push(row))).toBeUndefined();
+    expect(rows).toHaveLength(format === 'tsv' ? 4 : 2);
+    expect(await decodeSparqlSelectResponse(response(), options)).toMatchObject({ type: 'bindings', bindings: rows });
+  });
+
   it('consumes rows before the next chunk arrives without collecting the bindings', async () => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const response = new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }));
     const consumeBinding = vi.fn();
-    const read = decodeSparqlTsvSelectResponse(response, { consumeBinding, yieldBetweenChunks: true });
+    const read = consumeSparqlTsvSelectResponse(response, { yieldBetweenChunks: true }, consumeBinding);
     stream.enqueue(encoder.encode('?g\n<urn:discard>\n'));
     try {
       await vi.waitFor(() => expect(consumeBinding).toHaveBeenCalledWith({ g: 'urn:discard' }));
@@ -121,7 +135,7 @@ describe('BlazegraphStore.listGraphs', () => {
       stream.enqueue(encoder.encode('<urn:keep>\n'));
       stream.close();
     }
-    expect(await read).toMatchObject({ bindings: [] });
+    expect(await read).toBeUndefined();
     expect(consumeBinding.mock.calls).toEqual([[{ g: 'urn:discard' }], [{ g: 'urn:keep' }]]);
   });
 

@@ -3,6 +3,7 @@ import { assertSafeIri, contextGraphDataUri, escapeSparqlLiteral, parseReadGraph
 import { BLAZEGRAPH_GRAPH_LIST_QUERY } from '../adapters/blazegraph-graph-list.js';
 import { BlazegraphStore } from '../adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../adapters/graph-enumeration-query.js';
+import { hasScopedGraphPrefixRead } from '../graph-inventory-materialization.js';
 import { findTripleStoreCapability, type TripleStore } from '../triple-store.js';
 
 export function isBlazegraph(target: TripleStore): boolean {
@@ -18,18 +19,7 @@ export function isBlazegraph(target: TripleStore): boolean {
  * enumeration, which the other adapters read.
  */
 export function memberGraphListingQuery(target: TripleStore, root: string): string {
-  return listingQuery(root, isBlazegraph(target));
-}
-
-/** A build can use prefix reads unless they would load the entire graph catalog. */
-export function buildMemberListingQuery(store: TripleStore, readGraph: string): string | undefined {
-  const blazegraph = isBlazegraph(store);
-  if (!blazegraph && (store.readGraphInventory || store.listGraphsByPrefix)) return undefined;
-  const root = contextGraphDataUri(parseReadGraphIri(readGraph)!.scope.contextGraphId);
-  return listingQuery(root, blazegraph);
-}
-
-function listingQuery(root: string, blazegraph: boolean): string {
+  const blazegraph = isBlazegraph(target);
   const under = `FILTER(?g = <${assertSafeIri(root)}> || STRSTARTS(STR(?g), "${escapeSparqlLiteral(`${root}/`)}"))`;
   if (blazegraph) {
     // Materialize distinct graph names before filtering. Filtering the quad pattern
@@ -37,4 +27,11 @@ function listingQuery(root: string, blazegraph: boolean): string {
     return `SELECT ?g WITH { ${BLAZEGRAPH_GRAPH_LIST_QUERY} } AS %names WHERE { INCLUDE %names . ${under} }`;
   }
   return `SELECT ?g WHERE { ${nonEmptyNamedGraphEnumerationPattern('g')} ${under} }`;
+}
+
+/** A build can use prefix reads unless they would load the entire graph catalog. */
+export function buildMemberListingQuery(store: TripleStore, readGraph: string): string | undefined {
+  if (hasScopedGraphPrefixRead(store)) return undefined;
+  const root = contextGraphDataUri(parseReadGraphIri(readGraph)!.scope.contextGraphId);
+  return memberGraphListingQuery(store, root);
 }

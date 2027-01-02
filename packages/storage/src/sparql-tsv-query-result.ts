@@ -29,8 +29,6 @@ export class SparqlTsvResultsShapeError extends SparqlResultsShapeError {
 }
 
 export interface SparqlTsvResponseOptions {
-  /** Consume each validated row instead of collecting bindings. Wire limits apply to all rows. */
-  consumeBinding?: (binding: Readonly<Record<string, string>>) => void;
   maxResponseBytes?: number;
   /**
    * Let the rest of the process run after each chunk of the body, so that a
@@ -59,7 +57,30 @@ export async function decodeSparqlTsvSelectResponse(
   options: SparqlTsvResponseOptions = {},
   inspectLine?: (line: string) => void,
 ): Promise<SelectResult> {
-  const parser = new SparqlTsvSelectParser(options.consumeBinding);
+  const bindings: SelectResult['bindings'] = [];
+  const variables = await parseTsvResponse(response, options, row => bindings.push(row), inspectLine);
+  return Object.freeze({ type: 'bindings', bindings, variables });
+}
+
+export type SparqlRowSink = (binding: Record<string, string>) => void;
+
+/** Deliver each validated row once. The caller must discard any partial output on error. */
+export async function consumeSparqlTsvSelectResponse(
+  response: Response,
+  options: SparqlTsvResponseOptions,
+  consume: SparqlRowSink,
+  inspectLine?: (line: string) => void,
+): Promise<void> {
+  await parseTsvResponse(response, options, consume, inspectLine);
+}
+
+async function parseTsvResponse(
+  response: Response,
+  options: SparqlTsvResponseOptions,
+  consume: SparqlRowSink,
+  inspectLine?: (line: string) => void,
+): Promise<string[]> {
+  const parser = new SparqlTsvSelectParser(consume);
   const lines = new SparqlTsvLineFramer((line) => {
     inspectLine?.(line);
     parser.consumeLine(line);
@@ -79,11 +100,12 @@ export async function decodeSparqlTsvSelectResponse(
 
 /** Decode an already-buffered TSV result; primarily useful for fixtures and benchmarks. */
 export function decodeSparqlTsvSelectResult(text: string): SelectResult {
-  const parser = new SparqlTsvSelectParser();
+  const bindings: SelectResult['bindings'] = [];
+  const parser = new SparqlTsvSelectParser(row => bindings.push(row));
   const lines = new SparqlTsvLineFramer(line => parser.consumeLine(line));
   lines.feed(text);
   lines.finish();
-  return parser.finish();
+  return Object.freeze({ type: 'bindings', bindings, variables: parser.finish() });
 }
 
 class SparqlTsvLineFramer {
@@ -136,20 +158,15 @@ class SparqlTsvLineFramer {
 
 class SparqlTsvSelectParser {
   private rowIndex = 0;
-  constructor(private readonly consume?: SparqlTsvResponseOptions['consumeBinding']) {}
+  constructor(private readonly consume: SparqlRowSink) {}
   private variables: string[] | undefined;
-  private readonly bindings: Array<Record<string, string>> = [];
   private normalizer: TsvResultNormalizer | undefined;
 
-  finish(): SelectResult {
+  finish(): string[] {
     if (this.variables === undefined) {
       malformed('SPARQL TSV response is missing its header');
     }
-    return Object.freeze({
-      type: 'bindings',
-      bindings: this.bindings,
-      variables: this.variables,
-    }) satisfies SelectResult;
+    return this.variables;
   }
 
   consumeLine(rawLine: string): void {
@@ -184,8 +201,7 @@ class SparqlTsvSelectParser {
         throw error;
       }
     }
-    if (this.consume) this.consume(binding);
-    else this.bindings.push(binding);
+    this.consume(binding);
   }
 
   private consumeHeader(line: string): void {
