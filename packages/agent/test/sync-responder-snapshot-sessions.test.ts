@@ -19,6 +19,8 @@ describe('sync responder snapshot sessions', () => {
   it('reloads a new session after an older snapshot load is already in flight', async () => {
     const memo = createResponderSyncRowListMemo(10_000);
     const oldLoad = Promise.withResolvers<readonly SyncRow[]>();
+    const stale = snapshotRows(1, 'stale');
+    const fresh = snapshotRows(1, 'fresh');
     let freshLoads = 0;
 
     const oldSession = memo.get('durable-meta:peer:cg', () => oldLoad.promise, {
@@ -27,12 +29,7 @@ describe('sync responder snapshot sessions', () => {
     });
     const freshSession = memo.get('durable-meta:peer:cg', async () => {
       freshLoads++;
-      return [{
-        s: 'urn:memo:fresh',
-        p: `${DKG_NS}label`,
-        o: '"fresh-after-approval"',
-        g: 'urn:memo:graph',
-      }];
+      return fresh;
     }, {
       refresh: true,
       refreshGeneration: 'session-after-approval',
@@ -42,41 +39,22 @@ describe('sync responder snapshot sessions', () => {
     // onto it, and must perform its own read afterwards.
     await Promise.resolve();
     expect(freshLoads).toBe(0);
-    oldLoad.resolve([{
-      s: 'urn:memo:stale',
-      p: `${DKG_NS}label`,
-      o: '"stale-before-approval"',
-      g: 'urn:memo:graph',
-    }]);
+    oldLoad.resolve(stale);
 
-    await expect(oldSession).resolves.toMatchObject([
-      { o: '"stale-before-approval"' },
-    ]);
-    await expect(freshSession).resolves.toMatchObject([
-      { o: '"fresh-after-approval"' },
-    ]);
+    await expect(oldSession).resolves.toBe(stale);
+    await expect(freshSession).resolves.toBe(fresh);
     expect(freshLoads).toBe(1);
 
     await expect(memo.get(
       'durable-meta:peer:cg',
       async () => { throw new Error('cached snapshot should be reused'); },
-    )).resolves.toMatchObject([{ o: '"fresh-after-approval"' }]);
+    )).resolves.toBe(fresh);
   });
 
   it('does not reuse an older generation when a refresh load fails', async () => {
     const memo = createResponderSyncRowListMemo(10_000);
-    const stale = [{
-      s: 'urn:memo:stale',
-      p: `${DKG_NS}label`,
-      o: '"stale-before-approval"',
-      g: 'urn:memo:graph',
-    }];
-    const fresh = [{
-      s: 'urn:memo:fresh',
-      p: `${DKG_NS}label`,
-      o: '"fresh-after-retry"',
-      g: 'urn:memo:graph',
-    }];
+    const stale = snapshotRows(1, 'stale');
+    const fresh = snapshotRows(1, 'fresh');
 
     await expect(memo.get('durable-meta:peer:cg', async () => stale, {
       refresh: true,
@@ -100,6 +78,8 @@ describe('sync responder snapshot sessions', () => {
     const memo = createResponderSyncRowListMemo(10_000);
     const oldLoad = Promise.withResolvers<readonly SyncRow[]>();
     const controller = new AbortController();
+    const stale = snapshotRows(1, 'stale');
+    const fresh = snapshotRows(1, 'fresh');
     let retryLoads = 0;
 
     const oldSession = memo.get('durable-meta:peer:cg', () => oldLoad.promise, {
@@ -120,26 +100,16 @@ describe('sync responder snapshot sessions', () => {
     // must nevertheless wait for and supersede the old in-flight snapshot.
     const retry = memo.get('durable-meta:peer:cg', async () => {
       retryLoads += 1;
-      return [{
-      s: 'urn:memo:fresh',
-      p: `${DKG_NS}label`,
-      o: '"fresh-after-retry"',
-      g: 'urn:memo:graph',
-      }];
+      return fresh;
     }, {
       refreshGeneration: 'session-after-approval',
     });
     await Promise.resolve();
     expect(retryLoads).toBe(0);
 
-    oldLoad.resolve([{
-      s: 'urn:memo:stale',
-      p: `${DKG_NS}label`,
-      o: '"stale-before-approval"',
-      g: 'urn:memo:graph',
-    }]);
-    await expect(oldSession).resolves.toHaveLength(1);
-    await expect(retry).resolves.toMatchObject([{ o: '"fresh-after-retry"' }]);
+    oldLoad.resolve(stale);
+    await expect(oldSession).resolves.toBe(stale);
+    await expect(retry).resolves.toBe(fresh);
     expect(retryLoads).toBe(1);
   });
 
@@ -204,7 +174,7 @@ describe('sync responder snapshot sessions', () => {
     vi.useFakeTimers();
     vi.setSystemTime(0);
     const memo = createResponderSyncRowListMemo(10);
-    const load = vi.fn(async () => [{ s: 'urn:s', p: 'urn:p', o: '"v"', g: 'urn:g' }]);
+    const load = vi.fn(async () => snapshotRows(1, 'owner'));
     await memo.get('key', load, { refreshGeneration: 'current' });
     vi.setSystemTime(11);
     await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'old' })).resolves.toBeNull();
@@ -249,21 +219,17 @@ describe('sync responder snapshot sessions', () => {
 
     const first = memo.get('durable', loadRows, { refresh: true });
     const second = memo.get('durable', loadRows, { refresh: true });
-    snapshot.resolve([{
-      s: 'urn:memo:row',
-      p: `${DKG_NS}label`,
-      o: '"snapshot"',
-      g: 'urn:memo:graph',
-    }]);
+    const rows = snapshotRows(1, 'shared');
+    snapshot.resolve(rows);
 
-    await expect(first).resolves.toHaveLength(1);
-    await expect(second).resolves.toHaveLength(1);
+    await expect(first).resolves.toBe(rows);
+    await expect(second).resolves.toBe(rows);
     expect(loads).toBe(1);
   });
 
   it('a stale continuation cannot evict the replacement generation while it is loading or retained', async () => {
     const memo = createResponderSyncRowListMemo(10_000);
-    const rows = [{ s: 'urn:new', p: 'urn:p', o: '"v"', g: 'urn:g' }];
+    const rows = snapshotRows(1, 'current');
     const load = Promise.withResolvers<typeof rows>();
     const unused = vi.fn(async () => []);
     const stale = { requireExisting: true, refreshGeneration: 'old' };
@@ -290,8 +256,7 @@ describe('sync responder snapshot sessions', () => {
       maxRows: 10, maxBytesEstimate: 100000, maxSnapshotRows: 1, maxSnapshotBytesEstimate: 100000,
     });
     const memo = createResponderSyncRowListMemo(10_000, 10, { phase: 'durable_data', budget });
-    const row = { s: 'urn:new', p: 'urn:p', o: '"v"', g: 'urn:g' };
-    const load = vi.fn(async () => [row, row]);
+    const load = vi.fn(async () => snapshotRows(2, 'oversized'));
     await expect(memo.get('key', load, { refreshGeneration: 'current' })).rejects.toMatchObject({ reason: 'snapshot_rows' });
     await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'old' })).resolves.toBeNull();
     await expect(memo.get('key', load, { requireExisting: true, refreshGeneration: 'current' }))
@@ -360,7 +325,7 @@ describe('sync responder snapshot sessions', () => {
 
   it('allows a continuation without a generation to read an existing snapshot', async () => {
     const memo = createResponderSyncRowListMemo(10_000);
-    const rows = [{ s: 'urn:s', p: 'urn:p', o: '"v"', g: 'urn:g' }];
+    const rows = snapshotRows(1, 'owner');
     const load = vi.fn(async () => rows);
     await memo.get('key', load, { refreshGeneration: 'owner' });
     await expect(memo.get('key', load, { requireExisting: true })).resolves.toBe(rows);

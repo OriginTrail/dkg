@@ -1,3 +1,4 @@
+import * as graphPlan from '../src/sync/responder/graph-plan.js';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import {
   ChangelogStore,
@@ -1207,6 +1208,40 @@ describe('sync responder pagination interleaving', () => {
       limit: 1,
       syncSessionId: 'session-old',
     }, 'peer-a')).rejects.toThrow('Durable data sync session was superseded before page completion');
+  });
+
+  it('rejects an admitted old page replayed after replacement without evicting the current session', async () => {
+    const store = new OxigraphStore();
+    const contextGraphId = 'inflight-session-replacement';
+    const graph = `did:dkg:context-graph:${contextGraphId}`;
+    const cap = registerTestSyncHandler(store, { syncPageSize: 1 });
+    const page = (syncSessionId: string, offset: number) => cap.invoke({
+      contextGraphId, includeSharedMemory: false, phase: 'data', offset, limit: 1, syncSessionId,
+    }, 'peer-a');
+    const query = vi.spyOn(store, 'query');
+    const loads = () => query.mock.calls.filter(([, options]) =>
+      options?.source === 'sync.responder.readExactGraphSnapshot'
+      || options?.source === 'sync.responder.readExactGraphSnapshotBatch').length;
+    const read = vi.spyOn(graphPlan, 'readDurableDataPageWithLease');
+    try {
+      await store.insert([q(graph, 1), q(graph, 2)]);
+      await expect(page('old', 0)).resolves.toContain('"row-001"');
+      await expect(page('old', 1)).resolves.toContain('"row-002"');
+      // The limiter serializes a peer's durable requests. Capture a real validated continuation
+      // at the page boundary and replay it late without bypassing admission in the handler.
+      const [continuation] = read.mock.calls.at(-1)!;
+      expect(continuation.offset).toBe(1);
+      await store.insert([q(graph, 0)]);
+      await expect(page('new', 0)).resolves.toContain('"row-000"');
+      expect(loads()).toBe(2);
+      await expect(graphPlan.readDurableDataPageWithLease(continuation))
+        .rejects.toThrow('Durable data sync session snapshot expired before page completion');
+      await expect(page('new', 1)).resolves.toContain('"row-001"');
+      expect(loads()).toBe(2);
+    } finally {
+      read.mockRestore();
+      await store.close();
+    }
   });
 
   it('derives durable-data cache keys server-side instead of from arbitrary session ids', async () => {
