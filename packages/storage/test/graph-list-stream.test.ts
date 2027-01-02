@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { decodeSparqlTsvSelectResponse } from '../src/sparql-tsv-query-result.js';
-import { blazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
+import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
 import type * as TsvDecoding from '../src/sparql-tsv-query-result.js';
@@ -94,26 +94,35 @@ describe('BlazegraphStore.listGraphs', () => {
     await expect(store.readGraphInventory('urn:other:')).rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
   });
 
-  it('charges discarded rows even with no HTTP wire limit', async () => {
-    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
-    const names = ['urn:discarded:012345678901234567890', 'urn:keep'];
-    await expect(blazegraphInventory('urn:keep', {}, async retain => names.filter(retain), () => true))
-      .rejects.toMatchObject({ code: 'STORE_INTERNAL_LIMIT' });
+  it.each(['tsv', 'json'])('hides staging graphs even when the prefix matches them (%s)', async format => {
+    serve(() => format === 'tsv' ? chunked(BODY) : new Response(JSON_BODY));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    expect(await store.readGraphInventory('urn:dkg:internal:atomic-graph-replace:', { maxResponseBytes: 2 }))
+      .toEqual({ graphs: [], materializedBytes: 2 });
   });
 
-  it('decides retention before the next chunk arrives', async () => {
+  it('charges discarded rows even with no HTTP wire limit', () => {
+    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
+    const inventory = new BlazegraphInventory('urn:keep');
+    inventory.consume('urn:discarded:012345678901234567890');
+    inventory.consume('urn:keep');
+    expect(() => inventory.finish()).toThrow(expect.objectContaining({ code: 'STORE_INTERNAL_LIMIT' }));
+  });
+
+  it('consumes rows before the next chunk arrives without collecting the bindings', async () => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const response = new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }));
-    const keepBinding = vi.fn((row: Record<string, string>) => row.g === 'urn:keep');
-    const read = decodeSparqlTsvSelectResponse(response, { keepBinding, yieldBetweenChunks: true });
+    const consumeBinding = vi.fn();
+    const read = decodeSparqlTsvSelectResponse(response, { consumeBinding, yieldBetweenChunks: true });
     stream.enqueue(encoder.encode('?g\n<urn:discard>\n'));
     try {
-      await vi.waitFor(() => expect(keepBinding).toHaveBeenCalledWith({ g: 'urn:discard' }));
+      await vi.waitFor(() => expect(consumeBinding).toHaveBeenCalledWith({ g: 'urn:discard' }));
     } finally {
       stream.enqueue(encoder.encode('<urn:keep>\n'));
       stream.close();
     }
-    expect(await read).toMatchObject({ bindings: [{ g: 'urn:keep' }] });
+    expect(await read).toMatchObject({ bindings: [] });
+    expect(consumeBinding.mock.calls).toEqual([[{ g: 'urn:discard' }], [{ g: 'urn:keep' }]]);
   });
 
   it('reports the physical row number after discarded rows', async () => {

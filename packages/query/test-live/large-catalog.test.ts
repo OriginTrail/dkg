@@ -312,11 +312,12 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
       other = new OxigraphStore();
       dispose = async () => { await store.close(); await other.close(); };
     }
+    const fullRead = store.readGraphInventory ? 'readGraphInventory' : 'listGraphs';
     const held = new Proxy(store, {
       get(target, property) {
         const value: unknown = Reflect.get(target, property, target);
         if (typeof value !== 'function') return value;
-        if (property === 'listGraphs') {
+        if (property === fullRead) {
           return async (...args: unknown[]) => {
             hold.fullReads++;
             try {

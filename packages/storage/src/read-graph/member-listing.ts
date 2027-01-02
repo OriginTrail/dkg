@@ -5,11 +5,11 @@
  * through every store object over it are seen.
  */
 
-import { assertSafeIri, compareCodePoint, contextGraphDataUri, isReadGraphPartitionIri, parseReadGraphIri } from '@origintrail-official/dkg-core';
+import { assertSafeIri, compareCodePoint, isReadGraphPartitionIri } from '@origintrail-official/dkg-core';
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { needsContextListing, memberGraphListingQuery } from './check.js';
+import { buildMemberListingQuery } from './member-listing-query.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { matchesGraphNameTest, type GraphNameTest } from './membership.js';
 
@@ -67,12 +67,9 @@ export async function listReadGraphMemberGraphs(
       if (graph.startsWith(prefix) && !isReadGraphPartitionIri(graph) && matchesGraphNameTest(membership, graph)) listed.add(graph);
     }
   };
-  if (roots.prefixes.length > 0 && needsContextListing(store)) {
-    // Without a prefix listing, one listing of the context graph's own graphs, as a full check lists them: the whole
-    // store's list can exceed its internal limit, and must not stop a build of a small context graph.
-    // Under the catalog's internal ceiling, as any complete list is read.
-    const root = contextGraphDataUri(parseReadGraphIri(readGraph)!.scope.contextGraphId);
-    const listing = memberGraphListingQuery(store, root);
+  const listing = roots.prefixes.length > 0 ? buildMemberListingQuery(store, readGraph) : undefined;
+  if (listing !== undefined) {
+    // Bound one scoped query instead of loading a full catalog for a small context graph.
     const result = await readCompleteGraphCatalog(options, (internal) => store.query(listing, internal));
     const graphs = result.type === 'bindings' ? result.bindings.flatMap((binding) => (binding.g === undefined ? [] : [binding.g])) : [];
     assertGraphCatalogWithinInternalLimit(graphs);

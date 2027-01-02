@@ -12,6 +12,29 @@ import { ViewNotReadyError, type ViewReadGraphs } from '../src/view-dataset-plan
 
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
+
+// Follow the same complete-catalog entry point as the index on either backend.
+function watchCatalog(store: BlazegraphStore | OxigraphStore, afterFirstRead?: () => Promise<void>) {
+  if ('readGraphInventory' in store) {
+    const read = store.readGraphInventory.bind(store);
+    const watch = vi.spyOn(store, 'readGraphInventory');
+    if (afterFirstRead) watch.mockImplementationOnce(async (...args) => {
+      const inventory = await read(...args);
+      await afterFirstRead();
+      return inventory;
+    });
+    return watch;
+  }
+  const list = store.listGraphs.bind(store);
+  const watch = vi.spyOn(store, 'listGraphs');
+  if (afterFirstRead) watch.mockImplementationOnce(async options => {
+    const graphs = await list(options);
+    await afterFirstRead();
+    return graphs;
+  });
+  return watch;
+}
+
 async function fixture() {
   const id = `cross-process-${randomUUID()}`;
   const root = `did:dkg:context-graph:${id}`;
@@ -58,7 +81,7 @@ it.each(['join', 'not-exists'])('retries a %s against fresh membership after an 
   try {
     const query = kind === 'join' ? f.query : `SELECT ?p WHERE { ?p <urn:type> <urn:Product> GRAPH ?g { ?p <urn:price> ?price } FILTER NOT EXISTS { GRAPH <${f.graph(1)}> { ?p <urn:price> ?existing } } }`;
     await f.ask(query); // Warm both the catalog and its durable-revision evidence.
-    const list = vi.spyOn(f.rawReader, 'listGraphs');
+    const list = watchCatalog(f.rawReader);
     const original = f.rawReader.query.bind(f.rawReader);
     let writes = 0;
     const read = vi.spyOn(f.rawReader, 'query').mockImplementation(async (sparql, options) => {
@@ -119,7 +142,7 @@ it('does not substitute a warm stale catalog when the required refresh fails', a
   try {
     await f.ask();
     await f.add(2);
-    const list = vi.spyOn(f.rawReader, 'listGraphs').mockRejectedValueOnce(new Error('required refresh unavailable'));
+    const list = watchCatalog(f.rawReader).mockRejectedValueOnce(new Error('required refresh unavailable'));
     await expect(f.ask()).rejects.toThrow('required refresh unavailable');
     expect((await f.ask()).bindings).toHaveLength(2);
     expect(list).toHaveBeenCalledTimes(2);
@@ -348,12 +371,7 @@ it('separates catalog scans across a durable membership revision while an older 
   const capturedOldScan = new Promise<void>(resolve => { captured = resolve; });
   const drains: Promise<unknown>[] = [];
   try {
-    const list = f.rawReader.listGraphs.bind(f.rawReader);
-    const scans = vi.spyOn(f.rawReader, 'listGraphs').mockImplementation(async options => {
-      const graphs = await list(options);
-      if (scans.mock.calls.length === 1) { captured(); await gate; }
-      return graphs;
-    });
+    const scans = watchCatalog(f.rawReader, () => { captured(); return gate; });
     const older = f.ask();
     drains.push(Promise.allSettled([older]));
     await capturedOldScan;

@@ -16,37 +16,37 @@ import { decodeSparqlSelectResponse } from './sparql-query-response.js';
 export const BLAZEGRAPH_GRAPH_LIST_QUERY = 'SELECT DISTINCT ?g WHERE { GRAPH ?g { ?s ?p ?o } }';
 export const GRAPH_LIST_ACCEPT = 'text/tab-separated-values';
 
-/** The graphs of a graph-list answer that `visible` admits, in the order the store sent them. */
+/** Hand off each validated graph name in wire order, without retaining the decoded rows. */
 export async function decodeBlazegraphGraphList(
   response: Response,
   deadline: AdmittedReadDeadline,
   maxResponseBytes: number | undefined,
-  visible: (graph: string) => boolean,
-): Promise<string[]> {
-  const result = await deadline.waitFor(decodeSparqlSelectResponse(response, {
+  consume: (graph: string) => void,
+): Promise<void> {
+  await deadline.waitFor(decodeSparqlSelectResponse(response, {
     fallback: 'json', managedOxigraph: false, operation: 'listGraphs', maxResponseBytes,
-    keepBinding: row => visible(row.g),
+    consumeBinding: row => consume(row.g),
   }));
-  return result.type === 'bindings' ? result.bindings.map((binding) => binding.g) : [];
 }
 
-/** Keep the fast DISTINCT query and fresh external visibility, but release nonmatching TSV rows immediately. */
-export async function blazegraphInventory(
-  prefix: string | undefined,
-  options: QueryOptions | undefined,
-  read: (visible: (graph: string) => boolean) => Promise<string[]>,
-  visible: (graph: string) => boolean,
-) {
-  const complete = new GraphCatalogSize();
-  const kept = new GraphCatalogSize();
-  const graphs = await read(graph => {
-    if (!visible(graph)) return false;
+/** Account for every visible graph, but keep only names in the requested prefix. */
+export class BlazegraphInventory {
+  private readonly complete = new GraphCatalogSize();
+  private readonly kept = new GraphCatalogSize();
+  private readonly graphs: string[] = [];
+
+  constructor(private readonly prefix: string | undefined) {}
+
+  consume(graph: string): void {
     const bytes = graphCatalogEntryBytes(graph);
-    complete.add(bytes);
-    if (prefix !== undefined && !graph.startsWith(prefix)) return false;
-    kept.add(bytes);
-    return true;
-  });
-  assertMeasuredGraphCatalogWithinInternalLimit(complete.bytes);
-  return boundGraphInventory({ graphs, materializedBytes: kept.bytes }, options);
+    this.complete.add(bytes);
+    if (this.prefix !== undefined && !graph.startsWith(this.prefix)) return;
+    this.kept.add(bytes);
+    this.graphs.push(graph);
+  }
+
+  finish(options?: QueryOptions) {
+    assertMeasuredGraphCatalogWithinInternalLimit(this.complete.bytes);
+    return boundGraphInventory({ graphs: this.graphs, materializedBytes: this.kept.bytes }, options);
+  }
 }

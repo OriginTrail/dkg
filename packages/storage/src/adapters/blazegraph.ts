@@ -54,7 +54,7 @@ import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
-import { blazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
+import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
@@ -705,21 +705,12 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     return operation.kind === 'read' && (storeOperation === undefined || isReadOnlyStoreOperation(storeOperation)) ? classifyStoreReadTransport(result) : result;
   }
 
-  /**
-   * Server-side query bound sent with every read. See
-   * {@link SERVER_QUERY_DEADLINE_SLACK_MS} for why this is wider than the
-   * client deadline, and by a fixed slack rather than a multiple.
-   */
+  /** The server timeout exceeds the client budget by {@link SERVER_QUERY_DEADLINE_SLACK_MS}. */
   private serverQueryDeadlineMs(): number {
     return this.operationTimeoutMs + SERVER_QUERY_DEADLINE_SLACK_MS;
   }
 
-  /**
-   * Canonical request boundary for Blazegraph reads. Keeping transport and
-   * deadline setup here makes it impossible for SELECT/ASK and
-   * CONSTRUCT/DESCRIBE to drift on the server-side cancellation policy while
-   * leaving their distinct response decoding in the callers.
-   */
+  /** All read forms share transport and server cancellation policy. Callers decode the body. */
   private async postReadQuery(
     sparql: string,
     accept: string,
@@ -790,18 +781,26 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
     await this.runUpdatePlan(statements.dropGraph(graphUri), options);
   }
 
-  readGraphInventory(prefix: string | undefined, options?: TripleStoreQueryOptions) {
-    return blazegraphInventory(prefix, options, visible => this.listGraphsMatching(options, visible), this.graphEnumerationVisibility);
+  async readGraphInventory(prefix: string | undefined, options?: TripleStoreQueryOptions) {
+    const inventory = new BlazegraphInventory(prefix);
+    await this.readVisibleGraphs(options, graph => inventory.consume(graph));
+    return inventory.finish(options);
   }
 
-  listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
-    return this.listGraphsMatching(options, this.graphEnumerationVisibility);
+  async listGraphs(options?: TripleStoreQueryOptions): Promise<string[]> {
+    const graphs: string[] = [];
+    await this.readVisibleGraphs(options, graph => graphs.push(graph));
+    return graphs;
   }
 
-  private listGraphsMatching(options: TripleStoreQueryOptions | undefined, visible: (graph: string) => boolean) {
+  private readVisibleGraphs(options: TripleStoreQueryOptions | undefined, consume: (graph: string) => void) {
     return readCompleteGraphCatalog(options, internal => classifyStoreReadTransport(this.runStoreWork('listGraphs', internal,
-      async (deadline) => decodeBlazegraphGraphList(await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT,
-        deadline, internal.maxResponseBytes, 'query'), deadline, internal.maxResponseBytes, visible))));
+      async deadline => {
+        const response = await this.postReadQuery(BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT, deadline, internal.maxResponseBytes, 'query');
+        await decodeBlazegraphGraphList(response, deadline, internal.maxResponseBytes, graph => {
+          if (this.graphEnumerationVisibility(graph)) consume(graph);
+        });
+      })));
   }
 
   // Counts

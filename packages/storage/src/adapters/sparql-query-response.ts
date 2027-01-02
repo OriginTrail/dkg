@@ -46,7 +46,7 @@ export async function decodeSparqlHttpQueryResponse(
 export interface SparqlSelectResponseOptions extends Omit<SparqlQueryResponseOptions, 'mode'> {
   /** Managed Oxigraph defaults to TSV; Blazegraph proxies without a TSV header retain JSON. */
   readonly fallback: 'tsv' | 'json';
-  readonly keepBinding?: (binding: Readonly<Record<string, string>>) => boolean;
+  readonly consumeBinding?: (binding: Readonly<Record<string, string>>) => void;
 }
 
 /** Decode a successful SELECT body with the adapter's explicit format fallback. */
@@ -63,12 +63,13 @@ export async function decodeSparqlSelectResponse(
     return decodeSparqlTsvSelectResponse(response, {
       maxResponseBytes: options.maxResponseBytes,
       yieldBetweenChunks: options.operation === 'listGraphs',
-      keepBinding: options.keepBinding,
+      consumeBinding: options.consumeBinding,
     }, options.managedOxigraph
       ? line => assertManagedOxigraphSparqlResponseComplete(line, options.operation)
       : undefined);
   }
   const decoded = decodeSparqlJsonQueryResult(await readSparqlResponseText(response, options), 'select');
-  return decoded.type === 'bindings' && options.keepBinding
-    ? { ...decoded, bindings: decoded.bindings.filter(options.keepBinding) } : decoded;
+  if (decoded.type !== 'bindings' || !options.consumeBinding) return decoded;
+  for (const binding of decoded.bindings) options.consumeBinding(binding);
+  return { ...decoded, bindings: [] };
 }

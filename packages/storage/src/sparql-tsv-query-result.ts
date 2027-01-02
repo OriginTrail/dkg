@@ -29,8 +29,8 @@ export class SparqlTsvResultsShapeError extends SparqlResultsShapeError {
 }
 
 export interface SparqlTsvResponseOptions {
-  /** Decide retention only after validating the whole binding. Wire limits apply to all rows. */
-  keepBinding?: (binding: Readonly<Record<string, string>>) => boolean;
+  /** Consume each validated row instead of collecting bindings. Wire limits apply to all rows. */
+  consumeBinding?: (binding: Readonly<Record<string, string>>) => void;
   maxResponseBytes?: number;
   /**
    * Let the rest of the process run after each chunk of the body, so that a
@@ -59,7 +59,7 @@ export async function decodeSparqlTsvSelectResponse(
   options: SparqlTsvResponseOptions = {},
   inspectLine?: (line: string) => void,
 ): Promise<SelectResult> {
-  const parser = new SparqlTsvSelectParser(options.keepBinding);
+  const parser = new SparqlTsvSelectParser(options.consumeBinding);
   const lines = new SparqlTsvLineFramer((line) => {
     inspectLine?.(line);
     parser.consumeLine(line);
@@ -136,7 +136,7 @@ class SparqlTsvLineFramer {
 
 class SparqlTsvSelectParser {
   private rowIndex = 0;
-  constructor(private readonly keep?: SparqlTsvResponseOptions['keepBinding']) {}
+  constructor(private readonly consume?: SparqlTsvResponseOptions['consumeBinding']) {}
   private variables: string[] | undefined;
   private readonly bindings: Array<Record<string, string>> = [];
   private normalizer: TsvResultNormalizer | undefined;
@@ -184,7 +184,8 @@ class SparqlTsvSelectParser {
         throw error;
       }
     }
-    if (!this.keep || this.keep(binding)) this.bindings.push(binding);
+    if (this.consume) this.consume(binding);
+    else this.bindings.push(binding);
   }
 
   private consumeHeader(line: string): void {

@@ -35,15 +35,13 @@
  * `subjectHead` of them; the full check counts all of them.
  */
 
-import { assertSafeIri, compareCodePoint, contextGraphDataUri, escapeSparqlLiteral, getMetrics, MemoryLayer, parseReadGraphIri } from '@origintrail-official/dkg-core';
-import { BLAZEGRAPH_GRAPH_LIST_QUERY } from '../adapters/blazegraph-graph-list.js';
-import { BlazegraphStore } from '../adapters/blazegraph.js';
-import { nonEmptyNamedGraphEnumerationPattern } from '../adapters/graph-enumeration-query.js';
+import { assertSafeIri, compareCodePoint, contextGraphDataUri, getMetrics, MemoryLayer, parseReadGraphIri } from '@origintrail-official/dkg-core';
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
-import { findTripleStoreCapability, type QueryOptions, type TripleStore } from '../triple-store.js';
+import type { QueryOptions, TripleStore } from '../triple-store.js';
+import { isBlazegraph, memberGraphListingQuery } from './member-listing-query.js';
 import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
@@ -61,6 +59,8 @@ import {
   type ReadGraphCheckEngine,
   type ReadGraphTarget,
 } from './statements.js';
+
+export { memberGraphListingQuery };
 
 export type ReadGraphCheckMode = 'sampled' | 'full';
 export type ReadGraphCheckOutcome = 'consistent' | 'mismatch' | 'skipped' | 'interrupted';
@@ -349,29 +349,6 @@ async function storedMemberGraphs(context: CheckRead, query: string): Promise<st
   return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.membership, graph)).sort(compareCodePoint);
 }
 
-export function needsContextListing(store: TripleStore): boolean {
-  // Blazegraph filters the full catalog client-side, even behind wrappers.
-  return isBlazegraph(store) || (!store.readGraphInventory && !store.listGraphsByPrefix);
-}
-
-/**
- * The query that lists the context graph's graphs that hold a quad: its root
- * graph and the graphs under `root/`, not those of a context graph whose ID
- * extends this one. It takes the form the store's adapter lists its graphs
- * with, so that the store itself narrows the list. Blazegraph applies that
- * narrowing to the graph names of its quads, but not to its named-graph
- * enumeration, which the other adapters read.
- */
-export function memberGraphListingQuery(target: TripleStore, root: string): string {
-  const under = `FILTER(?g = <${assertSafeIri(root)}> || STRSTARTS(STR(?g), "${escapeSparqlLiteral(`${root}/`)}"))`;
-  if (isBlazegraph(target)) {
-    // Materialize distinct graph names before filtering. Filtering the quad pattern
-    // directly prevents Blazegraph from using its fast distinct graph enumeration.
-    return `SELECT ?g WITH { ${BLAZEGRAPH_GRAPH_LIST_QUERY} } AS %names WHERE { INCLUDE %names . ${under} }`;
-  }
-  return `SELECT ?g WHERE { ${nonEmptyNamedGraphEnumerationPattern('g')} ${under} }`;
-}
-
 /** The member graphs of the read graph in `store`'s graph list, in code-point order. */
 async function memberGraphs(context: CheckContext, store: TripleStore): Promise<string[]> {
   const listed = await readGraphInventoryByPrefix(store, `${context.root}/`, context.reads.options);
@@ -454,10 +431,6 @@ function countOf(value: string | undefined): number {
   const match = value === undefined ? null : /^"?(\d+)/.exec(value);
   if (!match) throw new Error('A read-graph check expected a count');
   return Number(match[1]);
-}
-
-function isBlazegraph(target: TripleStore): boolean {
-  return findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
 }
 
 function pick<T>(items: readonly T[], limit: number, random: () => number): T[] {
