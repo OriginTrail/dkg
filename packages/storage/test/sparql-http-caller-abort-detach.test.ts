@@ -34,6 +34,9 @@ const TIMEOUT_MS = 1_000;
 const ASK_TRUE = JSON.stringify({ head: {}, boolean: true });
 const SPARQL_JSON = { 'Content-Type': 'application/sparql-results+json' };
 const originalFetch = globalThis.fetch;
+// Two ordinary requests side by side need four places, whatever this machine has:
+// one is kept for acknowledgements and one for health checks.
+const twoAtOnce = () => new StorePriorityScheduler({ maxConcurrent: 4 });
 
 interface PendingFetch {
   readonly signal: AbortSignal;
@@ -658,7 +661,7 @@ describe('managed read whose caller aborts after dispatch', () => {
   });
 
   it('keeps recovery owed to a still-running read when another abandoned read completes', async () => {
-    const { store, recover, dispatch, abandon } = harness();
+    const { store, recover, dispatch, abandon } = harness('managed', TIMEOUT_MS, { scheduler: twoAtOnce() });
     try {
       const first = await dispatch();
       await vi.advanceTimersByTimeAsync(300);
@@ -680,7 +683,7 @@ describe('managed read whose caller aborts after dispatch', () => {
   });
 
   it('keeps the earlier deadline when the later abandoned read is the one that completes', async () => {
-    const { store, recover, dispatch, abandon } = harness();
+    const { store, recover, dispatch, abandon } = harness('managed', TIMEOUT_MS, { scheduler: twoAtOnce() });
     try {
       const first = await dispatch();
       await vi.advanceTimersByTimeAsync(300);

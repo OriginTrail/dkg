@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, expect, it, vi } from 'vitest';
-import { SparqlHttpStore } from '../src/index.js';
+import { SparqlHttpStore, StorePriorityScheduler } from '../src/index.js';
+
+// Two ordinary requests side by side need four places, whatever this machine has:
+// one is kept for acknowledgements and one for health checks.
+const twoAtOnce = () => new StorePriorityScheduler({ maxConcurrent: 4 });
 
 afterEach(() => vi.unstubAllGlobals());
 const response = (graph: string) => new Response(JSON.stringify({ head: { vars: ['g'] },
@@ -25,7 +29,8 @@ it.each([false, true])('fences an older managed scan after a forced refresh, old
   vi.stubGlobal('fetch', vi.fn(() => releases.length < 2
     ? new Promise<Response>(resolve => { releases.push(resolve); })
     : Promise.resolve(response('urn:unexpected-third-scan'))));
-  const store = new SparqlHttpStore({ queryEndpoint: 'http://catalog.test/query', managedByDkg: true });
+  const store = new SparqlHttpStore({ queryEndpoint: 'http://catalog.test/query', managedByDkg: true,
+    scheduler: twoAtOnce() });
   const old = store.listGraphs(forced ? stamp('r1') : undefined);
   const drains: Promise<unknown>[] = [Promise.allSettled([old])];
   try {
