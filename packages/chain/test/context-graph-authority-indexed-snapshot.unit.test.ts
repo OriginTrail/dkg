@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { EVMChainAdapter } from '../src/evm-adapter.js';
 import type { ContextGraphAuthorityIndexId } from '../src/chain-adapter.js';
-import { ContextGraphAuthorityIndexRetryableError } from
+import { type ContextGraphAuthorityIndex, ContextGraphAuthorityIndexRetryableError } from
   '../src/context-graph-authority-index.js';
 import { RpcFailoverClient } from '../src/rpc-failover-client.js';
 import { getRpcFailoverStats } from '../src/rpc-failover-log.js';
@@ -70,12 +70,14 @@ interface IndexedAuthorityProvider {
 interface IndexedAuthorityHarness {
   readonly adapter: EVMChainAdapter;
   readonly evidence: IndexedAuthorityEvidence;
+  readonly index: ContextGraphAuthorityIndex;
   readonly provider: IndexedAuthorityProvider;
   advanceAuthorityHead(): void;
   replaceAuthorityFork(): void;
   holdBlockRead(tag: string | number): Readonly<{ entered: Promise<void>; release(): void }>;
   holdHeadRead(): Readonly<{ entered: Promise<void>; release(): void }>;
   rotateStorage(movedTo: string): void;
+  afterNextTipRead(hook: () => void | Promise<void>): void;
   holdIndexPageRead(): Readonly<{ entered: Promise<void>; release(): void }>;
 }
 
@@ -299,13 +301,18 @@ function makeIndexedAuthorityAdapter(
     };
     adapter.initialized = true;
   };
+  let afterRead: (() => void | Promise<void>) | undefined;
   adapter.readTipProvider = async (
     _label: string,
     read: (selectedProvider: IndexedAuthorityProvider) => Promise<unknown>,
     readOptions: IndexedAuthorityEvidence['readOptions'][number],
   ) => {
     evidence.readOptions.push(readOptions);
-    return read(provider);
+    const value = await read(provider);
+    const hook = afterRead;
+    afterRead = undefined;
+    if (hook) await hook();
+    return value;
   };
   adapter.resolveContractDeployBlock = async () => ({
     fromBlock: 7,
@@ -315,12 +322,14 @@ function makeIndexedAuthorityAdapter(
 
   return {
     adapter: adapter as EVMChainAdapter,
+    index: adapter.contextGraphAuthorityIndex,
     evidence,
     provider,
     advanceAuthorityHead: scenario.advanceAuthorityHead,
     replaceAuthorityFork: scenario.replaceAuthorityFork,
     holdBlockRead: scenario.holdBlockRead,
     holdHeadRead: scenario.holdHeadRead,
+    afterNextTipRead: hook => { afterRead = hook; },
     rotateStorage: (movedTo) => {
       storageAddress = movedTo;
       adapter.finalizeKnownHubRotation();
@@ -472,25 +481,38 @@ describe('RFC-64 indexed Context Graph authority snapshots', () => {
     const authorityIndexStore = new MemoryAuthorityIndexStore();
     const harness = makeIndexedAuthorityAdapter({ authorityIndexStore });
     const movedTo = `0x${'99'.repeat(20)}`;
-    const adapter = harness.adapter as any;
-    const original = adapter.readTipProvider;
     const addresses = trackRotationLogReads(harness);
-    let rotated = false;
-    adapter.readTipProvider = async (...args: unknown[]) => {
-      const value = await original(...args);
-      if (!rotated) {
-        rotated = true;
-        // The fixture has one slot, unlike production's per-contract store.
-        // The replacement contract begins with an empty durable checkpoint.
-        authorityIndexStore.record = undefined;
-        harness.rotateStorage(movedTo);
-      }
-      return value;
-    };
+    harness.afterNextTipRead(() => {
+      // The fixture has one slot, unlike production's per-contract store.
+      // The replacement contract begins with an empty durable checkpoint.
+      authorityIndexStore.record = undefined;
+      harness.rotateStorage(movedTo);
+    });
     await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).resolves.toMatchObject({
       contextGraphId: '9', governanceContract: movedTo,
     });
     expect(new Set(addresses)).toEqual(new Set([GOVERNANCE, movedTo]));
+  });
+
+  it('discards a successful projection when the reader closes before delivery', async () => {
+    const harness = makeIndexedAuthorityAdapter();
+    const snapshots = harness.adapter.contextGraphAuthorityIndexSnapshots!;
+    // Closing also clears the index. A late check at the start of a retry would
+    // give the same error, but only after consulting the closed index again.
+    const resets = vi.spyOn(harness.index, 'resets', 'get');
+    harness.afterNextTipRead(async () => {
+      await snapshots.close();
+      resets.mockClear();
+    });
+    try {
+      await expect(harness.adapter.getContextGraphAuthoritySnapshot(9n)).rejects.toMatchObject({
+        name: 'AbortError', message: 'Context Graph authority index reader is closed',
+      });
+      expect(harness.evidence.readOptions).toHaveLength(1);
+      expect(resets).not.toHaveBeenCalled();
+    } finally {
+      resets.mockRestore();
+    }
   });
 
   it('refreshes once more when a contract change resets the index under the regular refresh', async () => {
