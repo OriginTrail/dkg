@@ -4,6 +4,13 @@ import { createResponderSyncRowListMemo, type SyncRow } from '../src/sync/respon
 import { createSyncResponderSnapshotBudget } from '../src/sync/responder/snapshot-budget.js';
 import { DKG_NS } from './_helpers/sync-responder.js';
 
+const snapshotRows = (count: number, label: string): SyncRow[] => Array.from({ length: count }, (_, index) => ({
+  s: `urn:${label}:${index}`,
+  p: `${DKG_NS}label`,
+  o: `"${label}-${index}"`,
+  g: `urn:${label}:graph`,
+}));
+
 afterEach(() => {
   vi.useRealTimers();
 });
@@ -303,18 +310,12 @@ describe('sync responder snapshot sessions', () => {
       phase: 'durable_data',
       budget,
     });
-    const rows = (count: number, label: string) => Array.from({ length: count }, (_, index) => ({
-      s: `urn:${label}:${index}`,
-      p: `${DKG_NS}label`,
-      o: `"${label}-${index}"`,
-      g: `urn:${label}:graph`,
-    }));
-    const original = rows(2, 'original');
+    const original = snapshotRows(2, 'original');
 
     await expect(memo.get('refresh', async () => original)).resolves.toBe(original);
     // The superseding session's page 0 materializes an over-cap snapshot: rejected.
     await expect(
-      memo.get('refresh', async () => rows(3, 'oversized'), { refresh: true }),
+      memo.get('refresh', async () => snapshotRows(3, 'oversized'), { refresh: true }),
     ).rejects.toMatchObject({ reason: 'snapshot_rows' });
     // A later page of the SAME (superseding) session must NOT resume the stale
     // 2-row snapshot; it takes the same rejection so the responder falls back
@@ -335,23 +336,17 @@ describe('sync responder snapshot sessions', () => {
     });
     const memo = createResponderSyncRowListMemo(10_000, 10, { phase: 'durable_data', budget });
     const other = createResponderSyncRowListMemo(10_000, 10, { phase: 'durable_meta', budget });
-    const rows = (count: number, label: string) => Array.from({ length: count }, (_, index) => ({
-      s: `urn:${label}:${index}`,
-      p: `${DKG_NS}label`,
-      o: `"${label}-${index}"`,
-      g: `urn:${label}:graph`,
-    }));
 
     // A pinned 2-row snapshot on another memo holds half the global budget.
-    await expect(other.get('other', async () => rows(2, 'other'))).resolves.toHaveLength(2);
+    await expect(other.get('other', async () => snapshotRows(2, 'other'))).resolves.toHaveLength(2);
     // 'key' caches 1 row (global now 3/4, both pinned/active).
-    const original = rows(1, 'original');
+    const original = snapshotRows(1, 'original');
     await expect(memo.get('key', async () => original)).resolves.toBe(original);
 
     // Refreshing 'key' to 3 rows needs 2+3 > 4 and cannot evict the pinned peer:
     // a GLOBAL (not per-snapshot) rejection.
     await expect(
-      memo.get('key', async () => rows(3, 'grown'), { refresh: true }),
+      memo.get('key', async () => snapshotRows(3, 'grown'), { refresh: true }),
     ).rejects.toMatchObject({ reason: 'global_rows' });
 
     // A same-token retry (refresh=false) must NOT resume the stale 1-row snapshot;
