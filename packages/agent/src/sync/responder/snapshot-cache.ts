@@ -328,6 +328,12 @@ export function createResponderSyncRowListMemo(
     snapshotHeadroom: (key) => memoOptions.budget?.headroom(cached.get(key)?.budgetEntryId),
     async get(key, loadRows, options) {
       throwIfAborted(options?.signal);
+      const requestedGeneration = options?.refreshGeneration;
+      // A continuation can read its generation, but cannot retire another session.
+      const generationAction = (entry: { refreshGeneration?: string }) => {
+        if (requestedGeneration === undefined || entry.refreshGeneration === requestedGeneration) return 'match';
+        return options?.requireExisting ? 'miss' : 'replace';
+      };
       // A page-zero request carrying a new responder-session token is an
       // explicit snapshot refresh. If the prior session is still loading,
       // coalescing onto that in-flight promise would return the OLD row set to
@@ -338,9 +344,9 @@ export function createResponderSyncRowListMemo(
       while (true) {
         const pending = inflight.get(key);
         if (!pending) break;
-        const supersedesPending = options?.refreshGeneration !== undefined &&
-          options.refreshGeneration !== pending.refreshGeneration;
-        if (!supersedesPending) {
+        const action = generationAction(pending);
+        if (action === 'miss') return null;
+        if (action === 'match') {
           return raceAgainstAbort(pending.promise, options?.signal);
         }
         try {
@@ -355,24 +361,18 @@ export function createResponderSyncRowListMemo(
 
       const now = Date.now();
       pruneExpired(now);
-      const requestedGeneration = options?.refreshGeneration;
       const priorExpiry = expired.get(key);
       if (priorExpiry) {
-        if (
-          options?.refresh ||
-          options?.refreshExpired ||
-          (requestedGeneration !== undefined &&
-            priorExpiry.refreshGeneration !== requestedGeneration)
-        ) deleteExpired(key);
+        const action = generationAction(priorExpiry);
+        if (action === 'miss') return null;
+        if (options?.refresh || options?.refreshExpired || action === 'replace') deleteExpired(key);
         else throw new Error('Durable data sync session snapshot expired before page completion');
       }
       const priorRejection = rejected.get(key);
       if (priorRejection) {
-        if (
-          options?.refresh ||
-          (requestedGeneration !== undefined &&
-            priorRejection.refreshGeneration !== requestedGeneration)
-        ) deleteRejected(key);
+        const action = generationAction(priorRejection);
+        if (action === 'miss') return null;
+        if (options?.refresh || action === 'replace') deleteRejected(key);
         else {
           // An intrinsically oversized snapshot deliberately uses the
           // store-bounded exact-graph path for every later page.  The typed
@@ -392,11 +392,9 @@ export function createResponderSyncRowListMemo(
       }
 
       let existing = cached.get(key);
-      if (
-        existing &&
-        requestedGeneration !== undefined &&
-        existing.refreshGeneration !== requestedGeneration
-      ) {
+      const cachedAction = existing && generationAction(existing);
+      if (cachedAction === 'miss') return null;
+      if (cachedAction === 'replace') {
         // prepareResponderSession installs a new token before its page-zero
         // snapshot finishes. If that request aborts while waiting for an older
         // generation, or its own refresh load fails, the older snapshot can

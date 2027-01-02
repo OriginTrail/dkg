@@ -68,8 +68,9 @@ describe('a newly published asset whose listed copy still lies in shared memory'
   beforeEach(async () => {
     const chain = chainWithAssets();
     const author = await startNode('author', chain, { nodeRole: 'core' });
-    // Only the pass that a test starts looks at the graph.
-    reader = await startNode('reader', chain, { beforeStart: (agent) => { vi.spyOn(agent, 'runVmReconcileSweep').mockResolvedValue(); } });
+    reader = await startNode('reader', chain);
+    // Before the graph exists, disable timer admissions only. Manual dispatch still uses the real scheduler.
+    vi.spyOn(reader.agent.ensureVmReconcileScheduling(), 'scheduleSweep').mockImplementation(() => {});
     graph = `${author.address.toLowerCase()}/news`;
     const onChainId = await publicGraph(author, graph);
 
