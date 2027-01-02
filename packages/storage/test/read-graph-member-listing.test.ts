@@ -36,9 +36,14 @@ describe('read-graph member listing', () => {
       await raw.insert([member, sibling].map(graph => ({
         graph, subject: 'urn:s', predicate: 'urn:p', object: 'urn:o',
       })));
+      const query = vi.spyOn(raw, 'query');
       const full = vi.spyOn(raw, 'listGraphs').mockRejectedValue(new Error('catalog too large'));
       expect((await list(index)).listed).toEqual([member]);
       expect(full).not.toHaveBeenCalled();
+      expect(query).toHaveBeenCalledTimes(1);
+      // The backend must omit the sibling before local membership filtering.
+      const result = await query.mock.results[0]!.value;
+      expect(result).toMatchObject({ type: 'bindings', bindings: [{ g: member }] });
     } finally {
       await index.close();
     }
