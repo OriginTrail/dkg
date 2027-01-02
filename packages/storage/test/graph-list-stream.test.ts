@@ -1,8 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
-import { decodeSparqlSelectResponse } from '../src/adapters/sparql-query-response.js';
-import { readSparqlTsvRows } from '../src/sparql-tsv-query-result.js';
+import { decodeSparqlSelectResponse, readSparqlSelectRows } from '../src/adapters/sparql-query-response.js';
 import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
@@ -118,7 +117,7 @@ describe('BlazegraphStore.listGraphs', () => {
     const response = () => format === 'tsv' ? chunked(BODY) : new Response(JSON_BODY);
     const options = { fallback: 'json', managedOxigraph: false, operation: 'listGraphs' } as const;
     const rows: Array<Record<string, string>> = [];
-    expect(await decodeSparqlSelectResponse(response(), options, row => rows.push(row))).toEqual(['g']);
+    expect(await readSparqlSelectRows(response(), options, row => rows.push(row))).toEqual(['g']);
     const staged = 'urn:dkg:internal:atomic-graph-replace:staged';
     const expected = (format === 'tsv'
       ? ['urn:graph-list:one', 'did:dkg:context-graph:café', staged, 'urn:graph-list:smile-😀']
@@ -132,25 +131,26 @@ describe('BlazegraphStore.listGraphs', () => {
     const options = { fallback: 'tsv', managedOxigraph: true, operation: 'listGraphs' } as const;
     const consume = vi.fn();
     const timeout = { code: 'STORE_OPERATION_TIMEOUT', backend: 'oxigraph-server', operation: 'listGraphs' };
-    await expect(decodeSparqlSelectResponse(response(), options, consume)).rejects.toMatchObject(timeout);
+    await expect(readSparqlSelectRows(response(), options, consume)).rejects.toMatchObject(timeout);
     expect(consume.mock.calls).toEqual([[{ g: 'urn:keep' }]]);
     await expect(decodeSparqlSelectResponse(response(), options)).rejects.toMatchObject(timeout);
   });
 
-  it('consumes rows before the next chunk arrives without collecting the bindings', async () => {
+  it('checks discarded graphs before the remaining inventory arrives', async () => {
     let stream!: ReadableStreamDefaultController<Uint8Array>;
     const response = new Response(new ReadableStream<Uint8Array>({ start(c) { stream = c; } }));
-    const consumeBinding = vi.fn();
-    const read = readSparqlTsvRows(response, { yieldBetweenChunks: true }, consumeBinding);
+    serve(() => withContentType(response, GRAPH_LIST_ACCEPT));
+    const store = new BlazegraphStore(BLAZEGRAPH);
+    const visible = vi.spyOn(store, 'graphEnumerationVisibility');
+    const read = store.readGraphInventory('urn:keep');
     stream.enqueue(encoder.encode('?g\n<urn:discard>\n'));
-    try {
-      await vi.waitFor(() => expect(consumeBinding).toHaveBeenCalledWith({ g: 'urn:discard' }));
-    } finally {
+    const firstRow = vi.waitFor(() => expect(visible).toHaveBeenCalledWith('urn:discard')).finally(() => {
       stream.enqueue(encoder.encode('<urn:keep>\n'));
       stream.close();
-    }
-    expect(await read).toEqual(['g']);
-    expect(consumeBinding.mock.calls).toEqual([[{ g: 'urn:discard' }], [{ g: 'urn:keep' }]]);
+    });
+    const [inventory] = await Promise.all([read, firstRow]);
+    const graphs = ['urn:keep'];
+    expect(inventory).toEqual({ graphs, materializedBytes: Buffer.byteLength(JSON.stringify(graphs)) });
   });
 
   it('reports the physical row number after discarded rows', async () => {
