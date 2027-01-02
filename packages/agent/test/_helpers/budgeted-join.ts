@@ -153,13 +153,13 @@ export async function budgetedNode(options: {
     ]));
     return { status: 'reconciled', blockNumber: 100 };
   };
-  const fetched: { readonly graph: string; readonly assets: number }[] = [];
+  const fetched: { readonly graph: string; readonly uals: readonly string[] }[] = [];
   const arrivals: { readonly graph: string; readonly at: number }[] = [];
   node.syncExactKnowledgeAssetsFromPeerDetailed = async (_peer, graph, selection, exchange) => {
     const asked = selection as readonly string[] | ExactAssetSelection;
     const uals = 'kind' in asked ? exactAssetUalsForSelection(asked) : asked;
     (exchange as { onWorkStarted?: () => void } | undefined)?.onWorkStarted?.();
-    fetched.push({ graph: graph as string, assets: uals.length });
+    fetched.push({ graph: graph as string, uals: [...uals] });
     const found = !peerIsEmpty;
     if (found) {
       await asAsked(async () => {

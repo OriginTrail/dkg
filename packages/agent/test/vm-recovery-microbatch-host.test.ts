@@ -422,7 +422,8 @@ describe('VM recovery microbatch host — adversarial integration', () => {
       // Isolate the slice gate from longer, independent provider backoff.
       harness.internals.vmReconcileRotationPolicy.clear();
       clock.mockReturnValue(start + interval + 1);
-      await attempt(0, 1);
+      const mixed = await attempt(0, 1);
+      expect(mixed.heldBackOrdinal).toBe(1);
       expect(harness.fetched.flatMap(({ uals }) => uals)).toEqual([0, 1, 0].map(i => harness.targets[i]!.ual));
     } finally { clock.mockRestore(); }
   });
