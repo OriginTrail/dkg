@@ -55,24 +55,54 @@ class ChargeMeter extends QueryMaterializationBudget {
 
 const CATALOG_READS = new Set(['readGraphInventory', 'listGraphs', 'listGraphsByPrefix', 'listGraphsSorted']);
 
-/** The store unchanged, except that it counts the graph-list reads made through it, and those finished. */
-function countingCatalogReads(store: TripleStore) {
-  const counter = { reads: 0, finished: 0 };
+/** Count calls at the store boundary. Internal delegation uses the original receiver. */
+function countingCatalogReads(store: TripleStore, mode: 'all' | 'full' = 'all') {
+  const counter = { reads: 0, finished: 0, gate: null as Promise<void> | null };
   const counted = new Proxy(store, {
     get(target, property) {
       const value: unknown = Reflect.get(target, property, target);
       if (typeof value !== 'function') return value;
-      if (typeof property === 'string' && CATALOG_READS.has(property)) {
-        return (...args: unknown[]) => {
-          counter.reads++;
-          return Promise.resolve(value.apply(target, args)).finally(() => { counter.finished++; });
-        };
-      }
-      return value.bind(target);
+      if (typeof property !== 'string' || !CATALOG_READS.has(property)) return value.bind(target);
+      return async (...args: unknown[]) => {
+        const full = property === 'listGraphs' || property === 'listGraphsSorted'
+          || (property === 'readGraphInventory' && args[0] === undefined);
+        if (mode === 'full' && !full) return value.apply(target, args);
+        counter.reads++;
+        try {
+          if (counter.gate) await counter.gate;
+          return await value.apply(target, args);
+        } finally {
+          counter.finished++;
+        }
+      };
     },
   });
   return { store: counted, counter };
 }
+
+it('counts both full catalog entry points once each while prefix reads continue', async () => {
+  // This store delegates listGraphs to readGraphInventory internally.
+  const { store, counter } = countingCatalogReads(new GraphSetIndexStore(new OxigraphStore()), 'full');
+  let release!: () => void;
+  counter.gate = new Promise<void>(resolve => { release = resolve; });
+  const inventory = store.readGraphInventory!(undefined);
+  const direct = store.listGraphs();
+  try {
+    expect(counter.reads).toBe(2);
+    await store.readGraphInventory!('urn:slice:');
+    await store.listGraphsByPrefix!('urn:slice:');
+    expect(counter.reads).toBe(2);
+    expect(counter.finished).toBe(0);
+  } finally {
+    release();
+    try {
+      await Promise.all([inventory, direct]);
+    } finally {
+      await store.close();
+    }
+  }
+  expect(counter.finished).toBe(2);
+});
 
 type Stack = 'managed' | 'revalidating' | 'unindexed';
 const STACKS: Record<Stack, string> = {
@@ -286,7 +316,7 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
   const vm: FixtureRead = { view: 'verifiable-memory' };
   const clock = { now: 0 };
   // A full graph-list read can be held open; slice and data reads never are.
-  const hold = { gate: null as Promise<void> | null, fullReads: 0, finished: 0 };
+  let hold: ReturnType<typeof countingCatalogReads>['counter'];
   let index: GraphSetIndexStore;
   let reader: DKGQueryEngine;
   // The same small context graph beside a catalog that stays at 10,000 graphs.
@@ -312,28 +342,11 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
       other = new OxigraphStore();
       dispose = async () => { await store.close(); await other.close(); };
     }
-    const fullRead = store.readGraphInventory ? 'readGraphInventory' : 'listGraphs';
-    const held = new Proxy(store, {
-      get(target, property) {
-        const value: unknown = Reflect.get(target, property, target);
-        if (typeof value !== 'function') return value;
-        if (property === fullRead) {
-          return async (...args: unknown[]) => {
-            hold.fullReads++;
-            try {
-              if (hold.gate) await hold.gate;
-              return await value.apply(target, args);
-            } finally {
-              hold.finished++;
-            }
-          };
-        }
-        return value.bind(target);
-      },
-    });
+    const held = countingCatalogReads(store, 'full');
+    hold = held.counter;
     // The managed stack with its default revalidation, on a clock the test moves. Every write goes through it.
     // The warm catalog is opt-in: this asserts that no caller waits for its revalidation.
-    index = new GraphSetIndexStore(held, { revalidate: 'background', now: () => clock.now });
+    index = new GraphSetIndexStore(held.store, { revalidate: 'background', now: () => clock.now });
     reader = new DKGQueryEngine(index);
     fixture = await loadLargeCatalog(index, { unrelatedGraphs: 10_000 });
     const small = new GraphSetIndexStore(other, { revalidate: 'background', now: () => clock.now });
@@ -378,14 +391,17 @@ describe(`a small context graph beside a catalog that grows from 10,000 to 100,0
     // The catalog was seeded at 0 on the test's clock; at 30 s it is due. Its full read is held open.
     let release!: () => void;
     hold.gate = new Promise<void>((resolve) => { release = resolve; });
-    const fullReads = hold.fullReads;
-    clock.now = 30_000;
-    for (let n = 0; n < 5; n++) expect(await select()).toEqual(expectedSubjects(fixture.assets, vm));
-    // Exactly one revalidation started, and every read above was answered while it was held.
-    expect(hold.fullReads).toBe(fullReads + 1);
-    expect(hold.finished).toBe(fullReads);
-    hold.gate = null;
-    release();
+    const fullReads = hold.reads;
+    try {
+      clock.now = 30_000;
+      for (let n = 0; n < 5; n++) expect(await select()).toEqual(expectedSubjects(fixture.assets, vm));
+      // Exactly one revalidation started, and every read above was answered while it was held.
+      expect(hold.reads).toBe(fullReads + 1);
+      expect(hold.finished).toBe(fullReads);
+    } finally {
+      hold.gate = null;
+      release();
+    }
     await vi.waitFor(() => expect(hold.finished).toBe(fullReads + 1), { timeout: 120_000, interval: 50 });
   }, 600_000);
 });

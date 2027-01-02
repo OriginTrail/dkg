@@ -3,8 +3,9 @@ import { assertSafeIri, contextGraphDataUri, escapeSparqlLiteral, parseReadGraph
 import { BLAZEGRAPH_GRAPH_LIST_QUERY } from '../adapters/blazegraph-graph-list.js';
 import { BlazegraphStore } from '../adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../adapters/graph-enumeration-query.js';
+import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { hasScopedGraphPrefixRead } from '../graph-inventory-materialization.js';
-import { findTripleStoreCapability, type SelectResult, type TripleStore } from '../triple-store.js';
+import { findTripleStoreCapability, type QueryOptions, type TripleStore } from '../triple-store.js';
 
 export function isBlazegraph(target: TripleStore): boolean {
   return findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
@@ -29,7 +30,11 @@ export function memberGraphListingQuery(target: TripleStore, root: string): stri
   return `SELECT ?g WHERE { ${nonEmptyNamedGraphEnumerationPattern('g')} ${under} }`;
 }
 
-export function memberGraphNames(result: SelectResult): string[] {
+export async function readMemberGraphNames(
+  reader: Pick<TripleStore, 'query'>, listing: string, options: QueryOptions,
+): Promise<string[] | undefined> {
+  const result = await readCompleteGraphCatalog(options, internal => reader.query(listing, internal));
+  if (result.type !== 'bindings') return undefined;
   const graphs: string[] = [];
   for (const { g } of result.bindings) if (typeof g === 'string') graphs.push(g);
   return graphs;

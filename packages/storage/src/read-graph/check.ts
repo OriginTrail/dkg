@@ -36,12 +36,11 @@
  */
 
 import { assertSafeIri, compareCodePoint, contextGraphDataUri, getMetrics, MemoryLayer, parseReadGraphIri } from '@origintrail-official/dkg-core';
-import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { isBlazegraph, memberGraphListingQuery, memberGraphNames } from './member-listing-query.js';
+import { isBlazegraph, memberGraphListingQuery, readMemberGraphNames } from './member-listing-query.js';
 import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
@@ -341,9 +340,8 @@ function unchanged(context: CheckContext): boolean {
  * graph, under the internal catalog ceiling.
  */
 async function storedMemberGraphs(context: CheckRead, query: string): Promise<string[]> {
-  const result = await readCompleteGraphCatalog(context.options, (internal) => context.query(query, internal));
-  if (result.type !== 'bindings') throw new Error('A read-graph check expected graph bindings');
-  const graphs = memberGraphNames(result);
+  const graphs = await readMemberGraphNames(context, query, context.options);
+  if (graphs === undefined) throw new Error('A read-graph check expected graph bindings');
   return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.membership, graph)).sort(compareCodePoint);
 }
 

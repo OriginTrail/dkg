@@ -6,10 +6,10 @@
  */
 
 import { assertSafeIri, compareCodePoint, isReadGraphPartitionIri } from '@origintrail-official/dkg-core';
-import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
+import { assertGraphCatalogWithinInternalLimit } from '../graph-catalog-internal-limit.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { buildMemberListingQuery, memberGraphNames } from './member-listing-query.js';
+import { buildMemberListingQuery, readMemberGraphNames } from './member-listing-query.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { matchesGraphNameTest, type GraphNameTest } from './membership.js';
 
@@ -70,8 +70,7 @@ export async function listReadGraphMemberGraphs(
   const listing = roots.prefixes.length > 0 ? buildMemberListingQuery(store, readGraph) : undefined;
   if (listing !== undefined) {
     // Bound one scoped query instead of loading a full catalog for a small context graph.
-    const result = await readCompleteGraphCatalog(options, (internal) => store.query(listing, internal));
-    const graphs = result.type === 'bindings' ? memberGraphNames(result) : [];
+    const graphs = await readMemberGraphNames(store, listing, options) ?? [];
     assertGraphCatalogWithinInternalLimit(graphs);
     for (const prefix of roots.prefixes) add(graphs, prefix);
   } else {
