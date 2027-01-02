@@ -54,7 +54,8 @@ import { parseBlazegraphConstructNQuads } from './blazegraph-construct-nquads.js
 import { readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { operationsOf, withReadGraphOperations, withReadGraphOperationsAroundCallerUpdate } from './read-graph-request.js';
 import type { ReadGraphAdapterCapabilities, ReadGraphCapableAdapter, SelectRowStream } from '../read-graph/adapter-contract.js';
-import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
+import { StreamingGraphInventory } from '../graph-inventory-materialization.js';
+import { BLAZEGRAPH_GRAPH_LIST_QUERY, decodeBlazegraphGraphList, GRAPH_LIST_ACCEPT } from './blazegraph-graph-list.js';
 import { StoreOperationTimeoutError } from '../store-operation-timeout.js';
 import { openBlazegraphSelectStream, readBlazegraphLongSelect, type BlazegraphSelectRequest } from './blazegraph-select-stream.js';
 import { blazegraphUpdateRequest, cancelBlazegraphUpdate } from './blazegraph-update-cancel.js';
@@ -257,8 +258,7 @@ function createStoreOperationDeadline(
  * BlazegraphStore — TripleStore adapter backed by a remote Blazegraph
  * SPARQL endpoint over HTTP.  Works with any Blazegraph 2.x instance (standalone JAR, Docker, or embedded NanoSparqlServer).
  *
- * All operations are translated to standard SPARQL 1.1 Query / Update
- * plus Blazegraph's N-Quads bulk-insert endpoint.
+ * Uses SPARQL 1.1 Query / Update and Blazegraph's N-Quads bulk-insert endpoint.
  */
 export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapability, ReadGraphCapableAdapter {
   readonly sparqlEngine = 'blazegraph' as const;
@@ -783,7 +783,7 @@ export class BlazegraphStore implements TripleStore, BoundedQueryResponseCapabil
   }
 
   async readGraphInventory(prefix: string | undefined, options?: TripleStoreQueryOptions) {
-    const inventory = new BlazegraphInventory(prefix);
+    const inventory = new StreamingGraphInventory(prefix);
     await this.readVisibleGraphs(options, graph => inventory.consume(graph));
     return inventory.finish(options);
   }

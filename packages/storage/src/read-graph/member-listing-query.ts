@@ -4,7 +4,7 @@ import { BLAZEGRAPH_GRAPH_LIST_QUERY } from '../adapters/blazegraph-graph-list.j
 import { BlazegraphStore } from '../adapters/blazegraph.js';
 import { nonEmptyNamedGraphEnumerationPattern } from '../adapters/graph-enumeration-query.js';
 import { hasScopedGraphPrefixRead } from '../graph-inventory-materialization.js';
-import { findTripleStoreCapability, type TripleStore } from '../triple-store.js';
+import { findTripleStoreCapability, type SelectResult, type TripleStore } from '../triple-store.js';
 
 export function isBlazegraph(target: TripleStore): boolean {
   return findTripleStoreCapability(target, (candidate): candidate is BlazegraphStore => candidate instanceof BlazegraphStore) !== null;
@@ -27,6 +27,12 @@ export function memberGraphListingQuery(target: TripleStore, root: string): stri
     return `SELECT ?g WITH { ${BLAZEGRAPH_GRAPH_LIST_QUERY} } AS %names WHERE { INCLUDE %names . ${under} }`;
   }
   return `SELECT ?g WHERE { ${nonEmptyNamedGraphEnumerationPattern('g')} ${under} }`;
+}
+
+export function memberGraphNames(result: SelectResult): string[] {
+  const graphs: string[] = [];
+  for (const { g } of result.bindings) if (typeof g === 'string') graphs.push(g);
+  return graphs;
 }
 
 /** A build can use prefix reads unless they would load the entire graph catalog. */

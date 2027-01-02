@@ -1,7 +1,3 @@
-import { assertMeasuredGraphCatalogWithinInternalLimit } from '../graph-catalog-internal-limit.js';
-import { graphCatalogEntryBytes, GraphCatalogSize } from '../graph-catalog-response-limit.js';
-import { boundGraphInventory } from '../graph-inventory-materialization.js';
-import type { QueryOptions } from '../triple-store.js';
 import type { AdmittedReadDeadline } from '../admitted-read-cancellation.js';
 import { readSparqlSelectRows } from './sparql-query-response.js';
 
@@ -26,26 +22,4 @@ export async function decodeBlazegraphGraphList(
   await deadline.waitFor(readSparqlSelectRows(response, {
     fallback: 'json', managedOxigraph: false, operation: 'listGraphs', maxResponseBytes,
   }, row => consume(row.g)));
-}
-
-/** Account for every visible graph, but keep only names in the requested prefix. */
-export class BlazegraphInventory {
-  private readonly complete = new GraphCatalogSize();
-  private readonly kept = new GraphCatalogSize();
-  private readonly graphs: string[] = [];
-
-  constructor(private readonly prefix: string | undefined) {}
-
-  consume(graph: string): void {
-    const bytes = graphCatalogEntryBytes(graph);
-    this.complete.add(bytes);
-    if (this.prefix !== undefined && !graph.startsWith(this.prefix)) return;
-    this.kept.add(bytes);
-    this.graphs.push(graph);
-  }
-
-  finish(options?: QueryOptions) {
-    assertMeasuredGraphCatalogWithinInternalLimit(this.complete.bytes);
-    return boundGraphInventory({ graphs: this.graphs, materializedBytes: this.kept.bytes }, options);
-  }
 }

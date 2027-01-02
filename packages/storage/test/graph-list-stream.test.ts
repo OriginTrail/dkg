@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { decodeSparqlSelectResponse, readSparqlSelectRows } from '../src/adapters/sparql-query-response.js';
-import { BlazegraphInventory, BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
+import { BLAZEGRAPH_GRAPH_LIST_QUERY, GRAPH_LIST_ACCEPT } from '../src/adapters/blazegraph-graph-list.js';
 import { createManagedOxigraphSparqlStoreV1 } from '../src/adapters/sparql-http.js';
 import { STORE_GRAPH_CATALOG_MAX_BYTES_ENV } from '../src/graph-catalog-internal-limit.js';
 import type * as TsvDecoding from '../src/sparql-tsv-query-result.js';
@@ -103,14 +103,6 @@ describe('BlazegraphStore.listGraphs', () => {
     const store = new BlazegraphStore(BLAZEGRAPH);
     expect(await store.readGraphInventory('urn:dkg:internal:atomic-graph-replace:', { maxResponseBytes: 2 }))
       .toEqual({ graphs: [], materializedBytes: 2 });
-  });
-
-  it('charges discarded rows even with no HTTP wire limit', () => {
-    vi.stubEnv(STORE_GRAPH_CATALOG_MAX_BYTES_ENV, '32');
-    const inventory = new BlazegraphInventory('urn:keep');
-    inventory.consume('urn:discarded:012345678901234567890');
-    inventory.consume('urn:keep');
-    expect(() => inventory.finish()).toThrow(expect.objectContaining({ code: 'STORE_INTERNAL_LIMIT' }));
   });
 
   it.each(['tsv', 'json'])('delivers the same ordered bindings when consuming or collecting %s', async format => {

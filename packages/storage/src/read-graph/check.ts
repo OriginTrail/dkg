@@ -41,7 +41,7 @@ import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.j
 import { readGraphPartitionMaintenanceStore } from '../read-graph-partition-store.js';
 import { withDefaultStoreWorkPriority } from '../store-priority-scheduler.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { isBlazegraph, memberGraphListingQuery } from './member-listing-query.js';
+import { isBlazegraph, memberGraphListingQuery, memberGraphNames } from './member-listing-query.js';
 import { matchesGraphNameTest, readGraphMembership } from './membership.js';
 import { readGraphLayerOf, type ReadGraphStore } from './read-graph-store.js';
 import { markReadGraphDirtyUnderLock } from './dirty-mark.js';
@@ -343,7 +343,7 @@ function unchanged(context: CheckContext): boolean {
 async function storedMemberGraphs(context: CheckRead, query: string): Promise<string[]> {
   const result = await readCompleteGraphCatalog(context.options, (internal) => context.query(query, internal));
   if (result.type !== 'bindings') throw new Error('A read-graph check expected graph bindings');
-  const graphs = result.bindings.map((row) => row['g']).filter((graph): graph is string => typeof graph === 'string');
+  const graphs = memberGraphNames(result);
   return [...new Set(graphs)].filter((graph) => matchesGraphNameTest(context.membership, graph)).sort(compareCodePoint);
 }
 

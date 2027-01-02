@@ -9,7 +9,7 @@ import { assertSafeIri, compareCodePoint, isReadGraphPartitionIri } from '@origi
 import { assertGraphCatalogWithinInternalLimit, readCompleteGraphCatalog } from '../graph-catalog-internal-limit.js';
 import { readGraphInventoryByPrefix } from '../graph-inventory-materialization.js';
 import type { QueryOptions, TripleStore } from '../triple-store.js';
-import { buildMemberListingQuery } from './member-listing-query.js';
+import { buildMemberListingQuery, memberGraphNames } from './member-listing-query.js';
 import { ReadGraphJobError } from './lifecycle.js';
 import { matchesGraphNameTest, type GraphNameTest } from './membership.js';
 
@@ -71,7 +71,7 @@ export async function listReadGraphMemberGraphs(
   if (listing !== undefined) {
     // Bound one scoped query instead of loading a full catalog for a small context graph.
     const result = await readCompleteGraphCatalog(options, (internal) => store.query(listing, internal));
-    const graphs = result.type === 'bindings' ? result.bindings.flatMap((binding) => (binding.g === undefined ? [] : [binding.g])) : [];
+    const graphs = result.type === 'bindings' ? memberGraphNames(result) : [];
     assertGraphCatalogWithinInternalLimit(graphs);
     for (const prefix of roots.prefixes) add(graphs, prefix);
   } else {
