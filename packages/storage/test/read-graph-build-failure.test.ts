@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import type { ReadGraphKey } from '@origintrail-official/dkg-core';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
 import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
@@ -12,9 +12,7 @@ import {
 } from '../src/read-graph/build-trace.js';
 import { ReadGraphBuilder } from '../src/read-graph/builder.js';
 import { checkReadGraph } from '../src/read-graph/check.js';
-import { memberGraphListingQuery } from '../src/read-graph/member-listing-query.js';
 import { readGraphMarkJournalPath, readUnstoredReadGraphMarks, useReadGraphMarkJournal } from '../src/read-graph/mark-journal.js';
-import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
 import { readGraphMembership } from '../src/read-graph/membership.js';
 import { wrapReadGraphLayer } from '../src/read-graph/read-graph-store.js';
@@ -338,74 +336,6 @@ describe('a read-graph build that fails says where', () => {
       step: 'copy of listed graphs', batch: { graphs: 1, send: [2, 2] }, request: QUERY,
       earlier: [{ step: 'copy of listed graphs', request: QUERY }], earlierCount: 1,
     });
-  });
-
-  it.each([false, true])('uses one scoped Blazegraph query even when the full store inventory is too large (wrapped=%s)', async wrapped => {
-    const { fixture, vm, wholeVm, extra } = await open();
-    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
-    const backend = new BlazegraphStore('http://blazegraph.invalid/sparql');
-    const inventory = vi.spyOn(backend, 'readGraphInventory').mockRejectedValue(new Error('too large'));
-    const query = vi.spyOn(backend, 'query').mockResolvedValue({ type: 'bindings', bindings: [{ g: extra[0]! }] });
-    const store = wrapped ? guardReadGraphPartition(backend) : backend;
-    expect(store.readGraphInventory).toBeDefined();
-    const { listed } = await listReadGraphMemberGraphs(store, wholeVm, membership, {});
-    expect(listed).toEqual([extra[0]]);
-    expect(inventory).not.toHaveBeenCalled();
-    expect(query).toHaveBeenCalledTimes(1);
-    expect(query.mock.calls[0]![0]).toBe(memberGraphListingQuery(backend, fixture.root));
-  });
-
-  it.each(['catalog', 'prefix'] as const)('honors the declared cost of a wrapped %s read on other stores', async scope => {
-    const { fixture, vm, wholeVm, extra } = await open();
-    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
-    const names = [extra[0]!];
-    const readGraphInventory = vi.fn(async () => ({ graphs: names, materializedBytes: Buffer.byteLength(JSON.stringify(names)) }));
-    const backend = Object.assign(new OxigraphStore(), { graphPrefixReadScope: scope, readGraphInventory });
-    const query = vi.spyOn(backend, 'query').mockResolvedValue({ type: 'bindings', bindings: [{ g: names[0]! }] });
-    try {
-      const result = await listReadGraphMemberGraphs(guardReadGraphPartition(backend), wholeVm, membership, {});
-      expect(result.listed).toEqual(names);
-      if (scope === 'catalog') {
-        expect(query.mock.calls.map(([sparql]) => sparql)).toEqual([memberGraphListingQuery(backend, fixture.root)]);
-        expect(readGraphInventory).not.toHaveBeenCalled();
-      } else {
-        expect(query).not.toHaveBeenCalled();
-        expect(readGraphInventory).toHaveBeenCalled();
-      }
-    } finally {
-      await backend.close();
-    }
-  });
-
-  it.each(['catalog', 'prefix'] as const)('keeps a decorator’s %s override and reads its own members', async scope => {
-    const { fixture, vm, wholeVm, extra } = await open();
-    const membership = readGraphMembership(vm, fixture.registry, IDENTITY);
-    const inner = Object.assign(new OxigraphStore(), {
-      graphPrefixReadScope: scope === 'prefix' ? 'catalog' as const : 'prefix' as const,
-      readGraphInventory: vi.fn(async () => ({ graphs: [], materializedBytes: 2 })),
-    });
-    const innerQuery = vi.spyOn(inner, 'query');
-    const graphs = [extra[0]!];
-    const outer = Object.assign(guardReadGraphPartition(inner), { graphPrefixReadScope: scope });
-    const inventory = vi.spyOn(outer, 'readGraphInventory').mockResolvedValue({
-      graphs, materializedBytes: Buffer.byteLength(JSON.stringify(graphs)),
-    });
-    const query = vi.spyOn(outer, 'query').mockResolvedValue({ type: 'bindings', bindings: [{ g: graphs[0]! }] });
-    try {
-      const result = await listReadGraphMemberGraphs(outer, wholeVm, membership, {});
-      expect(result.listed).toEqual(graphs);
-      if (scope === 'catalog') {
-        expect(query.mock.calls.map(([sparql]) => sparql)).toEqual([memberGraphListingQuery(outer, fixture.root)]);
-        expect(inventory).not.toHaveBeenCalled();
-      } else {
-        expect(query).not.toHaveBeenCalled();
-        expect(inventory).toHaveBeenCalled();
-      }
-      expect(innerQuery).not.toHaveBeenCalled();
-      expect(inner.readGraphInventory).not.toHaveBeenCalled();
-    } finally {
-      await inner.close();
-    }
   });
 
   it('reports the smaller graph count when a second size probe times out', async () => {

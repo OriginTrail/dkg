@@ -1,7 +1,7 @@
 import type { QueryResult, SelectResult } from '../triple-store.js';
 import type { StoreOperation } from '../store-operation-outcome.js';
 import { decodeSparqlJsonQueryResult } from '../sparql-json-query-result.js';
-import { readSparqlTsvRows, type SparqlRowSink } from '../sparql-tsv-query-result.js';
+import { decodeSparqlTsvSelectResponse, readSparqlTsvRows, type SparqlRowSink } from '../sparql-tsv-query-result.js';
 import { SparqlHttpResponseError } from './sparql-http-response-error.js';
 import {
   assertManagedOxigraphSparqlResponseComplete,
@@ -48,38 +48,33 @@ export interface SparqlSelectResponseOptions extends Omit<SparqlQueryResponseOpt
   readonly fallback: 'tsv' | 'json';
 }
 
-/**
- * Deliver validated bindings in response order and return the projection.
- * A later parse error invalidates all delivered rows. JSON fallback is buffered.
- */
-export async function readSparqlSelectRows(
-  response: Response,
-  options: SparqlSelectResponseOptions,
-  consume: SparqlRowSink,
-): Promise<string[] | undefined> {
+// The collecting form owns the decoded result. The sink form returns only
+// the projection and delivers rows in order. Discard partial rows on error.
+export function decodeSparqlSelectResponse(
+  response: Response, options: SparqlSelectResponseOptions,
+): Promise<SelectResult>;
+export function decodeSparqlSelectResponse(
+  response: Response, options: SparqlSelectResponseOptions, consume: SparqlRowSink,
+): Promise<string[] | undefined>;
+export async function decodeSparqlSelectResponse(
+  response: Response, options: SparqlSelectResponseOptions, consume?: SparqlRowSink,
+): Promise<SelectResult | string[] | undefined> {
   const contentType = response.headers?.get?.('content-type')?.toLowerCase() ?? '';
   const tsv = options.fallback === 'tsv'
     ? !contentType.includes('json')
     : contentType.includes('text/tab-separated-values');
   if (tsv) {
-    return readSparqlTsvRows(response, {
-      maxResponseBytes: options.maxResponseBytes,
-      yieldBetweenChunks: options.operation === 'listGraphs',
-    }, consume, options.managedOxigraph
-      ? line => assertManagedOxigraphSparqlResponseComplete(line, options.operation)
-      : undefined);
+    const limits = { maxResponseBytes: options.maxResponseBytes, yieldBetweenChunks: options.operation === 'listGraphs' };
+    const inspect = options.managedOxigraph
+      ? (line: string) => assertManagedOxigraphSparqlResponseComplete(line, options.operation)
+      : undefined;
+    return consume
+      ? readSparqlTsvRows(response, limits, consume, inspect)
+      : decodeSparqlTsvSelectResponse(response, limits, inspect);
   }
   const result = decodeSparqlJsonQueryResult(await readSparqlResponseText(response, options), 'select');
   if (result.type !== 'bindings') throw new Error('Expected SELECT bindings');
+  if (!consume) return result;
   for (const binding of result.bindings) consume(binding);
   return result.variables;
-}
-
-export async function decodeSparqlSelectResponse(
-  response: Response,
-  options: SparqlSelectResponseOptions,
-): Promise<SelectResult> {
-  const bindings: SelectResult['bindings'] = [];
-  const variables = await readSparqlSelectRows(response, options, row => bindings.push(row));
-  return Object.freeze({ type: 'bindings', bindings, variables });
 }
