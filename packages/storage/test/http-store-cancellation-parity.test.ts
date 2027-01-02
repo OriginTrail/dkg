@@ -4,6 +4,7 @@ import {
   SparqlHttpStore,
   type TripleStore,
 } from '../src/index.js';
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 interface HttpStoreCase {
   name: string;
@@ -16,11 +17,12 @@ const cases: HttpStoreCase[] = [
     create: (timeout = 5) => new SparqlHttpStore({
       queryEndpoint: 'http://oxigraph.test/query',
       timeout,
+      scheduler: twoAtOnce(),
     }),
   },
   {
     name: 'Blazegraph',
-    create: (timeout = 5) => new BlazegraphStore('http://blazegraph.test/sparql', { timeout }),
+    create: (timeout = 5) => new BlazegraphStore('http://blazegraph.test/sparql', { timeout, scheduler: twoAtOnce() }),
   },
 ];
 

@@ -8,6 +8,7 @@ import {
 import { MANAGED_OXIGRAPH_CANCELLATION_SUFFIX } from '../src/adapters/sparql-response-policy.js';
 import { StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { createRfc64SharedProjectionTestFixture } from './helpers/rfc64-shared-projection-fixture.js';
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 /**
  * A caller that gives up on a dispatched managed-Oxigraph read (its own budget)
@@ -658,7 +659,7 @@ describe('managed read whose caller aborts after dispatch', () => {
   });
 
   it('keeps recovery owed to a still-running read when another abandoned read completes', async () => {
-    const { store, recover, dispatch, abandon } = harness();
+    const { store, recover, dispatch, abandon } = harness('managed', TIMEOUT_MS, { scheduler: twoAtOnce() });
     try {
       const first = await dispatch();
       await vi.advanceTimersByTimeAsync(300);
@@ -680,7 +681,7 @@ describe('managed read whose caller aborts after dispatch', () => {
   });
 
   it('keeps the earlier deadline when the later abandoned read is the one that completes', async () => {
-    const { store, recover, dispatch, abandon } = harness();
+    const { store, recover, dispatch, abandon } = harness('managed', TIMEOUT_MS, { scheduler: twoAtOnce() });
     try {
       const first = await dispatch();
       await vi.advanceTimersByTimeAsync(300);

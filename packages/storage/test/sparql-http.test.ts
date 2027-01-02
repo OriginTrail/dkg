@@ -19,6 +19,7 @@ import {
 } from '../src/index.js';
 import { SparqlTermValidationError } from '@origintrail-official/dkg-core';
 import { observeInvalidSparqlTerms } from './helpers/invalid-sparql-term-observer.js';
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 let server: Server;
 let queryUrl: string;
@@ -355,7 +356,8 @@ describe('SparqlHttpStore (test server)', () => {
     }) as typeof fetch;
     try {
       const signalController = new AbortController();
-      const signalStore = new SparqlHttpStore({ queryEndpoint: 'http://example.test/query', timeout: 30_000 });
+      const signalStore = new SparqlHttpStore({ queryEndpoint: 'http://example.test/query', timeout: 30_000,
+        scheduler: twoAtOnce() });
 
       const select = signalStore.query(
         'SELECT ?s WHERE { ?s ?p ?o }',
@@ -668,6 +670,7 @@ describe('SparqlHttpStore (test server)', () => {
         queryEndpoint: 'http://127.0.0.1:7878/query',
         updateEndpoint: 'http://127.0.0.1:7878/update',
         timeout: 100,
+        scheduler: twoAtOnce(),
       }, {
         getRecoveryState: () => recovery,
         onClientTimeout: (operation) => {
@@ -1812,6 +1815,7 @@ describe('SparqlHttpStore (test server)', () => {
     try {
       const store = createManagedOxigraphSparqlStoreV1({
         queryEndpoint: 'http://127.0.0.1:7878/query',
+        scheduler: twoAtOnce(),
       }, {
         registerActivity: () => ({ report: (activeOperations) => {
           activity.push(activeOperations);
@@ -1859,7 +1863,7 @@ describe('SparqlHttpStore (test server)', () => {
       )));
     })) as typeof fetch;
     try {
-      const options = { queryEndpoint: 'http://127.0.0.1:7878/query' };
+      const options = { queryEndpoint: 'http://127.0.0.1:7878/query', scheduler: twoAtOnce() };
       const firstStore = createManagedOxigraphSparqlStoreV1(options, { registerActivity });
       const secondStore = createManagedOxigraphSparqlStoreV1(options, { registerActivity });
       const first = firstStore.query('ASK { ?s ?p ?o }');
@@ -2196,6 +2200,7 @@ describe('SparqlHttpStore (test server)', () => {
           queryEndpoint: 'http://managed.test/query',
           updateEndpoint: 'http://managed.test/update',
           managedByDkg: true,
+          scheduler: twoAtOnce(),
         });
         await expect(managedStore.listGraphs()).resolves.toEqual(['http://ex.org/old']);
         expect(queryCalls).toBe(1);
