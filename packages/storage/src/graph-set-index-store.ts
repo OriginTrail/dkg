@@ -174,11 +174,14 @@ export class GraphSetIndexStore implements TripleStoreDecorator {
   private pendingFullRefresh: PendingFullRefreshSource | null = null;
 
   readonly graphEnumerationVisibility;
+  // A cold index loads the complete catalog before slicing. Disabled indexes forward the read.
+  readonly graphPrefixReadScope?: 'catalog';
   constructor(inner: TripleStore, options: GraphSetIndexStoreOptions = {}) {
     this.inner = inner;
     this.innerStore = inner;
     this.graphEnumerationVisibility = composeGraphEnumerationVisibility(inner, graph => !isStorageHiddenGraph(graph));
     this.enabled = options.enabled !== false;
+    if (this.enabled) this.graphPrefixReadScope = 'catalog';
     this.revalidateMs = Math.max(0, options.revalidateMs ?? DEFAULT_GRAPH_SET_REVALIDATE_MS);
     this.revalidate = options.revalidate ?? 'blocking';
     this.revalidateFailureBackoffMs = positiveFiniteMs(

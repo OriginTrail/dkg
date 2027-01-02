@@ -91,6 +91,5 @@ async function dispatchSelect<T>(
     return handle.tsv(limits, inspect);
   }
   const result = decodeSparqlJsonQueryResult(await readSparqlResponseText(response, options), 'select');
-  if (result.type !== 'bindings') throw new Error('Expected SELECT bindings');
   return handle.json(result);
 }

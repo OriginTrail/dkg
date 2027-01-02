@@ -44,10 +44,13 @@ export async function readCompleteGraphInventory(store: TripleStore, options?: Q
 export function hasScopedGraphPrefixRead(store: TripleStore): boolean {
   if (!store.readGraphInventory && !store.listGraphsByPrefix) return false;
   const owner = findTripleStoreCapability(store, (entry): entry is TripleStore =>
-    typeof entry === 'object' && entry !== null && 'graphPrefixReadScope' in entry
-      && entry.graphPrefixReadScope !== undefined);
-  // Existing providers of prefix reads predate the cost signal.
-  return owner?.graphPrefixReadScope !== 'catalog';
+    typeof entry === 'object' && entry !== null
+      && (('graphPrefixReadScope' in entry && entry.graphPrefixReadScope !== undefined) || !('innerStore' in entry)));
+  if (!owner) return false;
+  if (owner.graphPrefixReadScope !== undefined) return owner.graphPrefixReadScope === 'prefix';
+  // A transparent wrapper can expose a prefix method even for a full-list backend.
+  // Only trust an undeclared prefix method when the backend itself implements it.
+  return !!(owner.readGraphInventory || owner.listGraphsByPrefix);
 }
 
 export async function readGraphInventoryByPrefix(store: TripleStore, prefix: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {

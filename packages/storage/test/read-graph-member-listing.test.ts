@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { BlazegraphStore } from '../src/adapters/blazegraph.js';
 import { OxigraphStore } from '../src/adapters/oxigraph.js';
+import { GraphSetIndexStore } from '../src/graph-set-index-store.js';
 import { guardReadGraphPartition } from '../src/read-graph-partition-store.js';
 import { listReadGraphMemberGraphs } from '../src/read-graph/member-listing.js';
 import { memberGraphListingQuery } from '../src/read-graph/member-listing-query.js';
@@ -27,18 +28,42 @@ describe('read-graph member listing', () => {
     expect(query.mock.calls.map(([sparql]) => sparql)).toEqual([memberGraphListingQuery(backend, fixture.root)]);
   });
 
+  it('lists members through a cold Oxigraph index without loading unrelated graphs', async () => {
+    const raw = new OxigraphStore();
+    const index = new GraphSetIndexStore(raw);
+    try {
+      const sibling = member.replace(fixture.root, `${fixture.root}-sibling`);
+      await raw.insert([member, sibling].map(graph => ({
+        graph, subject: 'urn:s', predicate: 'urn:p', object: 'urn:o',
+      })));
+      const full = vi.spyOn(raw, 'listGraphs').mockRejectedValue(new Error('catalog too large'));
+      expect((await list(index)).listed).toEqual([member]);
+      expect(full).not.toHaveBeenCalled();
+    } finally {
+      await index.close();
+    }
+  });
+
   it.each([
-    { inner: 'catalog', override: undefined, method: 'query' },
-    { inner: 'prefix', override: undefined, method: 'inventory' },
-    { inner: 'catalog', override: 'prefix', method: 'inventory' },
-    { inner: 'prefix', override: 'catalog', method: 'query' },
-  ] as const)('uses $method for inner=$inner and override=$override', async ({ inner, override, method }) => {
-    const backend = Object.assign(new OxigraphStore(), {
-      graphPrefixReadScope: inner,
-      readGraphInventory: vi.fn(async () => ({ graphs: [], materializedBytes: 2 })),
-    });
-    const innerQuery = vi.spyOn(backend, 'query');
-    const outer = guardReadGraphPartition(backend);
+    { backend: 'blazegraph', enabled: true, override: undefined, method: 'query' },
+    { backend: 'oxigraph', enabled: true, override: undefined, method: 'query' },
+    { backend: 'blazegraph', enabled: false, override: undefined, method: 'query' },
+    { backend: 'oxigraph', enabled: false, override: undefined, method: 'query' },
+    { backend: 'native', enabled: true, override: undefined, method: 'query' },
+    { backend: 'native', enabled: false, override: undefined, method: 'inventory' },
+    { backend: 'legacy', enabled: false, override: undefined, method: 'inventory' },
+    { backend: 'blazegraph', enabled: true, override: 'prefix', method: 'inventory' },
+    { backend: 'native', enabled: false, override: 'catalog', method: 'query' },
+  ] as const)('uses $method for $backend with index=$enabled and override=$override', async ({ backend, enabled, override, method }) => {
+    const raw = backend === 'blazegraph' ? new BlazegraphStore('http://blazegraph.invalid/sparql') : new OxigraphStore();
+    if (backend === 'native' || backend === 'legacy') {
+      Object.assign(raw, { listGraphsByPrefix: vi.fn(async () => []) });
+      if (backend === 'native') Object.assign(raw, { graphPrefixReadScope: 'prefix' });
+    }
+    const index = new GraphSetIndexStore(raw, { enabled });
+    const innerQuery = vi.spyOn(index, 'query');
+    const innerInventory = vi.spyOn(index, 'readGraphInventory');
+    const outer = guardReadGraphPartition(index);
     if (override) Object.assign(outer, { graphPrefixReadScope: override });
     const inventory = vi.spyOn(outer, 'readGraphInventory').mockResolvedValue({
       graphs: [member], materializedBytes: Buffer.byteLength(JSON.stringify([member])),
@@ -54,9 +79,9 @@ describe('read-graph member listing', () => {
         expect(inventory).toHaveBeenCalled();
       }
       expect(innerQuery).not.toHaveBeenCalled();
-      expect(backend.readGraphInventory).not.toHaveBeenCalled();
+      expect(innerInventory).not.toHaveBeenCalled();
     } finally {
-      await backend.close();
+      await index.close();
     }
   });
 });
