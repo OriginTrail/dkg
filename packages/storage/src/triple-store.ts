@@ -342,7 +342,11 @@ export interface TripleStore {
    */
   readonly graphEnumerationVisibility?: (graph: string) => boolean;
   listGraphs(options?: QueryOptions): Promise<string[]>;
-  /** Work needed for a prefix inventory. Decorators may override their backing store's scope. */
+  /**
+   * Work needed for a prefix inventory. The outermost explicit scope wins.
+   * Omit on forwarding decorators to inherit the inner strategy. A legacy
+   * backend without a scope is prefix-scoped only if it implements a prefix read.
+   */
   readonly graphPrefixReadScope?: 'catalog' | 'prefix';
   /** Measured enumeration: the graphs returned, sized as returned; its full reads run under the internal ceiling. */
   readGraphInventory?(prefix: string | undefined, options?: QueryOptions): Promise<MeasuredGraphInventory>;
@@ -406,6 +410,22 @@ export function findTripleStoreCapability<T>(
     candidate = (candidate as { innerStore?: unknown }).innerStore;
   }
   return null;
+}
+
+function exposesGraphPrefixRead(store: object): boolean {
+  return ('readGraphInventory' in store && typeof store.readGraphInventory === 'function')
+    || ('listGraphsByPrefix' in store && typeof store.listGraphsByPrefix === 'function');
+}
+
+/** Discover cost through decorators. Execute all reads on the original store. */
+export function resolveGraphPrefixReadScope(store: TripleStore): 'catalog' | 'prefix' {
+  if (!exposesGraphPrefixRead(store)) return 'catalog';
+  const owner = findTripleStoreCapability(store, (entry): entry is Pick<TripleStore, 'graphPrefixReadScope'> => {
+    if (typeof entry !== 'object' || entry === null) return false;
+    if ('graphPrefixReadScope' in entry && entry.graphPrefixReadScope !== undefined) return true;
+    return !('innerStore' in entry) && exposesGraphPrefixRead(entry);
+  });
+  return owner ? owner.graphPrefixReadScope ?? 'prefix' : 'catalog';
 }
 
 /** Discover backend atomicity, but retain the outer mutation and persistence boundaries. */

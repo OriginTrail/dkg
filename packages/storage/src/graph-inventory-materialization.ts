@@ -4,7 +4,7 @@ import {
   assertMeasuredGraphCatalogWithinInternalLimit,
   readCompleteGraphCatalog,
 } from './graph-catalog-internal-limit.js';
-import { findTripleStoreCapability, type QueryOptions, type TripleStore } from './triple-store.js';
+import type { QueryOptions, TripleStore } from './triple-store.js';
 
 /** The graphs a caller receives, with the measured size of exactly those graphs. */
 export interface MeasuredGraphInventory<T extends readonly string[] = readonly string[]> {
@@ -60,20 +60,6 @@ export async function readCompleteGraphInventory(store: TripleStore, options?: Q
     : measureGraphInventory(await store.listGraphs(internal)));
   assertMeasuredGraphCatalogWithinInternalLimit(complete.materializedBytes);
   return complete;
-}
-
-/** A decorator may narrow natively or forward to an adapter which scans the full catalog.
- * Only inspect the chain for cost. All reads still go through the outer store. */
-export function hasScopedGraphPrefixRead(store: TripleStore): boolean {
-  if (!store.readGraphInventory && !store.listGraphsByPrefix) return false;
-  const owner = findTripleStoreCapability(store, (entry): entry is TripleStore =>
-    typeof entry === 'object' && entry !== null
-      && (('graphPrefixReadScope' in entry && entry.graphPrefixReadScope !== undefined) || !('innerStore' in entry)));
-  if (!owner) return false;
-  if (owner.graphPrefixReadScope !== undefined) return owner.graphPrefixReadScope === 'prefix';
-  // A transparent wrapper can expose a prefix method even for a full-list backend.
-  // Only trust an undeclared prefix method when the backend itself implements it.
-  return !!(owner.readGraphInventory || owner.listGraphsByPrefix);
 }
 
 export async function readGraphInventoryByPrefix(store: TripleStore, prefix: string, options?: QueryOptions): Promise<MeasuredGraphInventory> {

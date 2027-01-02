@@ -52,23 +52,23 @@ export interface SparqlSelectResponseOptions extends Omit<SparqlQueryResponseOpt
 export async function decodeSparqlSelectResponse(
   response: Response, options: SparqlSelectResponseOptions,
 ): Promise<SelectResult> {
-  const source = await prepareSelect(response, options);
-  if (source.format === 'json') return source.result;
-  return decodeSparqlTsvSelectResponse(response, source.limits, source.inspect);
+  return selectReader(response, options).collect();
 }
 
 /** Deliver rows in wire order and return the projection. Discard partial output on error. */
 export async function readSparqlSelectRows(
   response: Response, options: SparqlSelectResponseOptions, consume: SparqlRowSink,
 ): Promise<string[] | undefined> {
-  const source = await prepareSelect(response, options);
-  if (source.format === 'tsv') return readSparqlTsvRows(response, source.limits, consume, source.inspect);
-  for (const binding of source.result.bindings) consume(binding);
-  return source.result.variables;
+  return selectReader(response, options).readRows(consume);
 }
 
-/** JSON requires a complete body. Leave the TSV stream untouched for the chosen reader. */
-async function prepareSelect(response: Response, options: SparqlSelectResponseOptions) {
+interface SelectReader {
+  collect(): Promise<SelectResult>;
+  readRows(consume: SparqlRowSink): Promise<string[] | undefined>;
+}
+
+/** Bind both operations to one negotiated format. Each response is read once. */
+function selectReader(response: Response, options: SparqlSelectResponseOptions): SelectReader {
   const contentType = response.headers?.get?.('content-type')?.toLowerCase() ?? '';
   const tsv = options.fallback === 'tsv'
     ? !contentType.includes('json')
@@ -78,8 +78,18 @@ async function prepareSelect(response: Response, options: SparqlSelectResponseOp
     const inspect = options.managedOxigraph
       ? (line: string) => assertManagedOxigraphSparqlResponseComplete(line, options.operation)
       : undefined;
-    return { format: 'tsv', limits, inspect } as const;
+    return {
+      collect: () => decodeSparqlTsvSelectResponse(response, limits, inspect),
+      readRows: consume => readSparqlTsvRows(response, limits, consume, inspect),
+    };
   }
-  const result = decodeSparqlJsonQueryResult(await readSparqlResponseText(response, options), 'select');
-  return { format: 'json', result } as const;
+  const collect = async () => decodeSparqlJsonQueryResult(await readSparqlResponseText(response, options), 'select');
+  return {
+    collect,
+    async readRows(consume) {
+      const result = await collect();
+      for (const binding of result.bindings) consume(binding);
+      return result.variables;
+    },
+  };
 }
