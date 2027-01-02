@@ -13,30 +13,61 @@ import { ViewNotReadyError, type ViewReadGraphs } from '../src/view-dataset-plan
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
 
-function pauseAfterRead<Args extends unknown[], Result>(
-  read: (...args: Args) => Promise<Result>,
-  pause: () => Promise<void>,
-) {
-  return async (...args: Args) => {
-    const result = await read(...args);
-    await pause();
-    return result;
-  };
-}
+type CatalogReader = Pick<BlazegraphStore, 'readGraphInventory'> | Pick<OxigraphStore, 'listGraphs'>;
 
-// Follow the same complete-catalog entry point as the index on either backend.
-function watchCatalog(store: BlazegraphStore | OxigraphStore, afterFirstRead?: () => Promise<void>) {
+// Pause only the first complete result, after reading. Later refreshes must remain independent.
+function watchCatalog(store: CatalogReader, afterFirstRead?: () => Promise<void>) {
+  const scans = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
+  async function full<T>(read: () => Promise<T>): Promise<T> {
+    const pause = afterFirstRead;
+    afterFirstRead = undefined;
+    await scans();
+    const result = await read();
+    if (pause) await pause();
+    return result;
+  }
   if ('readGraphInventory' in store) {
     const read = store.readGraphInventory.bind(store);
-    const watch = vi.spyOn(store, 'readGraphInventory');
-    if (afterFirstRead) watch.mockImplementationOnce(pauseAfterRead(read, afterFirstRead));
-    return watch;
+    vi.spyOn(store, 'readGraphInventory').mockImplementation((prefix, options) =>
+      prefix === undefined ? full(() => read(undefined, options)) : read(prefix, options));
+  } else {
+    const list = store.listGraphs.bind(store);
+    vi.spyOn(store, 'listGraphs').mockImplementation(options => full(() => list(options)));
   }
-  const list = store.listGraphs.bind(store);
-  const watch = vi.spyOn(store, 'listGraphs');
-  if (afterFirstRead) watch.mockImplementationOnce(pauseAfterRead(list, afterFirstRead));
-  return watch;
+  return scans;
 }
+
+it('keeps prefix reads outside the complete-catalog count, pause and failure', async () => {
+  const store = {
+    async readGraphInventory(prefix: string | undefined) {
+      const graphs = ['urn:a', 'urn:b'].filter(g => prefix === undefined || g.startsWith(prefix));
+      return { graphs, materializedBytes: Buffer.byteLength(JSON.stringify(graphs)) };
+    },
+  };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const pause = vi.fn(() => gate);
+  const scans = watchCatalog(store, pause);
+  const slice = store.readGraphInventory('urn:a');
+  let finished = false;
+  const first = store.readGraphInventory(undefined).then(result => { finished = true; return result; });
+  try {
+    expect(scans).toHaveBeenCalledTimes(1);
+    expect((await slice).graphs).toEqual(['urn:a']);
+    await vi.waitFor(() => expect(pause).toHaveBeenCalledTimes(1));
+    expect((await store.readGraphInventory(undefined)).graphs).toEqual(['urn:a', 'urn:b']);
+    expect(scans).toHaveBeenCalledTimes(2);
+    expect(finished).toBe(false);
+  } finally {
+    release();
+    await Promise.all([slice, first]);
+  }
+  expect(finished).toBe(true);
+  scans.mockRejectedValueOnce(new Error('full refresh failed'));
+  expect((await store.readGraphInventory('urn:b')).graphs).toEqual(['urn:b']);
+  await expect(store.readGraphInventory(undefined)).rejects.toThrow('full refresh failed');
+  expect(scans).toHaveBeenCalledTimes(3);
+});
 
 async function fixture() {
   const id = `cross-process-${randomUUID()}`;
