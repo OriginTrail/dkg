@@ -13,25 +13,28 @@ import { ViewNotReadyError, type ViewReadGraphs } from '../src/view-dataset-plan
 const endpoint = process.env.BLAZEGRAPH_TEST_URL;
 if (process.env.DKG_REQUIRE_BLAZEGRAPH === '1' && !endpoint) throw new Error('Blazegraph endpoint required');
 
+function pauseAfterRead<Args extends unknown[], Result>(
+  read: (...args: Args) => Promise<Result>,
+  pause: () => Promise<void>,
+) {
+  return async (...args: Args) => {
+    const result = await read(...args);
+    await pause();
+    return result;
+  };
+}
+
 // Follow the same complete-catalog entry point as the index on either backend.
 function watchCatalog(store: BlazegraphStore | OxigraphStore, afterFirstRead?: () => Promise<void>) {
   if ('readGraphInventory' in store) {
     const read = store.readGraphInventory.bind(store);
     const watch = vi.spyOn(store, 'readGraphInventory');
-    if (afterFirstRead) watch.mockImplementationOnce(async (...args) => {
-      const inventory = await read(...args);
-      await afterFirstRead();
-      return inventory;
-    });
+    if (afterFirstRead) watch.mockImplementationOnce(pauseAfterRead(read, afterFirstRead));
     return watch;
   }
   const list = store.listGraphs.bind(store);
   const watch = vi.spyOn(store, 'listGraphs');
-  if (afterFirstRead) watch.mockImplementationOnce(async options => {
-    const graphs = await list(options);
-    await afterFirstRead();
-    return graphs;
-  });
+  if (afterFirstRead) watch.mockImplementationOnce(pauseAfterRead(list, afterFirstRead));
   return watch;
 }
 
