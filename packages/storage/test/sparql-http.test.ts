@@ -19,6 +19,7 @@ import {
 } from '../src/index.js';
 import { SparqlTermValidationError } from '@origintrail-official/dkg-core';
 import { observeInvalidSparqlTerms } from './helpers/invalid-sparql-term-observer.js';
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 let server: Server;
 let queryUrl: string;
@@ -120,10 +121,6 @@ function startTestServer(): Promise<void> {
     });
   });
 }
-
-// Two ordinary requests side by side need four places, whatever this machine has:
-// one is kept for acknowledgements and one for health checks.
-const twoAtOnce = () => new StorePriorityScheduler({ maxConcurrent: 4 });
 
 describe('SparqlHttpStore (test server)', () => {
   let store: SparqlHttpStore;

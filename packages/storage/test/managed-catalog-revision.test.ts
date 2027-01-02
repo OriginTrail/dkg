@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, expect, it, vi } from 'vitest';
-import { SparqlHttpStore, StorePriorityScheduler } from '../src/index.js';
-
-// Two ordinary requests side by side need four places, whatever this machine has:
-// one is kept for acknowledgements and one for health checks.
-const twoAtOnce = () => new StorePriorityScheduler({ maxConcurrent: 4 });
+import { SparqlHttpStore } from '../src/index.js';
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 afterEach(() => vi.unstubAllGlobals());
 const response = (graph: string) => new Response(JSON.stringify({ head: { vars: ['g'] },

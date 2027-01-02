@@ -2,13 +2,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   BlazegraphStore,
   SparqlHttpStore,
-  StorePriorityScheduler,
   type TripleStore,
 } from '../src/index.js';
-
-// Two ordinary requests side by side need four places, whatever this machine has:
-// one is kept for acknowledgements and one for health checks.
-const twoAtOnce = () => new StorePriorityScheduler({ maxConcurrent: 4 });
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 interface HttpStoreCase {
   name: string;

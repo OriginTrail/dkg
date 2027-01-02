@@ -8,6 +8,7 @@ import {
 import { MANAGED_OXIGRAPH_CANCELLATION_SUFFIX } from '../src/adapters/sparql-response-policy.js';
 import { StorePriorityScheduler } from '../src/store-priority-scheduler.js';
 import { createRfc64SharedProjectionTestFixture } from './helpers/rfc64-shared-projection-fixture.js';
+import { twoAtOnce } from './helpers/two-at-once.js';
 
 /**
  * A caller that gives up on a dispatched managed-Oxigraph read (its own budget)
@@ -34,9 +35,6 @@ const TIMEOUT_MS = 1_000;
 const ASK_TRUE = JSON.stringify({ head: {}, boolean: true });
 const SPARQL_JSON = { 'Content-Type': 'application/sparql-results+json' };
 const originalFetch = globalThis.fetch;
-// Two ordinary requests side by side need four places, whatever this machine has:
-// one is kept for acknowledgements and one for health checks.
-const twoAtOnce = () => new StorePriorityScheduler({ maxConcurrent: 4 });
 
 interface PendingFetch {
   readonly signal: AbortSignal;
